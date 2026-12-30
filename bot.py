@@ -1468,22 +1468,16 @@ def main_menu(role: str | None, lang: str = "ar",
                                     "المنشورات المجدولة",
                                     "Scheduled posts"),
                               callback_data="pending")],
-        [InlineKeyboardButton(label("الإحصائيات", "Statistics",
-                                    "عرض الإحصائيات", "View statistics"),
-                              callback_data="stats"),
-         InlineKeyboardButton(label("سجل النشر", "Publishing log",
-                                    "عرض سجل النشر", "View publishing log"),
-                              callback_data="log")],
     ]
+    # /start stays core-only. Help, terms, privacy, settings,
+    # language, log and statistics live in Telegram's "/" command
+    # menu (and inside Settings); owner/admin live in Settings.
     ads = ads_url()
     rows.append([
         InlineKeyboardButton(label("الاشتراك", "Subscription",
                                     "الاشتراك والخطط",
                                     "Subscription and plans"),
                               callback_data="plans"),
-        InlineKeyboardButton(label("المساعدة", "Help",
-                                    "المساعدة والشرح", "Help and guide"),
-                              callback_data="help"),
         InlineKeyboardButton(label("للإعلانات", "For advertising",
                                     "الإعلانات", "Advertising"),
                               url=ads) if ads else
@@ -1491,22 +1485,6 @@ def main_menu(role: str | None, lang: str = "ar",
                                     "الإعلانات", "Advertising"),
                               callback_data="ads"),
     ])
-    rows.append([
-        InlineKeyboardButton(label("الإعدادات", "Settings",
-                                    "إعدادات البوت", "Bot settings"),
-                              callback_data="settings"),
-        InlineKeyboardButton(tr(lang, "الشروط والخصوصية",
-                                "Terms and Privacy"),
-                             callback_data="legal"),
-        InlineKeyboardButton(tr(lang, "تغيير اللغة", "Change language"),
-                             callback_data="language"),
-    ])
-    if role == "owner":
-        rows.append([InlineKeyboardButton("لوحة المالك",
-                                          callback_data="owner_dash")])
-    if core.role_can(role, "manage_roles"):
-        rows.append([InlineKeyboardButton("الأدمن والصلاحيات",
-                                          callback_data="roles")])
     return reflow_markup(InlineKeyboardMarkup(rows),
                          settings.get("appearance_layout", "balanced"))
 
@@ -1545,11 +1523,14 @@ async def show_home(update: Update, context: ContextTypes.DEFAULT_TYPE,
                   f"Your plan: {plan_name}")
     else:
         body = tr(lang,
-                  "جدولة منشورات، دفعات صور يومية، قوالب، مكتبة وسائط، "
-                  "تنبيهات وإحصائيات.\n"
+                  "جدولة منشورات، دفعات صور يومية، قوالب، مكتبة وسائط.\n"
+                  "المساعدة والإعدادات والشروط والسجل والإحصائيات "
+                  "تلقاها في زر الأوامر / تحت.\n"
                   f"خطتك: {plan_name} • التخزين: {store.backend}",
                   "Schedule posts, daily photo batches, templates, "
-                  "media library, notifications, and statistics.\n"
+                  "and a media library.\n"
+                  "Help, settings, terms, log, and statistics are in "
+                  "the / command menu below.\n"
                   f"Your plan: {plan_name} • Storage: {store.backend}")
     text = styled_text(title, body, settings)
     if notice:
@@ -1949,7 +1930,17 @@ def settings_menu(uid: int, settings: dict) -> InlineKeyboardMarkup:
         [InlineKeyboardButton("إعادة تعيين الإعدادات",
                               callback_data="settings:reset")],
     ]
-    if core.role_can(user_role(uid), "backup"):
+    rows.append([InlineKeyboardButton("سجل النشر", callback_data="log"),
+                 InlineKeyboardButton("الإحصائيات",
+                                      callback_data="stats")])
+    role = user_role(uid)
+    if role == "owner":
+        rows.append([InlineKeyboardButton("لوحة المالك",
+                                          callback_data="owner_dash")])
+    if core.role_can(role, "manage_roles"):
+        rows.append([InlineKeyboardButton("الأدمن والصلاحيات",
+                                          callback_data="roles")])
+    if core.role_can(role, "backup"):
         # Backup lives inside Settings now, not on the main menu.
         rows.append([InlineKeyboardButton(
             "نسخة احتياطية", callback_data="settings:backup")])
