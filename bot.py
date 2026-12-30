@@ -2648,33 +2648,48 @@ def _back_row():
     return [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]
 
 def main_menu_kb():
-    """Compact grouped menu: core actions first, the rest behind 3 groups."""
+    """Hierarchical menu: only five main groups; details live in submenus."""
     B = InlineKeyboardButton
     return InlineKeyboardMarkup([
-        [B("📝 اختبار جديد", callback_data="menu:quiz")],
-        [B("✅❌ صح/خطأ", callback_data="menu:truefalse"),
-         B("🃏 بطاقات حفظ", callback_data="menu:cards")],
+        [B("📝 اختبار", callback_data="menu:tests")],
+        [B("🪙 التوكنز", callback_data="menu:tokens"),
+         B("👤 حسابي وتقدمي", callback_data="menu:study")],
+        [B("⚙️ الإعدادات", callback_data="menu:settings"),
+         B("🎁 المزيد والدعم", callback_data="menu:more")],
+    ])
+
+def tests_menu_kb():
+    B = InlineKeyboardButton
+    return InlineKeyboardMarkup([
+        [B("📝 اختيار من متعدد", callback_data="menu:quiz"),
+         B("✅❌ صح/خطأ", callback_data="menu:truefalse")],
         [B("🎓 امتحان", callback_data="menu:exam"),
          B("⏱ اختبار مؤقت", callback_data="menu:timed")],
-        [B("📚 تقدمي ومراجعتي", callback_data="menu:study"),
-         B("⚙️ إعداداتي", callback_data="menu:settings")],
+        [B("🃏 بطاقات حفظ", callback_data="menu:cards"),
+         B("🗒 ملخص المحتوى", callback_data="menu:summary")],
+        [B("🌟 سؤال اليوم المجاني", callback_data="menu:daily")],
+        [B("✖️ إلغاء الحالي", callback_data="menu:cancel")],
+        _back_row(),
+    ])
+
+def tokens_menu_kb():
+    B = InlineKeyboardButton
+    return InlineKeyboardMarkup([
         [B("🪙 رصيدي", callback_data="menu:balance"),
          B("⭐ شراء توكنز", callback_data="menu:buy")],
-        [B("🎁 المزيد والدعم", callback_data="menu:more"),
-         B("❓ مساعدة", callback_data="menu:help")],
-        [B("✖️ إلغاء الحالي", callback_data="menu:cancel")],
+        [B("🎟 كوبون خصم", callback_data="menu:coupon"),
+         B("🎁 دعوة صديق", callback_data="menu:referral")],
+        _back_row(),
     ])
 
 def study_menu_kb():
     B = InlineKeyboardButton
     return InlineKeyboardMarkup([
-        [B("🌟 سؤال اليوم المجاني", callback_data="menu:daily"),
-         B("🔍 أخطائي", callback_data="menu:mistakes")],
-        [B("📊 نتائجي", callback_data="menu:results"),
-         B("🏆 الترتيب", callback_data="menu:leaderboard")],
-        [B("🎯 نقاط ضعفي", callback_data="menu:weakness"),
-         B("🔥 سلسلتي وشاراتي", callback_data="menu:badges")],
-        [B("🗒 ملخص", callback_data="menu:summary"),
+        [B("🔍 أخطائي", callback_data="menu:mistakes"),
+         B("📊 نتائجي", callback_data="menu:results")],
+        [B("🏆 الترتيب", callback_data="menu:leaderboard"),
+         B("🎯 نقاط ضعفي", callback_data="menu:weakness")],
+        [B("🔥 سلسلتي وشاراتي", callback_data="menu:badges"),
          B("📤 تصدير PDF", callback_data="menu:export")],
         _back_row(),
     ])
@@ -2692,12 +2707,11 @@ def settings_menu_kb():
 def more_menu_kb():
     B = InlineKeyboardButton
     return InlineKeyboardMarkup([
-        [B("🎁 دعوة صديق", callback_data="menu:referral"),
-         B("⚔️ تحدي صديق", callback_data="menu:challenge")],
-        [B("👩‍🏫 فصولي/مجموعاتي", callback_data="menu:class"),
-         B("👥 وضع المجموعة", callback_data="menu:group")],
-        [B("🎟 كوبون خصم", callback_data="menu:coupon"),
+        [B("⚔️ تحدي صديق", callback_data="menu:challenge"),
+         B("👩‍🏫 فصولي/مجموعاتي", callback_data="menu:class")],
+        [B("👥 وضع المجموعة", callback_data="menu:group"),
          B("🆘 دعم / بلاغ", callback_data="menu:support")],
+        [B("❓ مساعدة", callback_data="menu:help")],
         _back_row(),
     ])
 
@@ -2731,10 +2745,14 @@ async def on_menu_cb(update, ctx):
     shim = _Shim()
     if action == "main":
         await cq.edit_message_text("🏠 القائمة الرئيسية — اختر وش تبغى:", reply_markup=main_menu_kb())
+    elif action == "tests":
+        await cq.edit_message_text("📝 اختبار — اختر النوع:", reply_markup=tests_menu_kb())
+    elif action == "tokens":
+        await cq.edit_message_text("🪙 التوكنز:", reply_markup=tokens_menu_kb())
     elif action == "study":
-        await cq.edit_message_text("📚 تقدمي ومراجعتي:", reply_markup=study_menu_kb())
+        await cq.edit_message_text("👤 حسابي وتقدمي:", reply_markup=study_menu_kb())
     elif action == "settings":
-        await cq.edit_message_text("⚙️ إعداداتي:", reply_markup=settings_menu_kb())
+        await cq.edit_message_text("⚙️ الإعدادات:", reply_markup=settings_menu_kb())
     elif action == "more":
         await cq.edit_message_text("🎁 المزيد والدعم:", reply_markup=more_menu_kb())
     elif action == "help":
@@ -2757,7 +2775,8 @@ async def on_menu_cb(update, ctx):
             await cq.edit_message_text(
                 f"اخترت: {MODE_LABEL[mode]}\n\nأرسل الحين PDF أو صورة أو نص، وأجهزه لك مباشرة 👇",
                 reply_markup=InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("🏠 رجوع للقائمة", callback_data="menu:main")]]))
+                    [[InlineKeyboardButton("↩️ رجوع لأنواع الاختبار", callback_data="menu:tests")],
+                     [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]]))
     elif action == "summary": await summary_cmd(shim, ctx)
     elif action == "mistakes": await show_mistakes(shim, ctx)
     elif action == "results": await results_cmd(shim, ctx)
