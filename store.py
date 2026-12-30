@@ -132,9 +132,13 @@ class FirestoreStore:
 # the cache (write-through), so cached data stays correct for its own
 # changes. TTL only bounds staleness from manual Firestore edits or a
 # second instance. Override all with AUTOMATION_CACHE_TTL_SECONDS.
-CACHE_TTLS = {"posts": 15, "logs": 15, "users": 30, "roles": 30,
-              "subscriptions": 30, "settings": 30, "channels": 60,
-              "templates": 60, "media": 60, "payments": 60}
+# Long TTLs are safe for this bot's own data: every write is
+# write-through, so the cache never serves a stale copy of a change
+# the bot itself made. TTL only bounds staleness from manual Firestore
+# edits, and expired entries refresh in the background (below).
+CACHE_TTLS = {"posts": 120, "logs": 120, "users": 300, "roles": 300,
+              "subscriptions": 300, "settings": 300, "channels": 300,
+              "templates": 300, "media": 300, "payments": 300}
 
 
 class CachedStore:
@@ -164,6 +168,7 @@ class CachedStore:
         self._lists: dict[str, tuple] = {}     # col->(expiry,[docs])
         self.hits = 0
         self.misses = 0
+        self._refreshing: set[str] = set()
 
     def _ttl(self, collection: str) -> float:
         return float(self.ttls.get(collection, 30))
@@ -185,20 +190,72 @@ class CachedStore:
             return True, None
         return False, None
 
+    def _stale_doc(self, collection, doc_id):
+        entry = self._docs.get((collection, str(doc_id)))
+        if entry:
+            return True, entry[1]
+        listing = self._lists.get(collection)
+        if listing:
+            for doc in listing[1]:
+                if str(doc.get("id") or doc.get("user_id")) == str(doc_id):
+                    return True, doc
+            return True, None
+        return False, None
+
+    def _refresh_in_background(self, key, loader):
+        """Stale-while-revalidate: never block a screen on Firestore
+        when a (possibly slightly old) cached value exists."""
+        with self._lock:
+            if key in self._refreshing:
+                return
+            self._refreshing.add(key)
+        def run():
+            try:
+                loader()
+            except Exception as exc:  # keep serving stale on failure
+                print(f"[store] background cache refresh failed: {exc}")
+            finally:
+                with self._lock:
+                    self._refreshing.discard(key)
+        threading.Thread(target=run, daemon=True,
+                         name=f"cache-refresh-{key}").start()
+
+    def _load_doc(self, collection, doc_id):
+        doc = self.inner.get(collection, doc_id)
+        self._docs[(collection, str(doc_id))] = (
+            self._clock() + self._ttl(collection), deepcopy(doc))
+        return doc
+
+    def _load_list(self, collection):
+        docs = self.inner.list(collection)
+        expiry = self._clock() + self._ttl(collection)
+        self._lists[collection] = (expiry, deepcopy(docs))
+        for doc in docs:
+            doc_id = doc.get("id") or doc.get("user_id")
+            if doc_id is not None:
+                self._docs[(collection, str(doc_id))] = (
+                    expiry, deepcopy(doc))
+        return docs
+
     def get(self, collection: str, doc_id: str) -> dict | None:
         found, doc = self._fresh_doc(collection, doc_id)
         if found:
             self.hits += 1
             return deepcopy(doc) if doc else None
+        stale_found, stale = self._stale_doc(collection, doc_id)
+        if stale_found:
+            self.hits += 1
+            self._refresh_in_background(
+                f"doc:{collection}:{doc_id}",
+                lambda: self._load_doc(collection, doc_id))
+            return deepcopy(stale) if stale else None
         with self._key_lock(f"doc:{collection}:{doc_id}"):
             found, doc = self._fresh_doc(collection, doc_id)
             if found:
                 self.hits += 1
                 return deepcopy(doc) if doc else None
             self.misses += 1
-            doc = self.inner.get(collection, doc_id)
-            self._docs[(collection, str(doc_id))] = (
-                self._clock() + self._ttl(collection), deepcopy(doc))
+            doc = self._load_doc(collection, doc_id)
             return deepcopy(doc) if doc else None
 
     def list(self, collection: str) -> list[dict]:
@@ -206,21 +263,19 @@ class CachedStore:
         if entry and entry[0] > self._clock():
             self.hits += 1
             return deepcopy(entry[1])
+        if entry:  # stale: serve now, refresh behind the scenes
+            self.hits += 1
+            self._refresh_in_background(
+                f"list:{collection}",
+                lambda: self._load_list(collection))
+            return deepcopy(entry[1])
         with self._key_lock(f"list:{collection}"):
             entry = self._lists.get(collection)
             if entry and entry[0] > self._clock():
                 self.hits += 1
                 return deepcopy(entry[1])
             self.misses += 1
-            docs = self.inner.list(collection)
-            expiry = self._clock() + self._ttl(collection)
-            self._lists[collection] = (expiry, deepcopy(docs))
-            for doc in docs:
-                doc_id = doc.get("id") or doc.get("user_id")
-                if doc_id is not None:
-                    self._docs[(collection, str(doc_id))] = (
-                        expiry, deepcopy(doc))
-            return deepcopy(docs)
+            return deepcopy(self._load_list(collection))
 
     def _cache_put(self, collection: str, doc: dict, doc_id=None):
         doc_id = doc_id or doc.get("id") or doc.get("user_id")
@@ -295,6 +350,12 @@ class CachedStore:
     # never on the event loop. Cache hits return immediately.
     async def aget(self, collection: str, doc_id: str):
         found, doc = self._fresh_doc(collection, doc_id)
+        if not found:
+            found, doc = self._stale_doc(collection, doc_id)
+            if found:
+                self._refresh_in_background(
+                    f"doc:{collection}:{doc_id}",
+                    lambda: self._load_doc(collection, doc_id))
         if found:
             self.hits += 1
             return deepcopy(doc) if doc else None
@@ -302,7 +363,11 @@ class CachedStore:
 
     async def alist(self, collection: str):
         entry = self._lists.get(collection)
-        if entry and entry[0] > self._clock():
+        if entry:
+            if entry[0] <= self._clock():
+                self._refresh_in_background(
+                    f"list:{collection}",
+                    lambda: self._load_list(collection))
             self.hits += 1
             return deepcopy(entry[1])
         return await asyncio.to_thread(self.list, collection)

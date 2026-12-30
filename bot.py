@@ -20,14 +20,18 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-from telegram import (BotCommand, InlineKeyboardButton,
-                      InlineKeyboardMarkup, InputMediaPhoto,
-                      LabeledPrice, Update)
+from telegram import (BotCommand, ChatAdministratorRights,
+                      InlineKeyboardButton, InlineKeyboardMarkup,
+                      InputMediaPhoto, KeyboardButton,
+                      KeyboardButtonRequestChat,
+                      KeyboardButtonRequestUsers, LabeledPrice,
+                      ReplyKeyboardMarkup, ReplyKeyboardRemove, Update)
 from telegram.constants import ParseMode
 from telegram.error import TelegramError
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler,
                           PreCheckoutQueryHandler, filters)
+from telegram.request import HTTPXRequest
 
 import core
 from store import make_store
@@ -189,6 +193,8 @@ BUTTON_TRANSLATIONS_EN = {
     "تغيير موعد النشر": "Change publish time",
     "تغيير اللغة": "Change language",
     "تكرار آخر أكتبه": "Type another recurrence",
+    "أبني أزراري بالأزرار": "Build my buttons with buttons",
+    "أضف زرًا آخر": "Add another button",
     "تم، جدولها": "Done, schedule them", "تواصل معنا": "Contact us",
     "جدولة فيها": "Schedule here",
     "جدولة من المكتبة": "Schedule from library",
@@ -233,6 +239,8 @@ BUTTON_TRANSLATIONS_EN = {
     "بكرة 8 مساءً": "Tomorrow 8 PM",
     "بعد يومين 8 مساءً": "In 2 days 8 PM",
     "وقت آخر أكتبه": "Type another time",
+    "اختر يوم وساعة": "Pick day and time",
+    "اختر عدد الأيام": "Pick number of days",
     "وقتي الافتراضي": "My default time",
     "تكراري الافتراضي": "My default recurrence",
     "الكل": "All", "الناجح": "Successful", "الفاشل": "Failed",
@@ -493,11 +501,18 @@ def _cancel_panel_task(context):
         task.cancel()
 
 
+def clear_if_command(update, context):
+    """A typed command abandons any half-finished button flow."""
+    if getattr(update, "callback_query", None) is None:
+        clear_state(context)
+
+
 def clear_state(context):
     """Clear flow state but keep the panel message identity."""
     _cancel_panel_task(context)
     panel = {k: context.user_data.get(k)
-             for k in ("_panel_chat_id", "_panel_message_id", "_language")}
+             for k in ("_panel_chat_id", "_panel_message_id", "_language",
+                       "_tracked_user", "_tracked_at")}
     context.user_data.clear()
     context.user_data.update({k: v for k, v in panel.items() if v})
 
@@ -547,11 +562,10 @@ async def render(update: Update, context, text: str,
     """
     user = getattr(update, "effective_user", None)
     lang = context.user_data.get("_language")
-    if user is not None:
-        # After account-data deletion the user doc is gone; keep the
-        # language already chosen in this conversation for that screen.
-        if store.get("users", str(user.id)) is not None or not lang:
-            lang = user_language(user.id)
+    if user is not None and not lang:
+        # Only the first screen of a session reads the saved language;
+        # set_language/reset update _language in place afterwards.
+        lang = user_language(user.id)
         context.user_data["_language"] = lang
     text = localize_text(text, lang or "ar")
     if len(text) > 4096:  # Telegram text limit: edit must not fail
@@ -811,6 +825,7 @@ def _plan_button(key: str, current: str) -> InlineKeyboardButton:
 
 
 async def show_plans(update: Update, context):
+    clear_if_command(update, context)
     uid = update.effective_user.id
     plan = user_plan(uid)
     sub = subscription(uid)
@@ -1102,10 +1117,19 @@ async def deny(update: Update, context):
 
 
 # ---------------------------------------------------------------- users
-def track_user(update) -> tuple[dict, bool]:
-    """Record the user once; refresh last_seen at most hourly."""
+def track_user(update, context=None) -> tuple[dict, bool]:
+    """Record the user once; refresh last_seen at most hourly.
+
+    With a context, repeat calls inside the hour are served from the
+    session instead of a store read on every tap/message."""
     tg_user = update.effective_user
     uid = tg_user.id
+    if context is not None:
+        cached = context.user_data.get("_tracked_user")
+        stamp = context.user_data.get("_tracked_at", 0)
+        import time as _time
+        if cached and _time.monotonic() - stamp < 3600:
+            return cached, False
     doc = store.get("users", str(uid))
     now = datetime.now(timezone.utc)
     if doc is None:
@@ -1120,12 +1144,20 @@ def track_user(update) -> tuple[dict, bool]:
                             "language": normalize_language(
                                 getattr(tg_user, "language_code", "ar"))}}
         store.put("users", str(uid), doc)
+        if context is not None:
+            import time as _time
+            context.user_data["_tracked_user"] = doc
+            context.user_data["_tracked_at"] = _time.monotonic()
         return doc, True
     last = core.parse_iso(doc.get("last_seen"))
     if last is None or now - last > timedelta(hours=1):
         doc["last_seen"] = core.iso(now)
         doc["username"] = getattr(tg_user, "username", "") or doc.get("username", "")
         store.put("users", str(uid), doc)
+    if context is not None:
+        import time as _time
+        context.user_data["_tracked_user"] = doc
+        context.user_data["_tracked_at"] = _time.monotonic()
     return doc, False
 
 
@@ -1154,11 +1186,13 @@ async def missing_forced_channels(context, uid: int) -> list[dict]:
     if verified and datetime.now(timezone.utc) - verified < timedelta(hours=12):
         return []
     missing = []
-    for ch in core.FORCED_JOIN_CHANNELS:
-        try:
-            member = await context.bot.get_chat_member(
-                "@" + ch["username"], uid)
-        except TelegramError as exc:
+    members = await asyncio.gather(
+        *(context.bot.get_chat_member("@" + ch["username"], uid)
+          for ch in core.FORCED_JOIN_CHANNELS),
+        return_exceptions=True)
+    for ch, member in zip(core.FORCED_JOIN_CHANNELS, members):
+        if isinstance(member, Exception):
+            exc = member
             print(f"[forced-join] cannot check @{ch['username']}: {exc}")
             await _warn_owner_once(
                 context.application, "forced_" + ch["username"],
@@ -1305,7 +1339,7 @@ async def show_welcome(update, context):
         "جهّز محتواك مرة وحدة، والبوت ينشره في قناتك بانتظام.\n\n"
         "أول منشور في دقيقة:\n"
         "1. أضف البوت أدمن في قناتك بصلاحية نشر.\n"
-        "2. اضغط «ابدأ أول منشور» وأرسل معرف قناتك.\n"
+        "2. اضغط «ابدأ أول منشور» واختر قناتك من تلجرام بزر.\n"
         "3. ارفع صورة أو نصًا واختر وقت النشر بزر.\n"
         "4. راجع المعاينة وأكد الجدولة.\n\n"
         + (core.PAID_EXEMPTION_NOTE if not exempt else
@@ -1614,7 +1648,7 @@ async def show_home(update: Update, context: ContextTypes.DEFAULT_TYPE,
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    doc, _is_new = track_user(update)
+    doc, _is_new = track_user(update, context)
     if not await ensure_access(update, context):
         return
     if not doc.get("welcomed"):
@@ -1751,6 +1785,7 @@ def legal_detail_menu(current: str, lang: str = "ar",
                          settings.get("appearance_layout", "balanced"))
 
 async def show_terms(update, context):
+    clear_if_command(update, context)
     uid = update.effective_user.id
     settings = get_user_settings(uid)
     lang = settings["language"]
@@ -1761,6 +1796,7 @@ async def show_terms(update, context):
 
 
 async def show_privacy(update, context):
+    clear_if_command(update, context)
     uid = update.effective_user.id
     settings = get_user_settings(uid)
     lang = settings["language"]
@@ -1787,6 +1823,7 @@ def language_menu(current: str,
 
 
 async def show_language(update, context):
+    clear_if_command(update, context)
     uid = update.effective_user.id
     settings = get_user_settings(uid)
     lang = settings["language"]
@@ -1814,6 +1851,7 @@ async def set_language(update, context, lang: str):
 
 
 async def show_help(update: Update, context):
+    clear_if_command(update, context)
     uid = update.effective_user.id
     settings = get_user_settings(uid)
     lang = settings["language"]
@@ -1912,10 +1950,16 @@ RECURRENCE_CHOICES = [
     ("daily", "كل يوم", "Every day"),
     ("interval:2", "كل يومين", "Every 2 days"),
     ("interval:3", "كل 3 أيام", "Every 3 days"),
+    ("interval:4", "كل 4 أيام", "Every 4 days"),
     ("interval:5", "كل 5 أيام", "Every 5 days"),
+    ("interval:6", "كل 6 أيام", "Every 6 days"),
     ("weekly", "كل أسبوع", "Every week"),
+    ("interval:10", "كل 10 أيام", "Every 10 days"),
+    ("interval:14", "كل 14 يومًا", "Every 14 days"),
+    ("interval:21", "كل 21 يومًا", "Every 21 days"),
+    ("interval:30", "كل 30 يومًا", "Every 30 days"),
 ]
-DEFAULT_TIME_CHOICES = ["09:00", "13:00", "18:00", "20:00", "21:00"]
+DEFAULT_TIME_CHOICES = [f"{h:02d}:00" for h in range(24)]
 
 
 def _setting_value_label(key: str, value, lang: str) -> str:
@@ -2039,6 +2083,7 @@ async def show_backup_settings(update, context):
 
 async def show_settings(update, context, notice: str = "",
                         fresh: bool = False):
+    clear_if_command(update, context)
     uid = update.effective_user.id
     settings = get_user_settings(uid)
     lang = settings["language"]
@@ -2144,7 +2189,7 @@ async def show_setting_choices(update, context, section: str):
                   "duplicate and alerts you according to your settings.")
         choices = [(f"dedup_days:{value}",
                     _setting_value_label("dedup_days", value, lang))
-                   for value in (0, 7, 30, 90)]
+                   for value in (0, 7, 14, 30, 90, 180, 365)]
         current = f"dedup_days:{settings['dedup_days']}"
     elif section == "default_template":
         title = tr(lang, "القالب الافتراضي", "Default template")
@@ -2183,7 +2228,7 @@ async def show_notification_settings(update, context):
         [toggle("notify_low", "تنبيه قلة المنشورات المجدولة",
                 "Low scheduled posts alerts")],
     ]
-    for value in (0, 3, 5, 10):
+    for value in (0, 1, 2, 3, 5, 10, 20):
         rows.append([InlineKeyboardButton(
             tr(lang, "حد قلة المجدول: ", "Low threshold: ")
             + _setting_value_label("low_threshold", value, lang)
@@ -2590,8 +2635,12 @@ async def start_schedule(update: Update, context, ch_id: str | None = None):
     await render(update, context,
         f"جدولة في {ch.get('title')}\n"
         "أرسل المنشور الآن: نص أو صورة أو فيديو أو ملف.\n"
-        "التعليق اللي مع الوسائط يصير وصف المنشور.",
-        reply_markup=back_markup("schedule"))
+        "التعليق اللي مع الوسائط يصير وصف المنشور. "
+        "أو اختر منشورًا جاهزًا من مكتبة الوسائط بزر.",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("اختر من مكتبة الوسائط",
+                                  callback_data="sched_media")],
+            [InlineKeyboardButton("الرجوع", callback_data="schedule")]]))
 
 
 async def schedule_content_received(update: Update, context):
@@ -2659,7 +2708,7 @@ WHEN_BUTTONS = [
     [("بكرة 9 صباحًا", "when:preset:tom9"),
      ("بكرة 8 مساءً", "when:preset:tom20")],
     [("بعد يومين 8 مساءً", "when:preset:d2_20"),
-     ("وقت آخر أكتبه", "when:custom")],
+     ("اختر يوم وساعة", "when:custom")],
 ]
 
 
@@ -2694,13 +2743,155 @@ async def ask_recurrence(update: Update, context):
          InlineKeyboardButton("كل 3 أيام", callback_data="rec:interval:3")],
         [InlineKeyboardButton("كل 5 أيام", callback_data="rec:interval:5"),
          InlineKeyboardButton("كل أسبوع", callback_data="rec:weekly")],
-        [InlineKeyboardButton("تكرار آخر أكتبه",
+        [InlineKeyboardButton("اختر عدد الأيام",
                               callback_data="rec:custom")],
         [InlineKeyboardButton("الرجوع", callback_data="back:when")],
     ]
     await render(update, context,
         "التكرار؟ اختر بزر، ما يحتاج تكتب شيئًا.",
         reply_markup=InlineKeyboardMarkup(rows))
+
+
+
+# ------------------------------------------------- button date/time picker
+# Every time choice can be made with buttons: day -> hour -> minute ->
+# confirm. Typing a time stays available only as an explicit option.
+def _hour_label(hour: int) -> str:
+    if hour == 0:
+        return "12 ليلًا"
+    if hour < 12:
+        return f"{hour} صباحًا"
+    if hour == 12:
+        return "12 ظهرًا"
+    return f"{hour - 12} مساءً"
+
+
+def _day_label(offset: int, tz_name: str) -> str:
+    date = (core.now_tz(tz_name) + timedelta(days=offset)).strftime("%d-%m")
+    names = {0: "اليوم", 1: "بكرة", 2: "بعد يومين"}
+    return f"{names.get(offset, f'بعد {offset} أيام')} ({date})"
+
+
+def picker_datetime(context, uid: int) -> datetime:
+    pick = context.user_data.get("dtp") or {}
+    tz_name = user_timezone(uid)
+    base = core.now_tz(tz_name) + timedelta(days=int(pick.get("day", 1)))
+    return base.replace(hour=int(pick.get("hour", 20)),
+                        minute=int(pick.get("minute", 0)),
+                        second=0, microsecond=0)
+
+
+async def start_datetime_picker(update, context, target: str,
+                                post_id: str = "", mode: str = ""):
+    context.user_data["dtp"] = {"target": target, "post_id": post_id,
+                                "mode": mode, "day": 1, "hour": 20,
+                                "minute": 0}
+    await show_dtp_day(update, context)
+
+
+async def show_dtp_day(update, context):
+    uid = update.effective_user.id
+    tz_name = user_timezone(uid)
+    offsets = [0, 1, 2, 3, 4, 5, 6, 7, 14, 30]
+    rows = [[InlineKeyboardButton(_day_label(o, tz_name),
+                                  callback_data=f"dtp:day:{o}")
+             for o in offsets[i:i + 2]]
+            for i in range(0, len(offsets), 2)]
+    rows.append([InlineKeyboardButton(
+        "أكتب الوقت بنفسي (اختياري)", callback_data="dtp:type")])
+    rows.append([InlineKeyboardButton("الرجوع",
+                                      callback_data="dtp:cancel")])
+    await render(update, context,
+                 "اختر اليوم بزر، وبعدها الساعة والدقيقة. "
+                 "ما يحتاج تكتب شيئًا.",
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_dtp_hour(update, context):
+    pick = context.user_data.get("dtp") or {}
+    rows = [[InlineKeyboardButton(_hour_label(h),
+                                  callback_data=f"dtp:hour:{h}")
+             for h in range(start, start + 4)]
+            for start in range(0, 24, 4)]
+    rows.append([InlineKeyboardButton("الرجوع لاختيار اليوم",
+                                      callback_data="dtp:back_day")])
+    await render(update, context,
+                 f"اليوم: {_day_label(int(pick.get('day', 1)), user_timezone(update.effective_user.id))}\n"
+                 "اختر الساعة بزر.",
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_dtp_minute(update, context):
+    rows = [[InlineKeyboardButton(f"{m:02d}",
+                                  callback_data=f"dtp:min:{m}")
+             for m in range(start, start + 20, 5)]
+            for start in (0, 20, 40)]
+    rows.append([InlineKeyboardButton("الرجوع لاختيار الساعة",
+                                      callback_data="dtp:back_hour")])
+    await render(update, context, "اختر الدقيقة بزر.",
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_dtp_confirm(update, context):
+    uid = update.effective_user.id
+    when = picker_datetime(context, uid)
+    past = when <= datetime.now(timezone.utc)
+    rows = [
+        [InlineKeyboardButton("تأكيد هذا الموعد",
+                              callback_data="dtp:confirm")],
+        [InlineKeyboardButton("تغيير اليوم", callback_data="dtp:back_day"),
+         InlineKeyboardButton("تغيير الساعة",
+                              callback_data="dtp:back_hour")],
+        [InlineKeyboardButton("تغيير الدقيقة",
+                              callback_data="dtp:back_min")],
+        [InlineKeyboardButton("الرجوع", callback_data="dtp:cancel")],
+    ]
+    await render(update, context,
+                 "الموعد المختار:\n"
+                 + core.format_dt(when, user_timezone(uid))
+                 + ("\nهذا الوقت مرّ، فبينشر فورًا عند التأكيد."
+                    if past else ""),
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def apply_datetime_picker(update, context):
+    uid = update.effective_user.id
+    pick = context.user_data.get("dtp") or {}
+    if not pick:
+        return
+    when = picker_datetime(context, uid)
+    context.user_data.pop("dtp", None)
+    target = pick.get("target")
+    if target == "sched":
+        context.user_data["when"] = when
+        await ask_recurrence(update, context)
+    elif target == "batch":
+        context.user_data["batch_start"] = when
+        await batch_ask_interval(update, context)
+    elif target == "post":
+        await post_apply_reschedule(update, context,
+                                    pick.get("post_id", ""), when)
+    elif target == "bulk":
+        context.user_data["pending_bulk_when"] = core.iso(when)
+        await show_pending_bulk_confirm(
+            update, context, "reschedule", pick.get("mode", "selected"))
+    else:
+        await show_home(update, context)
+
+
+async def show_interval_picker(update, context, target: str):
+    context.user_data["intp_target"] = target
+    rows = [[InlineKeyboardButton(
+                "كل يوم" if d == 1 else "كل يومين" if d == 2
+                else f"كل {d} أيام",
+                callback_data=f"intp:{target}:{d}")
+             for d in range(start, min(start + 5, 31))]
+            for start in range(1, 31, 5)]
+    back = "back:recurrence" if target == "rec" else "batch_interval_ask"
+    rows.append([InlineKeyboardButton("الرجوع", callback_data=back)])
+    await render(update, context,
+                 "اختر عدد الأيام بزر. ما يحتاج تكتب شيئًا.",
+                 reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def ask_buttons(update: Update, context):
@@ -2716,8 +2907,12 @@ async def ask_buttons(update: Update, context):
         rows.append([InlineKeyboardButton(
             f"زر: {label}", callback_data=f"btn:preset:{key}")
             for key, label in preset[i:i + 2]])
-    rows.append([InlineKeyboardButton("أكتب أزراري بنفسي",
-                                      callback_data="btn:custom")])
+    if context.user_data.get("buttons_building"):
+        rows.append([InlineKeyboardButton(
+            "أكتبها بنفسي (اختياري)", callback_data="btn:type")])
+    else:
+        rows.append([InlineKeyboardButton("أبني أزراري بالأزرار",
+                                          callback_data="btn:custom")])
     rows.append([InlineKeyboardButton("بدون أزرار، تخطى",
                                       callback_data="btn:none")])
     rows.append([InlineKeyboardButton("الرجوع",
@@ -2726,8 +2921,8 @@ async def ask_buttons(update: Update, context):
         "أزرار تحت المنشور (اختياري)\n"
         "يعني زر يضغطه المتابع فيفتح رابط. مثال: زر «اشترك في القناة» "
         "يفتح قناتك، وزر «الموقع» يفتح موقعك.\n\n"
-        "اختر زر جاهز وبعدها أطلب منك الرابط بس، أو اكتب أزرارك بنفسك، "
-        "أو تخطى بدون أزرار.",
+        "اختر زر جاهز وبعدها اختر رابطه بزر، أو ابنِ أكثر من زر، "
+        "أو تخطى بدون أزرار. الكتابة اختيارية بس.",
         reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -2740,6 +2935,8 @@ async def preview_buttons(update: Update, context):
                     for btn in row] for row in rows]
     markup_rows.append([
         InlineKeyboardButton("تأكيد الجدولة", callback_data="btn:confirm"),
+        InlineKeyboardButton("أضف زرًا آخر", callback_data="btn:add")])
+    markup_rows.append([
         InlineKeyboardButton("تعديل الأزرار", callback_data="btn:edit")])
     markup_rows.append([InlineKeyboardButton(
         "بدون أزرار، تخطى", callback_data="btn:none")])
@@ -2820,7 +3017,9 @@ async def start_batch(update: Update, context, ch_id: str | None = None):
         "أرسل الصور/الفيديوهات/الملفات واحد ورا الثاني "
         "(مثال: 15 صورة)، وبعد ما تخلص اضغط زر «تم» اللي يظهر تحت آخر رسالة.",
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("تم، جدولها", callback_data="batch_done")],
+            [InlineKeyboardButton("تم، جدولها", callback_data="batch_done"),
+             InlineKeyboardButton("أضف من مكتبة الوسائط",
+                                  callback_data="batch_media")],
             [InlineKeyboardButton("الرجوع", callback_data="batch")]]))
 
 
@@ -2841,7 +3040,9 @@ async def batch_item_received(update: Update, context):
         f"استلمت {len(items)}. أرسل الباقي، أو اضغط زر «تم» تحت آخر رسالة.",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton(f"تم ({len(items)}) وجدّلها",
-                                  callback_data="batch_done")],
+                                  callback_data="batch_done"),
+             InlineKeyboardButton("أضف من مكتبة الوسائط",
+                                  callback_data="batch_media")],
             [InlineKeyboardButton("الرجوع", callback_data="home")]]))
 
 
@@ -2885,7 +3086,9 @@ async def batch_ask_interval(update: Update, context):
          InlineKeyboardButton("كل يومين", callback_data="batch_interval:2")],
         [InlineKeyboardButton("كل 3 أيام", callback_data="batch_interval:3"),
          InlineKeyboardButton("كل 5 أيام", callback_data="batch_interval:5")],
-        [InlineKeyboardButton("كل أسبوع", callback_data="batch_interval:7")],
+        [InlineKeyboardButton("كل أسبوع", callback_data="batch_interval:7"),
+         InlineKeyboardButton("اختر عدد الأيام",
+                              callback_data="batch_interval:custom")],
         [InlineKeyboardButton("الرجوع", callback_data="batch_done")],
     ]
     await render(update, context,
@@ -2992,8 +3195,8 @@ TEMPLATES_HELP_TEXT = (
     "- توقيع ثابت تحت كل منشور: اسم القناة وهاشتاقاتها.\n"
     "- وصف موحد لمنتجات أو دروس أو إعلانات متكررة.\n\n"
     "كيف تنشئ قالبًا؟\n"
-    "اضغط «قالب جديد»، اكتب اسمًا له، ثم أرسل نصه. تقدر تستخدم "
-    "المتغيرات فوق أو تكتب نصًا ثابتًا بدونها.\n\n"
+    "اضغط «قالب جديد»، واختر الاسم والنص الجاهز بالأزرار. "
+    "الكتابة بنفسك اختيارية بس.\n\n"
     "كيف تستخدمه؟\n"
     "في «الجدولة» أرسل المنشور، ثم اضغط «تطبيق قالب» واختره قبل "
     "تحديد الوقت. وفي «مجموعة صور» اختر «اختر قالبًا للدفعة» فينطبق "
@@ -3104,9 +3307,8 @@ MEDIA_HELP_TEXT = (
     "تبحث عن صورة «المحرك» وتجدولها مباشرة. والوسائط اللي ترسلها "
     "في «دفعة صور/وسائط» تنحفظ هنا تلقائيًا أيضًا.\n\n"
     "كيف تضيف؟\n"
-    "اضغط «رفع للمكتبة» وأرسل صورة أو فيديو أو ملفًا. الوصف اللي "
-    "تكتبه معه يصير عنوانه ويساعدك في البحث عنه، فاكتب وصفًا واضحًا "
-    "مثل: درس المحرك. نفس الملف ما يتكرر في مكتبتك.\n\n"
+    "اضغط «رفع للمكتبة» وأرسل صورة أو فيديو أو ملفًا، وبعدها اختر "
+    "وصفه بزر عشان تلقاه في البحث. نفس الملف ما يتكرر في مكتبتك.\n\n"
     "كيف تستخدم عنصرًا؟\n"
     "فلتر حسب النوع أو ابحث بالوصف أو اسم الملف، ثم اضغط العنصر "
     "واختر «جدولة من المكتبة»، وبعدها القناة ووقت النشر.\n\n"
@@ -3267,9 +3469,11 @@ def pending_posts(user_id: int) -> list[dict]:
 
 
 def _post_label(update, p: dict) -> str:
+    kind = {"text": "نص", **MEDIA_TYPE_LABELS}.get(
+        p["content"]["type"], p["content"]["type"])
     return core.strip_emojis(
         f"{core.format_dt(p['scheduled_at'], user_timezone(update.effective_user.id))} • "
-        f"{p.get('channel_title')} • {p['content']['type']}")
+        f"{p.get('channel_title')} • {kind}")
 
 
 async def show_pending(update: Update, context, notice: str = ""):
@@ -3501,10 +3705,12 @@ async def post_detail(update: Update, context, post_id: str,
     if not p or not visible(p, update.effective_user.id, "created_by"):
         await render(update, context, "غير موجود.", reply_markup=BACK)
         return
+    kind = {"text": "نص", **MEDIA_TYPE_LABELS}.get(
+        p["content"]["type"], p["content"]["type"])
     text = ((notice + "\n\n" if notice else "")
             + f"{core.format_dt(p['scheduled_at'], user_timezone(update.effective_user.id))}\n"
             f"القناة: {p.get('channel_title')}\n"
-            f"النوع: {p['content']['type']}\n"
+            f"النوع: {kind}\n"
             f"{p['content'].get('text') or p.get('caption') or ''}")
     rows = [
         [InlineKeyboardButton("انشر الآن",
@@ -3637,19 +3843,38 @@ def stats_menu(settings: dict | None = None) -> InlineKeyboardMarkup:
     return reflow_markup(InlineKeyboardMarkup(rows),
                          settings.get("appearance_layout", "balanced"))
 
+_SUBSCRIBER_CACHE: dict = {}
+
+
+async def subscriber_counts(context, channels_list) -> dict:
+    """Member counts in parallel, cached 10 minutes per channel."""
+    import time as _time
+    now = _time.monotonic()
+    out, todo = {}, []
+    for ch in channels_list:
+        hit = _SUBSCRIBER_CACHE.get(ch["chat_id"])
+        if hit and now - hit[0] < 600:
+            out[str(ch["chat_id"])] = hit[1]
+        else:
+            todo.append(ch)
+    if todo:
+        counts = await asyncio.gather(
+            *(context.bot.get_chat_member_count(ch["chat_id"])
+              for ch in todo), return_exceptions=True)
+        for ch, count in zip(todo, counts):
+            if isinstance(count, int):
+                _SUBSCRIBER_CACHE[ch["chat_id"]] = (now, count)
+                out[str(ch["chat_id"])] = count
+    return out
+
+
 async def show_stats(update: Update, context):
     uid = update.effective_user.id
     settings = get_user_settings(uid)
     my_channels = channels_for(uid)
     stats = core.compute_stats(posts_for(uid), store.list("logs"),
                                my_channels)
-    subscribers = {}
-    for ch in my_channels:
-        try:
-            subscribers[str(ch["chat_id"])] = \
-                await context.bot.get_chat_member_count(ch["chat_id"])
-        except TelegramError:
-            pass
+    subscribers = await subscriber_counts(context, my_channels)
     await render(update, context,
                  format_stats(stats, my_channels, subscribers, user_timezone(uid))[:3500],
                  reply_markup=stats_menu(settings),
@@ -3810,7 +4035,7 @@ async def show_log_channels(update: Update, context):
 
 
 # ---------------------------------------------------------------- roles/backup
-async def show_roles(update: Update, context):
+async def show_roles(update: Update, context, notice: str = ""):
     rows = []
     for r in store.list("roles"):
         rows.append([InlineKeyboardButton(
@@ -3820,7 +4045,8 @@ async def show_roles(update: Update, context):
                                       callback_data="role_add")])
     rows.append([InlineKeyboardButton("الرجوع", callback_data="settings")])
     await render(update, context,
-        "الأدمن والصلاحيات\nowner > admin > editor > viewer\n"
+        (notice + "\n\n" if notice else "")
+        + "الأدمن والصلاحيات\nowner > admin > editor > viewer\n"
         "اضغط اسم لحذفه.", reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -4102,14 +4328,288 @@ async def auto_backup_check(app: Application):
         store.put("settings", "auto_backup", marker)
 
 
+
+# ------------------------------------------------- button-first flows
+# Channel/user pickers use Telegram's native request_chat/request_users
+# reply keyboards, so nobody has to type an @username or a numeric id.
+# Ready-made choices cover templates, media search/captions, library
+# content and post-button links. Typing remains only as an explicit
+# "(اختياري)" option in each flow.
+async def show_add_channel(update, context):
+    context.user_data["state"] = "add_channel"
+    rows = [
+        [InlineKeyboardButton("اختر قناتي من تلجرام",
+                              callback_data="ch_pick")],
+        [InlineKeyboardButton("أدخل المعرف بنفسي (اختياري)",
+                              callback_data="ch_type")],
+        [InlineKeyboardButton("الرجوع", callback_data="channels")],
+    ]
+    await render(update, context,
+        "إضافة قناة\n\n"
+        "اضغط «اختر قناتي من تلجرام» واختر قناتك من القائمة، "
+        "وتلجرام بيطلب إضافة البوت أدمن بصلاحية نشر إذا ما كان "
+        "مضافًا. ما يحتاج تكتب المعرف.",
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def send_channel_picker(update, context):
+    context.user_data["state"] = "add_channel"
+    rights = ChatAdministratorRights(
+        is_anonymous=False, can_manage_chat=False,
+        can_delete_messages=False, can_manage_video_chats=False,
+        can_restrict_members=False, can_promote_members=False,
+        can_change_info=False, can_invite_users=False,
+        can_post_stories=False, can_edit_stories=False,
+        can_delete_stories=False, can_post_messages=True)
+    markup = ReplyKeyboardMarkup(
+        [[KeyboardButton(
+            "اختر القناة",
+            request_chat=KeyboardButtonRequestChat(
+                request_id=1, chat_is_channel=True,
+                bot_administrator_rights=rights,
+                request_title=True, request_username=True))],
+         [KeyboardButton("إلغاء")]],
+        resize_keyboard=True, one_time_keyboard=True)
+    await context.bot.send_message(
+        update.effective_chat.id,
+        "اضغط زر «اختر القناة» تحت واختر قناتك.",
+        reply_markup=markup)
+
+
+ROLE_CHOICES = [("admin", "أدمن"), ("editor", "محرر"),
+                ("viewer", "مشاهد")]
+
+
+async def show_role_add(update, context):
+    rows = [[InlineKeyboardButton(label, callback_data=f"role_pick:{key}")]
+            for key, label in ROLE_CHOICES]
+    rows.append([InlineKeyboardButton("الرجوع", callback_data="roles")])
+    await render(update, context,
+        "إضافة بصلاحية\n\nاختر الصلاحية بزر، وبعدها اختر الشخص "
+        "من تلجرام. ما يحتاج تكتب رقمه.",
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def send_user_picker(update, context, role: str):
+    context.user_data.update({"state": "role_pick", "role_choice": role})
+    markup = ReplyKeyboardMarkup(
+        [[KeyboardButton(
+            "اختر الشخص",
+            request_users=KeyboardButtonRequestUsers(
+                request_id=2, user_is_bot=False, max_quantity=1,
+                request_name=True, request_username=True))],
+         [KeyboardButton("إلغاء")]],
+        resize_keyboard=True, one_time_keyboard=True)
+    label = dict(ROLE_CHOICES).get(role, role)
+    await context.bot.send_message(
+        update.effective_chat.id,
+        f"اضغط زر «اختر الشخص» تحت واختر من تريد إضافته بصلاحية {label}.",
+        reply_markup=markup)
+
+
+TEMPLATE_NAME_CHOICES = ["توقيع القناة", "ترقيم السلسلة",
+                         "وصف المنتجات", "إعلان", "درس يومي",
+                         "منشور عام"]
+TEMPLATE_BODY_CHOICES = [
+    ("توقيع وترقيم", TEMPLATE_EXAMPLE_BODY),
+    ("توقيع فقط", "{title}\n\n{channel}\n#قناتي"),
+    ("ترقيم فقط", "{title}\n\nمنشور {n} من {total}"),
+    ("درس يومي", "{title}\n\nدرس {n} من {total} في {channel}\nالتاريخ: {date}"),
+    ("إعلان", "{title}\n\nللطلب والاستفسار تواصل معنا.\n{channel}"),
+    ("منتج", "{title}\n\nمتوفر الآن في {channel}\n#منتجات"),
+]
+
+
+async def show_template_name_choices(update, context):
+    rows = [[InlineKeyboardButton(name, callback_data=f"tpl_name:{i}")
+             for i, name in enumerate(TEMPLATE_NAME_CHOICES[start:start + 2], start)]
+            for start in range(0, len(TEMPLATE_NAME_CHOICES), 2)]
+    rows.append([InlineKeyboardButton(
+        "أكتب اسمًا بنفسي (اختياري)", callback_data="tpl_name_type")])
+    rows.append([InlineKeyboardButton("الرجوع",
+                                      callback_data="templates")])
+    await render(update, context,
+        "إنشاء قالب جديد\n\nاختر اسم القالب بزر، وبعدها اختر نصه "
+        "الجاهز. ما يحتاج تكتب شيئًا.",
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_template_body_choices(update, context):
+    name = context.user_data.get("template_name", "قالب")
+    rows = [[InlineKeyboardButton(label, callback_data=f"tpl_body:{i}")]
+            for i, (label, _body) in enumerate(TEMPLATE_BODY_CHOICES)]
+    rows.append([InlineKeyboardButton(
+        "أكتب نص القالب بنفسي (اختياري)",
+        callback_data="tpl_body_type")])
+    rows.append([InlineKeyboardButton("الرجوع",
+                                      callback_data="tpl_add")])
+    await render(update, context,
+        f"اسم القالب: {name}\n\nاختر نص القالب الجاهز بزر. "
+        "المتغيرات مثل {title} و{n} و{channel} يعبّيها البوت "
+        "تلقائيًا عند النشر.",
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def save_template(update, context, body: str):
+    uid = update.effective_user.id
+    doc = {"id": core.new_id("tpl_"),
+           "name": context.user_data.get("template_name", "قالب"),
+           "body": body, "added_by": uid,
+           "created_at": core.iso(datetime.now(timezone.utc))}
+    store.put("templates", doc["id"], doc)
+    clear_state(context)
+    await show_templates(update, context, notice=(
+        f"حفظت القالب: {doc['name']}\n"
+        "لاستخدامه: افتحه من تحت واضغط «استخدام في منشور جديد»، "
+        "أو اختره من «تطبيق قالب» أثناء الجدولة."))
+
+
+def media_search_keywords(uid: int) -> list[str]:
+    from collections import Counter
+    counts = Counter()
+    for item in store.list("media"):
+        if not visible(item, uid, "added_by"):
+            continue
+        text = (item.get("caption") or
+                (item.get("content") or {}).get("file_name") or "")
+        for word in re.split(r"[^\w\u0600-\u06FF]+", text):
+            if len(word) >= 3:
+                counts[word] += 1
+    return [w for w, _ in counts.most_common(12)]
+
+
+async def show_media_search_choices(update, context):
+    keywords = media_search_keywords(update.effective_user.id)
+    context.user_data["media_keywords"] = keywords
+    rows = [[InlineKeyboardButton(word, callback_data=f"media_query:{i}")
+             for i, word in enumerate(keywords[start:start + 2], start)]
+            for start in range(0, len(keywords), 2)]
+    rows.append([InlineKeyboardButton("مسح البحث",
+                                      callback_data="media_clear_search")])
+    rows.append([InlineKeyboardButton(
+        "أكتب كلمة بنفسي (اختياري)", callback_data="media_search_type")])
+    rows.append([InlineKeyboardButton("الرجوع للمكتبة",
+                                      callback_data="media")])
+    await render(update, context,
+        "بحث في المكتبة\n\n"
+        + ("اختر كلمة من أوصاف وسائطك بزر، أو امسح البحث لعرض الكل."
+           if keywords else
+           "ما عندك أوصاف بعد. امسح البحث لعرض الكل، أو اكتب كلمة "
+           "بنفسك إذا تبغى."),
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+MEDIA_CAPTION_CHOICES = ["درس", "إعلان", "منتج", "صورة قناة",
+                         "منشور يومي"]
+
+
+async def save_uploaded_media(update, context, content, caption):
+    doc = save_media_item(content, caption, update.effective_user.id)
+    await upload_to_storage(context, doc)
+    clear_state(context)
+    context.user_data.update({"media_filter": "all", "media_query": "",
+                              "media_page": 1})
+    await show_media(update, context, notice=(
+        "حفظته في مكتبة الوسائط. افتحه من القائمة تحت لجدولته "
+        "متى ما احتجته."))
+
+
+async def show_library_picker(update, context, mode: str):
+    """Pick existing library media with buttons (schedule or batch)."""
+    uid = update.effective_user.id
+    items = [m for m in store.list("media")
+             if visible(m, uid, "added_by")][-20:]
+    if mode == "batch":
+        selected = set(context.user_data.get("batch_media_selected", []))
+        rows = [[InlineKeyboardButton(
+            ("[x] " if m["id"] in selected else "[ ] ")
+            + media_label(m, user_timezone(uid)),
+            callback_data=f"batch_media_toggle:{m['id']}")]
+            for m in items]
+        rows.append([InlineKeyboardButton(
+            f"تم، أضف المحدد ({len(selected)})",
+            callback_data="batch_media_done")])
+        rows.append([InlineKeyboardButton("الرجوع",
+                                          callback_data="back:batch")])
+        text = "اختر من مكتبة الوسائط بزر، ثم اضغط تم."
+    else:
+        rows = [[InlineKeyboardButton(
+            media_label(m, user_timezone(uid)),
+            callback_data=f"sched_media_pick:{m['id']}")]
+            for m in items]
+        rows.append([InlineKeyboardButton("الرجوع",
+                                          callback_data="schedule")])
+        text = "اختر منشورًا من مكتبة الوسائط بزر."
+    if not items:
+        text += "\nمكتبتك فاضية بعد، ارفع وسائط أولًا من مكتبة الوسائط."
+    await render(update, context, text,
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+def link_source_choices(context) -> list:
+    ch = context.user_data.get("channel") or {}
+    choices = []
+    if ch.get("username"):
+        choices.append(("channel", "رابط قناتي",
+                        "https://t.me/" + ch["username"].lstrip("@")))
+    choices += [
+        ("kahrabidia", "قناة كهربيديا", "https://t.me/Kahrabidia"),
+        ("idioms", "قناة الإيديومز", "https://t.me/EnglishIdiomDaily"),
+        ("site", "موقع كهربيديا", "https://kahrabidia.com"),
+    ]
+    if contact_url():
+        choices.append(("contact", "رابط التواصل معي", contact_url()))
+    if ads_url() and ads_url() != contact_url():
+        choices.append(("ads", "رابط الإعلانات", ads_url()))
+    if updates_url():
+        choices.append(("updates", "قناة التحديثات", updates_url()))
+    return choices
+
+
+async def show_link_choices(update, context, key: str):
+    label = dict(core.PRESET_BUTTONS).get(key, "")
+    context.user_data.update({"state": "sched_button_link",
+                              "preset_key": key})
+    rows = [[InlineKeyboardButton(text, callback_data=f"btn_link:{src}")]
+            for src, text, _url in link_source_choices(context)]
+    rows.append([InlineKeyboardButton(
+        "أكتب رابطًا بنفسي (اختياري)", callback_data="btn_link:type")])
+    rows.append([InlineKeyboardButton("الرجوع لاختيار الأزرار",
+                                      callback_data="btn:edit")])
+    await render(update, context,
+        f"اخترت زر «{label}».\nاختر الرابط اللي يفتحه بزر، "
+        "ما يحتاج تكتبه.",
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def apply_post_button(update, context, rows):
+    if context.user_data.get("buttons_building"):
+        existing = context.user_data.get("buttons") or []
+        context.user_data["buttons"] = existing + rows
+    else:
+        context.user_data["buttons"] = rows
+    await preview_buttons(update, context)
+
+
 # ---------------------------------------------------------------- callbacks
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     uid = update.effective_user.id
     data = query.data or ""
     if data != "join_check":
-        # join_check answers itself with an alert when still missing.
-        await query.answer()
+        # Ack immediately in the background; rendering the next screen
+        # must not wait for the ack round-trip. join_check answers
+        # itself with an alert when still missing.
+        async def _ack():
+            try:
+                await query.answer()
+            except TelegramError:
+                pass
+        app = getattr(context, "application", None)
+        if app is not None:
+            app.create_task(_ack())
+        else:
+            asyncio.create_task(_ack())
     action_map = {"channels": "view", "schedule": "schedule",
                   "batch": "schedule", "media": "view",
                   "templates": "view", "pending": "view", "stats": "view",
@@ -4121,7 +4621,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if head in action_map and not allowed(uid, action_map[head]):
         await deny(update, context)
         return
-    track_user(update)
+    track_user(update, context)
     exempt = ("plans", "plan_detail", "plan_buy", "help", "help_guide",
               "help_terms", "help_privacy", "legal", "legal_terms",
               "legal_privacy", "language", "lang", "settings", "set",
@@ -4162,12 +4662,187 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if channels_for(uid):
             await start_schedule(update, context)
         else:
-            context.user_data["state"] = "add_channel"
+            await show_add_channel(update, context)
+    elif data.startswith("dtp:"):
+        parts = data.split(":")
+        pick = context.user_data.setdefault(
+            "dtp", {"target": "sched", "day": 1, "hour": 20, "minute": 0})
+        action = parts[1] if len(parts) > 1 else ""
+        if action == "day":
+            pick["day"] = int(parts[2])
+            await show_dtp_hour(update, context)
+        elif action == "hour":
+            pick["hour"] = int(parts[2])
+            await show_dtp_minute(update, context)
+        elif action == "min":
+            pick["minute"] = int(parts[2])
+            await show_dtp_confirm(update, context)
+        elif action == "back_day":
+            await show_dtp_day(update, context)
+        elif action == "back_hour":
+            await show_dtp_hour(update, context)
+        elif action == "back_min":
+            await show_dtp_minute(update, context)
+        elif action == "confirm":
+            await apply_datetime_picker(update, context)
+        elif action == "type":
+            # Typing stays available, only when explicitly chosen.
+            target = pick.get("target")
+            state = {"sched": "sched_when", "batch": "batch_config",
+                     "post": "resched_when",
+                     "bulk": "bulk_resched_when"}.get(target, "sched_when")
+            context.user_data["state"] = state
+            if target == "post":
+                context.user_data["resched_post_id"] = pick.get("post_id", "")
             await render(update, context,
-                "أول خطوة: أضف قناتك.\n"
-                "تأكد أن البوت أدمن فيها بصلاحية نشر، ثم أرسل "
-                "معرفها مثل @Kahrabidia أو حوّل رسالة منها.",
-                reply_markup=back_markup("home"))
+                "اكتب الوقت بنفسك (اختياري): بكرة 8 مساءً / "
+                "2027-01-05 20:00 / +2h\n"
+                "أو ارجع واختر بالأزرار.",
+                reply_markup=back_markup("dtp:back_day"))
+        else:  # cancel: back to the screen the picker came from
+            target = pick.get("target")
+            context.user_data.pop("dtp", None)
+            if target == "batch":
+                await batch_ask_config(update, context)
+            elif target == "post":
+                await post_reschedule_screen(
+                    update, context, pick.get("post_id", ""))
+            elif target == "bulk":
+                await show_pending_bulk_when(
+                    update, context, pick.get("mode", "selected"))
+            else:
+                await show_when(update, context)
+    elif data.startswith("intp:"):
+        _tag, target, raw_days = data.split(":", 2)
+        days = max(1, min(30, int(raw_days)))
+        if target == "batch":
+            context.user_data["batch_interval"] = days
+            await batch_confirm_screen(update, context)
+        else:
+            context.user_data["recurrence"] = (
+                {"kind": "daily"} if days == 1
+                else {"kind": "interval", "days": days})
+            await ask_buttons(update, context)
+    elif data == "ch_pick":
+        await send_channel_picker(update, context)
+    elif data == "ch_type":
+        context.user_data["state"] = "add_channel"
+        await render(update, context,
+            "أرسل معرف القناة مثل @Kahrabidia أو حوّل رسالة منها.\n"
+            "لازم البوت يكون أدمن فيها بصلاحية نشر.",
+            reply_markup=back_markup("ch_add"))
+    elif data.startswith("role_pick:"):
+        await send_user_picker(update, context, data.split(":", 1)[1])
+    elif data.startswith("role_type:"):
+        context.user_data.update({"state": "role_type",
+                                  "role_choice": data.split(":", 1)[1]})
+        await render(update, context,
+            "اكتب رقم المستخدم بنفسك (اختياري).",
+            reply_markup=back_markup("role_add"))
+    elif data.startswith("tpl_name:"):
+        idx = int(data.split(":", 1)[1])
+        context.user_data["template_name"] = TEMPLATE_NAME_CHOICES[idx]
+        await show_template_body_choices(update, context)
+    elif data == "tpl_name_type":
+        context.user_data["state"] = "template_name"
+        await render(update, context,
+            "اكتب اسم القالب بنفسك (اختياري)، مثل: توقيع القناة.",
+            reply_markup=back_markup("tpl_add"))
+    elif data.startswith("tpl_body:"):
+        idx = int(data.split(":", 1)[1])
+        await save_template(update, context,
+                            TEMPLATE_BODY_CHOICES[idx][1])
+    elif data == "tpl_body_type":
+        context.user_data["state"] = "template_body"
+        await render(update, context,
+            "اكتب نص القالب بنفسك (اختياري). تقدر تستخدم {title} "
+            "و{channel} و{date} و{n} و{total}.",
+            reply_markup=back_markup("tpl_add"))
+    elif data.startswith("media_query:"):
+        keywords = context.user_data.get("media_keywords", [])
+        idx = int(data.split(":", 1)[1])
+        query = keywords[idx] if 0 <= idx < len(keywords) else ""
+        context.user_data.update({"media_query": query, "media_page": 1})
+        await show_media(update, context,
+                         notice=f"نتائج البحث عن: {query}" if query else "")
+    elif data == "media_search_type":
+        context.user_data["state"] = "media_search"
+        await render(update, context,
+            "اكتب كلمة البحث بنفسك (اختياري)، مثل: المحرك.",
+            reply_markup=back_markup("media_search"))
+    elif data.startswith("media_caption:"):
+        choice = data.split(":", 1)[1]
+        content = context.user_data.get("pending_media_content")
+        if not content:
+            await show_media(update, context)
+        elif choice == "type":
+            context.user_data["state"] = "media_caption_type"
+            await render(update, context,
+                "اكتب وصف العنصر بنفسك (اختياري).",
+                reply_markup=back_markup("media"))
+        else:
+            caption = ("" if choice == "none"
+                       else MEDIA_CAPTION_CHOICES[int(choice)])
+            await save_uploaded_media(update, context, content, caption)
+    elif data == "sched_media":
+        await show_library_picker(update, context, "sched")
+    elif data.startswith("sched_media_pick:"):
+        m = store.get("media", data.split(":", 1)[1])
+        if not m or not visible(m, uid, "added_by"):
+            await show_library_picker(update, context, "sched")
+        else:
+            context.user_data.update({"content": m["content"],
+                                      "caption": m.get("caption", "")})
+            await show_when(update, context, back_target="schedule")
+    elif data == "batch_media":
+        await show_library_picker(update, context, "batch")
+    elif data.startswith("batch_media_toggle:"):
+        mid = data.split(":", 1)[1]
+        selected = list(context.user_data.get("batch_media_selected", []))
+        if mid in selected:
+            selected.remove(mid)
+        else:
+            selected.append(mid)
+        context.user_data["batch_media_selected"] = selected
+        await show_library_picker(update, context, "batch")
+    elif data == "batch_media_done":
+        items = context.user_data.setdefault("batch_items", [])
+        for mid in context.user_data.pop("batch_media_selected", []):
+            m = store.get("media", mid)
+            if m and visible(m, uid, "added_by"):
+                content = dict(m["content"])
+                content["caption"] = m.get("caption", "")
+                items.append(content)
+        context.user_data["state"] = "batch_collect"
+        await render(update, context,
+            f"استلمت {len(items)}. أرسل الباقي أو أضف من المكتبة، "
+            "أو اضغط زر «تم» تحت آخر رسالة.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(
+                    f"تم ({len(items)}) وجدّلها",
+                    callback_data="batch_done"),
+                 InlineKeyboardButton("أضف من مكتبة الوسائط",
+                                      callback_data="batch_media")],
+                [InlineKeyboardButton("الرجوع", callback_data="home")]]))
+    elif data.startswith("btn_link:"):
+        src = data.split(":", 1)[1]
+        if src == "type":
+            context.user_data["state"] = "sched_button_link"
+            await render(update, context,
+                "اكتب الرابط بنفسك (اختياري)، مثل:\n"
+                "https://t.me/YourChannel",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton(
+                        "الرجوع لاختيار الرابط",
+                        callback_data="btn:edit")]]))
+        else:
+            urls = {key: url for key, _text, url
+                    in link_source_choices(context)}
+            await apply_post_button(
+                update, context,
+                core.preset_button(
+                    context.user_data.get("preset_key", ""),
+                    urls.get(src, "")))
     elif data.startswith("dev:"):
         await on_devtools_action(update, context, data.split(":", 1)[1])
     elif data == "owner_dash":
@@ -4277,11 +4952,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "channels":
         await show_channels(update, context)
     elif data == "ch_add":
-        context.user_data["state"] = "add_channel"
-        await render(update, context,
-            "أرسل معرف القناة مثل @Kahrabidia أو حوّل رسالة منها.\n"
-            "لازم البوت يكون أدمن فيها بصلاحية نشر.",
-            reply_markup=back_markup("channels"))
+        await show_add_channel(update, context)
     elif data.startswith("ch_pause:"):
         if not allowed(uid, "manage_channels"):
             return await deny(update, context)
@@ -4316,13 +4987,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "templates":
         await show_templates(update, context)
     elif data == "tpl_add":
-        context.user_data["state"] = "template_name"
-        await render(update, context,
-            "إنشاء قالب جديد\n\n"
-            "أولًا اكتب اسمًا يميزه، مثل: توقيع القناة، أو ترقيم "
-            "السلسلة، أو وصف المنتجات.\n"
-            "بعد الاسم بطلب منك نص القالب نفسه.",
-            reply_markup=back_markup("templates"))
+        await show_template_name_choices(update, context)
     elif data == "tpl_example":
         doc, created = create_example_template(uid)
         await show_templates(update, context, notice=(
@@ -4385,9 +5050,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["state"] = "media_upload"
         await render(update, context,
             "رفع للمكتبة\n\n"
-            "أرسل صورة أو فيديو أو ملفًا. اكتب معه وصفًا واضحًا مثل "
-            "«درس المحرك»، لأن الوصف يصير عنوان العنصر ويساعدك تبحث "
-            "عنه بعدين.\n"
+            "أرسل صورة أو فيديو أو ملفًا، وبعدها اختر وصفه بزر "
+            "عشان تلقاه في البحث بعدين.\n"
             "بعد الحفظ تقدر تجدوله أي وقت من المكتبة بدون إعادة رفعه.",
             reply_markup=back_markup("media"))
     elif data.startswith("media_filter:"):
@@ -4400,12 +5064,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data["media_page"] = int(target)
         await show_media(update, context)
     elif data == "media_search":
-        context.user_data["state"] = "media_search"
-        await render(update, context,
-            "بحث في المكتبة\n\n"
-            "اكتب كلمة من وصف العنصر أو اسم ملفه، مثل: المحرك.\n"
-            "البحث يشتغل مع فلتر النوع الحالي.",
-            reply_markup=back_markup("media"))
+        await show_media_search_choices(update, context)
     elif data == "media_clear_search":
         context.user_data.update({"media_query": "", "media_page": 1})
         await show_media(update, context)
@@ -4493,13 +5152,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             key = data.split(":", 1)[1]
             mode = context.user_data.get("pending_bulk_mode", "selected")
             if key == "custom":
-                context.user_data["state"] = "bulk_resched_when"
-                await render(update, context,
-                    "اكتب الموعد الجديد لكل المنشورات: بكرة 8 مساءً / "
-                    "2027-01-05 20:00 / +2h\n"
-                    "أو ارجع واختر بزر.",
-                    reply_markup=back_markup(
-                        f"pending_action:reschedule:{mode}"))
+                await start_datetime_picker(update, context, "bulk",
+                                            mode=mode)
             else:
                 context.user_data["pending_bulk_when"] = core.iso(
                     preset_when(key, user_timezone(uid)))
@@ -4543,13 +5197,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return await deny(update, context)
         _tag, post_id, key = data.split(":", 2)
         if key == "custom":
-            context.user_data.update({"state": "resched_when",
-                                      "resched_post_id": post_id})
-            await render(update, context,
-                "اكتب الموعد الجديد: بكرة 8 مساءً / "
-                "2027-01-05 20:00 / +2h\n"
-                "أو ارجع واختر بزر.",
-                reply_markup=back_markup(f"post_resched:{post_id}"))
+            await start_datetime_picker(update, context, "post",
+                                        post_id=post_id)
         elif key == "now":
             await post_apply_reschedule(
                 update, context, post_id, datetime.now(timezone.utc))
@@ -4588,11 +5237,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "roles":
         await show_roles(update, context)
     elif data == "role_add":
-        context.user_data["state"] = "role_add"
-        await render(update, context,
-            "اكتب رقم المستخدم والصلاحية، مثال:\n123456789 editor\n"
-            "الصلاحيات: admin / editor / viewer",
-            reply_markup=back_markup("roles"))
+        await show_role_add(update, context)
     elif data.startswith("role_del:"):
         if not allowed(uid, "manage_roles"):
             return await deny(update, context)
@@ -4619,11 +5264,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("batch_start:"):
         key = data.split(":", 1)[1]
         if key == "custom":
-            context.user_data["state"] = "batch_config"
-            await render(update, context,
-                "اكتب بداية الجدولة، مثال: بكرة 8 مساءً\n"
-                "أو ارجع واختر بزر.",
-                reply_markup=back_markup("batch_done"))
+            await start_datetime_picker(update, context, "batch")
         else:
             context.user_data["batch_start"] = (default_when(uid) if key == "default" else preset_when(key, user_timezone(uid)))
             await batch_ask_interval(update, context)
@@ -4631,6 +5272,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await batch_ask_interval(update, context)
     elif data.startswith("batch_interval:"):
         raw_interval = data.split(":", 1)[1]
+        if raw_interval == "custom":
+            await show_interval_picker(update, context, "batch")
+            return
         context.user_data["batch_interval"] = (
             default_batch_interval(uid) if raw_interval == "default"
             else int(raw_interval))
@@ -4644,10 +5288,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["when"] = datetime.now(timezone.utc)
         await ask_recurrence(update, context)
     elif data == "when:custom":
-        context.user_data["state"] = "sched_when"
-        await render(update, context,
-            "اكتب الوقت: بكرة 8 مساءً / 2027-01-05 20:00 / +2h",
-            reply_markup=back_markup("back:when"))
+        await start_datetime_picker(update, context, "sched")
     elif data == "when:template":
         rows = [[InlineKeyboardButton(
             core.strip_emojis(t.get("name") or "قالب") or "قالب",
@@ -4681,9 +5322,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("rec:"):
         kind = data.split(":", 1)[1]
         if kind == "custom":
-            context.user_data["state"] = "sched_recurrence"
-            await render(update, context, "اكتب: كل 3 أيام",
-                         reply_markup=back_markup("back:recurrence"))
+            await show_interval_picker(update, context, "rec")
             return
         if kind == "default":
             context.user_data["recurrence"] = recurrence_from_setting(
@@ -4697,10 +5336,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await ask_buttons(update, context)
     elif data == "btn:none":
         context.user_data["buttons"] = []
+        context.user_data.pop("buttons_building", None)
         await confirm_schedule(update, context)
     elif data == "btn:confirm":
         await confirm_schedule(update, context)
     elif data == "btn:edit":
+        context.user_data.pop("buttons_building", None)
+        context.user_data["buttons"] = []
         await ask_buttons(update, context)
     elif data == "btn:auto":
         ch = context.user_data.get("channel") or {}
@@ -4708,22 +5350,18 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not username:
             await ask_buttons(update, context)
             return
-        context.user_data["buttons"] = core.preset_button(
-            "subscribe", f"https://t.me/{username}")
-        await preview_buttons(update, context)
+        await apply_post_button(update, context, core.preset_button(
+            "subscribe", f"https://t.me/{username}"))
     elif data.startswith("btn:preset:"):
-        key = data.split(":", 2)[2]
-        label = dict(core.PRESET_BUTTONS).get(key, "")
-        context.user_data.update({"state": "sched_button_link",
-                                  "preset_key": key})
-        await render(update, context,
-            f"اخترت زر «{label}».\n"
-            "أرسل الرابط اللي يفتحه الزر بس، مثل:\n"
-            "https://t.me/YourChannel",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("الرجوع لاختيار الأزرار",
-                                      callback_data="btn:edit")]]))
+        await show_link_choices(update, context, data.split(":", 2)[2])
+    elif data == "btn:add":
+        context.user_data["buttons_building"] = True
+        await ask_buttons(update, context)
     elif data == "btn:custom":
+        context.user_data["buttons_building"] = True
+        context.user_data["buttons"] = []
+        await ask_buttons(update, context)
+    elif data == "btn:type":
         context.user_data["state"] = "sched_buttons_custom"
         await render(update, context,
             "اكتب كل زر في سطر بهذي الطريقة:\n"
@@ -4749,12 +5387,44 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if msg is None:
         return
-    track_user(update)
+    track_user(update, context)
     if not await anti_spam_ok(update, context, limit_multiplier=2):
         return
     if not await ensure_access(update, context):
         return
     state = context.user_data.get("state")
+    chat_shared = getattr(msg, "chat_shared", None)
+    if chat_shared is not None:
+        await context.bot.send_message(
+            update.effective_chat.id, "تم اختيار القناة.",
+            reply_markup=ReplyKeyboardRemove())
+        await add_channel(update, context, chat_shared.chat_id)
+        return
+    users_shared = getattr(msg, "users_shared", None)
+    if users_shared is not None and getattr(users_shared, "users", None):
+        shared = users_shared.users[0]
+        role = context.user_data.get("role_choice", "viewer")
+        store.put("roles", str(shared.user_id),
+                  {"user_id": shared.user_id, "role": role})
+        clear_state(context)
+        await context.bot.send_message(
+            update.effective_chat.id, "تم اختيار الشخص.",
+            reply_markup=ReplyKeyboardRemove())
+        label = dict(ROLE_CHOICES).get(role, role)
+        await show_roles(update, context,
+                         notice=f"أضفت {shared.user_id} بصلاحية {label}")
+        return
+    if (msg.text or "").strip() == "إلغاء" and state in (
+            "add_channel", "role_pick"):
+        clear_state(context)
+        await context.bot.send_message(
+            update.effective_chat.id, "ألغيت الاختيار.",
+            reply_markup=ReplyKeyboardRemove())
+        if state == "role_pick":
+            await show_roles(update, context)
+        else:
+            await show_channels(update, context)
+        return
     # forwarded channel message while adding a channel
     if state == "add_channel":
         origin = getattr(msg, "forward_origin", None)
@@ -4793,15 +5463,13 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 msg.text or "")
             await ask_buttons(update, context)
         elif state == "sched_button_link":
-            context.user_data["buttons"] = core.preset_button(
-                context.user_data.get("preset_key", ""), msg.text or "")
-            await preview_buttons(update, context)
+            await apply_post_button(update, context, core.preset_button(
+                context.user_data.get("preset_key", ""), msg.text or ""))
         elif state in ("sched_buttons", "sched_buttons_custom"):
             # typed buttons directly (custom screen or shortcut)
-            context.user_data["buttons"] = core.parse_inline_buttons(
-                msg.text or "")
-            if context.user_data["buttons"]:
-                await preview_buttons(update, context)
+            typed_rows = core.parse_inline_buttons(msg.text or "")
+            if typed_rows:
+                await apply_post_button(update, context, typed_rows)
             else:
                 await confirm_schedule(update, context)
         elif state == "batch_collect":
@@ -4812,35 +5480,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif state == "batch_config":
             await batch_create(update, context, msg.text or "")
         elif state == "template_name":
-            context.user_data.update({"template_name": (msg.text or "").strip(),
-                                      "state": "template_body"})
-            await render(update, context,
-                         "الحين أرسل نص القالب كاملًا في رسالة وحدة.\n\n"
-                         "تقدر تستخدم متغيرات يعبّيها البوت تلقائيًا:\n"
-                         "{title} وصف المنشور\n"
-                         "{channel} اسم القناة\n"
-                         "{date} تاريخ النشر\n"
-                         "{n} رقم العنصر في الدفعة\n"
-                         "{total} عدد عناصر الدفعة\n\n"
-                         "مثال جاهز للنسخ والتعديل:\n"
-                         "{title}\n\n"
-                         "منشور {n} من {total} في {channel}\n"
-                         "التاريخ: {date}\n"
-                         "#قناتي\n\n"
-                         "وتقدر تكتب نصًا ثابتًا بدون متغيرات، مثل توقيع "
-                         "قناتك وهاشتاقاتها بس.",
-                         reply_markup=back_markup("templates"))
+            context.user_data["template_name"] = (msg.text or "").strip() or "قالب"
+            await show_template_body_choices(update, context)
         elif state == "template_body":
-            doc = {"id": core.new_id("tpl_"),
-                   "name": context.user_data.get("template_name", "قالب"),
-                   "body": msg.text or "", "added_by": uid,
-                   "created_at": core.iso(datetime.now(timezone.utc))}
-            store.put("templates", doc["id"], doc)
-            clear_state(context)
-            await show_templates(update, context, notice=(
-                f"حفظت القالب: {doc['name']}\n"
-                "لاستخدامه: افتحه من تحت واضغط «استخدام في منشور "
-                "جديد»، أو اختره من «تطبيق قالب» أثناء الجدولة."))
+            await save_template(update, context, msg.text or "")
         elif state == "media_search":
             query = (msg.text or "").strip()
             context.user_data.update({"media_query": query,
@@ -4852,18 +5495,53 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             content = extract_content(msg)
             if not content or content["type"] == "text":
                 await render(update, context,
-                             "أرسل صورة أو فيديو أو ملفًا، واكتب معه "
-                             "وصفًا يساعدك في البحث عنه.",
+                             "أرسل صورة أو فيديو أو ملفًا. الوصف تقدر "
+                             "تختاره بزر بعد الإرسال.",
                              reply_markup=back_markup("media"))
                 return
-            doc = save_media_item(content, msg.caption or "", uid)
-            await upload_to_storage(context, doc)
+            if msg.caption:
+                await save_uploaded_media(update, context, content,
+                                          msg.caption)
+                return
+            context.user_data.update(
+                {"pending_media_content": content,
+                 "state": "media_caption"})
+            rows = [[InlineKeyboardButton(
+                        label, callback_data=f"media_caption:{i}")
+                     for i, label in enumerate(
+                         MEDIA_CAPTION_CHOICES[start:start + 2], start)]
+                    for start in range(0, len(MEDIA_CAPTION_CHOICES), 2)]
+            rows.append([InlineKeyboardButton(
+                "بدون وصف", callback_data="media_caption:none"),
+                InlineKeyboardButton(
+                    "أكتب وصفًا بنفسي (اختياري)",
+                    callback_data="media_caption:type")])
+            rows.append([InlineKeyboardButton("الرجوع للمكتبة",
+                                              callback_data="media")])
+            await render(update, context,
+                "استلمت العنصر. اختر وصفه بزر عشان تلقاه في البحث، "
+                "أو بدون وصف.",
+                reply_markup=InlineKeyboardMarkup(rows))
+        elif state == "media_caption_type":
+            content = context.user_data.get("pending_media_content")
+            if content:
+                await save_uploaded_media(update, context, content,
+                                          (msg.text or "").strip())
+            else:
+                await show_media(update, context)
+        elif state == "role_type":
+            raw = (msg.text or "").strip()
+            if not raw.isdigit():
+                await render(update, context,
+                             "اكتب رقم المستخدم بس، أو ارجع واختر الشخص بزر.",
+                             reply_markup=back_markup("role_add"))
+                return
+            role = context.user_data.get("role_choice", "viewer")
+            store.put("roles", raw, {"user_id": int(raw), "role": role})
             clear_state(context)
-            context.user_data.update({"media_filter": "all",
-                                      "media_query": "", "media_page": 1})
-            await show_media(update, context, notice=(
-                "حفظته في مكتبة الوسائط. افتحه من القائمة تحت "
-                "لجدولته متى ما احتجته."))
+            label = dict(ROLE_CHOICES).get(role, role)
+            await show_roles(update, context,
+                             notice=f"أضفت {raw} بصلاحية {label}")
         elif state == "role_add":
             parts = (msg.text or "").split()
             if len(parts) != 2 or not parts[0].isdigit() \
@@ -4881,9 +5559,11 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             await show_home(update, context)
     except ValueError as exc:
+        markup = (back_markup("dtp:back_day")
+                  if context.user_data.get("dtp") else BACK)
         await render(update, context,
-                     f"خطأ: {exc}\nحاول مرة ثانية أو اضغط الرجوع.",
-                     reply_markup=BACK)
+                     f"خطأ: {exc}\nحاول مرة ثانية أو اختر بالأزرار.",
+                     reply_markup=markup)
 
 
 async def cmd_backup(update: Update, context):
@@ -5058,7 +5738,17 @@ def main():
         print("[bot] تحذير: AUTOMATION_OWNER_IDS فاضي، "
               "ما أحد يقدر يدير البوت")
     start_health_server()
-    app = Application.builder().token(TOKEN).post_init(post_init).build()
+    request = HTTPXRequest(connection_pool_size=32, connect_timeout=5.0,
+                           read_timeout=20.0, write_timeout=20.0,
+                           pool_timeout=5.0)
+    app = (Application.builder().token(TOKEN).post_init(post_init)
+           .request(request)
+           .get_updates_request(HTTPXRequest(
+               connection_pool_size=8, connect_timeout=5.0,
+               read_timeout=30.0, write_timeout=20.0, pool_timeout=5.0))
+           # One slow screen must not queue every other tap behind it.
+           .concurrent_updates(True)
+           .build())
     register_handlers(app)
     app.run_polling(drop_pending_updates=True)
 
