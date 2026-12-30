@@ -38,13 +38,13 @@ def _env_float(name, default, lo, hi):
 MAX_QUESTIONS = _env_int("QUIZ_MAX_QUESTIONS", 10, 1, 100)
 DEFAULT_QUESTIONS = min(MAX_QUESTIONS, _env_int("QUIZ_DEFAULT_QUESTIONS", 5, 1, 100))
 # Absolute safety caps (anti-abuse / hosting + LLM cost), as agreed with the
-# owner: PDF 10 MB / 50 pages, image 5 MB, text 60,000 chars. Text was
+# owner: PDF 10 MB (file size only, NO page-count limit), image 5 MB,
+# text 60,000 chars. Page count only feeds token size pricing. Text was
 # raised from 15,000 with size pricing: chars beyond the included base
 # (INCLUDED_TEXT_CHARS) are charged per started block, and the total cost
 # is shown to the user BEFORE generation/charge. Clamp ceilings match the
 # caps so a stale hosting variable cannot silently raise them further.
 MAX_PDF_MB = _env_float("QUIZ_MAX_PDF_MB", 10, 0.1, 10)
-MAX_PDF_PAGES = _env_int("QUIZ_MAX_PDF_PAGES", 50, 1, 50)
 MAX_IMAGE_MB = _env_float("QUIZ_MAX_IMAGE_MB", 5, 0.1, 5)
 MAX_TEXT_CHARS = _env_int("QUIZ_MAX_TEXT_CHARS", 60000, 1000, 60000)
 LLM_MAX_INPUT_CHARS = max(1000, min(MAX_TEXT_CHARS,
@@ -652,11 +652,11 @@ def cooldown_text(ui="ar"):
 def limits_text(ui="ar"):
     """Ordered short caps + pricing, shown before upload."""
     if ui == "en":
-        return (f"📏 Maximum\n• PDF: {MAX_PDF_MB:g} MB / {MAX_PDF_PAGES} pages\n"
+        return (f"📏 Maximum\n• PDF: {MAX_PDF_MB:g} MB (no page limit; pages count toward cost)\n"
                 f"• Text: {MAX_TEXT_CHARS:,} chars\n• Image: {MAX_IMAGE_MB:g} MB\n"
                 f"• Questions/cards: {MAX_QUESTIONS} · Exam: {EXAM_MAX_QUESTIONS}\n\n"
                 + pricing_text(ui))
-    return (f"📏 الحدود القصوى\n• PDF: {MAX_PDF_MB:g} ميجا / {MAX_PDF_PAGES} صفحة\n"
+    return (f"📏 الحدود القصوى\n• PDF: {MAX_PDF_MB:g} ميجا (بدون حد لعدد الصفحات؛ الصفحات تنحسب في التكلفة)\n"
             f"• نص: {MAX_TEXT_CHARS:,} حرف\n• صورة: {MAX_IMAGE_MB:g} ميجا\n"
             f"• أسئلة/بطاقات: {MAX_QUESTIONS} · امتحان: {EXAM_MAX_QUESTIONS}\n\n"
             + pricing_text(ui))
@@ -834,10 +834,9 @@ def extract_pdf_meta(data: bytes):
             raise
         except Exception:
             raise ValueError("⚠️ هذا الـPDF محمي بكلمة مرور. أرسل نسخة بدون حماية.")
-    if len(reader.pages) > MAX_PDF_PAGES:
-        raise ValueError(
-            f"⚠️ ملف الـPDF فيه {len(reader.pages)} صفحة، والحد الأقصى {MAX_PDF_PAGES} صفحة.\n"
-            f"قسّم الملف أو أرسل الجزء المطلوب بس (حتى {MAX_PDF_PAGES} صفحة و{MAX_PDF_MB:g} ميجا).")
+    # No page-count limit: PDF acceptance is by file size only (checked by
+    # the caller); page count is returned for token size pricing. The
+    # extracted-text cap below still bounds processing/LLM input.
     parts, total = [], 0
     for page in reader.pages:
         try:
@@ -7377,9 +7376,9 @@ def limits_short_text(ui="ar"):
     """One tidy caps line for the tests menu (full pricing stays on the
     send-content prompt, balance and buy screens)."""
     if ui == "en":
-        return (f"📏 Max: PDF {MAX_PDF_MB:g} MB, {MAX_PDF_PAGES} pages\n"
+        return (f"📏 Max: PDF {MAX_PDF_MB:g} MB (no page limit)\n"
                 f"text {MAX_TEXT_CHARS:,} chars · image {MAX_IMAGE_MB:g} MB")
-    return (f"📏 الحد الأقصى: ملف {MAX_PDF_MB:g} ميجا، {MAX_PDF_PAGES} صفحة\n"
+    return (f"📏 الحد الأقصى: ملف PDF {MAX_PDF_MB:g} ميجا (بدون حد للصفحات)\n"
             f"نص {MAX_TEXT_CHARS:,} حرف · صورة {MAX_IMAGE_MB:g} ميجا")
 
 def menu_text(name, user_id=None):
@@ -8022,11 +8021,11 @@ async def on_pdf(update, ctx):
         ui = ui_lang(update.effective_user.id)
         actual = doc.file_size / (1024 * 1024)
         await update.message.reply_text(
-            f"⚠️ ملف الـPDF حجمه {actual:.1f} ميجا، والحد الأقصى {MAX_PDF_MB:g} ميجا "
-            f"و{MAX_PDF_PAGES} صفحة. صغّر الملف أو قسّمه وحاول مرة ثانية."
+            f"⚠️ ملف الـPDF حجمه {actual:.1f} ميجا، والحد الأقصى {MAX_PDF_MB:g} ميجا. "
+            "صغّر الملف أو قسّمه وحاول مرة ثانية."
             if ui != "en" else
-            f"⚠️ This PDF is {actual:.1f} MB; the limit is {MAX_PDF_MB:g} MB "
-            f"and {MAX_PDF_PAGES} pages. Compress or split it and try again.")
+            f"⚠️ This PDF is {actual:.1f} MB; the limit is {MAX_PDF_MB:g} MB. "
+            "Compress or split it and try again.")
         return
     mode, count, seconds, exam_min = _apply_pending(ctx, mode, count, seconds, exam_min)
     user = update.effective_user
@@ -8060,11 +8059,11 @@ async def on_pdf(update, ctx):
         ui = ui_lang(update.effective_user.id)
         actual = len(data) / (1024 * 1024)
         await update.message.reply_text(
-            f"⚠️ ملف الـPDF حجمه {actual:.1f} ميجا، والحد الأقصى {MAX_PDF_MB:g} ميجا "
-            f"و{MAX_PDF_PAGES} صفحة. صغّر الملف أو قسّمه وحاول مرة ثانية."
+            f"⚠️ ملف الـPDF حجمه {actual:.1f} ميجا، والحد الأقصى {MAX_PDF_MB:g} ميجا. "
+            "صغّر الملف أو قسّمه وحاول مرة ثانية."
             if ui != "en" else
-            f"⚠️ This PDF is {actual:.1f} MB; the limit is {MAX_PDF_MB:g} MB "
-            f"and {MAX_PDF_PAGES} pages. Compress or split it and try again.")
+            f"⚠️ This PDF is {actual:.1f} MB; the limit is {MAX_PDF_MB:g} MB. "
+            "Compress or split it and try again.")
         return
     try:
         text, pdf_pages = await asyncio.to_thread(extract_pdf_meta, data)
