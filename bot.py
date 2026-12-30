@@ -20,8 +20,9 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
-from telegram import (InlineKeyboardButton, InlineKeyboardMarkup,
-                      InputMediaPhoto, LabeledPrice, Update)
+from telegram import (BotCommand, InlineKeyboardButton,
+                      InlineKeyboardMarkup, InputMediaPhoto,
+                      LabeledPrice, Update)
 from telegram.constants import ParseMode
 from telegram.error import TelegramError
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
@@ -41,6 +42,7 @@ MAX_ATTEMPTS = 3
 HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
+STARTED_AT = datetime.now(timezone.utc)
 
 
 _USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{4,31}$")
@@ -203,9 +205,18 @@ BUTTON_TRANSLATIONS_EN = {
     "كل أسبوع": "Every week", "كل القنوات": "All channels",
     "كل يوم": "Every day", "كل يومين": "Every 2 days",
     "للإعلانات": "For advertising", "لوحة المالك": "Owner dashboard",
+    "أدوات المطور": "Developer tools",
+    "حالة النظام": "System status",
+    "آخر الأخطاء": "Recent failures",
+    "تحديث قائمة الأوامر": "Refresh command menu",
+    "تشغيل النشر المستحق": "Run due publishing",
+    "فحص الصحة": "Health check",
+    "تنبيه تجريبي": "Test alert",
     "مرة وحدة": "Once only", "مسح البحث": "Clear search",
     "مكتبة الوسائط": "Media library",
     "نسخة احتياطية": "Backup", "نسخة احتياطية الآن": "Backup now",
+    "تنزيل نسخة احتياطية": "Download backup",
+    "استعادة نسخة احتياطية": "Restore backup",
     "الإعدادات": "Settings", "المظهر": "Appearance",
     "اللغة": "Language", "المنطقة الزمنية": "Time zone",
     "وقت النشر الافتراضي": "Default publish time",
@@ -1089,23 +1100,50 @@ def forced_join_markup(missing) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-async def show_forced_join(update, context, missing):
-    lang = user_language(update.effective_user.id)
+def forced_join_missing_text(missing, lang="ar") -> str:
+    """Explicit 'you have not joined yet' list of missing channels."""
+    lines = []
+    for ch in missing:
+        lines.append(tr(lang,
+                        f"- لم تشترك في: {ch['title']} "
+                        f"(@{ch['username']})",
+                        f"- You have not joined: {ch['title']} "
+                        f"(@{ch['username']})"))
+    return "\n".join(lines)
+
+
+def forced_join_text(missing, lang="ar", just_checked=False) -> str:
     names = (" and " if lang == "en" else " و").join(
         "@" + ch["username"] for ch in core.FORCED_JOIN_CHANNELS)
-    text = tr(lang,
+    missing_block = ""
+    if missing:
+        header = tr(lang,
+                    "" if just_checked
+                    else "القنوات المطلوبة:\n",
+                    "" if just_checked
+                    else "Required channels:\n")
+        missing_block = header + forced_join_missing_text(missing, lang) \
+            + "\n\n"
+    return tr(lang,
         "الاشتراك في القنوات لاستخدام الخطة المجانية\n\n"
-        f"اشترك أولًا في {names}، ثم اضغط «تحققت من الاشتراك».\n\n"
+        + missing_block
+        + f"اشترك أولًا في {names}، ثم اضغط «تحققت من الاشتراك».\n\n"
         + core.PAID_EXEMPTION_NOTE + "\n"
         "يعني: إذا اشتركت في أي خطة مدفوعة، ما نطلب منك الاشتراك "
         "في هذي القنوات، وما تظهر لك إعلانات داخل البوت. "
         "الاشتراك الإجباري والإعلانات للخطة المجانية فقط.",
         "Join the channels to use the free plan\n\n"
-        f"Join {names} first, then tap I have joined.\n\n"
+        + missing_block
+        + f"Join {names} first, then tap I have joined.\n\n"
         "A paid subscription exempts you from forced channel joining "
         "and from in-bot ads. Forced joining and ads apply to the "
         "free plan only.")
-    await render(update, context, text,
+
+
+async def show_forced_join(update, context, missing, just_checked=False):
+    lang = user_language(update.effective_user.id)
+    await render(update, context,
+                 forced_join_text(missing, lang, just_checked=just_checked),
                  reply_markup=forced_join_markup(missing),
                  fresh=update.callback_query is None)
 
@@ -1272,6 +1310,133 @@ async def export_owner_stats(update, context):
                  reply_markup=back_markup("owner_dash"))
 
 
+# ---------------------------------------------------------- devtools
+# Hidden owner-only command: /devtools is NOT in the /start menu and
+# NOT in the Telegram "/" command menu (setMyCommands). Only the
+# owner (AUTOMATION_OWNER_IDS) can open it; admins cannot.
+def devtools_menu(settings: dict | None = None) -> InlineKeyboardMarkup:
+    settings = settings or dict(DEFAULT_USER_SETTINGS)
+    rows = [
+        [InlineKeyboardButton("حالة النظام", callback_data="dev:status"),
+         InlineKeyboardButton("آخر الأخطاء", callback_data="dev:failures")],
+        [InlineKeyboardButton("تحديث قائمة الأوامر",
+                              callback_data="dev:commands"),
+         InlineKeyboardButton("فحص الصحة", callback_data="dev:health")],
+        [InlineKeyboardButton("تشغيل النشر المستحق",
+                              callback_data="dev:publish_due"),
+         InlineKeyboardButton("تنبيه تجريبي", callback_data="dev:test_alert")],
+        [InlineKeyboardButton("لوحة المالك", callback_data="owner_dash"),
+         InlineKeyboardButton("تصدير الإحصائيات",
+                              callback_data="owner_export")],
+        [InlineKeyboardButton("نسخة احتياطية",
+                              callback_data="settings:backup"),
+         InlineKeyboardButton("سجل النشر", callback_data="log")],
+        [InlineKeyboardButton("الرجوع", callback_data="home")],
+    ]
+    return reflow_markup(InlineKeyboardMarkup(rows),
+                         settings.get("appearance_layout", "balanced"))
+
+
+def dev_status_text() -> str:
+    uptime = datetime.now(timezone.utc) - STARTED_AT
+    hours, rem = divmod(int(uptime.total_seconds()), 3600)
+    minutes = rem // 60
+    counts = {name: len(store.list(name)) for name in
+              ("users", "channels", "posts", "logs", "payments",
+               "subscriptions", "templates", "media")}
+    pending = sum(1 for post in store.list("posts")
+                  if post.get("status") == "pending")
+    failed = sum(1 for log in store.list("logs")
+                 if log.get("status") == "failed")
+    return (
+        "أدوات المطور\n\n"
+        f"مدة التشغيل: {hours} ساعة و{minutes} دقيقة\n"
+        f"التخزين: {store.backend}\n"
+        "الوسائط: " + ("Firebase Storage" if media_storage.enabled
+                       else "معرف تلجرام file_id") + "\n"
+        f"المنطقة الزمنية: {TZ_NAME}\n"
+        f"المالكون المضبوطون: {len(OWNER_IDS)}\n"
+        f"المستخدمون: {counts['users']} | القنوات: {counts['channels']}\n"
+        f"المنشورات: {counts['posts']} (مجدول قادم: {pending})\n"
+        f"سجل النشر: {counts['logs']} (فاشل: {failed})\n"
+        f"الاشتراكات: {counts['subscriptions']} | "
+        f"الدفعات: {counts['payments']}\n"
+        f"القوالب: {counts['templates']} | الوسائط: {counts['media']}\n"
+        "الأوامر: " + " ".join("/" + c for c, _ in BOT_COMMANDS["ar"])
+        + " و/devtools (مخفي)")
+
+
+def dev_failures_text(limit: int = 10) -> str:
+    failed = [log for log in store.list("logs")
+              if log.get("status") == "failed"]
+    failed.sort(key=lambda l: l.get("published_at") or "", reverse=True)
+    if not failed:
+        return "أدوات المطور\n\nلا توجد أخطاء نشر مسجلة."
+    lines = ["أدوات المطور", "", f"آخر {min(limit, len(failed))} أخطاء:"]
+    for log in failed[:limit]:
+        when = core.format_dt(log.get("published_at"), TZ_NAME) \
+            if log.get("published_at") else "-"
+        error = core.strip_emojis(str(log.get("error") or "-"))[:160]
+        lines.append(f"- {when} | {log.get('channel_title') or 'قناة'}"
+                     f"\n  {error}")
+    return "\n".join(lines)[:3500]
+
+
+async def show_devtools(update, context, notice: str = ""):
+    if user_role(update.effective_user.id) != "owner":
+        return await deny(update, context)
+    settings = get_user_settings(update.effective_user.id)
+    text = dev_status_text()
+    if notice:
+        text = notice + "\n\n" + text
+    await render(update, context, text,
+                 reply_markup=devtools_menu(settings),
+                 fresh=update.callback_query is None)
+
+
+async def cmd_devtools(update: Update, context):
+    """Hidden /devtools command, owner only, not in any menu."""
+    track_user(update)
+    await show_devtools(update, context)
+
+
+async def on_devtools_action(update, context, action: str):
+    if user_role(update.effective_user.id) != "owner":
+        return await deny(update, context)
+    if action == "status":
+        await show_devtools(update, context)
+    elif action == "failures":
+        settings = get_user_settings(update.effective_user.id)
+        await render(update, context, dev_failures_text(),
+                     reply_markup=devtools_menu(settings))
+    elif action == "commands":
+        try:
+            await setup_bot_commands(context.bot)
+            notice = "حدّثت قائمة أوامر تلجرام."
+        except TelegramError as exc:
+            notice = f"فشل تحديث قائمة الأوامر: {exc}"
+        await show_devtools(update, context, notice=notice)
+    elif action == "health":
+        payload = health_payload()
+        await show_devtools(
+            update, context,
+            notice=f"فحص الصحة: ok={payload['ok']} "
+                   f"service={payload['service']} "
+                   f"store={payload['store']}")
+    elif action == "publish_due":
+        await publish_due(context.application)
+        await show_devtools(update, context,
+                            notice="شغّلت فحص النشر المستحق الآن.")
+    elif action == "test_alert":
+        await context.bot.send_message(
+            update.effective_user.id,
+            "تنبيه تجريبي من أدوات المطور: التنبيهات تعمل.")
+        await show_devtools(update, context,
+                            notice="أرسلت تنبيهًا تجريبيًا لحسابك.")
+    else:
+        await show_devtools(update, context)
+
+
 # ---------------------------------------------------------------- menus
 def main_menu(role: str | None, lang: str = "ar",
               settings: dict | None = None) -> InlineKeyboardMarkup:
@@ -1339,9 +1504,6 @@ def main_menu(role: str | None, lang: str = "ar",
     if role == "owner":
         rows.append([InlineKeyboardButton("لوحة المالك",
                                           callback_data="owner_dash")])
-    if core.role_can(role, "backup"):
-        rows.append([InlineKeyboardButton("نسخة احتياطية",
-                                          callback_data="backup")])
     if core.role_can(role, "manage_roles"):
         rows.append([InlineKeyboardButton("الأدمن والصلاحيات",
                                           callback_data="roles")])
@@ -1527,19 +1689,46 @@ async def show_legal(update, context):
                  fresh=update.callback_query is None)
 
 
+def legal_detail_menu(current: str, lang: str = "ar",
+                      settings: dict | None = None) -> InlineKeyboardMarkup:
+    """Branching menu under /terms and /privacy.
+
+    Each legal command is its own Telegram menu entry (like /start and
+    /help); from its screen the user can branch to the other legal
+    page, Help, Settings, language, or back home.
+    """
+    settings = settings or dict(DEFAULT_USER_SETTINGS)
+    other = ("الخصوصية", "legal_privacy") if current == "terms" else \
+        ("الشروط والأحكام", "legal_terms")
+    rows = [
+        [InlineKeyboardButton(other[0], callback_data=other[1]),
+         InlineKeyboardButton("الشروط والخصوصية", callback_data="legal")],
+        [InlineKeyboardButton("المساعدة", callback_data="help"),
+         InlineKeyboardButton("الإعدادات", callback_data="settings")],
+        [InlineKeyboardButton("تغيير اللغة", callback_data="language")],
+        [InlineKeyboardButton("الرجوع", callback_data="home")],
+    ]
+    return reflow_markup(InlineKeyboardMarkup(rows),
+                         settings.get("appearance_layout", "balanced"))
+
+
 async def show_terms(update, context):
-    lang = user_language(update.effective_user.id)
+    uid = update.effective_user.id
+    settings = get_user_settings(uid)
+    lang = settings["language"]
     await render(update, context,
                  TERMS_TEXT_EN if lang == "en" else TERMS_TEXT,
-                 reply_markup=back_markup("legal"),
+                 reply_markup=legal_detail_menu("terms", lang, settings),
                  fresh=update.callback_query is None)
 
 
 async def show_privacy(update, context):
-    lang = user_language(update.effective_user.id)
+    uid = update.effective_user.id
+    settings = get_user_settings(uid)
+    lang = settings["language"]
     await render(update, context,
                  PRIVACY_TEXT_EN if lang == "en" else PRIVACY_TEXT,
-                 reply_markup=back_markup("legal"),
+                 reply_markup=legal_detail_menu("privacy", lang, settings),
                  fresh=update.callback_query is None)
 
 
@@ -1759,10 +1948,51 @@ def settings_menu(uid: int, settings: dict) -> InlineKeyboardMarkup:
                               callback_data="settings:delete")],
         [InlineKeyboardButton("إعادة تعيين الإعدادات",
                               callback_data="settings:reset")],
-        [InlineKeyboardButton("الرجوع", callback_data="home")],
+    ]
+    if core.role_can(user_role(uid), "backup"):
+        # Backup lives inside Settings now, not on the main menu.
+        rows.append([InlineKeyboardButton(
+            "نسخة احتياطية", callback_data="settings:backup")])
+    rows.append([InlineKeyboardButton("الرجوع", callback_data="home")])
+    return reflow_markup(InlineKeyboardMarkup(rows),
+                         settings.get("appearance_layout", "balanced"))
+
+
+def backup_settings_menu(settings: dict | None = None) -> InlineKeyboardMarkup:
+    """Branching backup screen inside Settings."""
+    settings = settings or dict(DEFAULT_USER_SETTINGS)
+    rows = [
+        [InlineKeyboardButton("تنزيل نسخة احتياطية",
+                              callback_data="settings:backup_download")],
+        [InlineKeyboardButton("استعادة نسخة احتياطية",
+                              callback_data="settings:backup_restore")],
+        [InlineKeyboardButton("التنبيهات",
+                              callback_data="settings:notifications")],
+        [InlineKeyboardButton("الرجوع", callback_data="settings")],
     ]
     return reflow_markup(InlineKeyboardMarkup(rows),
                          settings.get("appearance_layout", "balanced"))
+
+
+async def show_backup_settings(update, context):
+    uid = update.effective_user.id
+    if not allowed(uid, "backup"):
+        return await deny(update, context)
+    settings = get_user_settings(uid)
+    lang = settings["language"]
+    body = tr(lang,
+              "نزّل نسخة JSON من القنوات والقوالب والمنشورات المجدولة "
+              "والوسائط والصلاحيات، أو استعد نسخة سابقة. الأسرار لا "
+              "تدخل النسخة. النسخ التلقائي اليومي يضبط من التنبيهات.",
+              "Download a JSON backup of channels, templates, "
+              "scheduled posts, media, and roles, or restore an "
+              "earlier one. Secrets are never included. Daily "
+              "automatic backup is controlled in Notifications.")
+    await render(update, context,
+                 styled_text(tr(lang, "نسخة احتياطية", "Backup"),
+                             body, settings),
+                 reply_markup=backup_settings_menu(settings),
+                 fresh=update.callback_query is None)
 
 
 async def show_settings(update, context, notice: str = ""):
@@ -3129,8 +3359,26 @@ def format_stats(stats: dict, channels: list[dict],
     return "\n".join(lines)
 
 
+def stats_menu(settings: dict | None = None) -> InlineKeyboardMarkup:
+    """Branching menu under /stats."""
+    settings = settings or dict(DEFAULT_USER_SETTINGS)
+    rows = [
+        [InlineKeyboardButton("سجل النشر", callback_data="log"),
+         InlineKeyboardButton("المنشورات المجدولة",
+                              callback_data="pending")],
+        [InlineKeyboardButton("القنوات", callback_data="channels"),
+         InlineKeyboardButton("الاشتراك", callback_data="plans")],
+        [InlineKeyboardButton("الإعدادات", callback_data="settings"),
+         InlineKeyboardButton("المساعدة", callback_data="help")],
+        [InlineKeyboardButton("الرجوع", callback_data="home")],
+    ]
+    return reflow_markup(InlineKeyboardMarkup(rows),
+                         settings.get("appearance_layout", "balanced"))
+
+
 async def show_stats(update: Update, context):
     uid = update.effective_user.id
+    settings = get_user_settings(uid)
     my_channels = channels_for(uid)
     stats = core.compute_stats(posts_for(uid), store.list("logs"),
                                my_channels)
@@ -3141,13 +3389,10 @@ async def show_stats(update: Update, context):
                 await context.bot.get_chat_member_count(ch["chat_id"])
         except TelegramError:
             pass
-    rows = [[InlineKeyboardButton("سجل النشر", callback_data="log"),
-             InlineKeyboardButton("المنشورات المجدولة",
-                                  callback_data="pending")],
-            [InlineKeyboardButton("الرجوع", callback_data="home")]]
     await render(update, context,
                  format_stats(stats, my_channels, subscribers, user_timezone(uid))[:3500],
-                 reply_markup=InlineKeyboardMarkup(rows))
+                 reply_markup=stats_menu(settings),
+                 fresh=update.callback_query is None)
 
 
 # ---------------------------------------------------------------- log
@@ -3262,6 +3507,10 @@ def log_markup(status_filter: str, page: int, pages: int) -> InlineKeyboardMarku
         nav.append(InlineKeyboardButton(
             "التالي", callback_data=f"log_page:{page + 1}"))
     rows.append(nav)
+    rows.append([
+        InlineKeyboardButton("الإحصائيات", callback_data="stats"),
+        InlineKeyboardButton("المنشورات المجدولة",
+                             callback_data="pending")])
     rows.append([InlineKeyboardButton("الرجوع", callback_data="home")])
     return InlineKeyboardMarkup(rows)
 
@@ -3281,7 +3530,8 @@ async def show_log(update: Update, context):
     data["log_page"] = result["page"]
     await render(update, context, result["text"],
                  reply_markup=log_markup(status_filter, result["page"],
-                                         result["pages"]))
+                                         result["pages"]),
+                 fresh=update.callback_query is None)
 
 
 async def show_log_channels(update: Update, context):
@@ -3323,17 +3573,18 @@ def backup_bytes() -> bytes:
     return json.dumps(payload, ensure_ascii=False, indent=2).encode()
 
 
-async def send_backup(update: Update, context):
+async def send_backup(update: Update, context,
+                      back_target: str = "home"):
     raw = backup_bytes()
     await context.bot.send_document(
         update.effective_chat.id,
         document=io.BytesIO(raw),
         filename=f"automation-backup-{datetime.now():%Y%m%d-%H%M}.json",
         caption="نسخة احتياطية (قنوات/قوالب/مجدولة/وسائط/صلاحيات). "
-                "للاستعادة: /restore ثم أرسل الملف.")
+                "للاستعادة: من الإعدادات ثم نسخة احتياطية، أو /restore.")
     await render(update, context,
                  "أرسلت النسخة الاحتياطية في الملف اللي فوق.",
-                 reply_markup=BACK)
+                 reply_markup=back_markup(back_target))
 
 
 async def restore_backup(update: Update, context):
@@ -3597,9 +3848,11 @@ async def auto_backup_check(app: Application):
 # ---------------------------------------------------------------- callbacks
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
     uid = update.effective_user.id
     data = query.data or ""
+    if data != "join_check":
+        # join_check answers itself with an alert when still missing.
+        await query.answer()
     action_map = {"channels": "view", "schedule": "schedule",
                   "batch": "schedule", "media": "view",
                   "templates": "view", "pending": "view", "stats": "view",
@@ -3616,7 +3869,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
               "help_terms", "help_privacy", "legal", "legal_terms",
               "legal_privacy", "language", "lang", "settings", "set",
               "toggle", "appearance", "updates",
-              "contact", "ads", "join_check")
+              "contact", "ads", "join_check", "dev")
     if head not in exempt:
         if not await anti_spam_ok(update, context):
             return
@@ -3627,7 +3880,23 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         doc.pop("forced_verified_at", None)
         if doc:
             store.put("users", str(uid), doc)
-        if await ensure_access(update, context):
+        missing = []
+        if core.needs_forced_join(user_plan(uid)):
+            missing = await missing_forced_channels(context, uid)
+        if missing:
+            lang = user_language(uid)
+            names = "، ".join(
+                f"{ch['title']} (@{ch['username']})" for ch in missing)
+            await query.answer(tr(lang,
+                                  f"لم تشترك في: {names}",
+                                  f"You have not joined: {names}"),
+                               show_alert=True)
+            await show_forced_join(update, context, missing,
+                                   just_checked=True)
+        else:
+            await query.answer(tr(user_language(uid),
+                                  "تم التحقق، أهلًا بك",
+                                  "Verified, welcome"))
             if not (store.get("users", str(uid)) or {}).get("welcomed"):
                 await show_welcome(update, context)
             else:
@@ -3642,6 +3911,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "تأكد أن البوت أدمن فيها بصلاحية نشر، ثم أرسل "
                 "معرفها مثل @Kahrabidia أو حوّل رسالة منها.",
                 reply_markup=back_markup("home"))
+    elif data.startswith("dev:"):
+        await on_devtools_action(update, context, data.split(":", 1)[1])
     elif data == "owner_dash":
         await show_owner_dashboard(update, context)
     elif data == "owner_export":
@@ -3685,6 +3956,20 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await delete_my_data(update, context)
         elif section == "reset":
             await show_reset_settings(update, context)
+        elif section == "backup":
+            await show_backup_settings(update, context)
+        elif section == "backup_download":
+            if not allowed(uid, "backup"):
+                return await deny(update, context)
+            await send_backup(update, context,
+                              back_target="settings:backup")
+        elif section == "backup_restore":
+            if not allowed(uid, "restore"):
+                return await deny(update, context)
+            context.user_data["state"] = "restore"
+            await render(update, context,
+                         "أرسل ملف النسخة الاحتياطية JSON.",
+                         reply_markup=back_markup("settings:backup"))
         elif section == "reset_confirm":
             reset_user_settings(uid)
             context.user_data["_language"] = "ar"
@@ -4276,16 +4561,75 @@ async def cmd_restore(update: Update, context):
 
 
 async def cmd_stats(update: Update, context):
+    """ /stats: full statistics screen with its branching menu."""
+    track_user(update)
     if not allowed(update.effective_user.id, "view"):
         return await deny(update, context)
-    # reuse stats renderer via a fake callback-less path
-    stats = core.compute_stats(store.list("posts"), store.list("logs"),
-                               channels())
-    t = stats["totals"]
-    await render(update, context,
-                 f"مجدول {t['pending']} • منشور {t['published']} • "
-                 f"فاشل {t['failed']}",
-                 reply_markup=BACK)
+    if not await ensure_access(update, context):
+        return
+    await show_stats(update, context)
+
+
+async def cmd_log(update: Update, context):
+    """ /log: publishing log with filters/channel/pagination branches."""
+    track_user(update)
+    if not allowed(update.effective_user.id, "view"):
+        return await deny(update, context)
+    if not await ensure_access(update, context):
+        return
+    await show_log(update, context)
+
+
+# ------------------------------------------------------- command menu
+# Telegram's "/" menu (the button beside the message box, like /start
+# and /help in BotFather). Each entry is its own command and opens a
+# branching screen: /help, /terms, /privacy, /settings, /language,
+# /log and /stats
+# all branch into submenus instead of being buried inside another one.
+BOT_COMMANDS = {
+    "ar": [
+        ("start", "القائمة الرئيسية"),
+        ("help", "المساعدة وشرح الاستخدام"),
+        ("terms", "الشروط والأحكام"),
+        ("privacy", "سياسة الخصوصية"),
+        ("settings", "الإعدادات"),
+        ("language", "تغيير اللغة"),
+        ("log", "سجل النشر"),
+        ("stats", "الإحصائيات"),
+        ("plans", "الاشتراك والخطط"),
+        ("myid", "رقم حسابي"),
+    ],
+    "en": [
+        ("start", "Main menu"),
+        ("help", "Help and how to use"),
+        ("terms", "Terms and Conditions"),
+        ("privacy", "Privacy Policy"),
+        ("settings", "Settings"),
+        ("language", "Change language"),
+        ("log", "Publishing log"),
+        ("stats", "Statistics"),
+        ("plans", "Subscription and plans"),
+        ("myid", "My account ID"),
+    ],
+}
+
+
+def bot_commands(lang: str = "ar") -> list[BotCommand]:
+    return [BotCommand(command, description)
+            for command, description in
+            BOT_COMMANDS[normalize_language(lang)]]
+
+
+async def setup_bot_commands(bot) -> None:
+    """Publish the "/" command menu via setMyCommands.
+
+    Arabic is the default menu; Arabic and English menus are also set
+    per language_code so Telegram shows each user their language.
+    No manual BotFather /setcommands step is needed.
+    """
+    await bot.set_my_commands(bot_commands("ar"))
+    await bot.set_my_commands(bot_commands("ar"), language_code="ar")
+    await bot.set_my_commands(bot_commands("en"), language_code="en")
 
 
 # ---------------------------------------------------------------- runtime
@@ -4354,6 +4698,13 @@ async def scheduler_loop(app: Application):
 
 
 async def post_init(app: Application):
+    try:
+        await setup_bot_commands(app.bot)
+        print("[bot] command menu set: " +
+              " ".join("/" + c.command for c in bot_commands("ar")))
+    except TelegramError as exc:
+        # A menu failure must never stop scheduling/publishing.
+        print(f"[bot] setMyCommands failed: {exc}")
     asyncio.create_task(scheduler_loop(app))
     print(f"[bot] store={store.backend} "
           f"storage={'firebase' if media_storage.enabled else 'telegram-id'}")
@@ -4367,6 +4718,12 @@ def main():
               "ما أحد يقدر يدير البوت")
     start_health_server()
     app = Application.builder().token(TOKEN).post_init(post_init).build()
+    register_handlers(app)
+    app.run_polling(drop_pending_updates=True)
+
+
+def register_handlers(app):
+    """All handlers; every BOT_COMMANDS entry has its own handler."""
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("myid", cmd_myid))
     app.add_handler(CommandHandler("help", show_help))
@@ -4376,14 +4733,15 @@ def main():
     app.add_handler(CommandHandler("privacy", show_privacy))
     app.add_handler(CommandHandler("backup", cmd_backup))
     app.add_handler(CommandHandler("restore", cmd_restore))
+    app.add_handler(CommandHandler("log", cmd_log))
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("plans", show_plans))
+    app.add_handler(CommandHandler("devtools", cmd_devtools))
     app.add_handler(PreCheckoutQueryHandler(on_pre_checkout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT,
                                    on_successful_payment))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, on_message))
-    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
