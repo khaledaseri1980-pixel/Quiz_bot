@@ -1,0 +1,366 @@
+"""Pure logic for the Telegram channel automation bot.
+
+Stdlib only so it can be unit-tested / simulated without Telegram or
+Firebase installed. bot.py and store.py build on top of this.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+import uuid
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+DEFAULT_TZ = "Asia/Riyadh"
+
+ROLES = ("owner", "admin", "editor", "viewer")
+# action -> minimum role rank allowed
+_ROLE_RANK = {"viewer": 0, "editor": 1, "admin": 2, "owner": 3}
+_ACTION_MIN = {
+    "view": "viewer",
+    "schedule": "editor",
+    "publish_now": "editor",
+    "manage_media": "editor",
+    "manage_templates": "editor",
+    "manage_channels": "admin",
+    "manage_roles": "owner",
+    "backup": "admin",
+    "restore": "owner",
+    "delete_post": "editor",
+}
+
+
+def role_can(role: str | None, action: str) -> bool:
+    if role not in _ROLE_RANK:
+        return False
+    need = _ACTION_MIN.get(action, "owner")
+    return _ROLE_RANK[role] >= _ROLE_RANK[need]
+
+
+def new_id(prefix: str = "") -> str:
+    return f"{prefix}{uuid.uuid4().hex[:16]}"
+
+
+def tz(name: str = DEFAULT_TZ) -> ZoneInfo:
+    try:
+        return ZoneInfo(name or DEFAULT_TZ)
+    except Exception:
+        return ZoneInfo(DEFAULT_TZ)
+
+
+def now_tz(name: str = DEFAULT_TZ) -> datetime:
+    return datetime.now(tz(name))
+
+
+def parse_time_of_day(text: str) -> tuple[int, int]:
+    """'20:00' / '8 مساء' / '8pm' / '٩:٤٠ صباحا' -> (hour, minute)."""
+    s = (text or "").strip()
+    s = s.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+    low = s.lower()
+    pm = any(w in low for w in ("مساء", "pm", "م."))
+    am = any(w in low for w in ("صباح", "am", "ص."))
+    m = re.search(r"(\d{1,2})(?:[:.](\d{1,2}))?", s)
+    if not m:
+        raise ValueError("وقت غير مفهوم، مثال: 20:00 أو 8 مساء")
+    hour = int(m.group(1))
+    minute = int(m.group(2) or 0)
+    if pm and hour < 12:
+        hour += 12
+    if am and hour == 12:
+        hour = 0
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError("وقت خارج النطاق")
+    return hour, minute
+
+
+def parse_when(text: str, tz_name: str = DEFAULT_TZ,
+               base: datetime | None = None) -> datetime:
+    """Parse a scheduling time.
+
+    Accepts: 'الآن'/'now', '+2h'/'+30m'/'+1d', 'اليوم 20:00',
+    'بكرة 9:40' / 'غدا 09:40', '2027-01-05 20:00', '05/01/2027 20:00',
+    or a bare '20:00' meaning today (tomorrow if already past).
+    """
+    s = (text or "").strip()
+    s_norm = s.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+    zone = tz(tz_name)
+    base = base.astimezone(zone) if base else datetime.now(zone)
+    low = s_norm.lower()
+    if low in ("الآن", "الان", "now", "فوري", "مباشرة"):
+        return base
+    m = re.fullmatch(r"\+(\d+)\s*([mhd])", low)
+    if m:
+        n, unit = int(m.group(1)), m.group(2)
+        delta = {"m": timedelta(minutes=n), "h": timedelta(hours=n),
+                 "d": timedelta(days=n)}[unit]
+        return base + delta
+    for word, days in (("اليوم", 0), ("today", 0), ("بكرة", 1), ("بكره", 1),
+                       ("غدا", 1), ("غدًا", 1), ("tomorrow", 1)):
+        if low.startswith(word):
+            rest = s_norm[len(word):].strip(" :") or "20:00"
+            h, mi = parse_time_of_day(rest)
+            d = (base + timedelta(days=days)).replace(
+                hour=h, minute=mi, second=0, microsecond=0)
+            return d
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%d/%m/%Y %H:%M",
+                "%d-%m-%Y %H:%M", "%Y/%m/%d %H:%M"):
+        try:
+            return datetime.strptime(s_norm, fmt).replace(tzinfo=zone)
+        except ValueError:
+            pass
+    # bare time of day
+    h, mi = parse_time_of_day(s_norm)
+    d = base.replace(hour=h, minute=mi, second=0, microsecond=0)
+    if d <= base:
+        d += timedelta(days=1)
+    return d
+
+
+def distribute_batch(count: int, start: datetime,
+                     interval_days: int = 1) -> list[datetime]:
+    """15 images -> one per day (or every N days) from `start`."""
+    if count < 1:
+        raise ValueError("عدد العناصر لازم يكون 1 على الأقل")
+    if interval_days < 1:
+        raise ValueError("الفاصل بالأيام لازم يكون 1 على الأقل")
+    return [start + timedelta(days=i * interval_days) for i in range(count)]
+
+
+def next_recurrence(current: datetime, rule: dict | None) -> datetime | None:
+    """rule: {kind: daily|weekly|interval, days: n, weekdays: [0..6 Mon=0]}"""
+    if not rule:
+        return None
+    kind = rule.get("kind")
+    if kind == "daily":
+        return current + timedelta(days=1)
+    if kind == "weekly":
+        return current + timedelta(days=7)
+    if kind == "interval":
+        return current + timedelta(days=max(1, int(rule.get("days", 1))))
+    if kind == "weekdays":
+        days = sorted({int(d) % 7 for d in rule.get("weekdays", [])})
+        if not days:
+            return None
+        for step in range(1, 8):
+            cand = current + timedelta(days=step)
+            if cand.weekday() in days:
+                return cand
+    return None
+
+
+def parse_recurrence(text: str) -> dict | None:
+    s = (text or "").strip().lower()
+    s = s.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+    if s in ("", "لا", "مرة وحدة", "مرة واحدة", "بدون تكرار", "none", "no"):
+        return None
+    if "يوميا" in s or "يوميًا" in s or s == "daily":
+        return {"kind": "daily"}
+    if "أسبوعيا" in s or "اسبوعيا" in s or "أسبوعيًا" in s or s == "weekly":
+        return {"kind": "weekly"}
+    m = re.search(r"كل\s*(\d+)\s*(يوم|أيام|ايام)", s)
+    if m:
+        return {"kind": "interval", "days": int(m.group(1))}
+    names = {"الاثنين": 0, "الثلاثاء": 1, "الأربعاء": 2, "الاربعاء": 2,
+             "الخميس": 3, "الجمعة": 4, "السبت": 5, "الأحد": 6, "الاحد": 6}
+    found = [v for k, v in names.items() if k in s]
+    if found:
+        return {"kind": "weekdays", "weekdays": sorted(set(found))}
+    raise ValueError("تكرار غير مفهوم: يوميًا / أسبوعيًا / كل 3 أيام / "
+                     "أيام السبت والاثنين / بدون تكرار")
+
+
+_PLACEHOLDER = re.compile(r"\{(\w+)\}")
+
+
+def render_template(body: str, variables: dict | None = None) -> str:
+    variables = variables or {}
+
+    def repl(m: re.Match) -> str:
+        key = m.group(1)
+        return str(variables[key]) if key in variables else m.group(0)
+
+    return _PLACEHOLDER.sub(repl, body or "")
+
+
+def content_hash(content_type: str, file_unique_id: str = "",
+                 text: str = "", caption: str = "") -> str:
+    raw = "|".join([content_type or "", file_unique_id or "",
+                    (text or "").strip(), (caption or "").strip()])
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def is_duplicate(logs: list[dict], channel_id, digest: str,
+                 window_hours: float = 24 * 30,
+                 base: datetime | None = None) -> bool:
+    """True if same content already published to same channel in window."""
+    base = base or datetime.now(timezone.utc)
+    cutoff = base - timedelta(hours=window_hours)
+    for log in logs:
+        if str(log.get("channel_id")) != str(channel_id):
+            continue
+        if log.get("content_hash") != digest:
+            continue
+        if log.get("status") != "published":
+            continue
+        ts = log.get("published_at") or log.get("created_at")
+        when = parse_iso(ts)
+        if when is None or when >= cutoff:
+            return True
+    return False
+
+
+def parse_iso(value) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def iso(dt: datetime | None) -> str | None:
+    return dt.astimezone(timezone.utc).isoformat() if dt else None
+
+
+_EMOJI_RE = re.compile(
+    r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u2B00-\u2BFF"
+    r"\u23E9-\u23FA\u25AA-\u25FE\u2190-\u21FF\u2934-\u2935]")
+
+
+def strip_emojis(text: str) -> str:
+    """Button labels never carry emojis (UI rule)."""
+    return re.sub(r"\s+", " ", _EMOJI_RE.sub("", text or "")).strip()
+
+
+def parse_inline_buttons(text: str) -> list[list[dict]]:
+    """Lines 'النص | https://...' ; ';;' separates buttons in one row."""
+    rows: list[list[dict]] = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line or line.lower() in ("لا", "بدون", "none"):
+            continue
+        row = []
+        for part in line.split(";;"):
+            if "|" not in part:
+                raise ValueError(f"زر غير مفهوم: {part.strip()} "
+                                 "(الصيغة: النص | الرابط)")
+            label, url = [p.strip() for p in part.split("|", 1)]
+            label = strip_emojis(label)
+            if not label or not re.match(r"https?://|tg://", url):
+                raise ValueError(f"رابط زر غير صالح: {part.strip()}")
+            row.append({"text": label, "url": url})
+        if row:
+            rows.append(row)
+    return rows
+
+
+def validate_channel_ref(text: str) -> str:
+    s = (text or "").strip()
+    if re.fullmatch(r"@?[A-Za-z][A-Za-z0-9_]{4,31}", s):
+        return s if s.startswith("@") else "@" + s
+    if re.fullmatch(r"-100\d{6,}", s):
+        return s
+    raise ValueError("أرسل معرف القناة مثل @Kahrabidia أو رقمها -100... "
+                     "أو حوّل رسالة منها")
+
+
+def retry_delay_seconds(attempt: int) -> int:
+    """attempt 1.. -> 60, 300, 900 capped."""
+    return min(60 * (5 ** max(0, attempt - 1)), 900)
+
+
+def compute_stats(posts: list[dict], logs: list[dict],
+                  channels: list[dict]) -> dict:
+    per_channel = {}
+    for ch in channels:
+        cid = str(ch.get("chat_id"))
+        per_channel[cid] = {"title": ch.get("title") or cid, "pending": 0,
+                            "published": 0, "failed": 0, "last_published": None}
+    for p in posts:
+        bucket = per_channel.setdefault(
+            str(p.get("channel_id")),
+            {"title": str(p.get("channel_id")), "pending": 0,
+             "published": 0, "failed": 0, "last_published": None})
+        status = p.get("status", "pending")
+        if status in bucket:
+            bucket[status] += 1
+    for log in logs:
+        if log.get("status") != "published":
+            continue
+        bucket = per_channel.get(str(log.get("channel_id")))
+        if bucket is None:
+            continue
+        ts = log.get("published_at")
+        if ts and (bucket["last_published"] is None
+                   or str(ts) > str(bucket["last_published"])):
+            bucket["last_published"] = ts
+    totals = {"pending": sum(b["pending"] for b in per_channel.values()),
+              "published": sum(b["published"] for b in per_channel.values()),
+              "failed": sum(b["failed"] for b in per_channel.values())}
+    return {"channels": per_channel, "totals": totals}
+
+
+def low_stock_channels(stats: dict, threshold: int = 3) -> list[dict]:
+    out = []
+    for cid, b in stats.get("channels", {}).items():
+        if b.get("pending", 0) < threshold:
+            out.append({"channel_id": cid, "title": b.get("title"),
+                        "pending": b.get("pending", 0)})
+    return out
+
+
+def due_posts(posts: list[dict], base: datetime | None = None) -> list[dict]:
+    base = base or datetime.now(timezone.utc)
+    due = []
+    for p in posts:
+        if p.get("status") != "pending":
+            continue
+        when = parse_iso(p.get("scheduled_at"))
+        retry_at = parse_iso(p.get("next_retry_at"))
+        if when and when <= base and (retry_at is None or retry_at <= base):
+            due.append(p)
+    return sorted(due, key=lambda p: str(p.get("scheduled_at")))
+
+
+BACKUP_COLLECTIONS = ("channels", "templates", "posts", "media", "roles")
+
+
+def make_backup(data: dict, exported_at: datetime | None = None) -> dict:
+    return {
+        "app": "telegram-automation-bot",
+        "version": 1,
+        "exported_at": iso(exported_at or datetime.now(timezone.utc)),
+        "data": {name: list(data.get(name, [])) for name in BACKUP_COLLECTIONS},
+    }
+
+
+def validate_backup(payload) -> dict:
+    if not isinstance(payload, dict) or payload.get("app") != "telegram-automation-bot":
+        raise ValueError("ملف النسخة الاحتياطية غير صالح")
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise ValueError("ملف النسخة الاحتياطية ناقص")
+    clean = {}
+    for name in BACKUP_COLLECTIONS:
+        items = data.get(name, [])
+        if not isinstance(items, list) or not all(
+                isinstance(i, dict) for i in items):
+            raise ValueError(f"قسم {name} في النسخة غير صالح")
+        # never restore secrets even if present in the file
+        clean[name] = [{k: v for k, v in i.items()
+                        if not re.search(r"token|secret|password|api_key",
+                                         k, re.I)} for i in items]
+    return clean
+
+
+def format_dt(value, tz_name: str = DEFAULT_TZ) -> str:
+    dt = parse_iso(value) if not isinstance(value, datetime) else value
+    if dt is None:
+        return "-"
+    local = dt.astimezone(tz(tz_name))
+    hour = local.hour % 12 or 12
+    suffix = "صباحًا" if local.hour < 12 else "مساءً"
+    return (f"{local:%Y-%m-%d} {hour}:{local.minute:02d} {suffix}")

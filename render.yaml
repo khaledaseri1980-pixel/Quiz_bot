@@ -1,91 +1,22 @@
 services:
   - type: web
-    name: quiz-yourself-bot
-    runtime: docker
+    name: telegram-automation-bot
+    runtime: python
     plan: free
-    # No healthCheckPath: polling serves /health, webhook mode serves only the secret path; port-open check works for both.
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
     envVars:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
-      - key: GEMINI_API_KEY
+      - key: AUTOMATION_OWNER_IDS
         sync: false
-      - key: GEMINI_MODEL
-        value: gemini-2.5-flash
-      - key: OPENAI_API_KEY
+      - key: FIREBASE_CREDENTIALS_JSON
         sync: false
-      - key: WEBHOOK_URL
+      - key: FIREBASE_STORAGE_BUCKET
         sync: false
-      - key: WEBHOOK_SECRET
-        generateValue: true
-      - key: QUIZ_COOLDOWN_SECONDS
-        value: "60"
-      - key: QUIZ_FREE_DAILY_GENERATIONS
-        value: "5"
-      - key: QUIZ_PAID_DAILY_GENERATIONS
-        value: "50"
-      - key: QUIZ_ADMIN_IDS
-        sync: false
-      - key: QUIZ_DB_PATH
-        value: /app/data/quiz.db
-      # Optional durable PostgreSQL (Render Postgres/Supabase/Neon):
-      # set DATABASE_URL and data survives redeploys without a paid disk.
-      # Unset = SQLite at QUIZ_DB_PATH (ephemeral on free tier).
-      - key: DATABASE_URL
-        sync: false
-      # Optional Sentry error reporting; unset = disabled.
-      - key: SENTRY_DSN
-        sync: false
-      - key: QUIZ_FREE_TOKENS
-        value: "50"
-      - key: QUIZ_PLAN100_STARS
-        value: "50"
-      - key: QUIZ_PLAN300_STARS
-        value: "120"
-      - key: QUIZ_PLAN1000_STARS
-        value: "350"
-      - key: QUIZ_MAX_PDF_MB
-        value: "10"
-      - key: QUIZ_PDF_OCR_MAX_PAGES
-        value: "24"
-      - key: QUIZ_MAX_TEXT_CHARS
-        value: "60000"
-      - key: QUIZ_MAX_IMAGE_MB
-        value: "5"
-      - key: QUIZ_INCLUDED_TEXT_CHARS
-        value: "5000"
-      - key: QUIZ_TEXT_BLOCK_CHARS
-        value: "5000"
-      - key: QUIZ_COST_TEXT_BLOCK
-        value: "2"
-      - key: QUIZ_INCLUDED_PDF_PAGES
-        value: "10"
-      - key: QUIZ_PDF_PAGE_BLOCK
-        value: "10"
-      - key: QUIZ_COST_PDF_PAGE_BLOCK
-        value: "1"
-      - key: QUIZ_INCLUDED_FILE_MB
-        value: "1"
-      - key: QUIZ_FILE_BLOCK_MB
-        value: "5"
-      - key: QUIZ_COST_FILE_BLOCK
-        value: "1"
-      - key: QUIZ_INCLUDED_IMAGE_MB
-        value: "1"
-      - key: QUIZ_IMAGE_BLOCK_MB
-        value: "1"
-      - key: QUIZ_COST_IMAGE_BLOCK
-        value: "1"
-      - key: QUIZ_QUALITY_EXTRA_CANDIDATES
+      - key: AUTOMATION_TZ
+        value: Asia/Riyadh
+      - key: AUTOMATION_LOW_THRESHOLD
         value: "3"
-      - key: QUIZ_WEAK_FOCUS_PCT
-        value: "30"
-      - key: QUIZ_VERIFY_ANSWERS
-        value: "1"
-      - key: QUIZ_VERIFY_MIN_CONFIDENCE
-        value: "0.55"
-      - key: QUIZ_VERIFY_FAIL_CLOSED
-        value: "0"
-      - key: QUIZ_SEMANTIC_CLASSIFY
-        value: "1"
-      - key: QUIZ_COVERAGE_REFILL
-        value: "1"
+      - key: PYTHON_VERSION
+        value: "3.12.3"
