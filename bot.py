@@ -2,7 +2,7 @@
 
 Manages channels, schedules text/photo/video/file posts (immediate,
 scheduled, recurring, batch distribution), templates, a media library
-(Firebase Storage + Telegram file_id), dedup log, low-stock/failure
+(Telegram file_id in Firestore; Firebase Storage optional), dedup log, low-stock/failure
 alerts, stats, inline buttons, admin roles and backup/restore.
 
 Data lives in Firebase Firestore (see store.py / README). Without
@@ -463,7 +463,8 @@ def save_media_item(content: dict, caption: str, user_id: int) -> dict:
 
 
 async def upload_to_storage(context, doc: dict):
-    """Best-effort copy into Firebase Storage (library durability)."""
+    """Optional best-effort copy to Firebase Storage, only if a bucket
+    was configured (Blaze). Default: no-op, file_id in Firestore."""
     if not media_storage.enabled or doc.get("storage_path"):
         return
     try:

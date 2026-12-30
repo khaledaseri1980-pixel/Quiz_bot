@@ -1,13 +1,15 @@
-"""Storage layer: Firebase Firestore + Storage, with local fallbacks.
+"""Storage layer: Firebase Firestore, optional Storage, local fallback.
 
 - Firestore is used when a service account is configured
   (FIREBASE_CREDENTIALS_JSON inline, or GOOGLE_APPLICATION_CREDENTIALS path).
 - Otherwise a JSON file store is used for local development only; on
   Render's free tier that file is wiped on redeploy, so production must
   configure Firebase (see README).
-- Firebase Storage is used for the media library when
-  FIREBASE_STORAGE_BUCKET is set; otherwise media is referenced by its
-  Telegram file_id, which is enough to re-post it.
+- Firebase Storage is OPTIONAL and off by default: it now requires the
+  Blaze billing plan, so the media library defaults to storing only the
+  Telegram file_id (plus caption/metadata) in Firestore, which is enough
+  for this bot to re-post the media. No bucket is required. Setting
+  FIREBASE_STORAGE_BUCKET opts in to also copying files to Storage.
 """
 from __future__ import annotations
 
@@ -89,8 +91,18 @@ class FirestoreStore:
                 self.db.collection(collection).stream()]
 
 
+def configured_bucket(env=None) -> str | None:
+    """Bucket name if the operator opted in to Firebase Storage.
+
+    Empty/unset (the default) means Storage is disabled and the media
+    library lives on Telegram file_id references in Firestore only.
+    """
+    env = os.environ if env is None else env
+    return (env.get("FIREBASE_STORAGE_BUCKET") or "").strip() or None
+
+
 class MediaStorage:
-    """Firebase Storage wrapper; no-op (Telegram file_id only) if unset."""
+    """Optional Firebase Storage wrapper; no-op (file_id only) if unset."""
 
     def __init__(self, bucket=None):
         self.bucket = bucket
@@ -126,7 +138,7 @@ def _firebase_app():
     if firebase_admin._apps:
         return firebase_admin.get_app()
     inline = os.environ.get("FIREBASE_CREDENTIALS_JSON", "").strip()
-    bucket = os.environ.get("FIREBASE_STORAGE_BUCKET", "").strip() or None
+    bucket = configured_bucket()
     options = {"storageBucket": bucket} if bucket else None
     if inline:
         cred = credentials.Certificate(json.loads(inline))
@@ -148,9 +160,16 @@ def make_store() -> tuple[object, MediaStorage]:
     if app is None:
         path = os.environ.get("AUTOMATION_DATA_PATH", "data.json")
         return JsonStore(path), MediaStorage()
-    from firebase_admin import firestore, storage
+    from firebase_admin import firestore
 
     bucket = None
-    if os.environ.get("FIREBASE_STORAGE_BUCKET"):
-        bucket = storage.bucket()
+    if configured_bucket():
+        # Opt-in only (Blaze plan). A bad/unavailable bucket must not
+        # take the bot down: fall back to Telegram file_id references.
+        try:
+            from firebase_admin import storage
+            bucket = storage.bucket()
+        except Exception as exc:
+            print(f"[store] Firebase Storage unavailable ({exc}); "
+                  "media library will use Telegram file_id only")
     return FirestoreStore(firestore.client()), MediaStorage(bucket)
