@@ -67,3 +67,7 @@ services:
         value: "1"
       - key: QUIZ_COST_IMAGE_BLOCK
         value: "1"
+      - key: QUIZ_QUALITY_EXTRA_CANDIDATES
+        value: "3"
+      - key: QUIZ_WEAK_FOCUS_PCT
+        value: "30"

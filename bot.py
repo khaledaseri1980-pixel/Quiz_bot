@@ -47,6 +47,12 @@ LLM_MAX_INPUT_CHARS = max(1000, min(MAX_TEXT_CHARS,
     _env_int("QUIZ_LLM_MAX_INPUT_CHARS", 60000, 1000, 200000)))
 COOLDOWN_SECONDS = _env_int("QUIZ_COOLDOWN_SECONDS", 60, 0, 3600)  # anti-spam wait between generations
 MAX_CONCURRENT = _env_int("QUIZ_MAX_CONCURRENT", 3, 1, 20)
+# Intelligence pipeline: extra LLM candidates are generated in the SAME call
+# and the deterministic quality review keeps only the best n (no extra call).
+QUALITY_EXTRA_CANDIDATES = _env_int("QUIZ_QUALITY_EXTRA_CANDIDATES", 3, 0, 5)
+# Share of a new quiz reserved for concepts the user previously got wrong,
+# but only when those concepts actually appear in the new material.
+WEAK_FOCUS_PCT = _env_int("QUIZ_WEAK_FOCUS_PCT", 30, 0, 80)
 DEFAULT_TIMER = _env_int("QUIZ_DEFAULT_TIMER_SECONDS", 30, 5, 300)
 DB_PATH = os.getenv("QUIZ_DB_PATH", "quiz.db")
 BLOCKED_USERS = {int(x) for x in os.getenv("QUIZ_BLOCKED_USERS", "").replace(",", " ").split() if x.isdigit()}
@@ -529,12 +535,16 @@ def badges_for(info):
 
 def serialize_questions(qs):
     return [{"text": q.text, "options": list(q.options), "correct": q.correct,
-             "explanation": q.explanation, "kind": getattr(q, "kind", "mcq")} for q in qs]
+             "explanation": q.explanation, "kind": getattr(q, "kind", "mcq"),
+             "idea_id": getattr(q, "idea_id", 0), "qtype": getattr(q, "qtype", ""),
+             "concept": getattr(q, "concept", "")} for q in qs]
 
 def deserialize_questions(data):
     if isinstance(data, str): data = json.loads(data)
     return [Question(d["text"], list(d["options"]), int(d["correct"]),
-                     d.get("explanation", ""), kind=d.get("kind", "mcq")) for d in data]
+                     d.get("explanation", ""), kind=d.get("kind", "mcq"),
+                     idea_id=int(d.get("idea_id") or 0), qtype=d.get("qtype", ""),
+                     concept=d.get("concept", "")) for d in data]
 
 def generations_today(user_id):
     try:
@@ -721,11 +731,17 @@ class Question:
     explanation: str = ""
     mistake_id: int = 0
     kind: str = "mcq"               # mcq | tf
+    idea_id: int = 0                # blueprint idea unit it came from
+    qtype: str = ""                 # required question move / type
+    concept: str = ""               # main concept tested
 
 @dataclass
 class Card:
     front: str
     back: str
+    idea_id: int = 0
+    qtype: str = ""
+    concept: str = ""
 
 @dataclass
 class Session:
@@ -1079,12 +1095,59 @@ _STUDY_LINE_RE = re.compile(
     r"definition|rule|note|example|question|answer)\b|"
     r"[:：]\s*\S+(?:\s+\S+){4,})", re.I)
 
+
+def _clean_extracted_text(text):
+    """Step 2 (cleaning) beyond front-matter stripping: remove extraction
+    noise that makes weak questions — standalone page numbers, repeated
+    running headers/footers, URL-only lines, OCR symbol junk, duplicated
+    consecutive lines — and repair hyphenated line breaks. Code, tables,
+    definitions and questions are preserved. Idempotent."""
+    raw_lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    # Repeated short lines are usually running headers/footers (book title,
+    # chapter name, site name on every page). Never drop structured lines.
+    counts = {}
+    for raw in raw_lines:
+        line = raw.strip()
+        if 3 <= len(line) <= 80:
+            counts[line] = counts.get(line, 0) + 1
+    repeated = {ln for ln, c in counts.items() if c >= 3}
+    out, prev = [], None
+    for raw in raw_lines:
+        line = raw.strip()
+        if not line:
+            if out and out[-1] != "":
+                out.append("")
+            prev = None
+            continue
+        if re.fullmatch(r"(?:[-–—_·.]*\s*)?(?:page|صفحة|ص\.)?\s*\d{1,4}\s*(?:/\s*\d{1,4})?\s*[-–—_·.]*", line, re.I):
+            continue
+        if re.fullmatch(r"(?:https?://|www\.)\S+", line, re.I):
+            continue
+        if len(line) <= 30 and not re.search(r"[\w؀-ۿ]", line):
+            continue  # OCR punctuation/symbol junk
+        structured = bool(re.search(r"[|\t]|[:：؟?]|\b(?:def|class|return|import)\b", line))
+        if line in repeated and not structured and len(line.split()) <= 10:
+            continue
+        if line == prev and len(line) >= 25:
+            continue  # duplicated extraction line
+        # Join a word split by a hyphen at line end (PDF columns).
+        if out and out[-1].endswith("-") and re.search(r"[A-Za-z]-$", out[-1]) \
+                and re.match(r"[a-z]", line):
+            out[-1] = out[-1][:-1] + line
+            prev = line
+            continue
+        out.append(raw.rstrip())
+        prev = line
+    cleaned = "\n".join(out)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
 def strip_non_study_material(text):
     """Remove TOC/index/front-matter/author/bibliography lines and sections,
     keeping definitions, rules, questions and body text. Idempotent. If the
     whole input is only such material, returns '' so generation fails and
     tokens are refunded instead of quizzing the index."""
-    lines = (text or "").splitlines()
+    lines = _clean_extracted_text(text).splitlines()
     out, skipping = [], False
     for raw in lines:
         line = raw.strip()
@@ -1116,7 +1179,7 @@ def strip_non_study_material(text):
                 r"دار|نشر|مجلة|journal|press|publisher|university|جامعة", line, re.I):
             continue
         out.append(raw)
-    cleaned = "\n".join(out).strip()
+    cleaned = _clean_extracted_text("\n".join(out))
     # Only headings/short fragments left -> not study material.
     kept = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
     substantive = [ln for ln in kept
@@ -1303,7 +1366,7 @@ def _vocab_meaning_language(language, entries):
     english = sum(1 for e in entries if re.match(r"[A-Za-z]", e[0]))
     return "ar" if english >= len(entries) / 2 else "en"
 
-def _vocab_sample(entries, n, difficulty='medium'):
+def _vocab_sample(entries, n, difficulty='medium', weak_terms=None):
     """Random subset to test from (so repeat quizzes cover new words),
     preferring CEFR levels that fit the difficulty when levels are present."""
     preferred = {"easy": {"A1", "A2"}, "medium": {"A2", "B1", "B2"},
@@ -1321,19 +1384,25 @@ def _vocab_sample(entries, n, difficulty='medium'):
         # Supplement with the nearest levels, never the far end first.
         ordered = sorted(entries, key=lambda e: abs(rank.get(e[2], 3) - target))
         chosen = ordered[:size]; random.shuffle(chosen)
+    # Step 8: words this learner previously missed go first in the sample
+    # (marked), so the prompt can reserve part of the quiz for them.
+    weak = {str(w).strip().lower() for w in (weak_terms or [])}
+    if weak:
+        weak_entries = [e for e in entries if e[0].lower() in weak]
+        chosen = weak_entries + [e for e in chosen if e[0].lower() not in weak]
     lines = []
     for word, pos, level, meaning in chosen:
         tag = ", ".join(x for x in (pos, level) if x)
-        line = f"- {word}" + (f" ({tag})" if tag else "")
+        line = f"- {word}" + (f" ({tag})" if tag else "") + (" [WEAK]" if word.lower() in weak else "")
         if meaning:
             line += f" — {meaning}"
         lines.append(line)
     return "\n".join(lines)
 
-def _vocab_prompt(text, entries, n, difficulty, language, kind):
+def _vocab_prompt(text, entries, n, difficulty, language, kind, weak_terms=None, keep_n=None):
     meaning_lang = _vocab_meaning_language(language, entries)
     lang_name = "Arabic (Modern Standard Arabic)" if meaning_lang == "ar" else "English"
-    sample = _vocab_sample(entries, n, difficulty)
+    sample = _vocab_sample(entries, n, difficulty, weak_terms)
     common = (
         "IMPORTANT: the content is a VOCABULARY WORD LIST (like Oxford 3000), "
         "not an article. The list decides WHICH words are tested; most entries "
@@ -1349,7 +1418,14 @@ def _vocab_prompt(text, entries, n, difficulty, language, kind):
         "plausible but clearly wrong for the target word; never use a synonym "
         "or another sense of the target word as a distractor. Vary the position "
         "of the correct option. Explanation: the correct meaning plus one short "
-        "example sentence using the target word. ")
+        "example sentence using the target word. "
+        + (f"Words marked [WEAK] are ones this learner previously missed: "
+           f"reserve about {max(1, round((keep_n or n) * WEAK_FOCUS_PCT / 100))} "
+           "question(s) for them with fresh distractors, the rest for new words. "
+           if weak_terms else "")
+        + (f"Create {n} candidates; a quality review keeps the best {keep_n}. "
+           if keep_n and n > keep_n else "")
+        + 'Include "concept" (the target word) in each item. ')
     if kind == "tf":
         ask = (f"Create {n} true/false VOCABULARY statements {('in Arabic' if meaning_lang == 'ar' else 'in English')}. "
                "Each statement has exactly this shape: "
@@ -1370,7 +1446,7 @@ def _vocab_prompt(text, entries, n, difficulty, language, kind):
     return (ask + common
             + "Reply ONLY with JSON: "
             '{"questions":[{"text":str,"options":[str,str,str,str],'
-            '"correct":int,"explanation":str}]}\n\nWORD LIST (sample):\n' + sample)
+            '"correct":int,"explanation":str,"concept":str}]}\n\nWORD LIST (sample):\n' + sample)
 
 # ---------- greetings / too-short text ----------
 _GREETING_RE = re.compile(
@@ -1619,6 +1695,492 @@ def _content_style_guidance(text):
         "correct answer is right (and, when useful, why the tempting wrong "
         "option is wrong). ")
 
+# ---------- intelligence pipeline: classify -> chunk -> blueprint ----------
+# The 8 professional-extraction steps, implemented as a real pipeline rather
+# than prompt advice alone:
+#  1 classify the content deterministically (scores, primary + secondary)
+#  2 clean it (strip_non_study_material + _clean_extracted_text, above)
+#  3 split it into scored idea units and select for coverage + novelty
+#  4 map each idea unit to a required question move for its type
+#  5 require distractors built by recipe (same category, misconception...)
+#  6 quality-review candidates deterministically and keep only the best n
+#  7 difficulty changes the required cognitive operation per slot
+#  8 reserve part of the quiz for concepts this user previously missed,
+#    when (and only when) they appear in the new material
+
+def _rx_count(pattern, text, flags=re.I):
+    return len(re.findall(pattern, text or "", flags))
+
+def classify_content(text):
+    """Step 1: deterministic content classification with scores.
+    Returns {primary, secondary:[...], confidence, scores, signals}."""
+    t = text or ""
+    lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
+    scores = {}
+
+    def add(kind, points):
+        if points:
+            scores[kind] = scores.get(kind, 0) + points
+
+    entries, ratio = _vocab_info(t)
+    if is_vocabulary_list(t, entries, ratio):
+        add("vocabulary", 12)
+    elif len(entries) >= 8 and ratio >= 0.15:
+        add("vocabulary", 3)
+    add("ready_questions", min(10, _rx_count(r"(?m)^\s*(?:[A-Da-d]|[أ-د])\s*[.)\-:]", t)
+                               + _rx_count(r"[؟?]", t) // 2))
+    add("ready_qa", 6 if (_rx_count(r"(?im)^\s*(?:q|question|س|سؤال)\s*\d*\s*[:.)\-]", t) >= 2
+                          and _rx_count(r"(?im)^\s*(?:a|answer|ج|جواب|إجابة)\s*\d*\s*[:.)\-]", t) >= 2) else 0)
+    add("code", min(10, 2 * _rx_count(
+        r"(?m)^\s*(?:def |class |import |from \w+ import|function\b|const |let |var |"
+        r"public |private |#include|SELECT\b|if\s*\(|for\s*\(|while\s*\(|return\b|print\s*\()", t)))
+    table_lines = sum(1 for ln in lines if ln.count("|") >= 2 or ln.count("\t") >= 2
+                      or len(re.findall(r"\d+(?:[.,]\d+)?%?", ln)) >= 3)
+    add("table", min(9, table_lines))
+    add("math", min(9, _rx_count(r"\d+\s*[-+*/×÷=<>]\s*\d+", t)
+                    + 2 * _rx_count(r"[√π∑∫≤≥≠±²³]", t)
+                    + _rx_count(r"(?i)معادلة|قانون|formula|equation|احسب|calculate", t)))
+    # Per-line count: \S would otherwise swallow following lines.
+    definition_lines = sum(
+        1 for ln in lines
+        if re.match(r"^[^:：]{2,45}[:：]\s*\S+(?:\s+\S+){3,}$", ln))
+    add("definitions", min(10, 2 * definition_lines
+                            + _rx_count(r"(?i)تعريف|يُعرف|يعرف بأنه|المقصود بـ|definition|defined as|glossary|مصطلحات", t)))
+    add("grammar", min(9, 2 * _rx_count(
+        r"(?i)قاعدة|إعراب|نحو|صرف|present perfect|past simple|passive|conditional|"
+        r"grammar|verb tense|الفاعل|المفعول|المبتدأ|الخبر", t)))
+    speaker_lines = sum(
+        1 for ln in lines
+        if re.match(r"^[^:：]{1,25}[:：]\s+\S", ln)
+        and len(ln.split(":", 1)[0].split()) <= 3)
+    add("dialogue", 0 if definition_lines >= 3 else
+        min(8, speaker_lines // 2
+            + (3 if _rx_count(r"(?i)حوار|محادثة|dialogue|conversation", t) else 0)))
+    add("procedure", min(9, _rx_count(r"(?m)^\s*(?:step\s*)?\d{1,2}\s*[.)\-:]\s+\S", t)
+                         + _rx_count(r"(?i)خطوات|أولًا|ثم|بعد ذلك|أخيرًا|first|then|next|finally|سلامة|safety", t)))
+    add("law", min(9, 2 * _rx_count(
+        r"(?i)مادة\s*\(?\d+|المادة\s+\S+\s+من|لائحة|نظام|قانون|article\s+\d+|"
+        r"regulation|statute|liability|penalty|يحظر|يُحظر|يلتزم|غرامة", t)))
+    add("religious", min(8, 2 * _rx_count(r"قال تعالى|قال رسول الله|ﷺ|سورة|آية|حديث|فقه|شرع", t)))
+    add("comparison", 5 if re.search(
+        r"(?i)مقارنة|الفرق بين|أوجه الشبه|comparison|versus|\bvs\.?\b|"
+        r"advantages and disadvantages|المزايا والعيوب|بينما|في حين", t) else 0)
+    add("solved_examples", 5 if re.search(
+        r"(?i)مثال محلول|أمثلة محلولة|solved example|worked example|خطوات الحل|الحل\s*[:：]", t) else 0)
+    add("lecture", min(7, _rx_count(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", t)
+                       + (3 if re.search(r"(?i)محاضرة|lecture|transcript|تفريغ", t) else 0)))
+    bullet_lines = _rx_count(r"(?m)^\s*[-•*▪◦]\s+\S.{0,70}$", t)
+    add("slides", min(7, bullet_lines // 2))
+    add("checklist", min(6, bullet_lines // 3))
+    add("history", min(8, _rx_count(r"\b(?:1[0-9]{3}|20[0-9]{2})\b", t)
+                       + (2 if re.search(r"(?i)تاريخ|حرب|معركة|history|century|قرن", t) else 0)))
+    add("argument", min(7, _rx_count(
+        r"(?i)أرى أن|في رأيي|لذلك|وبالتالي|حجة|دليل|اعتراض|therefore|however|"
+        r"in my opinion|argument|evidence|conclusion|الخلاصة|نستنتج", t)))
+    add("science", min(7, _rx_count(
+        r"(?i)خلية|طاقة|قوة|حرارة|كهرباء|تيار|جهد|مقاومة|ذرة|جزيء|تجربة|"
+        r"cell|energy|force|temperature|electric|atom|molecule|experiment|photosynthesis", t)))
+    add("story", min(7, _rx_count(
+        r"(?i)كان يا|في يوم|ذات يوم|قال له|قالت له|شخصية|بطل|رواية|قصة|"
+        r"once upon|character|story|novel|he said|she said", t)))
+    add("recipe", 6 if re.search(r"(?i)مقادير|وصفة|ملعقة|كوب|recipe|ingredients|tablespoon", t) else 0)
+    add("menu_prices", min(6, _rx_count(r"(?i)ريال|دولار|درهم|SAR|USD|\$|€|فاتورة|منيو|قائمة أسعار", t)))
+    add("schedule", min(6, _rx_count(r"\b(?:[01]?\d|2[0-3]):[0-5]\d\b", t)))
+    add("poetry", 5 if re.search(r"(?i)قصيدة|بيت شعر|قافية|poem|poetry|verse", t) else 0)
+    # Generic prose only wins when nothing specific scored.
+    add("general", 2 if len(t) >= 300 else 1)
+    ranked = sorted(scores.items(), key=lambda kv: -kv[1])
+    primary, top = ranked[0]
+    total = sum(v for _, v in ranked) or 1
+    return {"primary": primary,
+            "secondary": [k for k, v in ranked[1:4] if v >= 3],
+            "confidence": round(top / total, 2),
+            "scores": dict(ranked),
+            "signals": _content_signals(t)}
+
+_IDEA_MARKERS = [
+    ("definition", r"(?i)^[^:：\n]{2,45}[:：]\s*\S|تعريف|يُعرف|المقصود بـ|defined as|definition"),
+    ("rule", r"(?i)قاعدة|يجب|يحظر|يُحظر|يلتزم|شرط|استثناء|rule|must|required|prohibited|exception"),
+    ("comparison", r"(?i)مقارنة|الفرق|بينما|في حين|أما|versus|\bvs\.?\b|whereas|compared|difference"),
+    ("cause_effect", r"(?i)لأن|بسبب|يؤدي إلى|نتيجة|لذلك|وبالتالي|because|therefore|leads to|as a result|سبب"),
+    ("process", r"(?i)خطوة|أولًا|ثم|بعد ذلك|أخيرًا|step|first|then|next|finally"),
+    ("example", r"(?i)مثال|مثلًا|على سبيل|example|for instance|e\.g\."),
+    ("formula", r"(?i)\d+\s*[-+*/×÷=<>]\s*\d+|[√π∑∫≤≥≠±²³]|معادلة|قانون|formula|equation"),
+    ("table_data", r"\||\t"),
+    ("timeline", r"\b(?:1[0-9]{3}|20[0-9]{2})\b"),
+    ("qa", r"(?im)^\s*(?:q|question|س|سؤال|a|answer|ج|جواب|إجابة)\s*\d*\s*[:.)\-]"),
+    ("ready_question", r"[؟?]"),
+    ("classification", r"(?i)أنواع|أقسام|تصنيف|ينقسم|types of|categories|classified"),
+]
+
+def _idea_type(chunk_text, primary="general"):
+    for kind, pattern in _IDEA_MARKERS:
+        if re.search(pattern, chunk_text or ""):
+            return kind
+    return {"code": "code", "dialogue": "dialogue", "story": "narrative",
+            "table": "table_data", "math": "formula", "law": "rule",
+            "grammar": "rule", "definitions": "definition",
+            "procedure": "process", "history": "timeline",
+            "argument": "argument", "comparison": "comparison",
+            "solved_examples": "example", "vocabulary": "vocabulary"}.get(primary, "fact")
+
+def _key_terms(text, limit=8):
+    counts, original = {}, {}
+    for word in re.findall(r"[A-Za-z][A-Za-z'’\-]{2,}|[ء-يٮ-ۓ]{3,}", text or ""):
+        key = word.lower()
+        if key in STOP or len(key) < 3:
+            continue
+        counts[key] = counts.get(key, 0) + 1
+        original.setdefault(key, word)
+    ranked = sorted(counts, key=lambda k: (-counts[k], -len(k)))
+    return [original[k] for k in ranked[:limit]]
+
+def _is_heading_line(line, next_line=""):
+    line = (line or "").strip()
+    if not line or len(line) > 80:
+        return False
+    if re.match(r"^#{1,6}\s+\S", line):
+        return True
+    if re.match(r"(?i)^(chapter|unit|lesson|lecture|section|part|الفصل|الباب|الوحدة|الدرس|المحاضرة|المبحث)\b", line) \
+            and not re.search(r"[؟?]$", line):
+        return True
+    # Short label line followed by a longer body line, no sentence ending.
+    return (len(line.split()) <= 8 and not re.search(r"[.!؟?،,؛;:]$", line)
+            and len(next_line.strip()) > len(line) + 30
+            and not re.search(r"\d+\s*[-+*/=]\s*\d+", line))
+
+def _idea_chunks(text, classification=None):
+    """Step 3: split cleaned material into scored idea units (heading +
+    paragraph / grouped short lines / sentence window), each tagged with
+    its idea type and key terms. Order and position are preserved."""
+    classification = classification or classify_content(text)
+    primary = classification["primary"]
+    lines = (text or "").splitlines()
+    blocks, current, heading = [], [], ""
+    def flush():
+        nonlocal current
+        if current:
+            blocks.append((heading, "\n".join(current).strip()))
+            current = []
+    for i, raw in enumerate(lines):
+        line = raw.strip()
+        nxt = lines[i + 1] if i + 1 < len(lines) else ""
+        if not line:
+            flush(); continue
+        if _is_heading_line(line, nxt) and primary not in ("code", "table"):
+            flush(); heading = line.lstrip("# ").strip(); continue
+        current.append(raw.rstrip())
+        if sum(len(x) for x in current) > 1400:
+            flush()
+    flush()
+    # Split oversized blocks by sentences/lines; group runs of short lines.
+    units = []
+    for head, block in blocks:
+        if len(block) <= 1100:
+            units.append((head, block)); continue
+        pieces = [p.strip() for p in re.split(r"(?<=[.!؟?])\s+|\n+", block) if p.strip()]
+        buf = ""
+        for piece in pieces:
+            if buf and len(buf) + len(piece) > 850:
+                units.append((head, buf)); buf = piece
+            else:
+                buf = (buf + " " + piece).strip() if buf else piece
+        if buf:
+            units.append((head, buf))
+    # Merge tiny neighbours (same heading) so units carry a complete idea.
+    merged = []
+    for head, block in units:
+        if merged and len(block) < 160 and merged[-1][0] == head \
+                and len(merged[-1][1]) + len(block) < 950 \
+                and primary not in ("definitions", "table", "code", "vocabulary"):
+            merged[-1] = (head, merged[-1][1] + "\n" + block)
+        else:
+            merged.append((head, block))
+    total_len = max(1, len(text or ""))
+    chunks, offset = [], 0
+    for idx, (head, block) in enumerate(merged):
+        pos = (text or "").find(block[:60], offset)
+        if pos < 0:
+            pos = offset
+        offset = pos + len(block)
+        kind = _idea_type(block, primary)
+        score = 1.0
+        if head: score += 1.2
+        if kind in ("definition", "rule", "formula", "comparison", "cause_effect"):
+            score += 2.0
+        elif kind in ("process", "example", "classification", "qa"):
+            score += 1.4
+        if 180 <= len(block) <= 900: score += 1.0
+        elif len(block) < 60: score -= 1.0
+        if re.search(r"\d", block): score += 0.4
+        chunks.append({"id": idx + 1, "heading": head, "text": block,
+                       "idea_type": kind, "key_terms": _key_terms(block),
+                       "score": round(score, 2), "position": round(pos / total_len, 3)})
+    return chunks
+
+def _select_idea_chunks(chunks, n, weak_terms=None):
+    """Pick one idea unit per question slot: high value + term novelty +
+    coverage across the document + weak-concept overlap. Repeats only
+    when there are fewer units than slots."""
+    if not chunks:
+        return []
+    weak = {_norm_for_dedup(w) for w in (weak_terms or [])}
+    selected, used_terms, covered_segments = [], set(), set()
+    segments = max(1, min(n, 6))
+    pool = list(chunks)
+    while len(selected) < n:
+        if not pool:
+            pool = list(chunks)  # allow repeats with a different move
+            used_terms = set()
+        best, best_value = None, None
+        for ch in pool:
+            terms = {_norm_for_dedup(t) for t in ch["key_terms"]}
+            novelty = len(terms - used_terms) / max(1, len(terms))
+            segment = min(segments - 1, int(ch["position"] * segments))
+            value = ch["score"] + 1.5 * novelty
+            if segment not in covered_segments:
+                value += 1.2
+            chunk_norm = _norm_for_dedup(ch["heading"] + " " + ch["text"])
+            if weak and any(w and w in chunk_norm for w in weak):
+                value += 2.5
+            if ch in selected:
+                value -= 3.0
+            if best_value is None or value > best_value:
+                best, best_value = ch, value
+        selected.append(best)
+        pool.remove(best)
+        used_terms |= {_norm_for_dedup(t) for t in best["key_terms"]}
+        covered_segments.add(min(segments - 1, int(best["position"] * segments)))
+    return selected
+
+# Step 4 + 7: required question move per idea type, changed by difficulty.
+_MOVES = {
+    "definition": {"easy": "recall the definition/meaning of the term",
+                   "medium": "distinguish this term from a similar term, or apply it to a short new example",
+                   "hard": "decide which borderline case does/does not fit the definition and why"},
+    "rule": {"easy": "recall what the rule requires/prohibits",
+             "medium": "apply the rule to a realistic new scenario",
+             "hard": "apply the rule with its exception/condition to a tricky scenario"},
+    "comparison": {"easy": "recall one clear difference/similarity",
+                   "medium": "choose which option fits a given criterion",
+                   "hard": "judge a scenario where the obvious choice is wrong because of a fine difference"},
+    "cause_effect": {"easy": "recall the stated cause or result",
+                     "medium": "predict the outcome when one factor changes",
+                     "hard": "trace a two-step cause chain or spot the wrong explanation"},
+    "process": {"easy": "recall the correct order / next step",
+                "medium": "decide what to do at a given stage in a realistic scenario",
+                "hard": "diagnose what went wrong when a step was skipped/reordered"},
+    "example": {"easy": "recognise the same idea in a similar example",
+                "medium": "solve a similar new example with different numbers/details",
+                "hard": "solve a variant where one condition changes the method"},
+    "formula": {"easy": "one-step calculation / recall when the formula is used",
+                "medium": "two-step calculation or choose the next step",
+                "hard": "multi-step calculation with unit conversion or spot the subtle error"},
+    "table_data": {"easy": "read one value accurately",
+                   "medium": "compare values / find max, min, difference or trend",
+                   "hard": "combine two rows/columns or judge a claim about the data"},
+    "timeline": {"easy": "recall the order/date of key events",
+                 "medium": "explain cause and consequence between events",
+                 "hard": "judge significance / what would change if an event differed"},
+    "qa": {"easy": "ask the given question in fresh wording",
+           "medium": "reverse it: given the answer, choose the term/question",
+           "hard": "apply the Q&A fact to a new scenario"},
+    "ready_question": {"easy": "reuse the ready question, fixing OCR only",
+                       "medium": "reuse it with fresh, plausible distractors",
+                       "hard": "extend it one step beyond the printed question"},
+    "classification": {"easy": "which group does this item belong to",
+                       "medium": "classify a new item and justify by the criterion",
+                       "hard": "classify a borderline item that resembles another group"},
+    "code": {"easy": "what does this code/function do",
+             "medium": "predict the output of a short trace",
+             "hard": "find the bug / predict output with an edge-case input"},
+    "dialogue": {"easy": "comprehension: what did the speaker say/mean",
+                 "medium": "speaker intent or the appropriate next response",
+                 "hard": "implied meaning / tone / what is NOT said but implied"},
+    "narrative": {"easy": "recall a key event in sequence",
+                  "medium": "character motive or cause and effect",
+                  "hard": "inference: what the events imply beyond what is stated"},
+    "argument": {"easy": "identify the main claim",
+                 "medium": "identify the evidence or hidden assumption",
+                 "hard": "choose the strongest counterargument / weakest point"},
+    "vocabulary": {"easy": "meaning of a common word",
+                   "medium": "meaning of a mid-frequency word, same-field distractors",
+                   "hard": "meaning of a less common word, near-meaning distractors"},
+    "fact": {"easy": "direct recall of the key fact",
+             "medium": "understand/apply the fact in a new short example",
+             "hard": "combine this fact with another from the material or judge an exception"},
+}
+
+def _question_move(idea_type, difficulty, kind="mcq"):
+    move = _MOVES.get(idea_type, _MOVES["fact"]).get(
+        difficulty, _MOVES.get(idea_type, _MOVES["fact"])["medium"])
+    if kind == "tf":
+        move += ("; phrase as a statement that is clearly true, or false by "
+                 "changing ONE key relation/number/cause/condition")
+    return move
+
+def _weak_focus_terms(user_id, text, limit=8):
+    """Step 8: concepts this user previously got wrong that also appear in
+    the new material. Unrelated past mistakes are never forced in."""
+    if not user_id or not WEAK_FOCUS_PCT:
+        return []
+    try:
+        rows = get_mistakes(user_id, limit=50)
+    except Exception:
+        return []
+    if not rows:
+        return []
+    source_norm = _norm_for_dedup(text)
+    counts = {}
+    for recency, row in enumerate(rows):
+        try:
+            options = json.loads(row["options"] or "[]")
+            correct_text = options[row["correct"]] if 0 <= row["correct"] < len(options) else ""
+        except Exception:
+            correct_text = ""
+        # Weight by where the term sat: quoted target >> question subject
+        # >> correct answer >> explanation (generic explanation words such
+        # as verbs must not outrank the actual missed concept).
+        weighted = []
+        weighted += [(t, 10) for t in re.findall(r'"([^"]{2,40})"', row["question"] or "")]
+        weighted += [(t, 4) for t in _key_terms(row["question"] or "", limit=8)]
+        weighted += [(t, 2) for t in _key_terms(str(correct_text), limit=6)]
+        weighted += [(t, 0.5) for t in _key_terms(row["explanation"] or "", limit=8)]
+        best_here = {}
+        for term, weight in weighted:
+            key = _norm_for_dedup(term)
+            if not key or len(key) < 3:
+                continue
+            if weight > best_here.get(key, (None, 0))[1]:
+                best_here[key] = (term.strip(), weight)
+        for key, (term, weight) in best_here.items():
+            if key in source_norm:
+                counts[term] = counts.get(term, 0) + weight * max(1, 5 - recency // 10) / 5
+    ranked = sorted(counts, key=lambda t: -counts[t])
+    return ranked[:limit]
+
+def _excerpt(chunk, budget, weak_terms=None):
+    text = chunk["text"]
+    if len(text) <= budget:
+        return text
+    # Centre the excerpt on a weak/key term when possible, else the start
+    # plus the end (conclusions often sit at the end of a unit).
+    focus = -1
+    for term in list(weak_terms or []) + chunk["key_terms"]:
+        focus = text.lower().find(str(term).lower())
+        if focus >= 0:
+            break
+    if focus > budget // 2:
+        start = max(0, focus - budget // 3)
+        return "…" + text[start:start + budget].strip() + "…"
+    head = text[:int(budget * 0.75)].strip()
+    tail = text[-int(budget * 0.25):].strip()
+    return head + "\n[…]\n" + tail
+
+def _build_blueprint(text, n, difficulty, kind="mcq", user_id=None,
+                     weak_terms=None, candidate_n=None):
+    """Steps 1+3+4+5+7+8 as one prompt section: classification, a slot
+    plan (idea unit + required move + difficulty operation + weak focus),
+    and the selected idea-unit excerpts. Returns (section, classification,
+    weak_terms)."""
+    classification = classify_content(text)
+    chunks = _idea_chunks(text, classification)
+    if weak_terms is None:
+        weak_terms = _weak_focus_terms(user_id, text)
+    slots = _select_idea_chunks(chunks, n, weak_terms)
+    weak_slots = 0
+    if weak_terms and n >= 2 and kind != "summary":
+        weak_slots = max(1, round(n * WEAK_FOCUS_PCT / 100))
+        weak_slots = min(weak_slots, n - 1)  # always keep fresh material too
+        # Guarantee the weak slots are idea units that actually contain a
+        # weak concept (never force the model to invent it elsewhere).
+        weak_norms = [_norm_for_dedup(w) for w in weak_terms]
+        def _has_weak(ch):
+            blob = _norm_for_dedup(ch["heading"] + " " + ch["text"])
+            return any(w in blob for w in weak_norms)
+        slots = sorted(slots, key=lambda ch: 0 if _has_weak(ch) else 1)
+        weak_slots = min(weak_slots, sum(1 for ch in slots if _has_weak(ch)))
+    candidate_n = candidate_n or n
+    unit_name = {"cards": "flashcards", "summary": "summary sections"}.get(kind, "questions")
+    lines = [
+        "INTELLIGENCE BLUEPRINT (follow it exactly; do not mention it):",
+        f"- Content type: {classification['primary']}"
+        + (f" (also: {', '.join(classification['secondary'])})"
+           if classification["secondary"] else "")
+        + f"; confidence {classification['confidence']}. Verify it against "
+          "the material and adapt if it is clearly wrong.",
+        (f"- Use these {n} idea units as the coverage map, in document order."
+         if kind == "summary" else
+         f"- Create {candidate_n} candidate {unit_name} for {n} slots")
+        + (f"; the extra {candidate_n - n} are alternatives for any slot. "
+           "A quality review will keep only the best "
+           f"{n}, so make every candidate independently excellent."
+           if candidate_n > n else "."),
+        ("- Cover every idea unit once; do not repeat the same point."
+         if kind == "summary" else
+         "- One item per slot, from that slot's idea unit only, using the "
+         "required move. Cover different concepts; do not test the same fact twice."),
+        *([] if kind in ("cards", "summary") else [
+        "- DISTRACTOR RECIPE: every wrong option must be the same category as "
+        "the answer (same part of speech / unit / era / person-type / concept "
+        "family), parallel in grammar and similar in length, and built from a "
+        "real misconception, a neighbouring concept, or a plausible mistake "
+        "(wrong operation, sign, unit, order, or off-by-one for numbers). "
+        "Never a synonym or second defensible answer, never silly/unrelated, "
+        "never 'all/none of the above'. The correct option must not stand out "
+        "by length or detail. In the explanation, say why the correct answer "
+        "is right and why the most tempting wrong option is wrong.",
+        "- Each question is self-contained, has exactly one defensible "
+        "answer, and is answerable from its idea unit (general knowledge only "
+        "for vocabulary meanings, grammar usage, math/code reasoning, and "
+        "realistic scenarios applying the material)."]),
+        *([] if kind == "summary" else [
+        '- Reply items must include "idea" (the idea-unit number), "type" '
+        '(the required move, short), and "concept" (main concept tested).']),
+    ]
+    if weak_slots:
+        lines.append(
+            f"- LEARNER HISTORY: this learner previously missed these "
+            f"concepts, which appear in this material: {', '.join(weak_terms)}. "
+            f"Reserve the first {weak_slots} slot(s) for them, in completely "
+            "fresh wording/scenarios (never copy an old question), testing "
+            "the same concept from a different angle. The remaining slots "
+            "cover new material.")
+    lines.append("SLOT PLAN:")
+    for i, ch in enumerate(slots, 1):
+        focus = ""
+        if i <= weak_slots:
+            term = weak_terms[(i - 1) % len(weak_terms)]
+            focus = f" | WEAK FOCUS: {term}"
+        lines.append(
+            f"{i}. idea {ch['id']} [{ch['idea_type']}]"
+            + (f" «{ch['heading']}»" if ch["heading"] else "")
+            + f" | move: {_question_move(ch['idea_type'], difficulty, kind)}"
+            + (f" | key terms: {', '.join(ch['key_terms'][:5])}" if ch["key_terms"] else "")
+            + focus)
+    # Idea-unit excerpts within the input budget.
+    budget = max(9000, min(LLM_MAX_INPUT_CHARS, 1800 * max(1, n)))
+    unique = {ch["id"]: ch for ch in slots}
+    per_chunk = max(450, min(2200, budget // max(1, len(unique))))
+    lines.append("\nIDEA UNITS:")
+    for ch in sorted(unique.values(), key=lambda c: c["id"]):
+        head = f"[{ch['id']}]" + (f" {ch['heading']}" if ch["heading"] else "")
+        lines.append(head + "\n" + _excerpt(ch, per_chunk, weak_terms))
+    # Ordered material (story/dialogue/code/table/procedure) loses meaning
+    # when chopped: include the ordered text too when it fits the budget.
+    if classification["primary"] in ("story", "dialogue", "code", "table",
+                                     "procedure", "schedule", "recipe") \
+            and len(text) <= budget:
+        lines.append("\nFULL ORDERED MATERIAL:\n" + text)
+    return "\n".join(lines), classification, weak_terms
+
+def _candidate_count(n):
+    """Extra candidates in the same LLM call for the quality review."""
+    if n < 2 or n > 30 or not QUALITY_EXTRA_CANDIDATES:
+        return n
+    return n + min(QUALITY_EXTRA_CANDIDATES, max(1, n // 4))
+
+
 def _norm_for_dedup(s):
     s = re.sub(r"[ً-ٰٟ]", "", str(s or "").lower())
     s = re.sub(r"[^\w؀-ۿ]+", " ", s)
@@ -1631,57 +2193,237 @@ def _question_dedup_key(q):
         return "vocab:" + _norm_for_dedup(m.group(1))
     return _norm_for_dedup(q.text)
 
-def _review_questions(qs, n, kind='mcq'):
-    """Deterministic quality review: drop duplicates (same question or same
-    vocabulary target), invalid/duplicate options, 'all of the above', and
-    empty explanations. Returns (clean_questions, issue_count)."""
-    clean, seen, issues = [], set(), 0
-    want = 2 if kind == "tf" else 4
-    for q in qs or []:
-        opts = [str(o).strip() for o in (q.options or [])]
-        if kind == "tf" and len(opts) == 2:
-            # Normalize true/false labels (with or without emoji).
-            joined = " ".join(opts).lower()
-            opts = list(TF_OPTIONS["en" if "true" in joined else "ar"])
-        bad = (
-            not (q.text or "").strip()
-            or len(opts) != want
-            or any(not o or len(o) > 300 for o in opts)
-            or len({_norm_for_dedup(o) for o in opts}) != want
-            or not (0 <= q.correct < want)
-            or any(re.search(r"all of the above|none of the above|كل ما سبق|جميع ما سبق",
-                             o, re.I) for o in opts)
-            or re.search(r"من\s+(?:هو\s+)?(?:مؤلف|كاتب|مترجم|محقق|معدّ|معد)\s+"
-                         r"(?:هذا\s+)?(?:الكتاب|المادة|النص|الملف)|"
-                         r"who\s+(?:wrote|authored|edited|translated|published)\s+"
-                         r"(?:this|the)\s+(?:book|material|text|document)|"
-                         r"(?:في\s+)?أي\s+(?:صفحة|فصل|باب)\s+(?:يوجد|يقع|ورد)|"
-                         r"on\s+which\s+page|in\s+which\s+chapter\s+does|"
-                         r"فهرس\s+المحتويات|table\s+of\s+contents",
-                         q.text or "", re.I))
-        key = _question_dedup_key(q)
-        if bad or not key or key in seen:
-            issues += 1
-            continue
-        seen.add(key)
-        explanation = (q.explanation or "").strip() or f"الإجابة الصحيحة: {opts[q.correct]}"
-        clean.append(Question(q.text.strip(), opts, q.correct,
-                              explanation, kind=kind))
-        if len(clean) >= n:
-            break
-    return clean, issues
+def _token_set(s):
+    return {t for t in _norm_for_dedup(s).split() if len(t) > 2 or t.isdigit()}
 
-def _review_cards(cards, n):
-    clean, seen, issues = [], set(), 0
-    for c in cards or []:
-        key = _norm_for_dedup(c.front)
-        if not key or key in seen or not (c.back or "").strip():
+def _jaccard(a, b):
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+def _question_quality(q, kind="mcq", source="", classification=None,
+                      difficulty="medium", weak_terms=None):
+    """Step 6 scoring for one candidate. Returns (score, hard_reject).
+    Hard rejects are unusable questions; the score ranks the rest so the
+    review keeps the best n of the oversampled candidates."""
+    opts = [str(o).strip() for o in (q.options or [])]
+    want = 2 if kind == "tf" else 4
+    if kind == "tf" and len(opts) == 2:
+        joined = " ".join(opts).lower()
+        opts = list(TF_OPTIONS["en" if "true" in joined else "ar"])
+    text = (q.text or "").strip()
+    norms = [_norm_for_dedup(o) for o in opts]
+    bad = (
+        not text or len(text) > 800
+        or len(opts) != want
+        or any(not o or len(o) > 300 for o in opts)
+        or len(set(norms)) != want
+        or not (0 <= q.correct < want)
+        or any(re.search(r"all of the above|none of the above|كل ما سبق|جميع ما سبق|"
+                         r"\[غير واضح\]|\[unclear\]|lorem ipsum", o, re.I) for o in opts)
+        or re.search(r"\[غير واضح\]|\[unclear\]", text, re.I)
+        or re.search(r"من\s+(?:هو\s+)?(?:مؤلف|كاتب|مترجم|محقق|معدّ|معد)\s+"
+                     r"(?:هذا\s+)?(?:الكتاب|المادة|النص|الملف)|"
+                     r"who\s+(?:wrote|authored|edited|translated|published)\s+"
+                     r"(?:this|the)\s+(?:book|material|text|document)|"
+                     r"(?:في\s+)?أي\s+(?:صفحة|فصل|باب)\s+(?:يوجد|يقع|ورد)|"
+                     r"on\s+which\s+page|in\s+which\s+chapter\s+does|"
+                     r"فهرس\s+المحتويات|table\s+of\s+contents", text, re.I))
+    if bad:
+        return -100.0, True, opts
+    # One option containing another (word-boundary) is ambiguous: the
+    # contained option can look correct too. Numeric options exempt.
+    if kind != "tf":
+        for i, a in enumerate(norms):
+            for j, b in enumerate(norms):
+                if i != j and len(a) >= 4 and not a.replace(" ", "").isdigit() \
+                        and re.search(r"(?:^|\s)" + re.escape(a) + r"(?:\s|$)", b):
+                    return -100.0, True, opts
+    score = 10.0
+    correct_norm = norms[q.correct]
+    text_norm = _norm_for_dedup(text)
+    # Answer leakage: the correct option verbatim inside the question.
+    if kind != "tf" and len(correct_norm) >= 3 and \
+            re.search(r"(?:^|\s)" + re.escape(correct_norm) + r"(?:\s|$)", text_norm):
+        score -= 6.0
+    if kind != "tf":
+        lengths = sorted(len(o) for o in opts)
+        median = lengths[len(lengths) // 2] or 1
+        # Correct option standing out by length is a giveaway.
+        if len(opts[q.correct]) > 2.2 * median + 20:
+            score -= 4.0
+        elif len(opts[q.correct]) > 1.6 * median + 12:
+            score -= 1.5
+        # Parallel options: similar lengths read professionally.
+        if lengths[-1] <= 2.0 * max(1, lengths[0]) + 15:
+            score += 1.0
+    if len(text) < 25:
+        score -= 3.0  # no context: "which is correct?" style
+    if re.search(r"(?i)\bnot\b|\bnever\b|\bexcept\b|ليس|لا يعد|ما عدا|باستثناء", text):
+        score -= 1.0  # negative wording, allowed but weaker
+    if re.search(r"(?i)(?:\bnot\b.*\bnot\b|ليس.*ليس)", text):
+        return -100.0, True, opts  # double negative
+    explanation = (q.explanation or "").strip()
+    if len(explanation) >= 40:
+        score += 1.5
+    elif explanation:
+        score += 0.5
+    else:
+        score -= 1.0
+    if explanation and correct_norm and len(correct_norm) >= 3 \
+            and correct_norm.split()[0] in _norm_for_dedup(explanation):
+        score += 0.5
+    # Grounding: when question and source share a script, the question +
+    # answer should touch source vocabulary. Translated questions and
+    # vocabulary-meaning questions are exempt (meanings are not in source).
+    primary = (classification or {}).get("primary", "")
+    if source and primary != "vocabulary":
+        q_ar = len(re.findall(r"[؀-ۿ]", text)); q_en = len(re.findall(r"[A-Za-z]", text))
+        s_ar = len(re.findall(r"[؀-ۿ]", source)); s_en = len(re.findall(r"[A-Za-z]", source))
+        same_script = (q_ar >= q_en and s_ar >= s_en) or (q_en > q_ar and s_en > s_ar)
+        if same_script:
+            source_terms = _token_set(source)
+            q_terms = _token_set(text + " " + opts[q.correct])
+            overlap = len(q_terms & source_terms)
+            if overlap == 0 and len(q_terms) >= 5:
+                score -= 5.0
+            elif overlap >= 2:
+                score += 1.0
+    # Difficulty fit (step 7): penalise a mismatch in cognitive operation.
+    hard_markers = re.search(
+        r"(?i)استثناء|حالة|سيناريو|إذا كان|ماذا يحدث|قارن|حلّل|استنتج|"
+        r"exception|scenario|what happens|compare|analyse|analyze|infer|borderline", text)
+    recall_markers = re.search(
+        r"(?i)^\s*(?:ما معنى|ما تعريف|عرّف|اذكر|what does|what is the definition|define)\b", text)
+    if difficulty == "easy" and hard_markers:
+        score -= 2.0
+    if difficulty == "hard" and recall_markers and primary != "vocabulary":
+        score -= 2.0
+    if difficulty in ("medium", "hard") and hard_markers:
+        score += 0.5
+    # Weak-concept focus is a plus, not a requirement for every question.
+    if weak_terms:
+        blob = _norm_for_dedup(text + " " + " ".join(opts) + " " + (q.concept or ""))
+        if any(_norm_for_dedup(w) in blob for w in weak_terms):
+            score += 1.5
+    if getattr(q, "idea_id", 0):
+        score += 0.3
+    if getattr(q, "concept", ""):
+        score += 0.3
+    return score, False, opts
+
+def _review_questions(qs, n, kind='mcq', source="", classification=None,
+                      difficulty="medium", weak_terms=None):
+    """Step 6: deterministic quality review + best-n selection.
+    Drops hard rejects, exact/semantic duplicates and same-target repeats;
+    then greedily selects by quality score with idea/type diversity,
+    correct-position balance, and true/false balance.
+    Returns (clean_questions, issue_count)."""
+    scored, issues = [], 0
+    for q in qs or []:
+        score, reject, opts = _question_quality(
+            q, kind, source, classification, difficulty, weak_terms)
+        if reject:
             issues += 1
             continue
-        seen.add(key); clean.append(Card(c.front.strip(), c.back.strip()))
-        if len(clean) >= n:
+        explanation = (q.explanation or "").strip() or f"الإجابة الصحيحة: {opts[q.correct]}"
+        clean_q = Question(q.text.strip(), opts, q.correct, explanation,
+                           kind=kind, idea_id=getattr(q, "idea_id", 0),
+                           qtype=getattr(q, "qtype", ""),
+                           concept=getattr(q, "concept", ""))
+        scored.append((score, clean_q))
+    scored.sort(key=lambda item: -item[0])
+    selected, seen_keys, seen_tokens = [], set(), []
+    idea_counts, type_counts, position_counts = {}, {}, {}
+    # TF statements can differ by one key word and flip truth, so their
+    # semantic-duplicate bar is much higher than MCQ.
+    dup_threshold = 0.92 if kind == "tf" else 0.80
+    pool = list(scored)
+    while pool and len(selected) < n:
+        best_idx, best_value = None, None
+        for idx, (score, q) in enumerate(pool):
+            key = _question_dedup_key(q)
+            tokens = _token_set(q.text)
+            if not key or key in seen_keys or \
+                    any(_jaccard(tokens, prev_tokens) >= dup_threshold
+                        and not (q.concept and prev_concept
+                                 and _norm_for_dedup(q.concept) != prev_concept)
+                        for prev_tokens, prev_concept in seen_tokens):
+                continue
+            # Dynamic value: quality, minus repetition of idea/type/answer
+            # position, minus true/false imbalance. This keeps the best
+            # questions AND a varied, balanced set.
+            value = score
+            if getattr(q, "idea_id", 0):
+                value -= 1.2 * idea_counts.get(q.idea_id, 0)
+            if q.qtype:
+                value -= 0.5 * type_counts.get(q.qtype, 0)
+            value -= 0.4 * position_counts.get(q.correct, 0)
+            if kind == "tf" and selected:
+                trues = sum(1 for x in selected if x.correct == 0)
+                falses = len(selected) - trues
+                if q.correct == 0 and trues > falses:
+                    value -= 2.0
+                if q.correct == 1 and falses > trues:
+                    value -= 2.0
+            if best_value is None or value > best_value:
+                best_idx, best_value = idx, value
+        if best_idx is None:
             break
-    return clean, issues
+        _score, q = pool.pop(best_idx)
+        seen_keys.add(_question_dedup_key(q))
+        seen_tokens.append((_token_set(q.text), _norm_for_dedup(q.concept)))
+        selected.append(q)
+        if getattr(q, "idea_id", 0):
+            idea_counts[q.idea_id] = idea_counts.get(q.idea_id, 0) + 1
+        if q.qtype:
+            type_counts[q.qtype] = type_counts.get(q.qtype, 0) + 1
+        position_counts[q.correct] = position_counts.get(q.correct, 0) + 1
+    issues += max(0, len(scored) - len(selected))
+    return selected, issues
+
+def _review_cards(cards, n, weak_terms=None):
+    """Quality review for flashcards: no front/back leakage, no exact or
+    semantic duplicates, reasonable lengths; weak concepts rank higher."""
+    scored, issues = [], 0
+    for c in cards or []:
+        front, back = (c.front or "").strip(), (c.back or "").strip()
+        if not front or not back or len(front) > 400 or len(back) > 900:
+            issues += 1
+            continue
+        score = 10.0
+        back_norm = _norm_for_dedup(back)
+        front_norm = _norm_for_dedup(front)
+        back_tokens = [t for t in back_norm.split() if len(t) >= 3]
+        if (len(back_norm) >= 3 and back_norm in front_norm) or \
+                (back_tokens and len(back_tokens) <= 3
+                 and back_tokens[0] in front_norm.split()):
+            score -= 6.0  # answer printed on the front
+        if len(back) >= 30:
+            score += 1.0
+        if weak_terms and any(_norm_for_dedup(w) in _norm_for_dedup(front + " " + back)
+                              for w in weak_terms):
+            score += 1.5
+        scored.append((score, Card(front, back, idea_id=getattr(c, "idea_id", 0),
+                                   qtype=getattr(c, "qtype", ""),
+                                   concept=getattr(c, "concept", ""))))
+    scored.sort(key=lambda item: -item[0])
+    selected, seen, seen_tokens = [], set(), []
+    for score, card in scored:
+        if len(selected) >= n:
+            break
+        key = _norm_for_dedup(card.front)
+        tokens = _token_set(card.front)
+        if not key or key in seen or \
+                any(_jaccard(tokens, prev_tokens) >= 0.75
+                    and not (card.concept and prev_concept
+                             and _norm_for_dedup(card.concept) != prev_concept)
+                    for prev_tokens, prev_concept in seen_tokens):
+            issues += 1
+            continue
+        seen.add(key); seen_tokens.append((tokens, _norm_for_dedup(card.concept))); selected.append(card)
+    issues += max(0, len(scored) - len(selected))
+    return selected, issues
 
 def _parse_llm_questions(content, n, kind):
     """Tolerant parsing: models vary key names / correct format despite the
@@ -1736,22 +2478,42 @@ def _parse_llm_questions(content, n, kind):
                     correct = 0 if re.search(r"صح|true", v, re.I) else 1
         if correct is None or not (0 <= correct < want):
             continue
+        try:
+            idea_id = int(q.get("idea") or q.get("idea_id") or 0)
+        except Exception:
+            idea_id = 0
         qs.append(Question(text, opts, correct,
                            str(q.get("explanation") or q.get("reason") or ""),
-                           kind=kind))
+                           kind=kind, idea_id=idea_id,
+                           qtype=str(q.get("type") or q.get("qtype") or "")[:80],
+                           concept=str(q.get("concept") or "")[:80]))
     return qs
 
-def llm_questions(text: str, n: int, difficulty='medium', language='auto', kind='mcq'):
+def llm_questions(text: str, n: int, difficulty='medium', language='auto',
+                  kind='mcq', user_id=None):
+    """Intelligence pipeline: classify -> clean -> idea chunks -> slot
+    blueprint (type move + difficulty operation + weak focus) -> oversample
+    candidates in one call -> deterministic quality review keeps best n ->
+    one refill call only if review left fewer than n."""
     text = strip_non_study_material(text)
+    if not text:
+        return None
     entries, ratio = _vocab_info(text)
+    weak_terms = _weak_focus_terms(user_id, text)
+    candidate_n = _candidate_count(n)
+    classification = classify_content(text)
     if is_vocabulary_list(text, entries, ratio):
-        prompt = _vocab_prompt(text, entries, n, difficulty, language, kind)
-        # Cache on the sampled words, not the whole list, so a repeat quiz
-        # from the same big list covers different words.
+        prompt = _vocab_prompt(text, entries, candidate_n, difficulty,
+                               language, kind, weak_terms=weak_terms, keep_n=n)
+        # Cache on the sampled words + weak focus, not the whole list, so a
+        # repeat quiz covers different words and personalisation is kept.
         ck = _cache_key('vocab:'+kind, prompt, n, difficulty, language)
     else:
+        blueprint, classification, weak_terms = _build_blueprint(
+            text, n, difficulty, kind=kind, user_id=user_id,
+            weak_terms=weak_terms, candidate_n=candidate_n)
         prompt = (
-            f"From the material below, create {n} "
+            f"Create {candidate_n} candidate "
             + ("true/false statements" if kind == "tf" else "multiple-choice quiz questions")
             + f" {_lang_instruction(language)}. "
             + _difficulty_guidance(difficulty)
@@ -1763,32 +2525,39 @@ def llm_questions(text: str, n: int, difficulty='medium', language='auto', kind=
                "1 for false. About half true, half false. "
                if kind == "tf" else "Each question: 4 options, exactly one correct. ")
             + "Vary the position of the correct option. "
-            "Short explanation of WHY the correct answer is right (2-3 sentences, "
-            "teaching style). Reply ONLY with JSON: "
+            "Short explanation of WHY the correct answer is right and why the "
+            "most tempting wrong option is wrong (2-3 sentences, teaching "
+            "style). Reply ONLY with JSON: "
             '{"questions":[{"text":str,"options":[str,str,str,str],'
-            '"correct":int,"explanation":str}]}\n\nMATERIAL:\n'
-            + _representative_text(text, n))
-        ck = _cache_key('q:'+kind, text, n, difficulty, language)
+            '"correct":int,"explanation":str,"idea":int,"type":str,'
+            '"concept":str}]}\n\n'
+            + blueprint)
+        ck = _cache_key('q:'+kind, text + "\nWEAK:" + ",".join(weak_terms),
+                        n, difficulty, language)
     hit = _cache_get(ck)
     if hit is not None: return hit
     try:
         content = llm_chat([{"role": "user", "content": prompt}],
-            json_mode=True, max_output_tokens=max(1200, 420*n),
+            json_mode=True, max_output_tokens=max(1200, 420*candidate_n),
             thinking_budget=512 if difficulty == 'hard' else 0)
         if not content:
             return None
-        qs, issues = _review_questions(_parse_llm_questions(content, n, kind), n, kind)
+        qs, issues = _review_questions(
+            _parse_llm_questions(content, candidate_n, kind), n, kind,
+            source=text, classification=classification,
+            difficulty=difficulty, weak_terms=weak_terms)
         if len(qs) < n:
-            # Quality review found duplicates/invalid/short output: one refill
-            # call for the missing count only, explicitly avoiding repeats.
+            # Quality review dropped duplicates/invalid/weak candidates:
+            # one refill call for the missing count only, avoiding repeats.
             missing = n - len(qs)
             existing = "\n".join("- " + q.text for q in qs) or "(none)"
             refill_prompt = (
                 prompt + f"\n\nQUALITY REVIEW: a previous attempt produced "
-                f"{len(qs)} valid unique questions ({issues} duplicate/invalid "
-                f"dropped). Create exactly {missing} NEW questions in the same "
+                f"{len(qs)} valid unique questions ({issues} duplicate/invalid/"
+                f"weak dropped). Create exactly {missing} NEW questions in the same "
                 "style and JSON format, different from these existing ones and "
-                "from each other, each with unique options and an explanation:\n"
+                "from each other, each with unique parallel options, exactly "
+                "one defensible answer, and a teaching explanation:\n"
                 + existing)
             try:
                 refill = llm_chat([{"role": "user", "content": refill_prompt}],
@@ -1796,7 +2565,9 @@ def llm_questions(text: str, n: int, difficulty='medium', language='auto', kind=
                     thinking_budget=512 if difficulty == 'hard' else 0)
                 if refill:
                     qs, _ = _review_questions(
-                        qs + _parse_llm_questions(refill, missing, kind), n, kind)
+                        qs + _parse_llm_questions(refill, missing, kind), n, kind,
+                        source=text, classification=classification,
+                        difficulty=difficulty, weak_terms=weak_terms)
             except Exception as e:
                 log.warning("LLM refill failed: %s", redact(e))
         if qs: _cache_put(ck, qs)
@@ -1805,57 +2576,91 @@ def llm_questions(text: str, n: int, difficulty='medium', language='auto', kind=
         log.warning("LLM questions failed, using fallback: %s", redact(e))
         return None
 
-def llm_cards(text: str, n: int, difficulty='medium', language='auto'):
+def _parse_llm_cards(content, n):
+    parsed = _parse_json(content)
+    if isinstance(parsed, dict):
+        raw_list = parsed.get("cards") or parsed.get("items") or []
+    elif isinstance(parsed, list):
+        raw_list = parsed
+    else:
+        raw_list = []
+    cards = []
+    for c in (raw_list or [])[:max(n, 1) + 5]:
+        if not isinstance(c, dict):
+            continue
+        front = c.get("front") or c.get("question") or c.get("prompt") or c.get("term") or c.get("word")
+        back = c.get("back") or c.get("answer") or c.get("meaning") or c.get("definition")
+        if front and back:
+            try:
+                idea_id = int(c.get("idea") or c.get("idea_id") or 0)
+            except Exception:
+                idea_id = 0
+            cards.append(Card(str(front), str(back), idea_id=idea_id,
+                              qtype=str(c.get("type") or "")[:80],
+                              concept=str(c.get("concept") or "")[:80]))
+    return cards
+
+def llm_cards(text: str, n: int, difficulty='medium', language='auto',
+              user_id=None):
+    """Same intelligence pipeline as questions, shaped for flashcards."""
     text = strip_non_study_material(text)
+    if not text:
+        return None
     entries, ratio = _vocab_info(text)
+    weak_terms = _weak_focus_terms(user_id, text)
+    candidate_n = _candidate_count(n)
     if is_vocabulary_list(text, entries, ratio):
         meaning_lang = _vocab_meaning_language(language, entries)
         lang_name = "Arabic" if meaning_lang == "ar" else "English"
-        sample = _vocab_sample(entries, n, difficulty)
+        sample = _vocab_sample(entries, candidate_n, difficulty, weak_terms)
         prompt = (
-            f"Create {n} vocabulary flashcards from the word list below "
+            f"Create {candidate_n} candidate vocabulary flashcards from the word list below"
             ". Each card targets a DIFFERENT word. "
             + _difficulty_guidance(difficulty)
             + "Front: the word alone (plus its part of speech if given). Back: its "
             f"meaning in {lang_name} plus one short example sentence using it. "
             "Use the meaning in the list when present; otherwise use your lexical "
             "knowledge — most entries have no meaning in the source. "
-            "Reply ONLY with JSON: "
-            '{"cards":[{"front":str,"back":str}]}\n\nWORD LIST (sample):\n' + sample)
+            + (f"Words marked [WEAK] are ones this learner previously missed: "
+               f"reserve about {max(1, round(n * WEAK_FOCUS_PCT / 100))} card(s) for them. "
+               if weak_terms else "")
+            + (f"A quality review keeps the best {n}. " if candidate_n > n else "")
+            + 'Include "concept" (the target word). Reply ONLY with JSON: '
+            '{"cards":[{"front":str,"back":str,"concept":str}]}\n\nWORD LIST (sample):\n' + sample)
         ck = _cache_key('vocab:cards', prompt, n, difficulty, language)
     else:
+        blueprint, classification, weak_terms = _build_blueprint(
+            text, n, difficulty, kind="cards", user_id=user_id,
+            weak_terms=weak_terms, candidate_n=candidate_n)
         prompt = (
-            f"From the material below, create {n} study flashcards "
+            f"Create {candidate_n} candidate study flashcards "
             f"{_lang_instruction(language)}. "
             + _difficulty_guidance(difficulty)
             + _content_style_guidance(text)
-            + "Adapt the card shape to the content type: term->definition, "
-            "word->meaning+example, formula->when/how to use it, event->date and "
-            "significance, rule->what it requires, code concept->what it does, "
-            "step->what comes next. Front: a short prompt that makes the learner "
-            "recall, not copy. Back: concise answer with the key detail. "
-            "Reply ONLY with JSON: "
-            '{"cards":[{"front":str,"back":str}]}\n\nMATERIAL:\n'
-            + _representative_text(text, n))
-        ck = _cache_key('cards', text, n, difficulty, language)
+            + "Adapt the card shape to the content type and to each slot's "
+            "required move: term->definition, word->meaning+example, "
+            "formula->when/how to use it, event->date and significance, "
+            "rule->what it requires, code concept->what it does, "
+            "step->what comes next, comparison->the key difference. "
+            "Front: a short prompt that makes the learner recall, not copy, "
+            "and never contains the answer. Back: concise answer with the "
+            "key detail. "
+            + (f"A quality review keeps the best {n}. " if candidate_n > n else "")
+            + 'Reply ONLY with JSON: {"cards":[{"front":str,"back":str,'
+            '"idea":int,"type":str,"concept":str}]}\n\n'
+            + blueprint)
+        ck = _cache_key('cards', text + "\nWEAK:" + ",".join(weak_terms),
+                        n, difficulty, language)
     hit = _cache_get(ck)
     if hit is not None: return hit
     try:
         content = llm_chat([{"role": "user", "content": prompt}],
-            json_mode=True, max_output_tokens=max(900, 260*n), thinking_budget=0)
+            json_mode=True, max_output_tokens=max(900, 260*candidate_n),
+            thinking_budget=0)
         if not content:
             return None
-        parsed = _parse_json(content)
-        raw_list = parsed.get("cards") if isinstance(parsed, dict) else parsed
-        raw_cards = []
-        for c in (raw_list or [])[:n + 5]:
-            if not isinstance(c, dict):
-                continue
-            front = c.get("front") or c.get("question") or c.get("prompt") or c.get("term") or c.get("word")
-            back = c.get("back") or c.get("answer") or c.get("meaning") or c.get("definition")
-            if front and back:
-                raw_cards.append(Card(str(front), str(back)))
-        cards, issues = _review_cards(raw_cards, n)
+        cards, issues = _review_cards(_parse_llm_cards(content, candidate_n),
+                                      n, weak_terms=weak_terms)
         if len(cards) < n:
             missing = n - len(cards)
             existing = "\n".join("- " + c.front for c in cards) or "(none)"
@@ -1863,14 +2668,14 @@ def llm_cards(text: str, n: int, difficulty='medium', language='auto'):
                 refill = llm_chat([{"role": "user", "content":
                     prompt + f"\n\nQUALITY REVIEW: create exactly {missing} NEW "
                     "cards in the same style and JSON format, different from "
-                    "these existing fronts:\n" + existing}],
+                    "these existing fronts, front never containing the answer:\n"
+                    + existing}],
                     json_mode=True, max_output_tokens=max(700, 260*missing),
                     thinking_budget=0)
                 if refill:
-                    extra = [Card(str(c["front"]), str(c["back"]))
-                             for c in _parse_json(refill)["cards"][:missing + 5]
-                             if c.get("front") and c.get("back")]
-                    cards, _ = _review_cards(cards + extra, n)
+                    cards, _ = _review_cards(
+                        cards + _parse_llm_cards(refill, missing), n,
+                        weak_terms=weak_terms)
             except Exception as e:
                 log.warning("LLM card refill failed: %s", redact(e))
         if cards: _cache_put(ck, cards)
@@ -2549,7 +3354,82 @@ _BASIC_EN_AR = {
     'youth': 'شباب', 'zone': 'منطقة',
 }
 
-def _vocab_extractive(text, n, language, kind='mcq', difficulty='medium'):
+
+def _sentence_complexity(sentence):
+    """Rough cognitive load of a sentence for the extractive fallback."""
+    words = sentence.split()
+    score = len(words)
+    score += 4 * len(re.findall(r"(?i)لأن|بسبب|بينما|إذا|عندما|رغم|because|although|when|if|whereas", sentence))
+    score += 3 * len(re.findall(r"\d", sentence))
+    score += sum(1 for w in words if len(w.strip(".,:;()")) >= 9)
+    return score
+
+def _rank_sentences(sentences, n, difficulty, weak_terms=None):
+    """Step 7+8 for the fallback: easy = simplest sentences, hard = most
+    complex, medium = middle band; weak-concept sentences first (up to
+    the weak share), the rest fresh. No shuffle destroying difficulty."""
+    ordered = sorted(sentences, key=_sentence_complexity)
+    if difficulty == "easy":
+        ranked = ordered
+    elif difficulty == "hard":
+        ranked = list(reversed(ordered))
+    else:
+        mid = len(ordered) // 2
+        ranked = ordered[mid:] + ordered[:mid]
+        random.shuffle(ranked[:max(1, len(ranked)//2)])
+    weak = [_norm_for_dedup(w) for w in (weak_terms or [])]
+    if weak and n >= 2:
+        weak_sents = [x for x in ranked
+                      if any(w in _norm_for_dedup(x) for w in weak)]
+        fresh = [x for x in ranked if x not in weak_sents]
+        keep = min(len(weak_sents), max(1, round(n * WEAK_FOCUS_PCT / 100)))
+        ranked = weak_sents[:keep] + fresh + weak_sents[keep:]
+    return ranked
+
+def _smart_distractors(answer, vocab, difficulty, count=3):
+    """Step 5 for the fallback: distractors from the same category as the
+    answer (script, capitalisation, numeric), closeness by difficulty —
+    easy: clearly different; hard: similar length/shape, hard to eliminate."""
+    def category(word):
+        if re.fullmatch(r"[\d.,%]+", word):
+            return "num"
+        if re.search(r"[؀-ۿ]", word):
+            return "ar"
+        if word[:1].isupper():
+            return "cap"
+        return "en"
+    answer_norm = _norm_for_dedup(answer)
+    pool, seen = [], set()
+    for word in vocab:
+        key = _norm_for_dedup(word)
+        if key and key != answer_norm and key not in seen:
+            seen.add(key); pool.append(word)
+    if not pool:
+        return []
+    def closeness(word):
+        score = 0.0
+        if category(word) == category(answer):
+            score += 5
+        score -= abs(len(word) - len(answer)) * 0.4
+        if word[:2].lower() == answer[:2].lower():
+            score += 1.5
+        if word[-2:].lower() == answer[-2:].lower():
+            score += 1.0
+        return score
+    ranked = sorted(pool, key=closeness, reverse=True)
+    if difficulty == "easy":
+        # Same category (fair) but least similar shape.
+        same = [w for w in ranked if category(w) == category(answer)]
+        chosen = list(reversed(same))[:count] if len(same) >= count else ranked[-count:]
+    elif difficulty == "hard":
+        chosen = ranked[:count]
+    else:
+        start = min(3, max(0, len(ranked) - count))
+        chosen = ranked[start:start + count] if len(ranked) >= count else ranked
+    random.shuffle(chosen)
+    return chosen[:count]
+
+def _vocab_extractive(text, n, language, kind='mcq', difficulty='medium', weak_terms=None):
     """No-LLM fallback for word lists. Only works when the list itself
     carries meanings; a bare word list needs the LLM's lexical knowledge,
     so return [] (refund) instead of nonsense fill-in-the-blank questions."""
@@ -2575,8 +3455,15 @@ def _vocab_extractive(text, n, language, kind='mcq', difficulty='medium'):
     elif difficulty == 'hard':
         pool = pool[-max(n*3, 12):]
     random.shuffle(pool)
+    # Step 8: previously missed words first (weak share), then fresh words.
+    weak = {str(w).strip().lower() for w in (weak_terms or [])}
+    if weak and n >= 2:
+        weak_pool = [e for e in pool if e[0].lower() in weak]
+        fresh = [e for e in pool if e[0].lower() not in weak]
+        keep = min(len(weak_pool), max(1, round(n * WEAK_FOCUS_PCT / 100)))
+        pool = weak_pool[:keep] + fresh + weak_pool[keep:]
     if kind == 'cards':
-        return [Card(e[0] + (f" ({e[1]})" if e[1] else ""), e[3])
+        return [Card(e[0] + (f" ({e[1]})" if e[1] else ""), e[3], concept=e[0])
                 for e in pool[:n]]
     qs = []
     for i, entry in enumerate(pool[:n]):
@@ -2606,7 +3493,7 @@ def _vocab_extractive(text, n, language, kind='mcq', difficulty='medium'):
             expl = (f'💡 الشرح: معنى "{word}" هو: {meaning}' if lang == 'ar'
                     else f'💡 Explanation: "{word}" means {meaning}.')
             qs.append(Question(statement, list(TF_OPTIONS[lang]),
-                               1 if make_false else 0, expl, kind='tf'))
+                               1 if make_false else 0, expl, kind='tf', concept=word))
         else:
             if len(distractors) < 3:
                 continue
@@ -2616,20 +3503,17 @@ def _vocab_extractive(text, n, language, kind='mcq', difficulty='medium'):
                      else f'What does "{word}" mean?')
             expl = (f'💡 الشرح: معنى "{word}" هو: {meaning}' if lang == 'ar'
                     else f'💡 Explanation: "{word}" means {meaning}.')
-            qs.append(Question(qtext, options, options.index(meaning), expl))
+            qs.append(Question(qtext, options, options.index(meaning), expl, concept=word))
     return qs
 
-def extractive_questions(text: str, n: int, difficulty='medium', language='auto'):
+def extractive_questions(text: str, n: int, difficulty='medium', language='auto', user_id=None):
     text = strip_non_study_material(text)
-    vocab_qs = _vocab_extractive(text, n, language, 'mcq', difficulty)
+    weak_terms = _weak_focus_terms(user_id, text)
+    vocab_qs = _vocab_extractive(text, n, language, 'mcq', difficulty, weak_terms)
     if vocab_qs is not None:
         return vocab_qs
-    sentences = _sentences(text)
-    # easy: shorter sentences; hard: longer/denser sentences first
-    sentences.sort(key=len, reverse=(difficulty == 'hard'))
-    if difficulty == 'medium': random.shuffle(sentences)
+    sentences = _rank_sentences(_sentences(text), n, difficulty, weak_terms)
     vocab = list({t for s in sentences for t in _terms(s)})
-    random.shuffle(sentences)
     qs, seen_q = [], set()
     pool = (sentences * ((n // max(len(sentences), 1)) + 1)) if sentences else []
     for i, s in enumerate(pool):
@@ -2640,7 +3524,10 @@ def extractive_questions(text: str, n: int, difficulty='medium', language='auto'
             continue
         ranked = sorted(cand, key=len, reverse=(difficulty != 'easy'))
         answer = ranked[(i // max(len(sentences), 1)) % len(ranked)]
-        options = random.sample([v for v in vocab if v != answer], 3) + [answer]
+        distractors = _smart_distractors(answer, vocab, difficulty)
+        if len(distractors) < 3:
+            continue
+        options = distractors + [answer]
         random.shuffle(options)
         lang = resolve_language(language, text)
         head = "Fill in the blank:" if lang == "en" else "أكمل الفراغ:"
@@ -2651,16 +3538,16 @@ def extractive_questions(text: str, n: int, difficulty='medium', language='auto'
         if qtext in seen_q:
             continue
         seen_q.add(qtext)
-        qs.append(Question(qtext, options, options.index(answer), expl))
+        qs.append(Question(qtext, options, options.index(answer), expl, concept=answer))
     return qs
 
-def extractive_cards(text: str, n: int, difficulty='medium', language='auto'):
+def extractive_cards(text: str, n: int, difficulty='medium', language='auto', user_id=None):
     text = strip_non_study_material(text)
-    vocab_cards = _vocab_extractive(text, n, language, 'cards', difficulty)
+    weak_terms = _weak_focus_terms(user_id, text)
+    vocab_cards = _vocab_extractive(text, n, language, 'cards', difficulty, weak_terms)
     if vocab_cards is not None:
         return vocab_cards
-    sentences = _sentences(text)
-    random.shuffle(sentences)
+    sentences = _rank_sentences(_sentences(text), n, difficulty, weak_terms)
     cards = []
     for s in sentences:
         if len(cards) >= n:
@@ -2671,18 +3558,18 @@ def extractive_cards(text: str, n: int, difficulty='medium', language='auto'):
         answer = max(cand, key=len)
         head = "What is the missing word?" if resolve_language(language, text) == "en" else "ما الكلمة الناقصة؟"
         cards.append(Card(f"{head}\n{s.replace(answer, '_____', 1)}",
-                          f"{answer}\n\n{s}"))
+                          f"{answer}\n\n{s}", concept=answer))
     return cards
 
-def extractive_truefalse(text: str, n: int, difficulty='medium', language='auto'):
+def extractive_truefalse(text: str, n: int, difficulty='medium', language='auto', user_id=None):
     text = strip_non_study_material(text)
     """True statement = original sentence; false = key term swapped with another."""
-    vocab_qs = _vocab_extractive(text, n, language, 'tf', difficulty)
+    weak_terms = _weak_focus_terms(user_id, text)
+    vocab_qs = _vocab_extractive(text, n, language, 'tf', difficulty, weak_terms)
     if vocab_qs is not None:
         return vocab_qs
     lang = resolve_language(language, text)
-    sentences = _sentences(text)
-    random.shuffle(sentences)
+    sentences = _rank_sentences(_sentences(text), n, difficulty, weak_terms)
     vocab = list({t for s in sentences for t in _terms(s)})
     qs = []
     pool = (sentences * ((n // max(len(sentences), 1)) + 1)) if sentences else []
@@ -2697,25 +3584,25 @@ def extractive_truefalse(text: str, n: int, difficulty='medium', language='auto'
         if make_false:
             ranked = sorted(cand, key=len, reverse=True)
             answer = ranked[(i // max(len(sentences), 1)) % len(ranked)]
-            others = [v for v in vocab if v != answer]
+            others = _smart_distractors(answer, vocab, difficulty, count=1)
             if not others:
                 continue
-            statement = s.replace(answer, random.choice(others), 1)
+            statement = s.replace(answer, others[0], 1)
             correct = 1
         expl = (f"💡 Explanation: the original text says: {s}" if lang == "en"
                 else f"💡 الشرح: النص الأصلي يقول: {s}")
         qs.append(Question(statement, list(TF_OPTIONS[lang]), correct, expl, kind="tf"))
     return qs
 
-def make_questions(text, n, difficulty='medium', language='auto', kind='mcq', cap=None):
+def make_questions(text, n, difficulty='medium', language='auto', kind='mcq', cap=None, user_id=None):
     n = max(1, min(n, cap or MAX_QUESTIONS))
     if kind == "tf":
-        return (llm_questions(text, n, difficulty, language, kind="tf")
-                or extractive_truefalse(text, n, difficulty, language))
-    return (llm_questions(text, n, difficulty, language)
-            or extractive_questions(text, n, difficulty, language))
+        return (llm_questions(text, n, difficulty, language, kind="tf", user_id=user_id)
+                or extractive_truefalse(text, n, difficulty, language, user_id=user_id))
+    return (llm_questions(text, n, difficulty, language, user_id=user_id)
+            or extractive_questions(text, n, difficulty, language, user_id=user_id))
 
-def make_exam_questions(text, n, difficulty='medium', language='auto', cap=None):
+def make_exam_questions(text, n, difficulty='medium', language='auto', cap=None, user_id=None):
     """Mixed exam: ~70% multiple-choice + ~30% true/false, shuffled."""
     cap = cap or EXAM_MAX_QUESTIONS
     n = max(1, min(n, cap))
@@ -2725,12 +3612,12 @@ def make_exam_questions(text, n, difficulty='medium', language='auto', cap=None)
         # instead of waiting for one then the other.
         with ThreadPoolExecutor(max_workers=2) as ex:
             f_mcq = ex.submit(make_questions, text, n - tf_n, difficulty, language,
-                              cap=cap)
+                              cap=cap, user_id=user_id)
             f_tf = ex.submit(make_questions, text, tf_n, difficulty, language,
-                             kind="tf", cap=cap)
+                             kind="tf", cap=cap, user_id=user_id)
             qs = f_mcq.result() + f_tf.result()
     else:
-        qs = make_questions(text, n, difficulty, language, cap=cap)
+        qs = make_questions(text, n, difficulty, language, cap=cap, user_id=user_id)
     # Dedup across MCQ + true/false (same question / same vocabulary target).
     seen, unique = set(), []
     for q in qs:
@@ -2740,12 +3627,12 @@ def make_exam_questions(text, n, difficulty='medium', language='auto', cap=None)
     random.shuffle(unique)
     return unique[:n]
 
-def make_cards(text, n, difficulty='medium', language='auto', cap=None):
+def make_cards(text, n, difficulty='medium', language='auto', cap=None, user_id=None):
     n = max(1, min(n, cap or MAX_QUESTIONS))
-    return (llm_cards(text, n, difficulty, language)
-            or extractive_cards(text, n, difficulty, language))
+    return (llm_cards(text, n, difficulty, language, user_id=user_id)
+            or extractive_cards(text, n, difficulty, language, user_id=user_id))
 
-def make_summary(text, language='auto'):
+def make_summary(text, language='auto', user_id=None):
     text = strip_non_study_material(text)
     entries, ratio = _vocab_info(text)
     try:
@@ -2761,16 +3648,26 @@ def make_summary(text, language='auto'):
                 "knowledge for meanings. Be concise.\n\nWORD LIST (sample):\n"
                 + _vocab_sample(entries, 12))
         else:
+            weak_terms = _weak_focus_terms(user_id, text)
+            blueprint, classification, weak_terms = _build_blueprint(
+                text, 12, "medium", kind="summary", user_id=user_id,
+                weak_terms=weak_terms)
             prompt = (
                 f"Summarize the material below {_lang_instruction(language)} for a student. "
                 + _content_style_guidance(text)
-                + "Adapt the summary shape to the content type (main idea and key "
-                "points for prose; rules and exceptions for law/policy; steps for "
-                "procedures; key values/trends for tables; formulas and when to use "
-                "them for math; chronology for history). End with important terms "
-                "and 3 likely exam questions with brief answers. Base facts only on "
-                "the material; do not invent facts. Be concise.\n\nMATERIAL:\n"
-                + _representative_text(text, 12))
+                + "Use the idea units in the blueprint as the coverage map: "
+                "cover every major idea unit, in document order, without "
+                "repeating the same point. Adapt the summary shape to the "
+                "content type (main idea and key points for prose; rules and "
+                "exceptions for law/policy; steps for procedures; key "
+                "values/trends for tables; formulas and when to use them for "
+                "math; chronology for history). "
+                + (f"Give extra attention to these concepts the learner "
+                   f"previously missed: {', '.join(weak_terms)}. "
+                   if weak_terms else "")
+                + "End with important terms and 3 likely exam questions with "
+                "brief answers. Base facts only on the material; do not "
+                "invent facts. Be concise.\n\n" + blueprint)
         content = llm_chat([{"role": "user", "content": prompt}],
             max_output_tokens=1800, thinking_budget=0)
         if content: return content.strip()[:3900]
@@ -2780,8 +3677,8 @@ def make_summary(text, language='auto'):
         return ("📝 قائمة كلمات\n\n"
                 f"عدد الكلمات المكتشفة: {len(entries)} تقريبًا.\n"
                 "أمثلة من القائمة:\n"
-                + "\n".join("• " + e[0] + (f" — {e[3] or EN_AR_DICT.get(e[0].lower(), '')}".rstrip(" —")
-                            if (e[3] or EN_AR_DICT.get(e[0].lower())) else "")
+                + "\n".join("• " + e[0] + (f" — {e[3] or _BASIC_EN_AR.get(e[0].lower(), '')}".rstrip(" —")
+                            if (e[3] or _BASIC_EN_AR.get(e[0].lower())) else "")
                             for e in sample))[:3900]
     sents = sorted(_sentences(text), key=len, reverse=True)[:8]
     terms = list(dict.fromkeys(t for s in sents for t in _terms(s)))[:15]
@@ -3323,13 +4220,13 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
     try:
         async with _generation_sem:
             if mode == "cards":
-                cards = await asyncio.to_thread(make_cards, text, count, difficulty, eff_lang, cap=count)
+                cards = await asyncio.to_thread(make_cards, text, count, difficulty, eff_lang, cap=count, user_id=user.id)
             elif mode == "exam":
-                qs = await asyncio.to_thread(make_exam_questions, text, count, difficulty, eff_lang, cap=count)
+                qs = await asyncio.to_thread(make_exam_questions, text, count, difficulty, eff_lang, cap=count, user_id=user.id)
             elif mode == "truefalse":
-                qs = await asyncio.to_thread(make_questions, text, count, difficulty, eff_lang, "tf", cap=count)
+                qs = await asyncio.to_thread(make_questions, text, count, difficulty, eff_lang, "tf", cap=count, user_id=user.id)
             else:
-                qs = await asyncio.to_thread(make_questions, text, count, difficulty, eff_lang, cap=count)
+                qs = await asyncio.to_thread(make_questions, text, count, difficulty, eff_lang, cap=count, user_id=user.id)
     except Exception:
         log.exception("generation failed mode=%s", mode)
         cards, qs = [], []
@@ -3610,7 +4507,7 @@ async def summary_cmd(update, ctx):
         await update.message.reply_text("أجهز الملخص… 📝")
     try:
         async with _generation_sem:
-            summary = await asyncio.to_thread(make_summary, text, get_language(user.id))
+            summary = await asyncio.to_thread(make_summary, text, get_language(user.id), user_id=user.id)
     except Exception:
         log.exception("summary generation failed")
         refund(user.id, total_cost, "summary")
