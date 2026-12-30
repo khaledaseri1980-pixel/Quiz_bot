@@ -6,8 +6,10 @@ language Arabic/English/auto (/language), flashcards (flip/know/don't),
 image questions via optional vision LLM or Tesseract OCR (Arabic+English),
 per-question timer, persistent results + leaderboard + mistake review (SQLite).
 Token: TELEGRAM_BOT_TOKEN env var (never hardcode / never paste in chat).
-Optional LLM: OPENAI_API_KEY (+ OPENAI_MODEL, OPENAI_BASE_URL).
-Without LLM, falls back to extractive cloze generation + OCR for images.
+Optional LLM: GEMINI_API_KEY (+ GEMINI_MODEL) preferred, OPENAI_API_KEY
+(+ OPENAI_MODEL, OPENAI_BASE_URL) as fallback. Smart questions/explanations/
+summary/flashcards and image vision use whichever key is set (Gemini first).
+Without any LLM key, falls back to extractive cloze generation + OCR.
 """
 import asyncio, base64, io, json, os, random, re, logging, secrets, sqlite3, threading, time
 from collections import defaultdict, deque
@@ -63,8 +65,6 @@ REMINDER_WINDOW_MINUTES = int(os.getenv("QUIZ_REMINDER_WINDOW_MINUTES", "120"))
 REENGAGE_AFTER_DAYS = int(os.getenv("QUIZ_REENGAGE_AFTER_DAYS", "3"))
 REENGAGE_COOLDOWN_DAYS = int(os.getenv("QUIZ_REENGAGE_COOLDOWN_DAYS", "7"))
 CHALLENGE_EXPIRY_DAYS = int(os.getenv("QUIZ_CHALLENGE_EXPIRY_DAYS", "30"))
-DAILY_REWARD_TOKENS = int(os.getenv("QUIZ_DAILY_REWARD_TOKENS", "2"))
-CERTIFICATE_MIN_PCT = int(os.getenv("QUIZ_CERTIFICATE_MIN_PCT", "80"))
 TEACHER_TOKENS = int(os.getenv("QUIZ_TEACHER_TOKENS", "2000"))
 TEACHER_STARS = int(os.getenv("QUIZ_TEACHER_STARS", "1200"))
 GROUP_TOKENS = int(os.getenv("QUIZ_GROUP_TOKENS", "5000"))
@@ -128,20 +128,11 @@ def init_db():
             CREATE TABLE IF NOT EXISTS challenge_results(
               id INTEGER PRIMARY KEY, code TEXT, user_id INTEGER, name TEXT,
               score INTEGER, total INTEGER, created TEXT, UNIQUE(code,user_id));
-            CREATE TABLE IF NOT EXISTS coupons(
-              code TEXT PRIMARY KEY, discount_pct INTEGER, max_uses INTEGER,
-              used INTEGER DEFAULT 0, expires TEXT, created_by INTEGER, created TEXT);
-            CREATE TABLE IF NOT EXISTS coupon_redemptions(
-              id INTEGER PRIMARY KEY, code TEXT, user_id INTEGER, plan TEXT,
-              stars_paid INTEGER, created TEXT, UNIQUE(code,user_id));
             CREATE TABLE IF NOT EXISTS classes(
               code TEXT PRIMARY KEY, owner_id INTEGER, name TEXT, created TEXT);
             CREATE TABLE IF NOT EXISTS class_members(
               code TEXT, user_id INTEGER, name TEXT, joined TEXT,
               PRIMARY KEY(code,user_id));
-            CREATE TABLE IF NOT EXISTS daily_answers(
-              user_id INTEGER, day TEXT, correct INTEGER, created TEXT,
-              PRIMARY KEY(user_id,day));
             CREATE TABLE IF NOT EXISTS support_tickets(
               id INTEGER PRIMARY KEY, user_id INTEGER, name TEXT, username TEXT,
               text TEXT, status TEXT DEFAULT 'open', created TEXT);
@@ -525,11 +516,64 @@ def ocr_image(data: bytes) -> str:
         log.warning("OCR failed: %s", e)
         return ""
 
-def llm_chat(messages, timeout=60):
-    key = os.getenv("OPENAI_API_KEY")
-    if not key:
-        return None
+def _gemini_parts(content):
+    """OpenAI-style message content -> Gemini parts (text + inline images)."""
+    if isinstance(content, str):
+        return [{"text": content}]
+    parts = []
+    for item in content or []:
+        if not isinstance(item, dict):
+            parts.append({"text": str(item)})
+        elif item.get("type") == "text":
+            parts.append({"text": item.get("text", "")})
+        elif item.get("type") == "image_url":
+            url = (item.get("image_url") or {}).get("url", "")
+            m = re.match(r"data:([^;]+);base64,(.*)", url, re.S)
+            if m:
+                parts.append({"inline_data": {"mime_type": m.group(1), "data": m.group(2)}})
+            elif url:
+                parts.append({"text": f"[image: {url}]"})
+    return parts or [{"text": ""}]
+
+def _gemini_chat(messages, timeout=60, json_mode=False):
+    """Google Gemini generateContent REST (no SDK needed). Key in header,
+    never in the URL. Model: GEMINI_MODEL (default gemini-2.5-flash)."""
+    import urllib.request, urllib.parse
+    key = os.getenv("GEMINI_API_KEY")
+    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip().removeprefix("models/")
+    contents, system = [], []
+    for msg in messages:
+        role = msg.get("role", "user")
+        if role == "system":
+            system.extend(_gemini_parts(msg.get("content", "")))
+        else:
+            contents.append({"role": "model" if role == "assistant" else "user",
+                             "parts": _gemini_parts(msg.get("content", ""))})
+    body = {"contents": contents,
+            "generationConfig": {"temperature": 0.4, "maxOutputTokens": 8192}}
+    if system:
+        body["systemInstruction"] = {"parts": system}
+    if json_mode:
+        body["generationConfig"]["responseMimeType"] = "application/json"
+    url = ("https://generativelanguage.googleapis.com/v1beta/models/"
+           + urllib.parse.quote(model, safe="") + ":generateContent")
+    req = urllib.request.Request(
+        url, data=json.dumps(body).encode(),
+        headers={"x-goog-api-key": key, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.load(r)
+    texts = []
+    for cand in data.get("candidates") or []:
+        for part in (cand.get("content") or {}).get("parts") or []:
+            if part.get("text"):
+                texts.append(part["text"])
+    if not texts:
+        raise RuntimeError(f"Gemini empty/blocked response: {str(data)[:300]}")
+    return "".join(texts)
+
+def _openai_chat(messages, timeout=60):
     import urllib.request
+    key = os.getenv("OPENAI_API_KEY")
     base = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
     model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
     req = urllib.request.Request(
@@ -539,9 +583,30 @@ def llm_chat(messages, timeout=60):
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)["choices"][0]["message"]["content"]
 
+def llm_chat(messages, timeout=60, json_mode=False):
+    """Gemini first (GEMINI_API_KEY), OpenAI-compatible fallback.
+    Returns None when no key is set (callers then use extractive fallback)."""
+    if os.getenv("GEMINI_API_KEY"):
+        try:
+            return _gemini_chat(messages, timeout=timeout, json_mode=json_mode)
+        except Exception as e:
+            if not os.getenv("OPENAI_API_KEY"):
+                raise
+            log.warning("Gemini failed, falling back to OpenAI: %s", e)
+    if os.getenv("OPENAI_API_KEY"):
+        return _openai_chat(messages, timeout=timeout)
+    return None
+
+def llm_provider() -> str:
+    if os.getenv("GEMINI_API_KEY"):
+        return f"Gemini ({os.getenv('GEMINI_MODEL', 'gemini-2.5-flash')})"
+    if os.getenv("OPENAI_API_KEY"):
+        return f"OpenAI ({os.getenv('OPENAI_MODEL', 'gpt-4o-mini')})"
+    return "بدون LLM (استخلاصي)"
+
 def vision_image_text(data: bytes, mime: str = "image/jpeg") -> str:
     """Optional vision LLM: transcribe image (incl. existing questions) verbatim."""
-    if not os.getenv("OPENAI_API_KEY"):
+    if not (os.getenv("GEMINI_API_KEY") or os.getenv("OPENAI_API_KEY")):
         return ""
     try:
         b64 = base64.b64encode(data).decode()
@@ -581,9 +646,13 @@ def llm_questions(text: str, n: int, difficulty='medium', language='auto', kind=
                "options must be exactly the two true/false labels in the question language "
                "(صح/خطأ or True/False), correct=0 for true, 1 for false. "
                if kind == "tf" else "Each: 4 options, exactly one correct, ")
-            + "short explanation of WHY the correct answer is right (2-3 sentences, teaching style). Reply ONLY with JSON: "
+            + "Base every question ONLY on facts in the text (no outside knowledge, no invented "
+            "facts); distractors must be plausible but clearly wrong from the text; vary the "
+            "position of the correct option; never use 'all of the above'. "
+            "short explanation of WHY the correct answer is right (2-3 sentences, teaching style, "
+            "referencing the text). Reply ONLY with JSON: "
             '{"questions":[{"text":str,"options":[str,str,str,str],'
-            '"correct":int,"explanation":str}]}\n\nTEXT:\n' + text[:12000]}])
+            '"correct":int,"explanation":str}]}\n\nTEXT:\n' + text[:12000]}], json_mode=True)
         if not content:
             return None
         qs = []
@@ -603,8 +672,8 @@ def llm_cards(text: str, n: int, difficulty='medium', language='auto'):
         content = llm_chat([{"role": "user", "content":
             f"From the text below, create {n} study flashcards (difficulty: {difficulty}) "
             f"{_lang_instruction(language)}. Front: a term or short question. Back: concise answer/"
-            "definition. Reply ONLY with JSON: "
-            '{"cards":[{"front":str,"back":str}]}\n\nTEXT:\n' + text[:12000]}])
+            "definition based only on the text. Reply ONLY with JSON: "
+            '{"cards":[{"front":str,"back":str}]}\n\nTEXT:\n' + text[:12000]}], json_mode=True)
         if not content:
             return None
         cards = [Card(str(c["front"]), str(c["back"]))
@@ -731,7 +800,8 @@ def make_summary(text, language='auto'):
         content = llm_chat([{"role": "user", "content":
             f"Summarize the text below {_lang_instruction(language)} for a student: main idea, "
             "key points as bullets, important terms with brief definitions, and "
-            "3 likely exam questions. Be concise.\n\nTEXT:\n" + text[:12000]}])
+            "3 likely exam questions with brief answers. Base it only on the text; "
+            "do not invent facts. Be concise.\n\nTEXT:\n" + text[:12000]}])
         if content: return content.strip()[:3900]
     except Exception: log.warning("LLM summary failed", exc_info=True)
     sents = sorted(_sentences(text), key=len, reverse=True)[:8]
@@ -746,7 +816,9 @@ async def guard(update: Update) -> bool:
         return False
     now = time.time()
     if now - _last_request.get(user.id, 0) < COOLDOWN_SECONDS:
-        await update.message.reply_text(f"انتظر {COOLDOWN_SECONDS} ثانية بين كل طلب 🙏")
+        kb = main_menu_kb() if update.effective_chat and update.effective_chat.type == "private" else None
+        await update.message.reply_text(f"انتظر {COOLDOWN_SECONDS} ثانية بين كل طلب 🙏",
+                                        reply_markup=kb)
         return False
     _last_request[user.id] = now
     touch_user(user.id, display_name(user),
@@ -759,6 +831,80 @@ def blocked(update) -> bool:
 
 def display_name(user) -> str:
     return (user.first_name or user.username or "مستخدم")[:30]
+
+class _NavMessage:
+    """Button-navigation message: reply_text edits the tapped message in
+    place instead of sending a new menu/screen each time."""
+    def __init__(self, message):
+        object.__setattr__(self, "_msg", message)
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_msg"), name)
+    def __setattr__(self, name, value):
+        setattr(object.__getattribute__(self, "_msg"), name, value)
+    async def reply_text(self, text, **kwargs):
+        msg = object.__getattribute__(self, "_msg")
+        edit_kwargs = {k: v for k, v in kwargs.items()
+                       if k in ("reply_markup", "parse_mode", "entities",
+                                "disable_web_page_preview", "link_preview_options")}
+        try:
+            await msg.edit_text(text, **edit_kwargs)
+            return msg
+        except Exception as e:
+            if "not modified" in str(e).lower():
+                return msg
+            log.warning("nav edit failed; sending new message", exc_info=True)
+        return await msg.reply_text(text, **kwargs)
+    async def reply_document(self, document, **kwargs):
+        # A document cannot replace a text message: send the file, then turn
+        # the navigation message into the completion screen.
+        msg = object.__getattribute__(self, "_msg")
+        kb = kwargs.pop("reply_markup", None)
+        sent = await msg.reply_document(document, **kwargs)
+        if kb is not None:
+            try:
+                await msg.edit_text(kwargs.get("caption") or "تم ✅", reply_markup=kb)
+            except Exception:
+                pass
+        return sent
+
+class _NavUpdate:
+    """Update shim for button taps: handlers replying via update.message
+    edit the tapped message in place (see _NavMessage)."""
+    def __init__(self, cq):
+        self.effective_chat = cq.message.chat
+        self.effective_user = cq.from_user
+        self.message = _NavMessage(cq.message)
+        self.callback_query = cq
+
+def _set_pending(ctx, kind, message, prompt="", cancel="menu:main", **extra):
+    ctx.user_data["pending_input"] = {
+        "kind": kind, "chat_id": message.chat_id, "message_id": message.message_id,
+        "prompt": prompt, "cancel": cancel, **extra}
+
+async def _edit_prompt(ctx, pending, update, text, reply_markup=None):
+    """Edit the bot prompt message the user just answered; fall back to a
+    new message if it can no longer be edited. Returns message_id used."""
+    chat_id, message_id = pending.get("chat_id"), pending.get("message_id")
+    if chat_id and message_id:
+        try:
+            await ctx.bot.edit_message_text(text, chat_id=chat_id,
+                                            message_id=message_id,
+                                            reply_markup=reply_markup)
+            return message_id
+        except Exception as e:
+            if "not modified" in str(e).lower():
+                return message_id
+            log.warning("prompt edit failed; sending new message", exc_info=True)
+    sent = await update.message.reply_text(text, reply_markup=reply_markup)
+    return sent.message_id
+
+async def _retry_pending(update, ctx, pending, error):
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+        "↩️ الرجوع", callback_data=pending.get("cancel") or "menu:main")]])
+    text = error + ("\n\n" + pending["prompt"] if pending.get("prompt") else "")
+    pending["message_id"] = await _edit_prompt(ctx, pending, update, text, kb)
+    pending["chat_id"] = update.effective_chat.id
+    ctx.user_data["pending_input"] = pending
 
 # ---------- directive parsing (caption / first line) ----------
 def parse_directive(raw: str):
@@ -810,7 +956,8 @@ async def send_question(key, ctx):
     s.answered = False
     kb = InlineKeyboardMarkup(
         [[InlineKeyboardButton(f"{chr(65+i)}. {opt}", callback_data=f"ans:{s.idx}:{i}")]
-         for i, opt in enumerate(q.options)])
+         for i, opt in enumerate(q.options)]
+        + [[InlineKeyboardButton("↩️ الرجوع", callback_data="menu:cancel")]])
     timer = f" ⏱ {s.per_q_seconds} ثانية" if s.per_q_seconds else ""
     head = f"السؤال {s.idx+1}/{len(s.questions)}{timer}"
     if s.exam and s.total_seconds:
@@ -912,8 +1059,7 @@ async def _resolve(key, ctx, chosen, cq=None):
             [InlineKeyboardButton("🔍 مراجعة أخطائي", callback_data="mistakes:show")],
             [InlineKeyboardButton("🔁 إعادة اختبار الأخطاء", callback_data="mistakes:retry")],
             [InlineKeyboardButton("⚔️ تحدَّ صديقًا بنفس الأسئلة", callback_data="challenge:create")],
-            [InlineKeyboardButton("📄 تصدير PDF", callback_data="export:questions"),
-             InlineKeyboardButton("🏠 القائمة", callback_data="menu:main")],
+            [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")],
         ])
     else:
         lines.append("بدون أخطاء! 🎉")
@@ -921,8 +1067,7 @@ async def _resolve(key, ctx, chosen, cq=None):
     if kb is None:
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("⚔️ تحدَّ صديقًا بنفس الأسئلة", callback_data="challenge:create")],
-            [InlineKeyboardButton("📄 تصدير PDF", callback_data="export:questions"),
-             InlineKeyboardButton("🏠 القائمة", callback_data="menu:main")]])
+            [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]])
     del SESSIONS[key]
     await ctx.bot.send_message(chat_id, "\n".join(lines), reply_markup=kb)
 
@@ -974,16 +1119,13 @@ async def finish_exam(key, ctx, cq=None):
             yours = "⏰ لم تُجب" if a < 0 else q.options[a]
             lines.append(f"{i}. {q.text[:160]}\nإجابتك: {yours} | الصحيحة: {q.options[q.correct]}"
                          + (f"\n{q.explanation}" if q.explanation else ""))
-        if len(wrong) > 10: lines.append(f"…و{len(wrong)-10} أخطاء أخرى في /mistakes")
+        if len(wrong) > 10: lines.append(f"…و{len(wrong)-10} أخطاء أخرى في «أخطائي»")
     else:
         lines.append("بدون أخطاء! 🏆")
     kb_rows = []
     if wrong:
         kb_rows.append([InlineKeyboardButton("🔁 إعادة اختبار الأخطاء", callback_data="mistakes:retry")])
-    if pct >= CERTIFICATE_MIN_PCT:
-        kb_rows.append([InlineKeyboardButton("🏅 شهادة إتمام PDF", callback_data="export:certificate")])
-    kb_rows.append([InlineKeyboardButton("⚔️ تحدَّ صديقًا", callback_data="challenge:create"),
-                    InlineKeyboardButton("📄 تصدير PDF", callback_data="export:questions")])
+    kb_rows.append([InlineKeyboardButton("⚔️ تحدَّ صديقًا", callback_data="challenge:create")])
     kb_rows.append([InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")])
     kb = InlineKeyboardMarkup(kb_rows)
     del SESSIONS[key]
@@ -1045,13 +1187,17 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
     limit = PAID_DAILY_GENERATIONS if bought > 0 else FREE_DAILY_GENERATIONS
     if generations_today(user.id) >= limit:
         await update.message.reply_text(
-            f"وصلت حد اليوم ({limit} عملية توليد). جرّب بكرة، أو اشحن توكنز من /buy لرفع الحد 🙏")
+            f"وصلت حد اليوم ({limit} عملية توليد). جرّب بكرة، أو اشحن توكنز لرفع الحد 🙏",
+            reply_markup=main_menu_kb())
         return
     ok, bal = charge(user.id, display_name(user), cost, f"{mode}:{difficulty}:{eff_lang}")
     if not ok:
         await update.message.reply_text(
-            f"رصيدك {bal} توكن، وهذه العملية تحتاج {cost} توكن 🪙\n"
-            "اشحن من /buy أو شوف رصيدك /balance")
+            f"رصيدك {bal} توكن، وهذه العملية تحتاج {cost} توكن 🪙",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⭐ شراء توكنز", callback_data="menu:buy"),
+                 InlineKeyboardButton("🪙 رصيدي", callback_data="menu:balance")],
+                [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]]))
         return
     async with _generation_sem:
         if mode == "cards":
@@ -1065,7 +1211,8 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
     if mode == "cards":
         if not cards:
             refund(user.id, cost, mode)
-            await update.message.reply_text("ما قدرت أطلع بطاقات من هذا المحتوى، ورجعنا لك التوكنز. جرّب نصًا أطول.")
+            await update.message.reply_text("ما قدرت أطلع بطاقات من هذا المحتوى، ورجعنا لك التوكنز. جرّب نصًا أطول.",
+                                            reply_markup=main_menu_kb())
             return
         key = (update.effective_chat.id, user.id)
         DECKS[key] = Deck(cards=cards)
@@ -1077,7 +1224,8 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
     if not qs:
         refund(user.id, cost, mode)
         await update.message.reply_text(
-            "ما قدرت أطلع أسئلة من هذا المحتوى، ورجعنا لك التوكنز. جرّب نصًا أطول أو صورة أوضح.")
+            "ما قدرت أطلع أسئلة من هذا المحتوى، ورجعنا لك التوكنز. جرّب نصًا أطول أو صورة أوضح.",
+            reply_markup=main_menu_kb())
         return
     await update.message.reply_text(f"🪙 خصمنا {cost} توكن، باقي {bal}")
     await begin_quiz_questions(update, ctx, qs, mode=mode, per_q_seconds=seconds,
@@ -1089,7 +1237,9 @@ async def send_card(key, ctx, edit_msg=None):
     d = DECKS[key]
     card = d.cards[d.idx]
     d.flipped = False
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("اقلب البطاقة 🔄", callback_data="card:flip")]])
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("اقلب البطاقة 🔄", callback_data="card:flip")],
+        [InlineKeyboardButton("↩️ الرجوع", callback_data="menu:cancel")]])
     body = f"🃏 بطاقة {d.idx+1}/{len(d.cards)}\n\n{card.front}"
     if edit_msg:
         await edit_msg.edit_text(body, reply_markup=kb)
@@ -1102,25 +1252,25 @@ async def on_card(update, ctx):
     key = (cq.message.chat_id, cq.from_user.id)
     d = DECKS.get(key)
     action = cq.data.split(":")[1]
+    ctx.user_data.pop("pending_input", None)
     if action == "review_unknown":
         # unknown deck stored in user_data at finish
         cards = ctx.user_data.pop("unknown_cards", [])
         if not cards:
-            await cq.edit_message_text("ما فيه بطاقات للمراجعة.")
+            await cq.edit_message_text("ما فيه بطاقات للمراجعة.", reply_markup=main_menu_kb())
             return
         DECKS[key] = Deck(cards=cards)
-        await cq.edit_message_text(f"مراجعة {len(cards)} بطاقة ما عرفتها 💪")
-        await send_card(key, ctx)
+        await send_card(key, ctx, edit_msg=cq.message)
         return
     if not d or d.idx >= len(d.cards):
         return
     card = d.cards[d.idx]
     if action == "flip" and not d.flipped:
         d.flipped = True
-        kb = InlineKeyboardMarkup([[
-            InlineKeyboardButton("أعرفها ✅", callback_data="card:know"),
-            InlineKeyboardButton("ما أعرفها ❌", callback_data="card:dont"),
-        ]])
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("أعرفها ✅", callback_data="card:know"),
+             InlineKeyboardButton("ما أعرفها ❌", callback_data="card:dont")],
+            [InlineKeyboardButton("↩️ الرجوع", callback_data="menu:cancel")]])
         await cq.edit_message_text(
             f"🃏 بطاقة {d.idx+1}/{len(d.cards)}\n\n{card.front}\n\n———\n{card.back}",
             reply_markup=kb)
@@ -1136,16 +1286,18 @@ async def on_card(update, ctx):
             return
         total = len(d.cards)
         pct = round(100 * d.known / total)
-        kb = None
+        kb_rows = []
         if d.unknown:
             ctx.user_data["unknown_cards"] = d.unknown
-            kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+            kb_rows.append([InlineKeyboardButton(
                 f"🔁 مراجعة اللي ما عرفتها ({len(d.unknown)})",
-                callback_data="card:review_unknown")]])
+                callback_data="card:review_unknown")])
+        kb_rows.append([InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")])
+        kb = InlineKeyboardMarkup(kb_rows)
         del DECKS[key]
         await cq.edit_message_text(
             f"انتهت البطاقات! 🃏\nعرفتها: {d.known}/{total} ({pct}%)\n"
-            "أرسل محتوى جديد أو /cards لبطاقات جديدة.", reply_markup=kb)
+            "أرسل محتوى جديد لبطاقات جديدة، أو ارجع للقائمة 👇", reply_markup=kb)
 
 # ---------- mistake review ----------
 def mistakes_text(rows):
@@ -1165,7 +1317,7 @@ def mistakes_text(rows):
 
 def mistakes_kb(rows):
     if not rows:
-        return None
+        return _back_kb("study", "↩️ حسابي وتقدمي")
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🔁 إعادة اختبار الأخطاء", callback_data="mistakes:retry")],
         [InlineKeyboardButton("🗑 مسح الأخطاء", callback_data="mistakes:clear")],
@@ -1185,9 +1337,9 @@ async def retry_mistakes(update, ctx, cq=None):
     if not rows:
         msg = "ما عندك أخطاء محفوظة لإعادتها 🎉"
         if cq:
-            await cq.edit_message_text(msg)
+            await cq.edit_message_text(msg, reply_markup=_back_kb("study", "↩️ حسابي وتقدمي"))
         else:
-            await update.message.reply_text(msg)
+            await update.message.reply_text(msg, reply_markup=_back_kb("study", "↩️ حسابي وتقدمي"))
         return
     qs = []
     for r in rows:
@@ -1202,12 +1354,13 @@ async def retry_mistakes(update, ctx, cq=None):
     class _Shim:
         effective_chat = type("C", (), {"id": chat_id})()
         effective_user = user
-        message = cq.message if cq else update.message
+        message = _NavMessage(cq.message) if cq else update.message
     await begin_quiz_questions(_Shim(), ctx, qs, mode="mistakes")
 
 async def on_mistakes_cb(update, ctx):
     cq = update.callback_query
     await cq.answer()
+    ctx.user_data.pop("pending_input", None)
     action = cq.data.split(":")[1]
     if action == "show":
         rows = await asyncio.to_thread(get_mistakes, cq.from_user.id, 10)
@@ -1216,7 +1369,8 @@ async def on_mistakes_cb(update, ctx):
         await retry_mistakes(update, ctx, cq=cq)
     elif action == "clear":
         await asyncio.to_thread(clear_mistakes, cq.from_user.id)
-        await cq.edit_message_text("انمسحت أخطاؤك المحفوظة 🗑")
+        await cq.edit_message_text("انمسحت أخطاؤك المحفوظة 🗑",
+                                   reply_markup=_back_kb("study", "↩️ حسابي وتقدمي"))
 
 # ---------- results / leaderboard ----------
 async def results_cmd(update, ctx):
@@ -1233,9 +1387,11 @@ async def results_cmd(update, ctx):
     try:
         rows, agg = await asyncio.to_thread(fetch)
     except Exception:
-        await update.message.reply_text("النتائج غير متاحة حاليًا."); return
+        await update.message.reply_text("النتائج غير متاحة حاليًا.",
+                                        reply_markup=_back_kb("study", "↩️ حسابي وتقدمي")); return
     if not rows:
-        await update.message.reply_text("ما عندك نتائج بعد. أرسل PDF أو نص أو صورة وابدأ أول اختبار 📝")
+        await update.message.reply_text("ما عندك نتائج بعد. أرسل PDF أو نص أو صورة وابدأ أول اختبار 📝",
+                                        reply_markup=_back_kb("study", "↩️ حسابي وتقدمي"))
         return
     mode_ar = {"quiz": "عادي", "timed": "مؤقت ⏱", "truefalse": "صح/خطأ ✅❌",
                "exam": "امتحان 🎓", "mistakes": "مراجعة أخطاء 🔁"}
@@ -1247,7 +1403,8 @@ async def results_cmd(update, ctx):
         diff = DIFFICULTIES.get(r["difficulty"] or "medium", "")
         lines.append(f"• {date} — {r['score']}/{r['total']} ({r['pct']}%) "
                      f"{mode_ar.get(r['mode'], r['mode'])} {diff} — {mins}:{secs:02d}")
-    await update.message.reply_text("\n".join(lines))
+    await update.message.reply_text("\n".join(lines),
+                                    reply_markup=_back_kb("study", "↩️ حسابي وتقدمي"))
 
 async def leaderboard_cmd(update, ctx):
     if blocked(update):
@@ -1261,9 +1418,11 @@ async def leaderboard_cmd(update, ctx):
     try:
         rows = await asyncio.to_thread(fetch)
     except Exception:
-        await update.message.reply_text("الترتيب غير متاح حاليًا."); return
+        await update.message.reply_text("الترتيب غير متاح حاليًا.",
+                                        reply_markup=_back_kb("study", "↩️ حسابي وتقدمي")); return
     if not rows:
-        await update.message.reply_text("الترتيب فاضي بعد — كن أول واحد يكمّل اختبار 🏆")
+        await update.message.reply_text("الترتيب فاضي بعد — كن أول واحد يكمّل اختبار 🏆",
+                                        reply_markup=_back_kb("study", "↩️ حسابي وتقدمي"))
         return
     medals = ["🥇", "🥈", "🥉"]
     lines = ["🏆 ترتيب الأبطال (حسب مجموع النقاط):"]
@@ -1272,7 +1431,8 @@ async def leaderboard_cmd(update, ctx):
         you = " ← أنت" if r["user_id"] == update.effective_user.id else ""
         lines.append(f"{mark} {r['name'] or 'مستخدم'} — {r['pts']} نقطة | "
                      f"{r['n']} اختبار | متوسط {round(r['avg_pct'] or 0)}%{you}")
-    await update.message.reply_text("\n".join(lines))
+    await update.message.reply_text("\n".join(lines),
+                                    reply_markup=_back_kb("study", "↩️ حسابي وتقدمي"))
 
 
 # ---------- summary / wallet / plans / admin ----------
@@ -1280,18 +1440,21 @@ async def summary_cmd(update, ctx):
     if not await guard(update): return
     text = ctx.user_data.get("last_text")
     if not text:
-        await update.message.reply_text("أرسل PDF أو نص أو صورة أولًا، ثم /summary"); return
+        await update.message.reply_text("أرسل PDF أو نص أو صورة أولًا، ثم اختر «ملخص المحتوى» من قائمة الاختبار.",
+                                        reply_markup=_back_kb("tests", "↩️ أنواع الاختبار")); return
     user = update.effective_user
     ok, bal = charge(user.id, display_name(user), COST_SUMMARY, "summary")
     if not ok:
-        await update.message.reply_text(f"رصيدك {bal} توكن، والملخص يحتاج {COST_SUMMARY}. اشحن من /buy 🪙"); return
+        await update.message.reply_text(f"رصيدك {bal} توكن، والملخص يحتاج {COST_SUMMARY} 🪙",
+                                        reply_markup=InlineKeyboardMarkup([
+                                            [InlineKeyboardButton("⭐ شراء توكنز", callback_data="menu:buy")],
+                                            [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]])); return
     await update.message.reply_text("أجهز الملخص… 📝")
     async with _generation_sem:
         summary = await asyncio.to_thread(make_summary, text, get_language(user.id))
     ctx.user_data["last_summary"] = summary
     await update.message.reply_text(summary + f"\n\n🪙 خصمنا {COST_SUMMARY} توكن، باقي {bal}",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
-            "📄 تصدير الملخص PDF", callback_data="export:summary")]]))
+        reply_markup=_back_kb("tests", "↩️ أنواع الاختبار"))
 
 async def balance_cmd(update, ctx):
     if blocked(update): return
@@ -1300,22 +1463,23 @@ async def balance_cmd(update, ctx):
     await update.message.reply_text(
         f"🪙 رصيدك: {bal} توكن\n"
         f"التكلفة: سؤال/بطاقة = {COST_PER_QUESTION} توكن • صورة +{COST_IMAGE_EXTRA} • ملخص {COST_SUMMARY}\n"
-        f"عمليات اليوم: {generations_today(user.id)}\nللشحن: /buy")
+        f"عمليات اليوم: {generations_today(user.id)}",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("⭐ شراء توكنز", callback_data="menu:buy")],
+            [InlineKeyboardButton("↩️ التوكنز", callback_data="menu:tokens"),
+             InlineKeyboardButton("🏠 القائمة", callback_data="menu:main")]]))
 
-def discounted_stars(stars, pct):
-    return max(1, round(stars * (100 - max(0, min(pct, 90))) / 100)) if pct else stars
-
-def plans_kb(coupon_pct=0):
+def plans_kb():
     rows = []
     for pid, t, stars in ALL_PLANS:
-        price = discounted_stars(stars, coupon_pct)
         label = PLAN_LABELS.get(pid, f"🪙 {t} توكن")
-        suffix = f" — {price} ⭐ (بدل {stars}، خصم {coupon_pct}%)" if coupon_pct and price < stars else f" — {stars} ⭐"
-        rows.append([InlineKeyboardButton(f"{label}: {t} توكن{suffix}", callback_data=f"buy:{pid}")])
+        rows.append([InlineKeyboardButton(f"{label}: {t} توكن — {stars} ⭐",
+                                          callback_data=f"buy:{pid}")])
     rows.append([InlineKeyboardButton(
         f"👑 اشتراك شهري: {MONTHLY_TOKENS} توكن/شهر — {MONTHLY_STARS} ⭐",
         callback_data="buy:monthly")])
-    rows.append([InlineKeyboardButton("🎟 عندي كوبون خصم", callback_data="menu:coupon")])
+    rows.append([InlineKeyboardButton("↩️ التوكنز", callback_data="menu:tokens"),
+                 InlineKeyboardButton("🏠 القائمة", callback_data="menu:main")])
     return InlineKeyboardMarkup(rows)
 
 async def buy_cmd(update, ctx):
@@ -1323,44 +1487,37 @@ async def buy_cmd(update, ctx):
     user = update.effective_user
     touch_user(user.id, display_name(user), update.effective_chat.id)
     bal = get_balance(user.id, display_name(user))
-    code = ctx.user_data.get("coupon_code", "")
-    coupon = get_coupon(code, user.id) if code else None
-    pct = coupon["discount_pct"] if coupon else 0
-    if code and not coupon: ctx.user_data.pop("coupon_code", None)
-    note = f"\n🎟 كوبون {code} مفعّل: خصم {pct}% على الباقات (مو الاشتراك الشهري)." if pct else ""
     await update.message.reply_text(
-        f"🪙 رصيدك الحالي: {bal} توكن\nاختر باقة (الدفع بنجوم تلجرام ⭐):{note}",
-        reply_markup=plans_kb(pct))
+        f"⭐ شراء توكنز\n🪙 رصيدك الحالي: {bal} توكن\nاختر باقة (الدفع بنجوم تلجرام ⭐):",
+        reply_markup=plans_kb())
 
 async def on_buy_cb(update, ctx):
     cq = update.callback_query
     await cq.answer()
+    ctx.user_data.pop("pending_input", None)
     plan = cq.data.split(":")[1]
     if plan == "monthly":
         title, tokens, stars, sub = "اشتراك شهري", MONTHLY_TOKENS, MONTHLY_STARS, 2592000
         desc = f"{tokens} توكن كل شهر لتوليد الأسئلة والبطاقات والملخصات. يتجدد تلقائيًا ويمكن إلغاؤه من إعدادات تلجرام."
-    coupon_code = ""
-    if plan != "monthly":
+    else:
         found = [p for p in ALL_PLANS if p[0] == plan]
         if not found: return
         _, tokens, stars, sub = found[0][0], found[0][1], found[0][2], None
         title = f"{PLAN_LABELS.get(plan, str(tokens)+' توكن')} — {tokens} توكن"
         desc = f"{tokens} توكن لتوليد الأسئلة والبطاقات والملخصات في بوت الاختبارات."
-        code = ctx.user_data.get("coupon_code", "")
-        coupon = get_coupon(code, cq.from_user.id) if code else None
-        if coupon:
-            coupon_code = code
-            stars = discounted_stars(stars, coupon["discount_pct"])
-            desc += f" (خصم كوبون {coupon['discount_pct']}%)"
     kwargs = dict(chat_id=cq.message.chat_id, title=title, description=desc,
-                  payload=f"tokens:{plan}:{tokens}:{coupon_code or '-'}", currency="XTR",
+                  payload=f"tokens:{plan}:{tokens}", currency="XTR",
                   prices=[LabeledPrice(title, stars)])
     if sub: kwargs["subscription_period"] = sub
     try:
         await ctx.bot.send_invoice(**kwargs)
     except Exception:
         log.exception("send_invoice failed")
-        await cq.message.reply_text("ما قدرت أفتح الدفع حاليًا. جرّب مرة ثانية.")
+        await cq.edit_message_text(
+            "ما قدرت أفتح الدفع حاليًا. جرّب مرة ثانية.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⭐ رجوع للباقات", callback_data="menu:buy")],
+                [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]]))
 
 async def pre_checkout(update, ctx):
     q = update.pre_checkout_query
@@ -1379,11 +1536,9 @@ async def on_paid(update, ctx):
     try:
         parts = sp.invoice_payload.split(":")
         plan, tokens = parts[1], int(parts[2])
-        coupon_code = parts[3] if len(parts) > 3 and parts[3] != "-" else ""
     except Exception:
         log.warning("bad payment payload"); return
     touch_user(user.id, display_name(user), update.effective_chat.id)
-    coupon_note = ""
     try:
         with _db_lock, db() as c:
             cur = c.execute("INSERT OR IGNORE INTO payments(user_id,charge_id,plan,tokens,stars,created)"
@@ -1396,29 +1551,16 @@ async def on_paid(update, ctx):
                       (tokens, tokens, user.id))
             c.execute("INSERT INTO ledger(user_id,delta,reason,created) VALUES(?,?,?,?)",
                       (user.id, tokens, f"stars:{plan}", _now()))
-            if coupon_code:
-                cp = c.execute("SELECT * FROM coupons WHERE code=?", (coupon_code,)).fetchone()
-                if cp and cp["used"] < cp["max_uses"]:
-                    r = c.execute("INSERT OR IGNORE INTO coupon_redemptions(code,user_id,plan,stars_paid,created)"
-                                  " VALUES(?,?,?,?,?)", (coupon_code, user.id, plan, sp.total_amount, _now()))
-                    if r.rowcount:
-                        c.execute("UPDATE coupons SET used=used+1 WHERE code=?", (coupon_code,))
-                        coupon_note = f"\n🎟 كوبون {coupon_code} (خصم {cp['discount_pct']}%)"
-                    else:
-                        coupon_note = f"\n🎟 كوبون {coupon_code} (مستخدم من قبل من نفس المستخدم)"
-                else:
-                    coupon_note = f"\n⚠️ كوبون {coupon_code} لم يُحتسب (منتهي/مكتمل)"
     except Exception:
         log.exception("credit payment failed"); return
-    if coupon_code:
-        ctx.user_data.pop("coupon_code", None)
     bal = get_balance(user.id)
     await update.message.reply_text(
-        f"تم الدفع بنجاح ⭐ أضفنا {tokens} توكن. رصيدك الآن {bal} 🪙 بالتوفيق!")
+        f"تم الدفع بنجاح ⭐ أضفنا {tokens} توكن. رصيدك الآن {bal} 🪙 بالتوفيق!",
+        reply_markup=main_menu_kb())
     uname = f"@{user.username}" if user.username else "بدون معرف"
     await notify_admins(ctx,
         f"💰 شراء جديد!\nالمستخدم: {display_name(user)} ({uname}) — id {user.id}\n"
-        f"الباقة: {plan} | التوكنز: {tokens} | المدفوع: {sp.total_amount} ⭐{coupon_note}\n"
+        f"الباقة: {plan} | التوكنز: {tokens} | المدفوع: {sp.total_amount} ⭐\n"
         f"رصيده الآن: {bal} توكن")
 
 async def difficulty_cmd(update, ctx):
@@ -1428,11 +1570,13 @@ async def difficulty_cmd(update, ctx):
                "hard": "hard", "صعب": "hard"}
     if arg in mapping:
         set_difficulty(update.effective_user.id, mapping[arg])
-        await update.message.reply_text(f"مستواك الآن: {DIFFICULTIES[mapping[arg]]}")
+        await update.message.reply_text(f"مستواك الآن: {DIFFICULTIES[mapping[arg]]}",
+                                        reply_markup=_back_kb("settings", "↩️ الإعدادات"))
         return
     kb = InlineKeyboardMarkup([[InlineKeyboardButton(v, callback_data=f"diff:{k}")]
                                for k, v in DIFFICULTIES.items()]
-                              + [[InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]])
+                              + [[InlineKeyboardButton("↩️ الإعدادات", callback_data="menu:settings"),
+                                  InlineKeyboardButton("🏠 القائمة", callback_data="menu:main")]])
     cur = get_difficulty(update.effective_user.id)
     await update.message.reply_text(f"مستواك الحالي: {DIFFICULTIES[cur]}\nاختر مستوى الأسئلة:",
                                     reply_markup=kb)
@@ -1440,10 +1584,12 @@ async def difficulty_cmd(update, ctx):
 async def on_diff_cb(update, ctx):
     cq = update.callback_query
     await cq.answer()
+    ctx.user_data.pop("pending_input", None)
     diff = cq.data.split(":")[1]
     if diff in DIFFICULTIES:
         set_difficulty(cq.from_user.id, diff)
-        await cq.edit_message_text(f"مستواك الآن: {DIFFICULTIES[diff]}")
+        await cq.edit_message_text(f"مستواك الآن: {DIFFICULTIES[diff]}",
+                                   reply_markup=_back_kb("settings", "↩️ الإعدادات"))
 
 async def language_cmd(update, ctx):
     if blocked(update): return
@@ -1453,11 +1599,12 @@ async def language_cmd(update, ctx):
     if arg in mapping:
         set_language(update.effective_user.id, mapping[arg])
         await update.message.reply_text(f"لغة الأسئلة الآن: {LANGUAGES[mapping[arg]]}",
-                                        reply_markup=main_menu_kb())
+                                        reply_markup=_back_kb("settings", "↩️ الإعدادات"))
         return
     kb = InlineKeyboardMarkup([[InlineKeyboardButton(v, callback_data=f"lang:{k}")]
                                for k, v in LANGUAGES.items()]
-                              + [[InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]])
+                              + [[InlineKeyboardButton("↩️ الإعدادات", callback_data="menu:settings"),
+                                  InlineKeyboardButton("🏠 القائمة", callback_data="menu:main")]])
     cur = get_language(update.effective_user.id)
     await update.message.reply_text(
         f"لغة الأسئلة الحالية: {LANGUAGES[cur]}\n"
@@ -1467,10 +1614,12 @@ async def language_cmd(update, ctx):
 async def on_lang_cb(update, ctx):
     cq = update.callback_query
     await cq.answer()
+    ctx.user_data.pop("pending_input", None)
     lang = cq.data.split(":")[1]
     if lang in LANGUAGES:
         set_language(cq.from_user.id, lang)
-        await cq.edit_message_text(f"لغة الأسئلة الآن: {LANGUAGES[lang]}", reply_markup=main_menu_kb())
+        await cq.edit_message_text(f"لغة الأسئلة الآن: {LANGUAGES[lang]}",
+                                   reply_markup=_back_kb("settings", "↩️ الإعدادات"))
 
 async def referral_cmd(update, ctx):
     if blocked(update): return
@@ -1484,7 +1633,7 @@ async def referral_cmd(update, ctx):
         f"كل صديق جديد يسجل من رابطك: أنت +{REFERRAL_REWARD} توكن، وهو +{REFERRAL_BONUS} توكن إضافية.\n"
         f"دعوت: {st['invited']} | مكافآت محسوبة: {st['rewarded']} | كسبت: {st['earned']} توكن 🪙\n"
         f"الحد: {REFERRAL_DAILY_MAX} مكافآت/يوم و{REFERRAL_MAX} إجمالًا (باقي لك {st['remaining']}).",
-        reply_markup=main_menu_kb())
+        reply_markup=_back_kb("tokens", "↩️ التوكنز"))
 
 # ---------- reminders / re-engagement ----------
 def parse_hhmm(raw):
@@ -1512,7 +1661,8 @@ def reminder_kb():
     return InlineKeyboardMarkup([
         [B("🌅 7:00 صباحًا", callback_data="remind:07:00"), B("☀️ 12:00 ظهرًا", callback_data="remind:12:00")],
         [B("🌆 18:00 مساءً", callback_data="remind:18:00"), B("🌙 20:00 مساءً", callback_data="remind:20:00")],
-        [B("🔕 إيقاف التذكير", callback_data="remind:off"), B("🏠 القائمة", callback_data="menu:main")]])
+        [B("🔕 إيقاف التذكير", callback_data="remind:off")],
+        [B("↩️ الإعدادات", callback_data="menu:settings"), B("🏠 القائمة", callback_data="menu:main")]])
 
 async def remind_cmd(update, ctx):
     if blocked(update): return
@@ -1522,31 +1672,34 @@ async def remind_cmd(update, ctx):
     if arg in ("off", "stop", "إيقاف", "وقف"):
         with _db_lock, db() as c:
             c.execute("UPDATE reminders SET enabled=0 WHERE user_id=?", (user.id,))
-        await update.message.reply_text("🔕 أوقفنا تذكير المذاكرة اليومي.", reply_markup=main_menu_kb()); return
+        await update.message.reply_text("🔕 أوقفنا تذكير المذاكرة اليومي.",
+                                        reply_markup=_back_kb("settings", "↩️ الإعدادات")); return
     hhmm = parse_hhmm(arg)
     if hhmm:
         await asyncio.to_thread(set_reminder, user.id, update.effective_chat.id, hhmm)
         await update.message.reply_text(
             f"⏰ تمام! بنذكّرك بالمذاكرة كل يوم الساعة {hhmm} (توقيت السعودية).",
-            reply_markup=main_menu_kb()); return
+            reply_markup=_back_kb("settings", "↩️ الإعدادات")); return
     r = get_reminder(user.id)
     cur = f"تذكيرك الحالي: {r['time_hhmm']} يوميًا ✅" if r and r["enabled"] else "ما عندك تذكير مفعّل."
     await update.message.reply_text(
-        f"⏰ تذكير المذاكرة اليومي\n{cur}\nاختر وقتًا، أو اكتب /remind 20:00 بأي وقت يناسبك:",
+        f"⏰ تذكير المذاكرة اليومي\n{cur}\nاختر وقتًا من الأزرار:",
         reply_markup=reminder_kb())
 
 async def on_remind_cb(update, ctx):
     cq = update.callback_query; await cq.answer()
+    ctx.user_data.pop("pending_input", None)
     val = cq.data.split(":", 1)[1]
     if val == "off":
         with _db_lock, db() as c:
             c.execute("UPDATE reminders SET enabled=0 WHERE user_id=?", (cq.from_user.id,))
-        await cq.edit_message_text("🔕 أوقفنا تذكير المذاكرة.", reply_markup=main_menu_kb()); return
+        await cq.edit_message_text("🔕 أوقفنا تذكير المذاكرة.",
+                                   reply_markup=_back_kb("settings", "↩️ الإعدادات")); return
     hhmm = parse_hhmm(val)
     if hhmm:
         await asyncio.to_thread(set_reminder, cq.from_user.id, cq.message.chat_id, hhmm)
         await cq.edit_message_text(f"⏰ تمام! بنذكّرك كل يوم الساعة {hhmm} (توقيت السعودية).",
-                                   reply_markup=main_menu_kb())
+                                   reply_markup=_back_kb("settings", "↩️ الإعدادات"))
 
 def due_reminders(now_local=None):
     now_local = now_local or local_now()
@@ -1576,12 +1729,13 @@ async def notify_cmd(update, ctx):
     if arg in ("on", "تشغيل", "فعّل", "فعل"):
         with _db_lock, db() as c:
             c.execute("UPDATE users SET notify_optin=1 WHERE user_id=?", (user.id,))
-        await update.message.reply_text("🔔 فعّلنا إشعارات العودة: بنذكّرك إذا غبت كم يوم. للإيقاف /notify off",
-                                        reply_markup=main_menu_kb()); return
+        await update.message.reply_text("🔔 فعّلنا إشعارات العودة: بنذكّرك إذا غبت كم يوم.",
+                                        reply_markup=_back_kb("settings", "↩️ الإعدادات")); return
     if arg in ("off", "stop", "إيقاف", "وقف"):
         with _db_lock, db() as c:
             c.execute("UPDATE users SET notify_optin=0 WHERE user_id=?", (user.id,))
-        await update.message.reply_text("🔕 أوقفنا إشعارات العودة.", reply_markup=main_menu_kb()); return
+        await update.message.reply_text("🔕 أوقفنا إشعارات العودة.",
+                                        reply_markup=_back_kb("settings", "↩️ الإعدادات")); return
     with _db_lock, db() as c:
         r = c.execute("SELECT notify_optin FROM users WHERE user_id=?", (user.id,)).fetchone()
     on = bool(r and r["notify_optin"])
@@ -1591,17 +1745,18 @@ async def notify_cmd(update, ctx):
         f"إذا فعّلتها وغبت {REENGAGE_AFTER_DAYS} أيام، نرسل لك تذكيرًا لطيفًا (بحد أقصى مرة كل {REENGAGE_COOLDOWN_DAYS} أيام).",
         reply_markup=InlineKeyboardMarkup([
             [B("🔔 تفعيل", callback_data="notify:on"), B("🔕 إيقاف", callback_data="notify:off")],
-            [B("🏠 القائمة", callback_data="menu:main")]]))
+            [B("↩️ الإعدادات", callback_data="menu:settings"), B("🏠 القائمة", callback_data="menu:main")]]))
 
 async def on_notify_cb(update, ctx):
     cq = update.callback_query; await cq.answer()
+    ctx.user_data.pop("pending_input", None)
     val = cq.data.split(":")[1]
     ensure_user(cq.from_user.id, display_name(cq.from_user))
     with _db_lock, db() as c:
         c.execute("UPDATE users SET notify_optin=?, last_chat_id=? WHERE user_id=?",
                   (1 if val == "on" else 0, cq.message.chat_id, cq.from_user.id))
     await cq.edit_message_text("🔔 فعّلنا إشعارات العودة." if val == "on" else "🔕 أوقفنا إشعارات العودة.",
-                               reply_markup=main_menu_kb())
+                               reply_markup=_back_kb("settings", "↩️ الإعدادات"))
 
 async def _send_reminders(bot):
     today = local_now().date().isoformat()
@@ -1610,8 +1765,8 @@ async def _send_reminders(bot):
         streak_line = f"\n🔥 سلسلتك الحالية {info['streak']} يوم — لا تكسرها!" if info["streak"] else ""
         try:
             await bot.send_message(r["chat_id"],
-                "⏰ وقت المذاكرة! أرسل PDF أو صورة أو نصًا وأجهز لك اختبارًا سريعًا،"
-                f" أو جرّب سؤال اليوم المجاني /daily 📝{streak_line}",
+                "⏰ وقت المذاكرة! أرسل PDF أو صورة أو نصًا وأجهز لك اختبارًا سريعًا 📝"
+                f"{streak_line}",
                 reply_markup=main_menu_kb())
             with _db_lock, db() as c:
                 c.execute("UPDATE reminders SET last_sent=? WHERE user_id=?", (today, r["user_id"]))
@@ -1637,8 +1792,8 @@ async def _send_reengagement(bot):
         try:
             await bot.send_message(r["last_chat_id"],
                 f"وحشتنا يا {r['name'] or 'بطل'} 👋{streak_line}\n"
-                "ارجع بسؤال اليوم المجاني /daily، أو أرسل محتوى جديد وأجهز لك اختبارًا 📝\n"
-                "لإيقاف هذه الرسائل: /notify off", reply_markup=main_menu_kb())
+                "أرسل محتوى جديد وأجهز لك اختبارًا 📝\n"
+                "لإيقاف هذه الرسائل: من الإعدادات ← إشعارات العودة", reply_markup=main_menu_kb())
         except Exception:
             log.warning("reengagement send failed user=%s", r["user_id"], exc_info=True)
             with _db_lock, db() as c:
@@ -1728,20 +1883,19 @@ async def challenge_cmd(update, ctx):
     if not qs:
         await update.message.reply_text(
             "⚔️ تحدي صديق: كمّل اختبارًا أولًا، ثم اضغط «تحدَّ صديقًا» في النتيجة — "
-            "أو أرسل محتوى الحين وأجهز اختبارك.", reply_markup=main_menu_kb()); return
+            "أو أرسل محتوى الحين وأجهز اختبارك.", reply_markup=_back_kb("more", "↩️ المزيد والدعم")); return
     score = int(ctx.user_data.get("last_score", 0))
     code = await asyncio.to_thread(create_challenge, user.id, display_name(user), qs, score)
     link = await _challenge_link(ctx, code)
     await update.message.reply_text(
         f"⚔️ تحديك جاهز! نتيجتك {score}/{len(qs)}\nأرسل الرابط لصديقك يلعب نفس الأسئلة مجانًا:\n{link}\n"
         f"الرابط صالح {CHALLENGE_EXPIRY_DAYS} يومًا، وكل صديق يلعب مرة وحدة.",
-        reply_markup=main_menu_kb())
+        reply_markup=_back_kb("more", "↩️ المزيد والدعم"))
 
 async def on_challenge_cb(update, ctx):
     cq = update.callback_query; await cq.answer()
-    class _Shim:
-        effective_chat = cq.message.chat; effective_user = cq.from_user; message = cq.message
-    await challenge_cmd(_Shim(), ctx)
+    ctx.user_data.pop("pending_input", None)
+    await challenge_cmd(_NavUpdate(cq), ctx)
 
 async def challenges_cmd(update, ctx):
     if blocked(update): return
@@ -1754,12 +1908,14 @@ async def challenges_cmd(update, ctx):
                 " GROUP BY ch.code ORDER BY ch.created DESC LIMIT 10", (uid,)).fetchall()
     rows = await asyncio.to_thread(fetch)
     if not rows:
-        await update.message.reply_text("ما سويت تحديات بعد. كمّل اختبارًا واضغط «تحدَّ صديقًا» ⚔️"); return
+        await update.message.reply_text("ما سويت تحديات بعد. كمّل اختبارًا واضغط «تحدَّ صديقًا» ⚔️",
+                                        reply_markup=_back_kb("more", "↩️ المزيد والدعم")); return
     lines = ["⚔️ تحدياتك:"]
     for r in rows:
         lines.append(f"• {r['code']} — نتيجتك {r['creator_score']}/{r['total']} | "
                      f"لاعبون: {r['players']} | أفضل نتيجة ضدهم: {r['best'] if r['best'] is not None else '—'}")
-    await update.message.reply_text("\n".join(lines), reply_markup=main_menu_kb())
+    await update.message.reply_text("\n".join(lines),
+                                    reply_markup=_back_kb("more", "↩️ المزيد والدعم"))
 
 async def start_challenge(update, ctx, code):
     user = update.effective_user
@@ -1780,85 +1936,6 @@ async def start_challenge(update, ctx, code):
                                creator_name=ch["creator_name"] or "صديقك",
                                creator_score=ch["creator_score"])
     return True
-
-# ---------- coupons ----------
-def normalize_coupon(code):
-    return re.sub(r"[^A-Z0-9_-]", "", (code or "").strip().upper())[:32]
-
-def get_coupon(code, user_id=None):
-    code = normalize_coupon(code)
-    if not code: return None
-    try:
-        with _db_lock, db() as c:
-            r = c.execute("SELECT * FROM coupons WHERE code=?", (code,)).fetchone()
-            if not r or r["used"] >= r["max_uses"]: return None
-            if r["expires"] and r["expires"] < _now(): return None
-            if user_id and c.execute("SELECT 1 FROM coupon_redemptions WHERE code=? AND user_id=?",
-                                     (code, user_id)).fetchone():
-                return None
-            return r
-    except Exception: return None
-
-async def coupon_cmd(update, ctx):
-    if blocked(update): return
-    user = update.effective_user
-    if not ctx.args:
-        code = ctx.user_data.get("coupon_code", "")
-        await update.message.reply_text(
-            ("🎟 كوبونك المفعّل: " + code + "\n" if code else "") +
-            "اكتب الكوبون كذا: /coupon CODE\nالخصم ينطبق على باقات التوكنز (مو الاشتراك الشهري)، مرة وحدة لكل مستخدم.",
-            reply_markup=main_menu_kb()); return
-    code = normalize_coupon(ctx.args[0])
-    coupon = get_coupon(code, user.id)
-    if not coupon:
-        await update.message.reply_text("الكوبون غير صالح أو منتهي أو سبق استخدمته 🎟"); return
-    ctx.user_data["coupon_code"] = code
-    await update.message.reply_text(
-        f"🎟 تم تفعيل كوبون {code}: خصم {coupon['discount_pct']}% على الباقات. اختر باقتك:",
-        reply_markup=plans_kb(coupon["discount_pct"]))
-
-async def coupon_create_cmd(update, ctx):
-    if update.effective_user.id not in ADMIN_IDS:
-        await update.message.reply_text("هذا الأمر للإدارة فقط."); return
-    if len(ctx.args) < 3:
-        await update.message.reply_text("الاستخدام: /coupon_create CODE خصم% عدد_الاستخدامات [أيام_الصلاحية]\nمثال: /coupon_create WELCOME20 20 100 30"); return
-    code = normalize_coupon(ctx.args[0])
-    try:
-        pct = max(1, min(90, int(ctx.args[1]))); max_uses = max(1, int(ctx.args[2]))
-        days = int(ctx.args[3]) if len(ctx.args) > 3 else 30
-    except ValueError:
-        await update.message.reply_text("الأرقام غير صالحة."); return
-    expires = (datetime.now(timezone.utc) + timedelta(days=days)).isoformat() if days > 0 else None
-    try:
-        with _db_lock, db() as c:
-            c.execute("INSERT INTO coupons(code,discount_pct,max_uses,expires,created_by,created)"
-                      " VALUES(?,?,?,?,?,?)", (code, pct, max_uses, expires, update.effective_user.id, _now()))
-    except Exception:
-        await update.message.reply_text("الكوبون موجود من قبل أو صار خطأ."); return
-    await update.message.reply_text(f"🎟 أنشأنا كوبون {code}: خصم {pct}%، {max_uses} استخدام، صالح {days} يومًا.")
-
-async def coupons_cmd(update, ctx):
-    if update.effective_user.id not in ADMIN_IDS:
-        await update.message.reply_text("هذا الأمر للإدارة فقط."); return
-    with _db_lock, db() as c:
-        rows = c.execute("SELECT * FROM coupons ORDER BY created DESC LIMIT 20").fetchall()
-    if not rows:
-        await update.message.reply_text("ما فيه كوبونات. أنشئ واحدًا: /coupon_create CODE 20 100 30"); return
-    lines = ["🎟 الكوبونات:"]
-    for r in rows:
-        lines.append(f"• {r['code']} — خصم {r['discount_pct']}% | استُخدم {r['used']}/{r['max_uses']}"
-                     f" | ينتهي {(r['expires'] or 'بدون انتهاء')[:10]}")
-    await update.message.reply_text("\n".join(lines))
-
-async def coupon_delete_cmd(update, ctx):
-    if update.effective_user.id not in ADMIN_IDS:
-        await update.message.reply_text("هذا الأمر للإدارة فقط."); return
-    if not ctx.args:
-        await update.message.reply_text("الاستخدام: /coupon_delete CODE"); return
-    code = normalize_coupon(ctx.args[0])
-    with _db_lock, db() as c:
-        cur = c.execute("DELETE FROM coupons WHERE code=?", (code,))
-    await update.message.reply_text(f"انحذف كوبون {code} 🗑" if cur.rowcount else "ما لقينا الكوبون.")
 
 # ---------- teacher classes / groups of students ----------
 def create_class(owner_id, name):
@@ -1899,183 +1976,346 @@ def transfer_tokens(from_id, to_ids, amount_each, reason):
                       (uid, amount_each, reason, _now()))
         return True, bal
 
+def _class_lists(user_id):
+    with _db_lock, db() as c:
+        mine = c.execute("SELECT * FROM classes WHERE owner_id=? ORDER BY created DESC",
+                         (user_id,)).fetchall()
+        joined = c.execute("SELECT cl.* FROM classes cl JOIN class_members m ON m.code=cl.code"
+                           " WHERE m.user_id=? AND cl.owner_id<>? ORDER BY cl.created DESC",
+                           (user_id, user_id)).fetchall()
+    return mine, joined
+
+def _class_fetch(code):
+    code = (code or "").strip().upper()
+    with _db_lock, db() as c:
+        cls = c.execute("SELECT * FROM classes WHERE code=?", (code,)).fetchone()
+        members = c.execute("SELECT * FROM class_members WHERE code=? ORDER BY joined",
+                            (code,)).fetchall() if cls else []
+    return cls, members
+
+def _class_home_screen(user_id, prefix=""):
+    mine, joined = _class_lists(user_id)
+    B = InlineKeyboardButton
+    lines = []
+    if prefix: lines.append(prefix)
+    lines += ["👩‍🏫 فصولي/مجموعاتي",
+              "➕ إنشاء فصل: للمعلم، وشارك الرمز/الرابط مع طلابك",
+              "🔑 انضمام برمز: للطالب، ادخل رمز معلمك"]
+    rows = [[B("➕ إنشاء فصل جديد", callback_data="class:create")],
+            [B("🔑 انضمام لفصل برمز", callback_data="class:join")]]
+    if mine:
+        lines.append("\nفصولك (اضغط للإدارة):")
+        for cl in mine[:8]:
+            lines.append(f"• «{cl['name']}» — {cl['code']}")
+            rows.append([B(f"👩‍🏫 {cl['name'][:30]} ({cl['code']})",
+                           callback_data=f"class:open:{cl['code']}")])
+        if len(mine) > 8: lines.append(f"…و{len(mine)-8} فصول أخرى")
+    if joined:
+        lines.append("\nمنضم إليها:")
+        for cl in joined[:8]:
+            lines.append(f"• «{cl['name']}» — {cl['code']}")
+            rows.append([B(f"🎓 {cl['name'][:30]} ({cl['code']})",
+                           callback_data=f"class:open:{cl['code']}")])
+        if len(joined) > 8: lines.append(f"…و{len(joined)-8} فصول أخرى")
+    if not mine and not joined:
+        lines.append("\nما عندك فصول بعد — ابدأ بزر إنشاء أو انضمام 👇")
+    rows.append([B("⭐ باقات المعلم/المجموعة", callback_data="menu:buy")])
+    rows.append([B("↩️ المزيد والدعم", callback_data="menu:more"),
+                 B("🏠 القائمة", callback_data="menu:main")])
+    return "\n".join(lines)[:4000], InlineKeyboardMarkup(rows)
+
+async def show_class_home(update, ctx, prefix=""):
+    text, kb = _class_home_screen(update.effective_user.id, prefix)
+    await update.message.reply_text(text, reply_markup=kb)
+
+async def _class_detail_screen(ctx, user, code, prefix=""):
+    cls, members = _class_fetch(code)
+    if not cls: return None
+    is_owner = cls["owner_id"] == user.id
+    is_member = any(m["user_id"] == user.id for m in members)
+    if not is_owner and not is_member: return None
+    students = [m for m in members if m["user_id"] != cls["owner_id"]]
+    B = InlineKeyboardButton
+    lines = []
+    if prefix: lines.append(prefix)
+    lines += [f"👩‍🏫 فصل «{cls['name']}»",
+              f"رمز الفصل: {cls['code']}",
+              f"الطلاب: {len(students)}"]
+    rows = []
+    if is_owner:
+        me = await ctx.bot.get_me()
+        link = f"https://t.me/{me.username}?start=class_{cls['code']}"
+        lines += ["", "رابط انضمام الطلاب:", link,
+                  "أو يضغط الطالب «انضمام لفصل برمز» ويدخل الرمز فوق."]
+        rows += [[B("👥 الطلاب", callback_data=f"class:students:{cls['code']}")],
+                 [B("🎁 توزيع توكنز", callback_data=f"class:give:{cls['code']}"),
+                  B("📣 إعلان للطلاب", callback_data=f"class:announce:{cls['code']}")]]
+    else:
+        lines.append("أنت طالب في هذا الفصل 🎓")
+        rows.append([B("🚪 مغادرة الفصل", callback_data=f"class:leave:{cls['code']}")])
+    rows.append([B("↩️ فصولي", callback_data="class:home"),
+                 B("🏠 القائمة", callback_data="menu:main")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+async def show_class_detail(update, ctx, code, prefix=""):
+    screen = await _class_detail_screen(ctx, update.effective_user, code, prefix)
+    if not screen:
+        await show_class_home(update, ctx, "ما لقينا الفصل، أو ما أنت عضو فيه."); return
+    text, kb = screen
+    await update.message.reply_text(text, reply_markup=kb)
+
+def _class_students_screen(user, code):
+    cls, members = _class_fetch(code)
+    if not cls or cls["owner_id"] != user.id: return None
+    students = [m for m in members if m["user_id"] != user.id]
+    lines = [f"👥 طلاب فصل «{cls['name']}» ({cls['code']}) — {len(students)} طالب"]
+    if not students:
+        lines.append("ما انضم أحد بعد. شارك رابط/رمز الفصل مع طلابك من صفحة الفصل.")
+    for m in students[:50]:
+        info = streak_info(m["user_id"])
+        lines.append(f"• {m['name'] or m['user_id']} — {info['quizzes']} اختبار، "
+                     f"متوسط أفضل {info['best_pct']}%، سلسلة {info['streak']} 🔥")
+    B = InlineKeyboardButton
+    kb = InlineKeyboardMarkup([
+        [B("↩️ رجوع للفصل", callback_data=f"class:open:{cls['code']}"),
+         B("👩‍🏫 فصولي", callback_data="class:home")],
+        [B("🏠 القائمة الرئيسية", callback_data="menu:main")]])
+    return "\n".join(lines)[:4000], kb
+
+async def prompt_class_input(update, ctx, kind, code=None, error=""):
+    """Ask for the next typed value (name/code/amount/announcement).
+    The prompt edits the tapped message; the answer edits it again."""
+    B = InlineKeyboardButton
+    cancel = "class:home"
+    if kind == "class_create":
+        text = ("➕ إنشاء فصل جديد\n\nاكتب اسم الفصل الحين في رسالة وحدة 👇\n"
+                "مثال: رياضيات ثالث متوسط")
+    elif kind == "class_join":
+        text = ("🔑 انضمام لفصل\n\nاكتب رمز الفصل اللي أعطاك إياه معلمك 👇\n"
+                "مثال: A1B2C3")
+    elif kind == "class_give":
+        cls, _ = _class_fetch(code or "")
+        text = (f"🎁 توزيع توكنز — فصل «{cls['name'] if cls else ''}»\n\n"
+                "اكتب كم توكن لكل طالب 👇\nمثال: 20\n"
+                "(ينخصم من رصيدك: العدد × عدد الطلاب)")
+        cancel = f"class:open:{code}"
+    elif kind == "class_announce":
+        cls, _ = _class_fetch(code or "")
+        text = (f"📣 إعلان لطلاب فصل «{cls['name'] if cls else ''}»\n\n"
+                "اكتب نص الإعلان الحين 👇")
+        cancel = f"class:open:{code}"
+    else:
+        return
+    if error: text = error + "\n\n" + text
+    kb = InlineKeyboardMarkup([[B("↩️ الرجوع", callback_data=cancel)]])
+    sent = await update.message.reply_text(text, reply_markup=kb)
+    _set_pending(ctx, kind, sent, prompt=text, cancel=cancel, code=code)
+
+def _extract_class_code(text):
+    text = (text or "").strip()
+    m = re.search(r"class_([0-9A-Za-z]+)", text)
+    if m: return m.group(1).upper()
+    found = re.findall(r"[0-9A-Za-z]{4,12}", text)
+    return found[-1].upper() if found else ""
+
+def _parse_amount(text):
+    digits = str(text or "").translate(
+        str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
+    m = re.search(r"\d+", digits)
+    return int(m.group()) if m else None
+
+async def handle_class_pending(update, ctx, pending, text=None):
+    user = update.effective_user
+    text = (update.message.text if text is None else text) or ""
+    text = text.strip()
+    kind, code = pending.get("kind"), pending.get("code")
+    touch_user(user.id, display_name(user), update.effective_chat.id)
+    if kind == "class_create":
+        name = " ".join(text.split())
+        if not name or len(name) > 60:
+            await _retry_pending(update, ctx, pending,
+                                 "⚠️ اكتب اسم فصل من 1 إلى 60 حرف."); return
+        ctx.user_data.pop("pending_input", None)
+        new_code = await asyncio.to_thread(create_class, user.id, name)
+        screen = await _class_detail_screen(ctx, user, new_code,
+                                            f"✅ أنشأنا فصل «{name}» 🎉")
+        await _edit_prompt(ctx, pending, update, screen[0], screen[1]); return
+    if kind == "class_join":
+        joined_code = _extract_class_code(text)
+        joined = await asyncio.to_thread(join_class, joined_code, user.id,
+                                         display_name(user)) if joined_code else None
+        if not joined:
+            await _retry_pending(update, ctx, pending,
+                                 "⚠️ رمز الفصل غير صحيح. تأكد منه واكتبه مرة ثانية."); return
+        cls, is_new = joined
+        ctx.user_data.pop("pending_input", None)
+        screen = await _class_detail_screen(
+            ctx, user, cls["code"],
+            "✅ انضممت للفصل 🎉" if is_new else "أنت عضو أصلًا في هذا الفصل ✅")
+        await _edit_prompt(ctx, pending, update, screen[0], screen[1]); return
+    # give / announce: owner only
+    cls, members = _class_fetch(code or "")
+    if not cls or cls["owner_id"] != user.id:
+        ctx.user_data.pop("pending_input", None)
+        text2, kb = _class_home_screen(user.id, "ما لقينا الفصل، أو ما أنت صاحبه.")
+        await _edit_prompt(ctx, pending, update, text2, kb); return
+    students = [m for m in members if m["user_id"] != user.id]
+    if kind == "class_give":
+        amount = _parse_amount(text)
+        if amount is None or not (1 <= amount <= 1000):
+            await _retry_pending(update, ctx, pending,
+                                 "⚠️ اكتب عدد توكنز صحيح من 1 إلى 1000. مثال: 20"); return
+        if not students:
+            ctx.user_data.pop("pending_input", None)
+            screen = await _class_detail_screen(
+                ctx, user, cls["code"], "ما فيه طلاب في الفصل بعد — شارك الرمز/الرابط أولًا.")
+            await _edit_prompt(ctx, pending, update, screen[0], screen[1]); return
+        ok, bal = await asyncio.to_thread(
+            transfer_tokens, user.id, [m["user_id"] for m in students], amount,
+            f"class:{cls['code']}")
+        if not ok:
+            await _retry_pending(
+                update, ctx, pending,
+                f"⚠️ رصيدك {bal} توكن، وتحتاج {amount*len(students)} لتوزيع {amount} "
+                f"على {len(students)} طالب. اكتب عددًا أقل، أو اضغط الرجوع واشحن."); return
+        ctx.user_data.pop("pending_input", None)
+        for m in students:
+            try: await ctx.bot.send_message(
+                    m["user_id"], f"🎁 معلمك أضاف لك {amount} توكن في فصل «{cls['name']}» 🪙")
+            except Exception: pass
+        screen = await _class_detail_screen(
+            ctx, user, cls["code"],
+            f"✅ وزعنا {amount} توكن على {len(students)} طالب. باقي رصيدك {bal} 🪙")
+        await _edit_prompt(ctx, pending, update, screen[0], screen[1]); return
+    if kind == "class_announce":
+        if not text or len(text) > 2000:
+            await _retry_pending(update, ctx, pending,
+                                 "⚠️ اكتب إعلانًا من 1 إلى 2000 حرف."); return
+        ctx.user_data.pop("pending_input", None)
+        sent = 0
+        for m in students:
+            try:
+                await ctx.bot.send_message(m["user_id"],
+                                           f"📣 إعلان فصل «{cls['name']}»:\n{text}")
+                sent += 1
+            except Exception: pass
+        screen = await _class_detail_screen(
+            ctx, user, cls["code"], f"📣 وصل الإعلان إلى {sent}/{len(students)} طالب.")
+        await _edit_prompt(ctx, pending, update, screen[0], screen[1]); return
+
+async def on_class_cb(update, ctx):
+    cq = update.callback_query
+    await cq.answer()
+    if cq.from_user.id in BLOCKED_USERS: return
+    ctx.user_data.pop("pending_input", None)
+    parts = cq.data.split(":")
+    action = parts[1] if len(parts) > 1 else "home"
+    code = parts[2].upper() if len(parts) > 2 else None
+    shim = _NavUpdate(cq)
+    touch_user(cq.from_user.id, display_name(cq.from_user), cq.message.chat_id)
+    if action == "create":
+        await prompt_class_input(shim, ctx, "class_create")
+    elif action == "join":
+        await prompt_class_input(shim, ctx, "class_join")
+    elif action == "open" and code:
+        await show_class_detail(shim, ctx, code)
+    elif action == "students" and code:
+        screen = _class_students_screen(cq.from_user, code)
+        if screen:
+            await shim.message.reply_text(screen[0], reply_markup=screen[1])
+        else:
+            await show_class_detail(shim, ctx, code)
+    elif action in ("give", "announce") and code:
+        cls, _ = _class_fetch(code)
+        if cls and cls["owner_id"] == cq.from_user.id:
+            await prompt_class_input(shim, ctx, f"class_{action}", code=code)
+        else:
+            await show_class_detail(shim, ctx, code)
+    elif action == "leave" and code:
+        cls, _ = _class_fetch(code)
+        name = cls["name"] if cls else code
+        B = InlineKeyboardButton
+        await shim.message.reply_text(
+            f"🚪 مغادرة فصل «{name}»؟\nتقدر ترجع بعدين بالرمز أو الرابط.",
+            reply_markup=InlineKeyboardMarkup([
+                [B("نعم، غادر الفصل", callback_data=f"class:leave_confirm:{code}")],
+                [B("↩️ رجوع للفصل", callback_data=f"class:open:{code}")]]))
+    elif action == "leave_confirm" and code:
+        cls, _ = _class_fetch(code)
+        if cls and cls["owner_id"] != cq.from_user.id:
+            with _db_lock, db() as c:
+                c.execute("DELETE FROM class_members WHERE code=? AND user_id=?",
+                          (code, cq.from_user.id))
+            await show_class_home(shim, ctx, f"طلعت من فصل «{cls['name']}».")
+        else:
+            await show_class_home(shim, ctx)
+    else:
+        await show_class_home(shim, ctx)
+
 async def class_cmd(update, ctx):
+    """Button-first class flow; legacy subcommands still work but are
+    never required — every step is reachable from buttons/prompts."""
     if blocked(update): return
     user = update.effective_user
     touch_user(user.id, display_name(user), update.effective_chat.id)
+    ctx.user_data.pop("pending_input", None)
     args = ctx.args or []
     sub = args[0].lower() if args else "list"
     if sub == "create":
-        name = " ".join(args[1:]) or f"فصل {display_name(user)}"
-        code = await asyncio.to_thread(create_class, user.id, name)
-        me = await ctx.bot.get_me()
-        await update.message.reply_text(
-            f"👩‍🏫 أنشأنا فصل «{name}»\nرمز الفصل: {code}\n"
-            f"رابط انضمام الطلاب: https://t.me/{me.username}?start=class_{code}\n"
-            f"أو يكتب الطالب: /class join {code}\n\n"
-            "أوامرك: /class students " + code + " | /class give " + code + " 20 (20 توكن لكل طالب من رصيدك)"
-            " | /class announce " + code + " نص الإعلان",
-            reply_markup=main_menu_kb()); return
+        name = " ".join(args[1:]).strip()
+        if name:
+            code = await asyncio.to_thread(create_class, user.id, name[:60])
+            await show_class_detail(update, ctx, code, f"✅ أنشأنا فصل «{name[:60]}» 🎉")
+        else:
+            await prompt_class_input(update, ctx, "class_create")
+        return
     if sub == "join":
-        if len(args) < 2:
-            await update.message.reply_text("الاستخدام: /class join CODE"); return
-        joined = await asyncio.to_thread(join_class, args[1], user.id, display_name(user))
-        if not joined:
-            await update.message.reply_text("رمز الفصل غير صحيح."); return
-        cls, is_new = joined
-        await update.message.reply_text(
-            f"{'✅ انضممت' if is_new else 'أنت عضو أصلًا'} في فصل «{cls['name']}» 👩‍🏫",
-            reply_markup=main_menu_kb()); return
+        if len(args) > 1:
+            joined = await asyncio.to_thread(join_class, args[1], user.id,
+                                             display_name(user))
+            if joined:
+                cls, is_new = joined
+                await show_class_detail(
+                    update, ctx, cls["code"],
+                    "✅ انضممت للفصل 🎉" if is_new else "أنت عضو أصلًا في هذا الفصل ✅")
+            else:
+                await prompt_class_input(update, ctx, "class_join",
+                                         error="⚠️ رمز الفصل غير صحيح.")
+        else:
+            await prompt_class_input(update, ctx, "class_join")
+        return
     if sub in ("students", "give", "announce", "leave"):
         if len(args) < 2:
-            await update.message.reply_text(f"الاستخدام: /class {sub} CODE"); return
+            await show_class_home(update, ctx, "اختر فصلًا من الأزرار 👇"); return
         code = args[1].strip().upper()
-        with _db_lock, db() as c:
-            cls = c.execute("SELECT * FROM classes WHERE code=?", (code,)).fetchone()
-            members = c.execute("SELECT * FROM class_members WHERE code=? ORDER BY joined", (code,)).fetchall() if cls else []
-        if not cls:
-            await update.message.reply_text("ما لقينا الفصل."); return
-        if sub == "leave":
-            with _db_lock, db() as c:
-                c.execute("DELETE FROM class_members WHERE code=? AND user_id=?", (code, user.id))
-            await update.message.reply_text(f"طلعت من فصل «{cls['name']}»."); return
-        if cls["owner_id"] != user.id:
-            await update.message.reply_text("هذا الأمر لصاحب الفصل (المعلم) فقط."); return
-        students = [m for m in members if m["user_id"] != user.id]
         if sub == "students":
-            lines = [f"👩‍🏫 فصل «{cls['name']}» ({code}) — الطلاب: {len(students)}"]
-            for m in students[:50]:
-                info = streak_info(m["user_id"])
-                lines.append(f"• {m['name'] or m['user_id']} — {info['quizzes']} اختبار، "
-                             f"متوسط أفضل {info['best_pct']}%، سلسلة {info['streak']} 🔥")
-            await update.message.reply_text("\n".join(lines)[:4000]); return
-        if sub == "give":
-            if len(args) < 3 or not args[2].isdigit():
-                await update.message.reply_text(f"الاستخدام: /class give {code} 20"); return
-            amount = max(1, min(1000, int(args[2])))
-            if not students:
-                await update.message.reply_text("ما فيه طلاب في الفصل بعد."); return
-            ok, bal = await asyncio.to_thread(
-                transfer_tokens, user.id, [m["user_id"] for m in students], amount, f"class:{code}")
-            if not ok:
-                await update.message.reply_text(
-                    f"رصيدك {bal} توكن، وتحتاج {amount*len(students)} لتوزيع {amount} على {len(students)} طالب. اشحن من /buy ⭐"); return
-            for m in students:
-                try: await ctx.bot.send_message(m["user_id"],
-                        f"🎁 معلمك أضاف لك {amount} توكن في فصل «{cls['name']}» 🪙")
-                except Exception: pass
+            screen = _class_students_screen(user, code)
+            if screen:
+                await update.message.reply_text(screen[0], reply_markup=screen[1])
+            else:
+                await show_class_detail(update, ctx, code)
+            return
+        if sub == "leave":
+            cls, _ = _class_fetch(code)
+            B = InlineKeyboardButton
             await update.message.reply_text(
-                f"✅ وزعنا {amount} توكن على {len(students)} طالب. باقي رصيدك {bal} 🪙"); return
-        if sub == "announce":
-            text = " ".join(args[2:]).strip()
-            if not text:
-                await update.message.reply_text(f"الاستخدام: /class announce {code} نص الإعلان"); return
-            sent = 0
-            for m in students:
-                try:
-                    await ctx.bot.send_message(m["user_id"], f"📣 إعلان فصل «{cls['name']}»:\n{text}")
-                    sent += 1
-                except Exception: pass
-            await update.message.reply_text(f"📣 وصل الإعلان إلى {sent}/{len(students)} طالب."); return
-    # list (default)
-    with _db_lock, db() as c:
-        mine = c.execute("SELECT * FROM classes WHERE owner_id=? ORDER BY created DESC", (user.id,)).fetchall()
-        joined = c.execute("SELECT cl.* FROM classes cl JOIN class_members m ON m.code=cl.code"
-                           " WHERE m.user_id=? AND cl.owner_id<>? ORDER BY cl.created DESC",
-                           (user.id, user.id)).fetchall()
-    lines = ["👩‍🏫 فصول المعلم/المجموعات:"]
-    if mine:
-        lines.append("فصولك:")
-        for cl in mine: lines.append(f"• «{cl['name']}» — الرمز {cl['code']}")
-    if joined:
-        lines.append("منضم إليها:")
-        for cl in joined: lines.append(f"• «{cl['name']}» — الرمز {cl['code']}")
-    if not mine and not joined:
-        lines.append("ما عندك فصول بعد.")
-    lines.append("\nإنشاء فصل: /class create اسم الفصل\nانضمام: /class join CODE\n"
-                 "باقات توكنز كبيرة للمعلم/المدرسة في /buy ⭐")
-    await update.message.reply_text("\n".join(lines), reply_markup=main_menu_kb())
+                f"🚪 مغادرة فصل «{cls['name'] if cls else code}»؟",
+                reply_markup=InlineKeyboardMarkup([
+                    [B("نعم، غادر الفصل", callback_data=f"class:leave_confirm:{code}")],
+                    [B("↩️ رجوع للفصل", callback_data=f"class:open:{code}")]]))
+            return
+        # give / announce: value from args if present, else prompt for it
+        value = " ".join(args[2:]).strip()
+        if value:
+            pending = {"kind": f"class_{sub}", "code": code, "chat_id": None,
+                       "message_id": None, "prompt": "", "cancel": f"class:open:{code}"}
+            await handle_class_pending(update, ctx, pending, text=value)
+        else:
+            await prompt_class_input(update, ctx, f"class_{sub}", code=code)
+        return
+    await show_class_home(update, ctx)
 
-# ---------- daily question / streaks / badges ----------
-DAILY_BANK = [
-    ("كم يساوي 15% من 200؟", ["20", "30", "35", "45"], 1, "15% × 200 = 30"),
-    ("ما عاصمة اليابان؟", ["سيول", "بكين", "طوكيو", "بانكوك"], 2, "عاصمة اليابان طوكيو."),
-    ("Which word means «سريع»?", ["Slow", "Fast", "Weak", "Late"], 1, "Fast means سريع."),
-    ("ما رمز الماء الكيميائي؟", ["CO2", "O2", "H2O", "NaCl"], 2, "الماء H2O."),
-    ("كم عدد أضلاع السداسي؟", ["5", "6", "7", "8"], 1, "السداسي له 6 أضلاع."),
-    ("من كتب مسرحية هاملت؟", ["ديكنز", "شكسبير", "هوميروس", "دانتي"], 1, "كتبها ويليام شكسبير."),
-    ("What is the past tense of «go»?", ["Goed", "Gone to", "Went", "Going"], 2, "Past tense of go is went."),
-    ("ما أكبر كوكب في المجموعة الشمسية؟", ["زحل", "المشتري", "نبتون", "الأرض"], 1, "المشتري هو الأكبر."),
-    ("كم يساوي 7 × 8؟", ["54", "56", "63", "48"], 1, "7 × 8 = 56."),
-    ("ما وحدة قياس القوة؟", ["الجول", "الواط", "النيوتن", "الباسكال"], 2, "وحدة القوة النيوتن."),
-    ("Choose the correct sentence:", ["She don't like tea", "She doesn't likes tea",
-     "She doesn't like tea", "She not like tea"], 2, "With she/he/it we use doesn't + base verb."),
-    ("ما أول عنصر في الجدول الدوري؟", ["الهيليوم", "الأكسجين", "الهيدروجين", "الكربون"], 2, "الهيدروجين رقمه الذري 1."),
-    ("كم دقيقة في ساعتين ونصف؟", ["120", "140", "150", "180"], 2, "2.5 × 60 = 150 دقيقة."),
-    ("ما لغة البرازيل الرسمية؟", ["الإسبانية", "البرتغالية", "الفرنسية", "الإنجليزية"], 1, "لغة البرازيل البرتغالية."),
-]
-
-async def daily_cmd(update, ctx):
-    if blocked(update): return
-    user = update.effective_user
-    touch_user(user.id, display_name(user), update.effective_chat.id)
-    today = local_now().date().isoformat()
-    with _db_lock, db() as c:
-        done = c.execute("SELECT correct FROM daily_answers WHERE user_id=? AND day=?",
-                         (user.id, today)).fetchone()
-    if done:
-        info = streak_info(user.id)
-        await update.message.reply_text(
-            f"✅ جاوبت سؤال اليوم ({'صح 🎉' if done['correct'] else 'خطأ، بكرة تعوض 💪'}).\n"
-            f"🔥 سلسلتك: {info['streak']} يوم. ارجع بكرة لسؤال جديد مجاني!",
-            reply_markup=main_menu_kb()); return
-    q = None
-    text = ctx.user_data.get("last_text")
-    if text:
-        try:
-            async with _generation_sem:
-                qs = await asyncio.to_thread(make_questions, text, 1,
-                                             get_difficulty(user.id), get_language(user.id))
-            if qs: q = qs[0]
-        except Exception: q = None
-    if q is None:
-        t, opts, correct, expl = DAILY_BANK[local_now().date().toordinal() % len(DAILY_BANK)]
-        q = Question(t, opts, correct, expl)
-    ctx.user_data["daily_q"] = serialize_questions([q])[0]
-    ctx.user_data["daily_day"] = today
-    kb = InlineKeyboardMarkup(
-        [[InlineKeyboardButton(f"{chr(65+i)}. {opt}", callback_data=f"daily:{i}")]
-         for i, opt in enumerate(q.options)])
-    await update.message.reply_text(
-        f"🌟 سؤال اليوم المجاني (بدون توكنز، والصح يربحك {DAILY_REWARD_TOKENS} توكن):\n\n{q.text}",
-        reply_markup=kb)
-
-async def on_daily_cb(update, ctx):
-    cq = update.callback_query; await cq.answer()
-    user = cq.from_user
-    today = local_now().date().isoformat()
-    data = ctx.user_data.get("daily_q")
-    if not data or ctx.user_data.get("daily_day") != today:
-        await cq.edit_message_text("انتهى سؤال اليوم هذا. اكتب /daily لسؤال جديد 🌟"); return
-    q = deserialize_questions([data])[0]
-    chosen = int(cq.data.split(":")[1])
-    correct = 1 if chosen == q.correct else 0
-    with _db_lock, db() as c:
-        cur = c.execute("INSERT OR IGNORE INTO daily_answers(user_id,day,correct,created) VALUES(?,?,?,?)",
-                        (user.id, today, correct, _now()))
-        if cur.rowcount == 0:
-            await cq.edit_message_text("سبق جاوبت سؤال اليوم ✅ ارجع بكرة 🌟"); return
-    streak, best, _ = await asyncio.to_thread(update_streak, user.id, display_name(user))
-    reward = ""
-    if correct and DAILY_REWARD_TOKENS > 0:
-        bal = await asyncio.to_thread(grant_tokens, user.id, DAILY_REWARD_TOKENS, "daily_reward")
-        reward = f"\n🎁 ربحت {DAILY_REWARD_TOKENS} توكن، رصيدك {bal} 🪙"
-    verdict = "✅ صحيح!" if correct else f"❌ خطأ. الصحيحة: {chr(65+q.correct)}. {q.options[q.correct]}"
-    await cq.edit_message_text(
-        f"🌟 سؤال اليوم\n\n{q.text}\n\n{verdict}\n{q.explanation}{reward}\n"
-        f"🔥 سلسلتك: {streak} يوم (الأفضل {best})",
-        reply_markup=main_menu_kb())
-
+# ---------- streaks / badges ----------
 async def badges_cmd(update, ctx):
     if blocked(update): return
     user = update.effective_user
@@ -2089,8 +2329,9 @@ async def badges_cmd(update, ctx):
     if locked:
         lines.append("\n🔒 شارات قادمة:")
         lines += [f"• {b}" for b in locked]
-    lines.append("\nحافظ على سلسلتك: سؤال اليوم /daily أو أي اختبار كل يوم 🔥")
-    await update.message.reply_text("\n".join(lines), reply_markup=main_menu_kb())
+    lines.append("\nحافظ على سلسلتك: أي اختبار كل يوم يحسب يوم مذاكرة 🔥")
+    await update.message.reply_text("\n".join(lines),
+                                    reply_markup=_back_kb("study", "↩️ حسابي وتقدمي"))
 
 # ---------- weakness analysis ----------
 async def weakness_cmd(update, ctx):
@@ -2110,7 +2351,7 @@ async def weakness_cmd(update, ctx):
     mistakes, by_mode, by_diff, agg = await asyncio.to_thread(fetch)
     if not agg["n"]:
         await update.message.reply_text("ما عندك نتائج بعد لتحليل نقاط الضعف. كمّل كم اختبار أولًا 📝",
-                                        reply_markup=main_menu_kb()); return
+                                        reply_markup=_back_kb("study", "↩️ حسابي وتقدمي")); return
     from collections import Counter
     counter = Counter()
     for r in mistakes:
@@ -2132,171 +2373,13 @@ async def weakness_cmd(update, ctx):
     if counter:
         lines.append("\nأكثر المصطلحات تكرارًا في أخطائك (ركّز عليها):")
         lines.append("، ".join(f"{t} ({n})" for t, n in counter.most_common(10)))
-    lines.append("\n💡 خطة سريعة: راجع أخطاءك /retry، ثم أعد اختبار نفس المحتوى بمستوى أسهل، "
-                 "ثم ارفع المستوى تدريجيًا. وبطاقات الحفظ /cards تثبّت المصطلحات.")
+    lines.append("\n💡 خطة سريعة: أعد اختبار أخطائك، ثم أعد اختبار نفس المحتوى بمستوى أسهل، "
+                 "ثم ارفع المستوى تدريجيًا. وبطاقات الحفظ تثبّت المصطلحات.")
     B = InlineKeyboardButton
     await update.message.reply_text("\n".join(lines)[:4000], reply_markup=InlineKeyboardMarkup([
         [B("🔁 إعادة اختبار الأخطاء", callback_data="mistakes:retry")],
-        [B("📄 تصدير أخطائي PDF", callback_data="export:mistakes"),
+        [B("↩️ حسابي وتقدمي", callback_data="menu:study"),
          B("🏠 القائمة", callback_data="menu:main")]]))
-
-# ---------- PDF export / certificate ----------
-def _shape_text(text):
-    try:
-        import arabic_reshaper
-        from bidi.algorithm import get_display
-        return get_display(arabic_reshaper.reshape(str(text)))
-    except Exception:
-        return str(text)
-
-def make_pdf_bytes(title, sections):
-    """sections: list of (heading, [lines]). Arabic shaped + RTL when Arabic dominates."""
-    from reportlab.lib.pagesizes import A4
-    from reportlab.lib.units import mm
-    from reportlab.lib.styles import ParagraphStyle
-    from reportlab.lib.enums import TA_RIGHT, TA_LEFT, TA_CENTER
-    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, PageBreak
-    from reportlab.pdfbase import pdfmetrics
-    from reportlab.pdfbase.ttfonts import TTFont
-    import html as _html
-    font = "Helvetica"
-    for path in [os.getenv("QUIZ_PDF_FONT", ""),
-                 "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
-                 "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
-                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]:
-        if path and os.path.exists(path):
-            try:
-                pdfmetrics.registerFont(TTFont("QuizFont", path)); font = "QuizFont"; break
-            except Exception: pass
-    all_text = title + " ".join(h + " ".join(lines) for h, lines in sections)
-    rtl = detect_language(all_text) == "ar"
-    align = TA_RIGHT if rtl else TA_LEFT
-    title_style = ParagraphStyle("t", fontName=font, fontSize=20, leading=28,
-                                 alignment=TA_CENTER, spaceAfter=10)
-    head_style = ParagraphStyle("h", fontName=font, fontSize=14, leading=20,
-                                alignment=align, spaceBefore=12, spaceAfter=6)
-    body_style = ParagraphStyle("b", fontName=font, fontSize=11.5, leading=17,
-                                alignment=align, spaceAfter=4)
-    def para(text, style):
-        text = str(text)
-        if detect_language(text) == "ar":
-            text = _shape_text(text)
-        return Paragraph(_html.escape(text).replace("\n", "<br/>"), style)
-    buf = io.BytesIO()
-    doc = SimpleDocTemplate(buf, pagesize=A4, rightMargin=18*mm, leftMargin=18*mm,
-                            topMargin=16*mm, bottomMargin=16*mm, title=title)
-    story = [para(title, title_style)]
-    for heading, lines in sections:
-        if heading == "__PAGEBREAK__":
-            story.append(PageBreak()); continue
-        if heading:
-            story.append(para(heading, head_style))
-        for line in lines:
-            story.append(para(line, body_style) if str(line).strip() else Spacer(1, 4))
-    doc.build(story)
-    return buf.getvalue()
-
-def build_export(user, ctx, kind):
-    """Returns (title, filename, sections) or (None, error_message, None)."""
-    name = display_name(user)
-    if kind == "questions":
-        data = ctx.user_data.get("last_questions")
-        if not data:
-            return None, "ما فيه أسئلة أخيرة لتصديرها. كمّل اختبارًا أولًا 📝", None
-        qs = deserialize_questions(data)
-        q_lines, a_lines = [], []
-        for i, q in enumerate(qs, 1):
-            q_lines.append(f"{i}. {q.text}")
-            for j, opt in enumerate(q.options):
-                q_lines.append(f"   {chr(65+j)}. {opt}")
-            q_lines.append("")
-            a_lines.append(f"{i}. {chr(65+q.correct)}. {q.options[q.correct]}"
-                           + (f" — {q.explanation}" if q.explanation else ""))
-        return ("أسئلة الاختبار", "quiz-questions.pdf",
-                [("الأسئلة", q_lines), ("__PAGEBREAK__", []), ("الإجابات والشرح", a_lines)])
-    if kind == "mistakes":
-        rows = get_mistakes(user.id, 50)
-        if not rows:
-            return None, "ما عندك أخطاء محفوظة لتصديرها 🎉", None
-        lines = []
-        for i, r in enumerate(rows, 1):
-            opts = json.loads(r["options"])
-            yours = "انتهى الوقت" if r["chosen"] < 0 else \
-                (opts[r["chosen"]] if 0 <= r["chosen"] < len(opts) else "—")
-            lines += [f"{i}. {r['question']}", f"إجابتك: {yours}",
-                      f"الصحيحة: {opts[r['correct']]}",
-                      (r["explanation"] or ""), ""]
-        return ("مراجعة أخطائي", "my-mistakes.pdf", [("", lines)])
-    if kind == "results":
-        with _db_lock, db() as c:
-            rows = c.execute("SELECT * FROM results WHERE user_id=? ORDER BY id DESC LIMIT 50",
-                             (user.id,)).fetchall()
-            agg = c.execute("SELECT COUNT(*) n, AVG(pct) avg_pct, MAX(pct) best, SUM(score) pts"
-                            " FROM results WHERE user_id=?", (user.id,)).fetchone()
-        if not rows:
-            return None, "ما عندك نتائج بعد لتصديرها.", None
-        lines = [f"عدد الاختبارات: {agg['n']} | المتوسط: {round(agg['avg_pct'] or 0)}% | "
-                 f"الأفضل: {agg['best'] or 0}% | مجموع النقاط: {agg['pts'] or 0}", ""]
-        for r in rows:
-            lines.append(f"{(r['created'] or '')[:10]} — {r['score']}/{r['total']} ({r['pct']}%) — {r['mode']}")
-        return ("نتائجي", "my-results.pdf", [("", lines)])
-    if kind == "summary":
-        summary = ctx.user_data.get("last_summary")
-        if not summary:
-            return None, "ما فيه ملخص أخير. سوِّ ملخصًا أولًا بـ /summary 📄", None
-        return ("ملخص المحتوى", "summary.pdf", [("", summary.split("\n"))])
-    if kind == "certificate":
-        info = streak_info(user.id)
-        if info["best_pct"] < CERTIFICATE_MIN_PCT:
-            return None, (f"الشهادة تحتاج نتيجة {CERTIFICATE_MIN_PCT}% أو أعلى في اختبار/امتحان. "
-                          f"أفضل نتيجتك الحين {info['best_pct']}% — قربت، كمّل 💪"), None
-        today = local_now().date().isoformat()
-        earned, _ = badges_for(info)
-        lines = ["", "شهادة إتمام 🏅", "",
-                 f"تشهد منصة بوت الاختبارات بأن الطالب/ة: {name}",
-                 f"قد أتم بنجاح اختبارات المذاكرة التفاعلية وحقق أفضل نتيجة {info['best_pct']}%",
-                 f"عدد الاختبارات المنجزة: {info['quizzes']} | مجموع النقاط: {info['points']}",
-                 f"أفضل سلسلة مذاكرة: {info['best_streak']} يوم",
-                 ("الشارات: " + "، ".join(earned)) if earned else "",
-                 "", f"التاريخ: {today}", "", "بالتوفيق والنجاح الدائم 🎓"]
-        return ("شهادة إتمام", "certificate.pdf", [("", lines)])
-    return None, "نوع تصدير غير معروف. جرّب: /export questions|mistakes|results|summary|certificate", None
-
-async def export_cmd(update, ctx, kind=None):
-    if blocked(update): return
-    user = update.effective_user
-    touch_user(user.id, display_name(user), update.effective_chat.id)
-    kind = kind or (ctx.args[0].lower() if ctx.args else "")
-    aliases = {"أسئلة": "questions", "اختبار": "questions", "أخطاء": "mistakes",
-               "نتائج": "results", "ملخص": "summary", "شهادة": "certificate"}
-    kind = aliases.get(kind, kind)
-    if kind not in ("questions", "mistakes", "results", "summary", "certificate"):
-        B = InlineKeyboardButton
-        await update.message.reply_text("📄 وش تبغى تصدّر PDF؟", reply_markup=InlineKeyboardMarkup([
-            [B("📝 أسئلة آخر اختبار", callback_data="export:questions")],
-            [B("🔍 أخطائي", callback_data="export:mistakes"), B("📊 نتائجي", callback_data="export:results")],
-            [B("📄 الملخص", callback_data="export:summary"), B("🏅 شهادة إتمام", callback_data="export:certificate")],
-            [B("🏠 القائمة", callback_data="menu:main")]])); return
-    title, filename_or_err, sections = build_export(user, ctx, kind)
-    if not title:
-        await update.message.reply_text(filename_or_err, reply_markup=main_menu_kb()); return
-    await update.message.reply_text("أجهز ملف PDF… 📄")
-    try:
-        pdf = await asyncio.to_thread(make_pdf_bytes, title, sections)
-    except Exception:
-        log.exception("PDF export failed")
-        await update.message.reply_text("ما قدرت أجهز الـPDF حاليًا. جرّب مرة ثانية."); return
-    await update.message.reply_document(
-        InputFile(io.BytesIO(pdf), filename=filename_or_err),
-        caption=f"📄 {title} — بالتوفيق!", reply_markup=main_menu_kb())
-
-async def on_export_cb(update, ctx):
-    cq = update.callback_query; await cq.answer()
-    kind = cq.data.split(":")[1]
-    class _Shim:
-        effective_chat = cq.message.chat; effective_user = cq.from_user; message = cq.message
-    ctx.args = [kind]
-    await export_cmd(_Shim(), ctx, kind=kind)
 
 # ---------- group mode (quiz inside a Telegram group) ----------
 @dataclass
@@ -2321,8 +2404,11 @@ async def groupquiz_cmd(update, ctx):
     if chat.type == "private":
         await update.message.reply_text(
             "👥 وضع المجموعة يشتغل داخل قروب تلجرام: أضف البوت للقروب، أرسل المحتوى هناك، "
-            "ثم اكتب /groupquiz — كل الأعضاء يجاوبون ونشوف الترتيب بنهاية كل سؤال.\n"
-            "للفصول والطلاب: /class", reply_markup=main_menu_kb()); return
+            "ثم اختر وضع المجموعة — كل الأعضاء يجاوبون ونشوف الترتيب بنهاية كل سؤال.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("👩‍🏫 فصولي/مجموعاتي", callback_data="menu:class")],
+                [InlineKeyboardButton("↩️ المزيد والدعم", callback_data="menu:more"),
+                 InlineKeyboardButton("🏠 القائمة", callback_data="menu:main")]])); return
     text = ctx.user_data.get("last_text")
     if not text:
         await update.message.reply_text(
@@ -2333,7 +2419,7 @@ async def groupquiz_cmd(update, ctx):
     cost = cost_for("quiz", count)
     ok, bal = charge(user.id, display_name(user), cost, "groupquiz")
     if not ok:
-        await update.message.reply_text(f"رصيدك {bal} توكن، واختبار المجموعة يحتاج {cost}. اشحن من /buy ⭐"); return
+        await update.message.reply_text(f"رصيدك {bal} توكن، واختبار المجموعة يحتاج {cost} ⭐"); return
     async with _generation_sem:
         qs = await asyncio.to_thread(make_questions, text, count,
                                      get_difficulty(user.id), get_language(user.id))
@@ -2356,7 +2442,8 @@ async def send_group_question(chat_id, ctx):
     kb = InlineKeyboardMarkup(
         [[InlineKeyboardButton(f"{chr(65+i)}. {opt}", callback_data=f"gans:{g.idx}:{i}")]
          for i, opt in enumerate(q.options)]
-        + [[InlineKeyboardButton("⏭ إنهاء السؤال الآن (للبادئ)", callback_data="group:skip")]])
+        + [[InlineKeyboardButton("⏭ إنهاء السؤال الآن (للبادئ)", callback_data="group:skip"),
+            InlineKeyboardButton("↩️ الرجوع (للبادئ)", callback_data="group:cancel")]])
     msg = await ctx.bot.send_message(
         chat_id, f"👥 السؤال {g.idx+1}/{len(g.questions)} ⏱ {g.per_q_seconds} ثانية\n\n{q.text}",
         reply_markup=kb)
@@ -2408,13 +2495,23 @@ async def finish_group(chat_id, ctx):
                          f"{pts}/{len(g.questions)} نقطة")
         lines.append(f"\nمبروك {g.names.get(board[0][0], '')} 🎉")
     else:
-        lines.append("ما أحد جاوب 😅 جرّبوا مرة ثانية بـ /groupquiz")
+        lines.append("ما أحد جاوب 😅 جرّبوا مرة ثانية")
     await ctx.bot.send_message(chat_id, "\n".join(lines))
 
 async def on_group_answer(update, ctx):
     cq = update.callback_query
     chat_id = cq.message.chat_id
     g = GROUP_SESSIONS.get(chat_id)
+    ctx.user_data.pop("pending_input", None)
+    if cq.data == "group:cancel":
+        if g and cq.from_user.id == g.starter_id:
+            await cq.answer("أُلغي اختبار المجموعة.")
+            if g.task and not g.task.done(): g.task.cancel()
+            GROUP_SESSIONS.pop(chat_id, None)
+            await cq.edit_message_text("✖️ أُلغي اختبار المجموعة.")
+        else:
+            await cq.answer("زر الرجوع للبادئ فقط 🙏", show_alert=True)
+        return
     if cq.data == "group:skip":
         if g and cq.from_user.id == g.starter_id:
             await cq.answer("ننهي السؤال…")
@@ -2442,11 +2539,15 @@ async def on_group_answer(update, ctx):
 
 
 # ---------- user support / reports ----------
-async def send_support(update, ctx, text):
+async def send_support(update, ctx, text, pending=None):
     user = update.effective_user
     text = (text or "").strip()[:2000]
     if not text:
-        await update.message.reply_text("اكتب رسالتك بعد الأمر: /support وصف المشكلة"); return
+        await update.message.reply_text(
+            "اكتب مشكلتك أو بلاغك في رسالة وحدة 👇",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("↩️ الرجوع", callback_data="menu:main")]]))
+        return
     touch_user(user.id, display_name(user), update.effective_chat.id)
     with _db_lock, db() as c:
         cur = c.execute("INSERT INTO support_tickets(user_id,name,username,text,created) VALUES(?,?,?,?,?)",
@@ -2456,19 +2557,43 @@ async def send_support(update, ctx, text):
     await notify_admins(ctx,
         f"🆘 دعم/بلاغ جديد #{ticket_id}\nالمستخدم: {display_name(user)} ({uname}) — id {user.id}\n"
         f"الرسالة: {text}\n\nللرد عليه: /reply {user.id} نص الرد")
-    await update.message.reply_text(
-        f"✅ وصلت رسالتك للإدارة (رقم البلاغ #{ticket_id}). بنرد عليك هنا إن شاء الله.",
-        reply_markup=main_menu_kb())
+    done = f"✅ وصلت رسالتك للإدارة (رقم البلاغ #{ticket_id}). بنرد عليك هنا إن شاء الله."
+    if pending:
+        await _edit_prompt(ctx, pending, update, done, main_menu_kb())
+    else:
+        await update.message.reply_text(done, reply_markup=main_menu_kb())
 
 async def support_cmd(update, ctx):
     if blocked(update): return
     if ctx.args:
         await send_support(update, ctx, " ".join(ctx.args)); return
-    ctx.user_data["pending_support"] = True
-    await update.message.reply_text(
-        "🆘 اكتب مشكلتك أو بلاغك في رسالة وحدة الحين، وبنحوّلها للإدارة مباشرة 👇",
-        reply_markup=InlineKeyboardMarkup(
-            [[InlineKeyboardButton("✖️ إلغاء", callback_data="menu:main")]]))
+    text = "🆘 اكتب مشكلتك أو بلاغك في رسالة وحدة الحين، وبنحوّلها للإدارة مباشرة 👇"
+    sent = await update.message.reply_text(
+        text, reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("↩️ الرجوع", callback_data="menu:main")]]))
+    _set_pending(ctx, "support", sent, prompt=text, cancel="menu:main")
+
+async def handle_pending_input(update, ctx):
+    """Route a typed answer to the prompt that asked for it (class/support).
+    Returns True if consumed. Typing «إلغاء» cancels any prompt."""
+    pending = ctx.user_data.get("pending_input")
+    if not pending: return False
+    text = (update.message.text or "").strip()
+    if text in ("إلغاء", "الغاء", "cancel", "Cancel", "↩️ الرجوع"):
+        ctx.user_data.pop("pending_input", None)
+        await _edit_prompt(ctx, pending, update,
+                           "أُلغي.\n" + MAIN_MENU_TEXT, main_menu_kb())
+        return True
+    kind = pending.get("kind", "")
+    if kind.startswith("class_"):
+        await handle_class_pending(update, ctx, pending); return True
+    if kind == "support":
+        if not text:
+            await _retry_pending(update, ctx, pending, "⚠️ اكتب رسالتك أولًا."); return True
+        ctx.user_data.pop("pending_input", None)
+        await send_support(update, ctx, text, pending=pending); return True
+    ctx.user_data.pop("pending_input", None)
+    return False
 
 async def reply_cmd(update, ctx):
     if update.effective_user.id not in ADMIN_IDS:
@@ -2542,19 +2667,22 @@ async def backup_cmd(update, ctx):
         path = await asyncio.to_thread(make_backup)
     except Exception:
         log.exception("manual backup failed")
-        await update.message.reply_text("فشل النسخ الاحتياطي. راجع السجلات."); return
+        await update.message.reply_text("فشل النسخ الاحتياطي. راجع السجلات.",
+                                        reply_markup=admin_kb()); return
     size_kb = os.path.getsize(path) // 1024
     with open(path, "rb") as f:
         await update.message.reply_document(
             InputFile(f, filename=os.path.basename(path)),
-            caption=f"💾 نسخة احتياطية ({size_kb} KB). احفظها في مكان آمن — فيها بيانات المستخدمين والأرصدة.")
+            caption=f"💾 نسخة احتياطية ({size_kb} KB). احفظها في مكان آمن — فيها بيانات المستخدمين والأرصدة.",
+            reply_markup=admin_kb())
     await notify_admins(ctx, f"💾 سوّى الأدمن نسخة احتياطية يدوية: {os.path.basename(path)} ({size_kb} KB)",
                         exclude_id=update.effective_user.id)
 
 def status_data():
     data = {"ok": True, "uptime_seconds": int(time.time() - START_TIME),
             "errors": ERROR_COUNT, "db_ok": False, "users": None,
-            "quizzes": None, "last_backup": None, "time_utc": _now()}
+            "quizzes": None, "last_backup": None, "time_utc": _now(),
+            "llm": llm_provider()}
     try:
         with _db_lock, db() as c:
             c.execute("SELECT 1").fetchone()
@@ -2621,6 +2749,7 @@ async def status_cmd(update, ctx):
         lines += [f"المستخدمون: {d['users']} | اختبارات منجزة: {d['quizzes']}",
                   f"أخطاء منذ التشغيل: {d['errors']}",
                   f"آخر نسخة احتياطية: {(d['last_backup'] or 'لا يوجد')[:19]}",
+                  f"الذكاء الاصطناعي: {d['llm']}",
                   f"صفحة الحالة: المنفذ {STATUS_PORT} (/status و /health)"]
     await update.message.reply_text("\n".join(lines), reply_markup=main_menu_kb())
 
@@ -2644,8 +2773,57 @@ async def error_handler(update, ctx):
         f"إجمالي الأخطاء منذ التشغيل: {ERROR_COUNT}. التفاصيل في سجلات الاستضافة.")
 
 # ---------- main menu UX ----------
+# Compact one-line description per button, shown in the menu message text
+# above the buttons. Navigation edits the same message in place.
+MAIN_MENU_TEXT = (
+    "🏠 القائمة الرئيسية — اختر:\n"
+    "📝 اختبار: من ملف أو صورة أو نص\n"
+    "🪙 التوكنز: رصيدك وشراء باقات\n"
+    "👤 حسابي وتقدمي: نتائجك وأخطاؤك وشاراتك\n"
+    "⚙️ الإعدادات: المستوى واللغة والتذكير\n"
+    "🎁 المزيد والدعم: تحديات وفصول ومساعدة")
+TESTS_MENU_TEXT = (
+    "📝 اختبار — اختر النوع:\n"
+    "اختيار من متعدد: تصحيح وشرح فوري\n"
+    "صح/خطأ: عبارات سريعة\n"
+    "امتحان: مختلط بمؤقت كلي، النتيجة بالنهاية\n"
+    "مؤقت: وقت محدد لكل سؤال\n"
+    "بطاقات حفظ: احفظ وقيّم نفسك\n"
+    "ملخص المحتوى: أهم نقاط آخر محتوى")
+TOKENS_MENU_TEXT = (
+    "🪙 التوكنز:\n"
+    "رصيدي: كم باقي وتكلفة العمليات\n"
+    "شراء توكنز: باقات بنجوم تلجرام\n"
+    "دعوة صديق: اكسب توكنز مجانية")
+STUDY_MENU_TEXT = (
+    "👤 حسابي وتقدمي:\n"
+    "أخطائي: راجعها وأعد اختبارها\n"
+    "نتائجي: آخر اختباراتك ومتوسطك\n"
+    "الترتيب: أفضل اللاعبين بالنقاط\n"
+    "نقاط ضعفي: وين تحتاج تركيز\n"
+    "سلسلتي وشاراتي: أيام مذاكرتك وإنجازاتك")
+SETTINGS_MENU_TEXT = (
+    "⚙️ الإعدادات:\n"
+    "مستوى الصعوبة: سهل/متوسط/صعب\n"
+    "لغة الأسئلة: عربي/English/تلقائي\n"
+    "تذكير مذاكرة: تنبيه يومي بوقتك\n"
+    "إشعارات العودة: تذكير إذا غبت")
+MORE_MENU_TEXT = (
+    "🎁 المزيد والدعم:\n"
+    "تحدي صديق: نفس أسئلتك لصديقك\n"
+    "فصولي/مجموعاتي: أنشئ فصلًا أو انضم برمز\n"
+    "وضع المجموعة: اختبار داخل قروب\n"
+    "دعم / بلاغ: رسالة للإدارة\n"
+    "مساعدة: شرح كل الميزات")
+
 def _back_row():
     return [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]
+
+def _back_kb(action="main", label="🏠 القائمة الرئيسية"):
+    row = [InlineKeyboardButton(label, callback_data=f"menu:{action}")]
+    if action != "main":
+        row.append(InlineKeyboardButton("🏠 القائمة", callback_data="menu:main"))
+    return InlineKeyboardMarkup([row])
 
 def main_menu_kb():
     """Hierarchical menu: only five main groups; details live in submenus."""
@@ -2667,8 +2845,7 @@ def tests_menu_kb():
          B("⏱ اختبار مؤقت", callback_data="menu:timed")],
         [B("🃏 بطاقات حفظ", callback_data="menu:cards"),
          B("🗒 ملخص المحتوى", callback_data="menu:summary")],
-        [B("🌟 سؤال اليوم المجاني", callback_data="menu:daily")],
-        [B("✖️ إلغاء الحالي", callback_data="menu:cancel")],
+        [B("↩️ الرجوع", callback_data="menu:cancel")],
         _back_row(),
     ])
 
@@ -2677,8 +2854,7 @@ def tokens_menu_kb():
     return InlineKeyboardMarkup([
         [B("🪙 رصيدي", callback_data="menu:balance"),
          B("⭐ شراء توكنز", callback_data="menu:buy")],
-        [B("🎟 كوبون خصم", callback_data="menu:coupon"),
-         B("🎁 دعوة صديق", callback_data="menu:referral")],
+        [B("🎁 دعوة صديق", callback_data="menu:referral")],
         _back_row(),
     ])
 
@@ -2689,8 +2865,7 @@ def study_menu_kb():
          B("📊 نتائجي", callback_data="menu:results")],
         [B("🏆 الترتيب", callback_data="menu:leaderboard"),
          B("🎯 نقاط ضعفي", callback_data="menu:weakness")],
-        [B("🔥 سلسلتي وشاراتي", callback_data="menu:badges"),
-         B("📤 تصدير PDF", callback_data="menu:export")],
+        [B("🔥 سلسلتي وشاراتي", callback_data="menu:badges")],
         _back_row(),
     ])
 
@@ -2728,35 +2903,32 @@ MODE_LABEL = {"quiz": "اختبار 📝", "truefalse": "صح/خطأ ✅❌", "e
 
 async def menu_cmd(update, ctx):
     if blocked(update): return
+    ctx.user_data.pop("pending_input", None)
     touch_user(update.effective_user.id, display_name(update.effective_user),
                update.effective_chat.id)
-    await update.message.reply_text("🏠 القائمة الرئيسية — اختر وش تبغى:", reply_markup=main_menu_kb())
+    await update.message.reply_text(MAIN_MENU_TEXT, reply_markup=main_menu_kb())
 
 async def on_menu_cb(update, ctx):
     cq = update.callback_query
     await cq.answer()
-    action = cq.data.split(":")[1]
-    # shim so command handlers that use update.message/effective_* work from a button
-    class _Shim:
-        effective_chat = cq.message.chat
-        effective_user = cq.from_user
-        message = cq.message
-        callback_query = cq
-    shim = _Shim()
-    if action == "main":
-        await cq.edit_message_text("🏠 القائمة الرئيسية — اختر وش تبغى:", reply_markup=main_menu_kb())
-    elif action == "tests":
-        await cq.edit_message_text("📝 اختبار — اختر النوع:", reply_markup=tests_menu_kb())
+    if cq.from_user.id in BLOCKED_USERS: return
+    # Any menu navigation cancels a typed-input prompt (class/support/...).
+    ctx.user_data.pop("pending_input", None)
+    action = cq.data.split(":")[1] if ":" in cq.data else "main"
+    # Handlers replying via update.message edit this same message in place.
+    shim = _NavUpdate(cq)
+    if action == "tests":
+        await cq.edit_message_text(TESTS_MENU_TEXT, reply_markup=tests_menu_kb())
     elif action == "tokens":
-        await cq.edit_message_text("🪙 التوكنز:", reply_markup=tokens_menu_kb())
+        await cq.edit_message_text(TOKENS_MENU_TEXT, reply_markup=tokens_menu_kb())
     elif action == "study":
-        await cq.edit_message_text("👤 حسابي وتقدمي:", reply_markup=study_menu_kb())
+        await cq.edit_message_text(STUDY_MENU_TEXT, reply_markup=study_menu_kb())
     elif action == "settings":
-        await cq.edit_message_text("⚙️ الإعدادات:", reply_markup=settings_menu_kb())
+        await cq.edit_message_text(SETTINGS_MENU_TEXT, reply_markup=settings_menu_kb())
     elif action == "more":
-        await cq.edit_message_text("🎁 المزيد والدعم:", reply_markup=more_menu_kb())
+        await cq.edit_message_text(MORE_MENU_TEXT, reply_markup=more_menu_kb())
     elif action == "help":
-        await cq.edit_message_text(HELP, reply_markup=back_menu_kb())
+        await cq.edit_message_text(HELP, reply_markup=_back_kb("more", "↩️ المزيد والدعم"))
     elif action == "cancel":
         key = (cq.message.chat_id, cq.from_user.id)
         sess = SESSIONS.pop(key, None)
@@ -2765,7 +2937,8 @@ async def on_menu_cb(update, ctx):
                 if t and not t.done(): t.cancel()
         DECKS.pop(key, None)
         ctx.user_data.pop("pending", None)
-        await cq.edit_message_text("أُلغي الحالي. 🏠 القائمة الرئيسية:", reply_markup=main_menu_kb())
+        await cq.edit_message_text("أُلغي الحالي.\n" + MAIN_MENU_TEXT,
+                                   reply_markup=main_menu_kb())
     elif action in MENU_MODES:
         mode, count, seconds, exam_minutes = MENU_MODES[action]
         if ctx.user_data.get("last_text"):
@@ -2776,7 +2949,8 @@ async def on_menu_cb(update, ctx):
                 f"اخترت: {MODE_LABEL[mode]}\n\nأرسل الحين PDF أو صورة أو نص، وأجهزه لك مباشرة 👇",
                 reply_markup=InlineKeyboardMarkup(
                     [[InlineKeyboardButton("↩️ رجوع لأنواع الاختبار", callback_data="menu:tests")],
-                     [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]]))
+                     [InlineKeyboardButton("↩️ الرجوع", callback_data="menu:cancel"),
+                      InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]]))
     elif action == "summary": await summary_cmd(shim, ctx)
     elif action == "mistakes": await show_mistakes(shim, ctx)
     elif action == "results": await results_cmd(shim, ctx)
@@ -2788,17 +2962,16 @@ async def on_menu_cb(update, ctx):
         ctx.args = []; await language_cmd(shim, ctx)
     elif action == "balance": await balance_cmd(shim, ctx)
     elif action == "buy": await buy_cmd(shim, ctx)
-    elif action == "daily": ctx.args = []; await daily_cmd(shim, ctx)
     elif action == "badges": await badges_cmd(shim, ctx)
     elif action == "weakness": await weakness_cmd(shim, ctx)
-    elif action == "export": ctx.args = []; await export_cmd(shim, ctx)
     elif action == "challenge": await challenge_cmd(shim, ctx)
     elif action == "remind": ctx.args = []; await remind_cmd(shim, ctx)
     elif action == "class": ctx.args = []; await class_cmd(shim, ctx)
     elif action == "group": ctx.args = []; await groupquiz_cmd(shim, ctx)
-    elif action == "coupon": ctx.args = []; await coupon_cmd(shim, ctx)
     elif action == "notify": ctx.args = []; await notify_cmd(shim, ctx)
     elif action == "support": ctx.args = []; await support_cmd(shim, ctx)
+    else:  # main + any stale button from an older version
+        await cq.edit_message_text(MAIN_MENU_TEXT, reply_markup=main_menu_kb())
 
 async def myid_cmd(update, ctx):
     await update.message.reply_text(f"معرّفك: {update.effective_user.id}")
@@ -2818,9 +2991,8 @@ def admin_kb():
     B = InlineKeyboardButton
     return InlineKeyboardMarkup([
         [B("📊 إحصائيات", callback_data="admin:stats"), B("👥 المستخدمون", callback_data="admin:users")],
-        [B("💰 آخر المشتريات", callback_data="admin:payments"), B("🎟 الكوبونات", callback_data="admin:coupons")],
-        [B("🆘 بلاغات الدعم", callback_data="admin:tickets"), B("💾 نسخة احتياطية الآن", callback_data="admin:backup")],
-        [B("🩺 حالة البوت", callback_data="admin:status")],
+        [B("💰 آخر المشتريات", callback_data="admin:payments"), B("🆘 بلاغات الدعم", callback_data="admin:tickets")],
+        [B("💾 نسخة احتياطية الآن", callback_data="admin:backup"), B("🩺 حالة البوت", callback_data="admin:status")],
         [B("🏠 القائمة الرئيسية", callback_data="menu:main")]])
 
 def admin_stats_text():
@@ -2833,14 +3005,12 @@ def admin_stats_text():
         rem = c.execute("SELECT COUNT(*) n FROM reminders WHERE enabled=1").fetchone()
         ch = c.execute("SELECT COUNT(*) n FROM challenges").fetchone()
         cls = c.execute("SELECT COUNT(*) n FROM classes").fetchone()
-        daily = c.execute("SELECT COUNT(*) n FROM daily_answers WHERE day=?",
-                          (local_now().date().isoformat(),)).fetchone()
     return (f"👑 لوحة الإدارة\nالمستخدمون: {u['n']} | أرصدتهم: {u['bal'] or 0} توكن\n"
             f"مشتريات: {pay['n']} عملية = {pay['stars'] or 0} ⭐ | توكنز مشتراة: {u['bought'] or 0}\n"
             f"توكنز مستهلكة: {u['spent'] or 0} | عمليات توليد اليوم: {today['n']}\n"
             f"إحالات: {ref['n']} (مكافآت: {ref['rw'] or 0}) | تحديات: {ch['n']} | فصول: {cls['n']}\n"
-            f"تذكيرات مفعّلة: {rem['n']} | إشعارات عودة: {u['notify_on'] or 0} | أسئلة يومية اليوم: {daily['n']}\n\n"
-            "أوامر: /grant <id> <amount> • /coupon_create CODE 20 100 30 • /broadcast نص")
+            f"تذكيرات مفعّلة: {rem['n']} | إشعارات عودة: {u['notify_on'] or 0}\n\n"
+            "أوامر: /grant <id> <amount> • /broadcast نص")
 
 async def admin_cmd(update, ctx):
     if update.effective_user.id not in ADMIN_IDS:
@@ -2896,19 +3066,19 @@ async def broadcast_cmd(update, ctx):
 
 async def on_admin_cb(update, ctx):
     cq = update.callback_query; await cq.answer()
+    ctx.user_data.pop("pending_input", None)
     if cq.from_user.id not in ADMIN_IDS:
-        await cq.edit_message_text("هذا للإدارة فقط."); return
-    action = cq.data.split(":")[1]
-    class _Shim:
-        effective_chat = cq.message.chat; effective_user = cq.from_user; message = cq.message
-    if action == "stats":
-        await cq.edit_message_text(await asyncio.to_thread(admin_stats_text), reply_markup=admin_kb())
-    elif action == "users": await users_cmd(_Shim(), ctx)
-    elif action == "payments": await payments_cmd(_Shim(), ctx)
-    elif action == "coupons": await coupons_cmd(_Shim(), ctx)
-    elif action == "tickets": await tickets_cmd(_Shim(), ctx)
-    elif action == "backup": await backup_cmd(_Shim(), ctx)
-    elif action == "status": await status_cmd(_Shim(), ctx)
+        await cq.edit_message_text("هذا للإدارة فقط.", reply_markup=main_menu_kb()); return
+    action = cq.data.split(":")[1] if ":" in cq.data else "stats"
+    shim = _NavUpdate(cq)
+    if action == "users": await users_cmd(shim, ctx)
+    elif action == "payments": await payments_cmd(shim, ctx)
+    elif action == "tickets": await tickets_cmd(shim, ctx)
+    elif action == "backup": await backup_cmd(shim, ctx)
+    elif action == "status": await status_cmd(shim, ctx)
+    else:
+        await cq.edit_message_text(await asyncio.to_thread(admin_stats_text),
+                                   reply_markup=admin_kb())
 
 # ---------- content handlers ----------
 WELCOME = (
@@ -2919,24 +3089,23 @@ WELCOME = (
 
 HELP = (
     "أهلًا! أنا بوت الاختبارات 📝\n\n"
-    "أرسل لي PDF أو نصًا أو صورة 📷، أو اختر من القائمة تحت 👇\n\n"
-    "• 📝 اختبار اختيار من متعدد بتصحيح وشرح فوري\n"
-    "• ✅❌ صح/خطأ (/truefalse)\n"
-    "• 🎓 امتحان مختلط بمؤقت كلي وبدون تصحيح فوري (/exam 20 30 = 20 سؤال في 30 دقيقة)\n"
-    "• ⏱ مؤقت لكل سؤال (/timed 30) • 🃏 بطاقات حفظ (/cards 8) • 📄 ملخص (/summary)\n"
-    "• 🌐 لغة الأسئلة عربي/English/تلقائي (/language) • 🎚 المستوى (/difficulty)\n"
-    "• 🔍 أخطائي (/mistakes) • 📊 نتائجي (/results) • 🏆 الترتيب (/leaderboard)\n"
-    "• 🪙 رصيدي (/balance) • ⭐ شراء (/buy) • 🎁 ادعُ واكسب توكنز (/referral)\n"
-    "• 🌟 سؤال اليوم المجاني (/daily) • 🔥 سلسلتي وشاراتي (/badges) • 🎯 نقاط ضعفي (/weakness)\n"
-    "• ⚔️ تحدي صديق (/challenge) • ⏰ تذكير مذاكرة (/remind) • 📄 تصدير PDF وشهادة (/export)\n"
-    "• 👩‍🏫 فصول المعلم (/class) • 👥 اختبار مجموعة في قروب (/groupquiz) • 🎟 كوبون (/coupon CODE)\n"
-    "• 🔔 إشعارات العودة (/notify) — اختيارية وتقدر توقفها أي وقت\n"
-    "• 🆘 دعم/بلاغ للإدارة (/support)\n"
-    "• 🏠 القائمة (/menu) • ✖️ إلغاء (/cancel)\n\n"
+    "أرسل لي PDF أو نصًا أو صورة 📷، أو اختر من القائمة تحت 👇\n"
+    "التنقل بالأزرار يعدّل نفس الرسالة، وكل شاشة فيها زر رجوع.\n\n"
+    "• 📝 اختبار: اختيار من متعدد بتصحيح وشرح فوري\n"
+    "• ✅❌ صح/خطأ • 🎓 امتحان مختلط بمؤقت كلي، النتيجة بالنهاية\n"
+    "• ⏱ مؤقت لكل سؤال • 🃏 بطاقات حفظ • 🗒 ملخص آخر محتوى\n"
+    "• 👤 حسابي وتقدمي: أخطائي ونتائجي والترتيب ونقاط ضعفي وشاراتي\n"
+    "• 🪙 التوكنز: رصيدي وشراء باقات بنجوم تلجرام ودعوة صديق\n"
+    "• ⚙️ الإعدادات: المستوى ولغة الأسئلة وتذكير المذاكرة وإشعارات العودة\n"
+    "• ⚔️ تحدي صديق بنفس أسئلتك\n"
+    "• 👩‍🏫 فصولي: أنشئ فصلًا بزر واكتب اسمه، أو انضم بزر واكتب الرمز — بدون أوامر\n"
+    "• 👥 وضع المجموعة: اختبار داخل قروب تلجرام\n"
+    "• 🆘 دعم/بلاغ: اكتب رسالتك وتوصل للإدارة\n\n"
     "حيلة: اكتب في تعليق الملف/الصورة: «صح وخطأ 10» أو «امتحان 20 30» أو «بطاقات 8» أو «10 صعب انجليزي».")
 
 async def start(update, ctx):
     if blocked(update): return
+    ctx.user_data.pop("pending_input", None)
     user = update.effective_user
     is_new = not user_exists(user.id)
     note = ""
@@ -2964,7 +3133,10 @@ async def start(update, ctx):
             cls, is_new_member = joined
             await update.message.reply_text(
                 f"{'✅ انضممت' if is_new_member else 'أنت عضو أصلًا'} في فصل «{cls['name']}» 👩‍🏫\n"
-                "أرسل محتوى وابدأ اختبارك، أو اختر من القائمة 👇", reply_markup=main_menu_kb())
+                "أرسل محتوى وابدأ اختبارك، أو اختر من القائمة 👇",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("👩‍🏫 فصولي", callback_data="class:home")],
+                    [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]]))
             return
     if is_new:
         await update.message.reply_text(WELCOME + note, reply_markup=main_menu_kb())
@@ -2978,7 +3150,7 @@ async def start(update, ctx):
 async def help_cmd(update, ctx):
     if blocked(update): return
     ensure_user(update.effective_user.id, display_name(update.effective_user))
-    await update.message.reply_text(HELP, reply_markup=back_menu_kb())
+    await update.message.reply_text(HELP, reply_markup=_back_kb("more", "↩️ المزيد والدعم"))
 
 def _apply_pending(ctx, mode, count, seconds, exam_minutes):
     """Menu-chosen mode waiting for content; caption directive wins if explicit."""
@@ -2989,8 +3161,8 @@ def _apply_pending(ctx, mode, count, seconds, exam_minutes):
 
 async def on_text(update, ctx):
     if blocked(update): return
-    if ctx.user_data.pop("pending_support", False):
-        await send_support(update, ctx, update.message.text); return
+    if await handle_pending_input(update, ctx):
+        return
     if not await guard(update):
         return
     raw = update.message.text
@@ -3000,7 +3172,8 @@ async def on_text(update, ctx):
     if len(first) <= 30 and (mode != "quiz" or leftover == ""):
         text = rest if rest.strip() else ""
         if not text:
-            await update.message.reply_text("أرسل المحتوى بعد الأمر، أو أرسل PDF/صورة.")
+            await update.message.reply_text("أرسل المحتوى بعد الأمر، أو أرسل PDF/صورة.",
+                                            reply_markup=main_menu_kb())
             return
         await begin_content(update, ctx, text, mode, count, seconds, difficulty=diff,
                             language=lang, exam_minutes=exam_min)
@@ -3067,7 +3240,8 @@ async def _from_last(update, ctx, mode, count, seconds, exam_minutes=0):
         return
     text = ctx.user_data.get("last_text")
     if not text:
-        await update.message.reply_text("أرسل PDF أو نص أو صورة أولًا.")
+        await update.message.reply_text("أرسل PDF أو نص أو صورة أولًا.",
+                                        reply_markup=_back_kb("tests", "↩️ أنواع الاختبار"))
         return
     await begin_content(update, ctx, text, mode, count, seconds, exam_minutes=exam_minutes)
 
@@ -3117,7 +3291,9 @@ async def cancel(update, ctx):
             if t and not t.done(): t.cancel()
     DECKS.pop(key, None)
     ctx.user_data.pop("pending", None)
-    await update.message.reply_text("أُلغي الحالي. 🏠 القائمة الرئيسية:", reply_markup=main_menu_kb())
+    ctx.user_data.pop("pending_input", None)
+    await update.message.reply_text("أُلغي الحالي.\n" + MAIN_MENU_TEXT,
+                                    reply_markup=main_menu_kb())
 
 def main():
     token = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -3154,15 +3330,9 @@ def main():
     app.add_handler(CommandHandler(["notify", "notifications"], notify_cmd))
     app.add_handler(CommandHandler(["challenge", "duel"], challenge_cmd))
     app.add_handler(CommandHandler(["challenges", "mychallenges"], challenges_cmd))
-    app.add_handler(CommandHandler(["coupon", "discount"], coupon_cmd))
-    app.add_handler(CommandHandler("coupon_create", coupon_create_cmd))
-    app.add_handler(CommandHandler("coupons", coupons_cmd))
-    app.add_handler(CommandHandler("coupon_delete", coupon_delete_cmd))
     app.add_handler(CommandHandler(["class", "classes", "teacher"], class_cmd))
-    app.add_handler(CommandHandler(["daily", "dailyquestion"], daily_cmd))
     app.add_handler(CommandHandler(["badges", "streak"], badges_cmd))
     app.add_handler(CommandHandler(["weakness", "weaknesses", "analysis"], weakness_cmd))
-    app.add_handler(CommandHandler(["export", "pdf", "certificate"], export_cmd))
     app.add_handler(CommandHandler(["groupquiz", "group"], groupquiz_cmd))
     app.add_handler(CommandHandler(["support", "report", "helpdesk"], support_cmd))
     app.add_handler(CommandHandler("reply", reply_cmd))
@@ -3177,6 +3347,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_diff_cb, pattern=r"^diff:"))
     app.add_handler(CallbackQueryHandler(on_lang_cb, pattern=r"^lang:"))
     app.add_handler(CallbackQueryHandler(on_menu_cb, pattern=r"^menu:"))
+    app.add_handler(CallbackQueryHandler(on_class_cb, pattern=r"^class:"))
     app.add_handler(MessageHandler(filters.Document.PDF, on_pdf))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_image))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
@@ -3186,10 +3357,8 @@ def main():
     app.add_handler(CallbackQueryHandler(on_remind_cb, pattern=r"^remind:"))
     app.add_handler(CallbackQueryHandler(on_notify_cb, pattern=r"^notify:"))
     app.add_handler(CallbackQueryHandler(on_challenge_cb, pattern=r"^challenge:"))
-    app.add_handler(CallbackQueryHandler(on_daily_cb, pattern=r"^daily:"))
-    app.add_handler(CallbackQueryHandler(on_export_cb, pattern=r"^export:"))
     app.add_handler(CallbackQueryHandler(on_admin_cb, pattern=r"^admin:"))
-    app.add_handler(CallbackQueryHandler(on_group_answer, pattern=r"^(gans:|group:skip)"))
+    app.add_handler(CallbackQueryHandler(on_group_answer, pattern=r"^(gans:|group:skip|group:cancel)"))
     webhook_url = os.getenv("WEBHOOK_URL", "").rstrip("/")
     if webhook_url:
         port = int(os.getenv("PORT", "10000"))
