@@ -757,9 +757,28 @@ def truncation_warning_text(original_chars=0, selected_chars=0, ui="ar"):
     return (f"⚠️ المحتوى طويل: النص الأصلي {original_chars:,} حرف، فاخترت أهم أجزائه "
             f"موزعة على كامل الملف حتى {selected_chars:,} حرف بدل رفضه.\n")
 
+def extraction_note_text(meta, ui="ar"):
+    """Transparency note when a PDF needed OCR/repair (broken font
+    encoding), shown with the pre-charge cost message."""
+    meta = meta or {}
+    method = meta.get("extraction_method") or ""
+    if method == "ocr":
+        pages, total = meta.get("ocr_pages") or 0, meta.get("pdf_pages") or 0
+        if ui == "en":
+            return (f"⚠️ This PDF's text layer uses a broken font encoding, "
+                    f"so I read {pages} of {total} rendered pages with OCR "
+                    f"instead of generating from garbled symbols.\n")
+        return (f"⚠️ نص هذا الـPDF مخزن بترميز خط مكسور، فقرأت {pages} من "
+                f"{total} صفحة مرسومة بـOCR بدل توليد أسئلة من رموز مشوهة.\n")
+    if method.startswith("alt:") or method == "repaired":
+        return ("ℹ️ I repaired this file's text encoding before reading it.\n"
+                if ui == "en" else
+                "ℹ️ أصلحت ترميز نص هذا الملف قبل قراءته.\n")
+    return ""
+
 def cost_preview_text(mode, count, breakdown, is_image, ui="ar",
                       text_chars=0, balance=None, admin=False,
-                      original_text_chars=0):
+                      original_text_chars=0, extraction_note=""):
     """Cost shown BEFORE generation (and before charging): base + size fee
     for content beyond the included base, so a long text is never a
     surprise deduction. Long material is smart-selected, warned about in
@@ -767,7 +786,8 @@ def cost_preview_text(mode, count, breakdown, is_image, ui="ar",
     pages/file size."""
     total = cost_for(mode, count, is_image, breakdown["total"])
     label = cost_breakdown_text(mode, count, is_image, breakdown, ui)
-    warning = truncation_warning_text(original_text_chars, text_chars, ui)
+    warning = extraction_note + truncation_warning_text(
+        original_text_chars, text_chars, ui)
     if admin:
         return warning + ("🪙 أدمن: بدون خصم ∞ — أجهز… ⏳" if ui != "en"
                 else "🪙 Admin: no charge ∞ — preparing… ⏳")
@@ -1020,22 +1040,233 @@ def fit_content_text(text, source_meta=None):
         meta["text_truncated"] = True
     return text, meta
 
-def extract_pdf_meta_detailed(data: bytes):
-    """Return dict(text, pdf_pages, original_text_chars,
-    selected_text_chars, text_truncated).
+# ---------- garbled-text detection / repair ----------
+# Some PDFs (old Arabic books especially) store glyphs in a custom font
+# encoding with no usable ToUnicode map: extraction yields Private-Use
+# codepoints or random CJK-like symbols instead of Arabic, even though
+# the rendered page looks perfect. Generating questions from that is
+# worse than refusing, so extracted text is quality-checked, repaired
+# when the damage is reversible (mojibake, presentation forms, visual
+# order), re-extracted with alternative engines, and finally OCR'd from
+# the rendered pages. Only if all of that fails is the file refused --
+# before any token charge.
+PDF_OCR_MAX_PAGES = _env_int("QUIZ_PDF_OCR_MAX_PAGES", 24, 0, 100)
+_COMMON_CJK = set(
+    "的一是了不在有人我他这个上们来到时大地为子中你说生国年着就那和要她出也得里后自以会家可下而过天去能对小多然于心学么之都好看起发当没成只如事把还用第样道想作种开美总从无情己面最女但现前些所同日手又行意动方期它头经长儿回位分爱老因很给名法间斯知世什两次使身者被高已亲其进此话常与活正感")
+_COMMON_AR_WORDS = {
+    "في", "من", "إلى", "على", "أن", "إن", "ما", "لا", "هو", "هي", "كان",
+    "يكون", "هذا", "هذه", "ذلك", "مع", "عن", "بعد", "قبل", "عند", "لدى",
+    "بين", "غير", "كل", "أي", "ذو", "ذات", "نحو", "لدى", "لدي", "لها",
+    "له", "بها", "به", "فيها", "فيه", "منها", "منه", "عليها", "عليه",
+    "التي", "الذي", "الذين", "لم", "لن", "قد", "لقد", "إذا", "إذ", "لو",
+    "كما", "حتى", "أو", "ثم", "بل", "لكن", "لأن", "بسبب", "يجب", "يمكن",
+}
+_COMMON_EN_WORDS = {
+    "the", "of", "and", "to", "in", "is", "are", "a", "an", "for", "on",
+    "with", "as", "by", "that", "this", "from", "or", "be", "it", "at",
+    "which", "can", "when", "if", "each", "other", "than", "then", "into",
+}
 
-    PDF acceptance is by file size only (checked by the caller) with no
-    page-count limit. Extracted text longer than the processing budget
-    is NOT rejected: important sections across the whole file are
-    smart-selected up to MAX_TEXT_CHARS, and the caller warns the user
-    and shows token cost before generation. Page count feeds pricing.
-    Stored page text is compacted periodically so a highly compressible
-    10 MB PDF cannot exhaust memory while its original length is counted.
-    """
-    if not data[:1024].lstrip().startswith(b"%PDF-"):
-        raise ValueError("⚠️ هذا الملف مو PDF سليم. أرسل ملف PDF صحيح.")
-    from PyPDF2 import PdfReader
-    reader = PdfReader(io.BytesIO(data))
+def text_quality(text, expect_arabic=False):
+    """Score extracted text and flag gibberish (broken font encoding).
+
+    Returns dict(score 0-100, garbled bool, reasons list, ratios...).
+    Legitimate Arabic/English/CJK/code/table material must not flag:
+    CJK only flags with extra damage signals (replacement/private-use
+    chars, near-zero common-character share, or an Arabic filename
+    whose extraction contains almost no Arabic)."""
+    text = text or ""
+    sample = text[:200000]
+    nonspace = [c for c in sample if not c.isspace()]
+    n = len(nonspace)
+    counts = {"arabic": 0, "latin": 0, "cjk": 0, "kana": 0, "hangul": 0,
+              "hebrew": 0, "cyrillic": 0, "greek": 0, "presentation": 0,
+              "private": 0, "replacement": 0, "control": 0, "halfwidth": 0,
+              "mojibake": 0, "digit": 0, "symbol": 0, "letter": 0}
+    common_cjk = 0
+    for c in nonspace:
+        o = ord(c)
+        if c == "\ufffd":
+            counts["replacement"] += 1
+        elif 0xE000 <= o <= 0xF8FF:
+            counts["private"] += 1
+        elif o < 32 or 0x7F <= o <= 0x9F:
+            counts["control"] += 1
+        elif 0xFB50 <= o <= 0xFDFF or 0xFE70 <= o <= 0xFEFF:
+            counts["presentation"] += 1; counts["letter"] += 1
+        elif 0x600 <= o <= 0x6FF or 0x750 <= o <= 0x77F or 0x8A0 <= o <= 0x8FF:
+            counts["arabic"] += 1; counts["letter"] += 1
+        elif 0x4E00 <= o <= 0x9FFF or 0x3400 <= o <= 0x4DBF:
+            counts["cjk"] += 1; counts["letter"] += 1
+            if c in _COMMON_CJK:
+                common_cjk += 1
+        elif 0x3040 <= o <= 0x30FF:
+            counts["kana"] += 1; counts["letter"] += 1
+        elif 0xFF61 <= o <= 0xFF9F:
+            counts["halfwidth"] += 1
+        elif 0xAC00 <= o <= 0xD7AF:
+            counts["hangul"] += 1; counts["letter"] += 1
+        elif 0x590 <= o <= 0x5FF:
+            counts["hebrew"] += 1; counts["letter"] += 1
+        elif 0x400 <= o <= 0x4FF:
+            counts["cyrillic"] += 1; counts["letter"] += 1
+        elif 0x370 <= o <= 0x3FF:
+            counts["greek"] += 1; counts["letter"] += 1
+        elif c in "ØÙÃÂÐÑ":
+            counts["mojibake"] += 1; counts["latin"] += 1; counts["letter"] += 1
+        elif c.isalpha():
+            counts["latin"] += 1; counts["letter"] += 1
+        elif c.isdigit():
+            counts["digit"] += 1
+        else:
+            counts["symbol"] += 1
+    cid_hits = len(re.findall(r"\(cid:\d+\)", sample))
+    letters = max(1, counts["letter"])
+    denom = max(1, n)
+    ratio = {k: v / denom for k, v in counts.items()}
+    script_ratio = {k: counts[k] / letters for k in
+                    ("arabic", "latin", "cjk", "kana", "hangul",
+                     "hebrew", "cyrillic", "greek", "presentation")}
+    words = re.findall(r"[^\W\d_]+", sample.lower(), re.UNICODE)
+    common_hits = sum(1 for w in words
+                      if w in _COMMON_AR_WORDS or w in _COMMON_EN_WORDS)
+    reasons = []
+    if n >= 80:
+        if ratio["private"] > 0.02:
+            reasons.append("private-use glyphs (custom font encoding)")
+        if ratio["replacement"] > 0.01:
+            reasons.append("replacement characters")
+        if ratio["control"] > 0.01:
+            reasons.append("control characters")
+        if cid_hits >= 3 and cid_hits * 8 > n * 0.02:
+            reasons.append("(cid:) glyph placeholders")
+        if script_ratio["presentation"] > 0.25:
+            reasons.append("Arabic presentation forms / visual order")
+        if counts["mojibake"] >= 10 and counts["mojibake"] / letters > 0.03 \
+                and script_ratio["arabic"] < 0.05:
+            reasons.append("mojibake (UTF-8 read as Latin-1)")
+        if script_ratio["cjk"] > 0.45 and script_ratio["arabic"] < 0.05:
+            common_ratio = common_cjk / max(1, counts["cjk"])
+            damage = ratio["replacement"] + ratio["private"] \
+                + ratio["halfwidth"] + ratio["control"]
+            if expect_arabic:
+                reasons.append("Arabic file extracted as CJK-like symbols")
+            elif damage > 0.01:
+                reasons.append("CJK-like symbols with encoding damage")
+            elif counts["cjk"] > 100 and common_ratio < 0.03 \
+                    and script_ratio["kana"] < 0.02:
+                reasons.append("random CJK-like glyphs, not real text")
+        if ratio["symbol"] > 0.45 and ratio["letter"] < 0.35:
+            reasons.append("mostly symbols")
+        if ratio["halfwidth"] > 0.05:
+            reasons.append("halfwidth glyph junk")
+    score = 45.0
+    score += 25.0 * max(script_ratio.values())
+    score += min(15.0, common_hits * 1.5)
+    if counts["cjk"]:
+        score += 15.0 * (common_cjk / max(1, counts["cjk"]))
+    score -= min(60.0, ratio["private"] * 200)
+    score -= min(40.0, ratio["replacement"] * 300)
+    score -= min(30.0, ratio["control"] * 300)
+    score -= min(25.0, script_ratio["presentation"] * 40)
+    score -= min(25.0, (counts["mojibake"] / letters) * 200)
+    score -= min(20.0, ratio["symbol"] * 30)
+    if reasons:
+        score = min(score, 35.0)
+    return {"score": round(max(0.0, min(100.0, score)), 1),
+            "garbled": bool(reasons), "reasons": reasons,
+            "chars": len(text), "nonspace": n,
+            "arabic_ratio": round(script_ratio["arabic"], 3),
+            "cjk_ratio": round(script_ratio["cjk"], 3),
+            "private_ratio": round(ratio["private"], 3),
+            "replacement_ratio": round(ratio["replacement"], 3)}
+
+def is_garbled_text(text, expect_arabic=False):
+    return text_quality(text, expect_arabic=expect_arabic)["garbled"]
+
+def garbled_content_message(ui="ar", ocr_attempted=True):
+    """Refusal shown BEFORE any charge when no readable text exists."""
+    if ui == "en":
+        tried = ("I tried alternative extraction, encoding repair, and "
+                 "OCR of the rendered pages, but could not get enough "
+                 "readable text." if ocr_attempted else
+                 "I tried alternative extraction and encoding repair, "
+                 "but could not get enough readable text.")
+        return ("⚠️ I could not read this file's text: it is stored with "
+                "a broken font encoding (it extracts as garbled symbols "
+                "instead of letters). " + tried + "\n"
+                "Nothing was charged.\n"
+                "Try: send the pages as images 📷, send another copy of "
+                "the PDF (re-exported or OCR'd), or paste the text.")
+    tried = ("وجربت الاستخراج البديل وإصلاح الترميز وقراءة الصفحات بـOCR "
+             "وما طلع نص مقروء كافٍ." if ocr_attempted else
+             "وجربت الاستخراج البديل وإصلاح الترميز وما طلع نص مقروء كافٍ.")
+    return ("⚠️ ما قدرت أقرأ نص هذا الملف: النص مخزن داخله بترميز خط "
+            "مكسور (يطلع رموز مشوهة بدل الحروف). " + tried + "\n"
+            "ما خصمت منك أي توكن.\n"
+            "جرّب: أرسل الصفحات كصور 📷، أو نسخة PDF ثانية (مصدّرة من "
+            "جديد أو ممسوحة OCR)، أو الصق النص مكتوبًا.")
+
+def repair_extracted_text(text):
+    """Try reversible repairs; return the best-scoring candidate.
+
+    Handles UTF-8-as-Latin-1 mojibake, Arabic presentation forms in
+    visual order, reversed Arabic words, (cid:) placeholders and bidi
+    control junk. Private-use/CJK glyph soup is NOT reversible here --
+    that needs OCR of the rendered pages."""
+    import unicodedata
+    text = text or ""
+    if not text.strip():
+        return text
+    base_q = text_quality(text)
+    candidates = [text]
+    cleaned = re.sub(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", text)
+    cleaned = re.sub(r"\(cid:\d+\)", " ", cleaned)
+    candidates.append(unicodedata.normalize("NFKC", cleaned))
+    if any(c in text for c in "ØÙÃÂ"):
+        for enc in ("latin-1", "cp1252"):
+            try:
+                candidates.append(text.encode(enc).decode("utf-8"))
+            except Exception:
+                pass
+    # Arabic presentation forms stored in visual (display) order:
+    # reversing each line then NFKC restores logical order.
+    if base_q["garbled"] or any(0xFB50 <= ord(c) <= 0xFEFF for c in text[:5000]):
+        candidates.append("\n".join(
+            unicodedata.normalize("NFKC", line[::-1])
+            for line in cleaned.splitlines()))
+        candidates.append(re.sub(
+            r"[\u0600-\u06FF]+", lambda m: m.group(0)[::-1], cleaned))
+    best, best_q = text, base_q
+    for cand in candidates[1:]:
+        if not cand or cand == text:
+            continue
+        q = text_quality(cand)
+        better = (not q["garbled"] and best_q["garbled"]) or \
+            q["score"] > best_q["score"] + 3
+        if better:
+            best, best_q = cand, q
+    return best
+
+def _compact_page_parts(parts):
+    """Join page texts, bounding memory on pathological files while
+    counting the original length (smart-select keeps coverage)."""
+    stored, stored_chars, original_chars, compacted = [], 0, 0, False
+    for chunk in parts:
+        original_chars += len(chunk) + 1
+        if chunk.strip():
+            stored.append(chunk)
+            stored_chars += len(chunk) + 1
+        if stored_chars > 900_000:
+            joined = smart_select_text("\n".join(stored), 300_000)
+            stored, stored_chars = [joined], len(joined)
+            compacted = True
+    full = "\n".join(stored)
+    if not compacted:
+        original_chars = len(full)
+    return full, original_chars
+
+def _reader_text(reader, page_indexes=None):
     if getattr(reader, "is_encrypted", False):
         try:
             if not reader.decrypt(""):
@@ -1044,36 +1275,234 @@ def extract_pdf_meta_detailed(data: bytes):
             raise
         except Exception:
             raise ValueError("⚠️ هذا الـPDF محمي بكلمة مرور. أرسل نسخة بدون حماية.")
-    parts, stored_chars, original_chars, compacted = [], 0, 0, False
-    for page in reader.pages:
+    pages = reader.pages
+    indexes = page_indexes if page_indexes is not None else range(len(pages))
+    parts = []
+    for i in indexes:
         try:
-            chunk = page.extract_text() or ""
+            parts.append(pages[i].extract_text() or "")
         except Exception:
-            chunk = ""  # one corrupt page must not kill the whole file
-        original_chars += len(chunk) + 1
-        if chunk.strip():
-            parts.append(chunk)
-            stored_chars += len(chunk) + 1
-        # Bound memory on pathological files: compact what is stored so
-        # far to a representative selection, keep counting the original.
-        if stored_chars > 900_000:
-            compacted_text = smart_select_text("\n".join(parts), 300_000)
-            parts, stored_chars = [compacted_text], len(compacted_text)
-            compacted = True
-    full_text = "\n".join(parts)
-    if not compacted:
-        original_chars = len(full_text)
+            parts.append("")  # one corrupt page must not kill the file
+    return parts, len(pages)
+
+def _extract_with_reader(data, module_name, page_indexes=None):
+    module = __import__(module_name)
+    reader = module.PdfReader(io.BytesIO(data))
+    parts, total = _reader_text(reader, page_indexes)
+    full, original = _compact_page_parts(parts)
+    return full, total, original
+
+def _extract_with_fitz(data, page_indexes=None):
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        import fitz
+    doc = fitz.open(stream=data, filetype="pdf")
+    try:
+        if getattr(doc, "needs_pass", False) and not doc.authenticate(""):
+            raise ValueError("⚠️ هذا الـPDF محمي بكلمة مرور. أرسل نسخة بدون حماية.")
+        indexes = page_indexes if page_indexes is not None \
+            else range(len(doc))
+        parts = []
+        for i in indexes:
+            try:
+                parts.append(doc[i].get_text("text") or "")
+            except Exception:
+                parts.append("")
+        full, original = _compact_page_parts(parts)
+        return full, len(doc), original
+    finally:
+        try:
+            doc.close()
+        except Exception:
+            pass
+
+def _extract_with_pdfminer(data, page_indexes=None):
+    from pdfminer.high_level import extract_text as _miner_extract
+    kwargs = {}
+    if page_indexes is not None:
+        kwargs["page_numbers"] = list(page_indexes)
+    text = _miner_extract(io.BytesIO(data), **kwargs) or ""
+    return text, None, len(text)
+
+_ALT_EXTRACTORS = [
+    ("pypdf", lambda data, idx=None: _extract_with_reader(data, "pypdf", idx)),
+    ("pymupdf", _extract_with_fitz),
+    ("pdfminer", _extract_with_pdfminer),
+]
+
+def _ocr_pil_image(img, psm=None):
+    """Tesseract OCR (Arabic+English) on a PIL image."""
+    import pytesseract
+    from PIL import ImageOps
+    img = ImageOps.autocontrast(img.convert("L"))
+    config = f"--psm {psm}" if psm else ""
+    try:
+        return (pytesseract.image_to_string(
+            img, lang="ara+eng", config=config) or "").strip()
+    except Exception:
+        return (pytesseract.image_to_string(img, config=config) or "").strip()
+
+def _ocr_pdf_text(data, total_pages):
+    """OCR rendered PDF pages (the fix for broken font encoding: the
+    page renders correctly even when its text layer is glyph soup).
+
+    Returns (text, pages_ocrd, attempted). Pages are evenly sampled
+    across the document when it exceeds PDF_OCR_MAX_PAGES; a 3-page
+    probe runs first so a hopeless file fails fast. Light watermarks
+    are thresholded away before OCR."""
+    if not PDF_OCR_MAX_PAGES or not total_pages:
+        return "", 0, False
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        try:
+            import fitz
+        except ImportError:
+            return "", 0, False
+    try:
+        import pytesseract
+        pytesseract.get_tesseract_version()
+    except Exception:
+        return "", 0, False
+    from PIL import Image
+    if total_pages <= PDF_OCR_MAX_PAGES:
+        indexes = list(range(total_pages))
+    else:
+        indexes = sorted({round(i * (total_pages - 1)
+                                / (PDF_OCR_MAX_PAGES - 1))
+                          for i in range(PDF_OCR_MAX_PAGES)})
+    doc = fitz.open(stream=data, filetype="pdf")
+    parts, done = [], 0
+    try:
+        if getattr(doc, "needs_pass", False) and not doc.authenticate(""):
+            return "", 0, True
+        for pos, i in enumerate(indexes):
+            try:
+                page = doc[i]
+                zoom = max(1.5, min(3.0, 1700 / max(1.0, page.rect.width)))
+                pix = page.get_pixmap(
+                    matrix=fitz.Matrix(zoom, zoom),
+                    colorspace=fitz.csGRAY, alpha=False)
+                img = Image.frombytes("L", (pix.width, pix.height),
+                                      pix.samples)
+                # Threshold: black text stays, light diagonal
+                # watermarks (common in old Arabic books) disappear.
+                img = img.point(lambda p: 255 if p > 190 else 0)
+                parts.append(_ocr_pil_image(img, psm=6))
+            except Exception:
+                log.warning("PDF OCR page %s failed", i)
+                parts.append("")
+            done += 1
+            if pos == 2:  # probe: 3 pages must yield readable text
+                probe = "\n".join(parts)
+                if len(probe.strip()) < 150 or is_garbled_text(probe):
+                    return "", done, True
+    finally:
+        try:
+            doc.close()
+        except Exception:
+            pass
+    return "\n".join(p for p in parts if p.strip()), done, True
+
+def extract_pdf_meta_detailed(data: bytes, filename="", ui="ar"):
+    """Return dict(text, pdf_pages, original_text_chars,
+    selected_text_chars, text_truncated, extraction_method, ...).
+
+    PDF acceptance is by file size only (checked by the caller) with no
+    page-count limit. Extracted text longer than the processing budget
+    is NOT rejected: important sections across the whole file are
+    smart-selected up to MAX_TEXT_CHARS, and the caller warns the user
+    and shows token cost before generation. Page count feeds pricing.
+
+    Garbled extraction (broken Arabic font encoding -> private-use or
+    CJK-like glyph soup) is detected and never generated from: repair
+    is tried, then alternative extractors (pypdf / PyMuPDF / pdfminer,
+    probed on sample pages first), then OCR of the rendered pages.
+    If nothing readable comes out, ValueError with a clear message is
+    raised before any token charge."""
+    if not data[:1024].lstrip().startswith(b"%PDF-"):
+        raise ValueError("⚠️ هذا الملف مو PDF سليم. أرسل ملف PDF صحيح.")
+    expect_arabic = bool(re.search(r"[\u0600-\u06FF]", filename or ""))
+    # Primary extractor (PyPDF2; pypdf if PyPDF2 is unavailable).
+    try:
+        raw, total_pages, original_chars = _extract_with_reader(data, "PyPDF2")
+    except ImportError:
+        raw, total_pages, original_chars = _extract_with_reader(data, "pypdf")
+    full_text = raw
+    method = "text"
+    text = repair_extracted_text(full_text)
+    if text != full_text:
+        method = "repaired"
+        full_text, original_chars = text, max(original_chars, len(text))
+    quality = text_quality(full_text, expect_arabic=expect_arabic)
+    if quality["garbled"] or len(full_text.strip()) < 100:
+        log.warning("PDF extraction weak/garbled: %s", quality)
+        # Alternative extractors, probed on sample pages first so a
+        # 135-page glyph-soup file does not pay three full extractions.
+        probe_idx = list(range(min(2, max(0, total_pages - 1)),
+                               min(total_pages, 12))) or [0]
+        best_alt, best_alt_q = "", None
+        for name, extractor in _ALT_EXTRACTORS:
+            try:
+                probe, _, _ = extractor(data, probe_idx)
+            except ValueError:
+                raise
+            except Exception as e:
+                log.warning("alt extractor %s unavailable/failed: %s",
+                            name, redact(e))
+                continue
+            probe = repair_extracted_text(probe or "")
+            probe_q = text_quality(probe, expect_arabic=expect_arabic)
+            if probe_q["garbled"] or len(probe.strip()) < 150:
+                continue
+            try:
+                alt_raw, _, _ = extractor(data)
+            except Exception as e:
+                log.warning("alt extractor %s full failed: %s",
+                            name, redact(e))
+                continue
+            alt_text, alt_original = _compact_page_parts(
+                repair_extracted_text(alt_raw or "").split("\n"))
+            alt_q = text_quality(alt_text, expect_arabic=expect_arabic)
+            if not alt_q["garbled"] and len(alt_text.strip()) >= 100 and \
+                    (best_alt_q is None
+                     or alt_q["score"] > best_alt_q["score"]):
+                best_alt, best_alt_q = alt_text, alt_q
+                original_chars = max(original_chars, alt_original)
+                method = f"alt:{name}"
+        if best_alt:
+            full_text, quality = best_alt, best_alt_q
+    ocr_pages, ocr_attempted, ocr_sampled = 0, False, False
+    if quality["garbled"] or len(full_text.strip()) < 100:
+        ocr_text, ocr_pages, ocr_attempted = _ocr_pdf_text(data, total_pages)
+        ocr_sampled = bool(ocr_pages and total_pages > ocr_pages)
+        if ocr_text and len(ocr_text.strip()) >= 100 \
+                and not is_garbled_text(ocr_text):
+            full_text = ocr_text
+            original_chars = max(original_chars, len(ocr_text))
+            quality = text_quality(full_text)
+            method = "ocr"
+    if quality["garbled"] or len(full_text.strip()) < 100:
+        if quality["garbled"] or ocr_attempted:
+            raise ValueError(garbled_content_message(
+                ui, ocr_attempted=ocr_attempted))
+        # Short but clean text: caller shows its insufficient-text note.
     selected = smart_select_text(full_text, MAX_TEXT_CHARS) \
         if len(full_text) > MAX_TEXT_CHARS else full_text
-    return {"text": selected, "pdf_pages": len(reader.pages),
+    return {"text": selected, "pdf_pages": total_pages,
             "original_text_chars": original_chars,
             "selected_text_chars": len(selected),
-            "text_truncated": original_chars > len(selected)}
+            "text_truncated": original_chars > len(selected) or ocr_sampled,
+            "extraction_method": method,
+            "ocr_pages": ocr_pages, "ocr_sampled": ocr_sampled,
+            "text_quality": quality["score"]}
 
-def extract_pdf_meta(data: bytes):
+def extract_pdf_meta(data: bytes, filename=""):
     """Return (selected_text, page_count); page count feeds size pricing.
-    Long extracted text is smart-selected, never rejected for length."""
-    info = extract_pdf_meta_detailed(data)
+    Long extracted text is smart-selected, never rejected for length;
+    garbled extraction is repaired/OCR'd or refused (ValueError)."""
+    info = extract_pdf_meta_detailed(data, filename=filename)
     return info["text"], info["pdf_pages"]
 
 def extract_pdf(data: bytes) -> str:
@@ -1082,8 +1511,7 @@ def extract_pdf(data: bytes) -> str:
 def ocr_image(data: bytes) -> str:
     """Tesseract OCR (Arabic+English). Needs tesseract binary (in Dockerfile)."""
     try:
-        import pytesseract
-        from PIL import Image, ImageOps
+        from PIL import Image
         Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
         img = Image.open(io.BytesIO(data))
         if img.width * img.height > MAX_IMAGE_PIXELS:
@@ -1095,15 +1523,11 @@ def ocr_image(data: bytes) -> str:
         if max(img.size) < 1600:  # upscale small images for OCR accuracy
             scale = 1600 / max(img.size)
             img = img.resize((int(img.width*scale), int(img.height*scale)))
-        img = ImageOps.autocontrast(img)
-        try:
-            text = pytesseract.image_to_string(img, lang="ara+eng")
-        except Exception:
-            text = pytesseract.image_to_string(img)  # ara data missing -> default
-        return (text or "").strip()[:MAX_TEXT_CHARS]
+        return _ocr_pil_image(img)[:MAX_TEXT_CHARS]
     except Exception as e:
         log.warning("OCR failed: %s", redact(e))
         return ""
+
 
 def _gemini_parts(content):
     """OpenAI-style message content -> Gemini parts (text + inline images)."""
@@ -4966,6 +5390,10 @@ def extractive_truefalse(text: str, n: int, difficulty='medium', language='auto'
     return _merge_extractive(structured, qs, n)
 
 def make_questions(text, n, difficulty='medium', language='auto', kind='mcq', cap=None, user_id=None):
+    if is_garbled_text(text):
+        text = repair_extracted_text(text)
+        if is_garbled_text(text):
+            return []  # never generate from gibberish
     n = max(1, min(n, cap or MAX_QUESTIONS))
     if kind == "tf":
         qs = (llm_questions(text, n, difficulty, language, kind="tf", user_id=user_id)
@@ -5015,6 +5443,10 @@ def make_exam_questions(text, n, difficulty='medium', language='auto', cap=None,
     return qs[:n]
 
 def make_cards(text, n, difficulty='medium', language='auto', cap=None, user_id=None):
+    if is_garbled_text(text):
+        text = repair_extracted_text(text)
+        if is_garbled_text(text):
+            return []
     n = max(1, min(n, cap or MAX_QUESTIONS))
     cards = (llm_cards(text, n, difficulty, language, user_id=user_id)
              or extractive_cards(text, n, difficulty, language, user_id=user_id))
@@ -5022,6 +5454,10 @@ def make_cards(text, n, difficulty='medium', language='auto', cap=None, user_id=
     return kept
 
 def make_summary(text, language='auto', user_id=None):
+    if is_garbled_text(text):
+        text = repair_extracted_text(text)
+        if is_garbled_text(text):
+            return garbled_content_message("ar", ocr_attempted=False)
     text = strip_non_study_material(text)
     entries, ratio = _vocab_info(text)
     try:
@@ -5544,6 +5980,14 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
     if await _reply_social_or_short(update, text):
         return
     user = update.effective_user
+    if is_garbled_text(text):
+        text = repair_extracted_text(text)
+    if is_garbled_text(text):
+        # Never generate from gibberish; refuse before any charge.
+        await update.message.reply_text(
+            garbled_content_message(ui_lang(user.id), ocr_attempted=False),
+            reply_markup=main_menu_kb(user.id))
+        return
     if count < 1 or count > count_cap(mode, user.id):
         # Over-max request: warn, offer the picker, charge nothing.
         ctx.user_data["last_text"] = text
@@ -5591,7 +6035,8 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
     await update.message.reply_text(cost_preview_text(
         mode, count, breakdown, is_image and charge_processing, ui,
         text_chars=len(text), balance=bal, admin=is_admin(user.id),
-        original_text_chars=meta.get("original_text_chars", len(text))))
+        original_text_chars=meta.get("original_text_chars", len(text)),
+        extraction_note=extraction_note_text(meta, ui)))
     ok, bal = charge(user.id, display_name(user), cost,
                      f"{mode}:{difficulty}:{eff_lang}:chars{len(text)}")
     if not ok:
@@ -5872,11 +6317,18 @@ async def summary_cmd(update, ctx):
         await update.message.reply_text("أرسل PDF أو نص أو صورة أولًا، ثم اختر «ملخص المحتوى» من قائمة الاختبار.",
                                         reply_markup=_back_kb("tests", "↩️ أنواع الاختبار")); return
     user = update.effective_user
+    if is_garbled_text(text):
+        text = repair_extracted_text(text)
+    if is_garbled_text(text):
+        await update.message.reply_text(
+            garbled_content_message(ui_lang(user.id), ocr_attempted=False),
+            reply_markup=main_menu_kb(user.id)); return
     text, meta = fit_content_text(text, ctx.user_data.get("last_content_meta"))
     ctx.user_data["last_text"] = text
     ctx.user_data["last_content_meta"] = meta
-    warning = truncation_warning_text(meta.get("original_text_chars"),
-                                      len(text), ui_lang(user.id))
+    warning = extraction_note_text(meta, ui_lang(user.id)) + \
+        truncation_warning_text(meta.get("original_text_chars"),
+                                len(text), ui_lang(user.id))
     if generations_today(user.id) >= generation_limit(user.id):
         await update.message.reply_text(
             f"وصلت حد اليوم ({generation_limit(user.id)} عملية توليد). جرّب بكرة 🙏",
@@ -7049,11 +7501,18 @@ async def groupquiz_cmd(update, ctx):
         await update.message.reply_text(
             f"وصلت حد اليوم ({generation_limit(user.id)} عملية توليد). جرّب بكرة 🙏"); return
     seconds = max(10, min(nums[1] if len(nums) > 1 else DEFAULT_TIMER, 120))
+    if is_garbled_text(text):
+        text = repair_extracted_text(text)
+    if is_garbled_text(text):
+        await update.message.reply_text(
+            garbled_content_message(ui_lang(user.id), ocr_attempted=False))
+        return
     text, meta = fit_content_text(text, ctx.user_data.get("last_content_meta"))
     ctx.user_data["last_text"] = text
     ctx.user_data["last_content_meta"] = meta
-    warning = truncation_warning_text(meta.get("original_text_chars"),
-                                      len(text), ui_lang(user.id))
+    warning = extraction_note_text(meta, ui_lang(user.id)) + \
+        truncation_warning_text(meta.get("original_text_chars"),
+                                len(text), ui_lang(user.id))
     size_fee = content_cost_breakdown(text_chars=len(text), include_processing=False)["total"]
     cost = 0 if is_admin(user.id) else cost_for("quiz", count, content_fee=size_fee)
     await update.message.reply_text(
@@ -8288,7 +8747,9 @@ async def on_pdf(update, ctx):
             "Compress or split it and try again.")
         return
     try:
-        pdf_info = await asyncio.to_thread(extract_pdf_meta_detailed, data)
+        pdf_info = await asyncio.to_thread(
+            extract_pdf_meta_detailed, data,
+            filename=doc.file_name or "", ui=ui_lang(user.id))
         text, pdf_pages = pdf_info["text"], pdf_info["pdf_pages"]
     except ValueError as e:
         await update.message.reply_text(str(e)); return
@@ -8305,7 +8766,10 @@ async def on_pdf(update, ctx):
                                      "file_mb": len(data) / (1024 * 1024),
                                      "original_text_chars": pdf_info["original_text_chars"],
                                      "selected_text_chars": pdf_info["selected_text_chars"],
-                                     "text_truncated": pdf_info["text_truncated"]})
+                                     "text_truncated": pdf_info["text_truncated"],
+                                     "extraction_method": pdf_info.get("extraction_method", ""),
+                                     "ocr_pages": pdf_info.get("ocr_pages", 0),
+                                     "ocr_sampled": pdf_info.get("ocr_sampled", False)})
 
 async def on_image(update, ctx):
     msg = update.message

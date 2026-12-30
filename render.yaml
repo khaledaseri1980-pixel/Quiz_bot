@@ -37,6 +37,8 @@ services:
         value: "350"
       - key: QUIZ_MAX_PDF_MB
         value: "10"
+      - key: QUIZ_PDF_OCR_MAX_PAGES
+        value: "24"
       - key: QUIZ_MAX_TEXT_CHARS
         value: "60000"
       - key: QUIZ_MAX_IMAGE_MB
