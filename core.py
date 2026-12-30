@@ -245,12 +245,16 @@ def parse_inline_buttons(text: str) -> list[list[dict]]:
         row = []
         for part in line.split(";;"):
             if "|" not in part:
-                raise ValueError(f"زر غير مفهوم: {part.strip()} "
-                                 "(الصيغة: النص | الرابط)")
+                raise ValueError(
+                    "ما فهمت الزر. اكتبه كذا:\n"
+                    "اشترك | https://t.me/YourChannel\n"
+                    "يعني: اسم الزر، ثم |، ثم الرابط.")
             label, url = [p.strip() for p in part.split("|", 1)]
             label = strip_emojis(label)
             if not label or not re.match(r"https?://|tg://", url):
-                raise ValueError(f"رابط زر غير صالح: {part.strip()}")
+                raise ValueError(
+                    "الرابط غير صالح. لازم يبدأ بـ https:// مثل:\n"
+                    "الموقع | https://example.com")
             row.append({"text": label, "url": url})
         if row:
             rows.append(row)
@@ -364,3 +368,40 @@ def format_dt(value, tz_name: str = DEFAULT_TZ) -> str:
     hour = local.hour % 12 or 12
     suffix = "صباحًا" if local.hour < 12 else "مساءً"
     return (f"{local:%Y-%m-%d} {hour}:{local.minute:02d} {suffix}")
+
+
+# Preset channel-post buttons: user picks a label, then sends only the link.
+PRESET_BUTTONS = [
+    ("subscribe", "اشترك في القناة"),
+    ("watch", "شاهد المقطع"),
+    ("website", "الموقع"),
+    ("share", "شارك المنشور"),
+    ("download", "حمّل الملف"),
+    ("order", "اطلب الآن"),
+]
+
+
+def preset_button(key: str, url: str) -> list[list[dict]]:
+    """One preset button row from a label key + a user-sent link."""
+    label = dict(PRESET_BUTTONS).get(key)
+    if not label:
+        raise ValueError("زر جاهز غير معروف.")
+    url = (url or "").strip()
+    if not re.match(r"https?://|tg://", url):
+        raise ValueError(
+            "أرسل الرابط بس، ولازم يبدأ بـ https:// مثل:\n"
+            "https://t.me/YourChannel")
+    return [[{"text": strip_emojis(label), "url": url}]]
+
+
+def buttons_preview_text(rows) -> str:
+    """Human preview of post buttons before saving."""
+    flat = [b for row in (rows or []) for b in row]
+    if not flat:
+        return "بدون أزرار تحت المنشور."
+    lines = ["معاينة الأزرار تحت المنشور:"]
+    for b in flat:
+        lines.append(f"- {b['text']} يفتح: {b['url']}")
+    lines.append("الأزرار اللي تحت هذي الرسالة هي نفسها اللي بتظهر "
+                 "في القناة، جرّب تضغطها.")
+    return "\n".join(lines)

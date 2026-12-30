@@ -34,6 +34,28 @@ TZ_NAME = os.environ.get("AUTOMATION_TZ", core.DEFAULT_TZ)
 LOW_THRESHOLD = int(os.environ.get("AUTOMATION_LOW_THRESHOLD", "3"))
 DEDUP_WINDOW_HOURS = float(os.environ.get("AUTOMATION_DEDUP_HOURS", "720"))
 MAX_ATTEMPTS = 3
+HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "assets", "help-steps.webp")
+
+
+def _contact_url(*env_names):
+    for name in env_names:
+        value = os.environ.get(name, "").strip()
+        if not value:
+            continue
+        if value.startswith(("https://", "http://")):
+            return value
+        return "https://t.me/" + value.lstrip("@")
+    return ""
+
+
+def contact_url():
+    return _contact_url("AUTOMATION_CONTACT_URL",
+                        "AUTOMATION_CONTACT_USERNAME")
+
+
+def ads_url():
+    return _contact_url("AUTOMATION_ADS_URL", "AUTOMATION_ADS_USERNAME") or contact_url()
 
 store, media_storage = make_store()
 
@@ -71,6 +93,12 @@ def main_menu(role: str | None) -> InlineKeyboardMarkup:
         [InlineKeyboardButton("الإحصائيات", callback_data="stats"),
          InlineKeyboardButton("سجل النشر", callback_data="log")],
     ]
+    ads = ads_url()
+    rows.append([
+        InlineKeyboardButton("المساعدة", callback_data="help"),
+        InlineKeyboardButton("للإعلانات", url=ads) if ads else
+        InlineKeyboardButton("للإعلانات", callback_data="ads"),
+    ])
     if core.role_can(role, "backup"):
         rows.append([InlineKeyboardButton("نسخة احتياطية",
                                           callback_data="backup")])
@@ -87,6 +115,20 @@ BACK = InlineKeyboardMarkup(
 async def show_home(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
     role = user_role(update.effective_user.id)
+    if not core.role_can(role, "view"):
+        text = ("بوت أتمتة قنوات تلجرام.\n"
+                f"رقمك: {update.effective_user.id}\n"
+                "أرسله لصاحب البوت عشان يضيفك بصلاحية.")
+        markup = InlineKeyboardMarkup([[
+            InlineKeyboardButton("المساعدة", callback_data="help"),
+            InlineKeyboardButton("للإعلانات", url=ads_url())
+            if ads_url() else
+            InlineKeyboardButton("للإعلانات", callback_data="ads")]])
+        if update.callback_query:
+            await update.callback_query.edit_message_text(text, reply_markup=markup)
+        else:
+            await update.message.reply_text(text, reply_markup=markup)
+        return
     text = ("بوت أتمتة القنوات\n"
             "جدولة منشورات، دفعات صور يومية، قوالب، مكتبة وسائط، "
             "تنبيهات وإحصائيات.\n"
@@ -103,13 +145,77 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             "بوت أتمتة قنوات تلجرام.\n"
             f"رقمك: {update.effective_user.id}\n"
-            "أرسله لصاحب البوت عشان يضيفك بصلاحية.")
+            "أرسله لصاحب البوت عشان يضيفك بصلاحية.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("المساعدة", callback_data="help"),
+                 InlineKeyboardButton("للإعلانات", url=ads_url())
+                 if ads_url() else
+                 InlineKeyboardButton("للإعلانات", callback_data="ads")]]))
         return
     await show_home(update, context)
 
 
 async def cmd_myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"رقمك: {update.effective_user.id}")
+
+
+def help_menu() -> InlineKeyboardMarkup:
+    contact = contact_url()
+    rows = [[InlineKeyboardButton("شرح الاستخدام",
+                                  callback_data="help_guide")]]
+    rows.append([InlineKeyboardButton("تواصل معنا", url=contact)
+                 if contact else
+                 InlineKeyboardButton("تواصل معنا", callback_data="contact")])
+    rows.append([InlineKeyboardButton("الرجوع", callback_data="home")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def show_help(update: Update, context):
+    text = ("المساعدة\n"
+            "اختر شرح الاستخدام لعرض خطوات البوت بالصور، "
+            "أو تواصل معنا للتواصل مع صاحب البوت.")
+    if update.callback_query:
+        await update.callback_query.edit_message_text(
+            text, reply_markup=help_menu())
+    else:
+        await update.message.reply_text(text, reply_markup=help_menu())
+
+
+async def show_help_guide(update: Update, context):
+    caption = ("شرح الاستخدام\n"
+               "1. أضف البوت أدمن في قناتك بصلاحية نشر.\n"
+               "2. من القنوات أضف معرف قناتك.\n"
+               "3. من جدولة منشور أو دفعة صور ارفع المحتوى.\n"
+               "4. اختر وقت النشر والتكرار والأزرار.\n"
+               "5. راجع المعاينة وأكد الجدولة.")
+    markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton("تواصل معنا", url=contact_url())
+         if contact_url() else
+         InlineKeyboardButton("تواصل معنا", callback_data="contact")],
+        [InlineKeyboardButton("الرجوع للمساعدة", callback_data="help")],
+    ])
+    try:
+        with open(HELP_IMAGE, "rb") as fh:
+            await update.callback_query.message.reply_photo(
+                fh, caption=caption, reply_markup=markup)
+    except OSError:
+        await update.callback_query.message.reply_text(
+            caption, reply_markup=markup)
+
+
+async def show_contact(update: Update, context, ads=False):
+    url = ads_url() if ads else contact_url()
+    label = "للإعلانات" if ads else "تواصل معنا"
+    if url:
+        text = f"{label}: {url}"
+        markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton(label, url=url)],
+            [InlineKeyboardButton("الرجوع", callback_data="home")]])
+    else:
+        text = ("رابط التواصل غير مضبوط بعد. "
+                "يضبطه صاحب البوت من إعدادات الاستضافة.")
+        markup = BACK
+    await update.callback_query.edit_message_text(text, reply_markup=markup)
 
 
 # ---------------------------------------------------------------- channels
@@ -299,12 +405,45 @@ async def ask_recurrence(update: Update, context):
 
 
 async def ask_buttons(update: Update, context):
+    """Simple choice screen: preset, custom, or skip. No format needed."""
     context.user_data["state"] = "sched_buttons"
-    rows = [[InlineKeyboardButton("بدون أزرار", callback_data="btn:none")]]
+    ch = context.user_data.get("channel") or {}
+    rows = []
+    if ch.get("username"):
+        rows.append([InlineKeyboardButton(
+            "زر اشترك في القناة (تلقائي)", callback_data="btn:auto")])
+    preset = core.PRESET_BUTTONS[1:]  # subscribe handled by auto/custom
+    for i in range(0, len(preset), 2):
+        rows.append([InlineKeyboardButton(
+            f"زر: {label}", callback_data=f"btn:preset:{key}")
+            for key, label in preset[i:i + 2]])
+    rows.append([InlineKeyboardButton("أكتب أزراري بنفسي",
+                                      callback_data="btn:custom")])
+    rows.append([InlineKeyboardButton("بدون أزرار، تخطى",
+                                      callback_data="btn:none")])
     await update.effective_message.reply_text(
-        "أزرار تحت المنشور؟ اكتب كل زر بسطر:\nالنص | https://example.com\n"
-        "وزرين بنفس السطر افصلهم بـ ;;",
+        "أزرار تحت المنشور (اختياري)\n"
+        "يعني زر يضغطه المتابع فيفتح رابط. مثال: زر «اشترك في القناة» "
+        "يفتح قناتك، وزر «الموقع» يفتح موقعك.\n\n"
+        "اختر زر جاهز وبعدها أطلب منك الرابط بس، أو اكتب أزرارك بنفسك، "
+        "أو تخطى بدون أزرار.",
         reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def preview_buttons(update: Update, context):
+    """Show the real buttons and ask to confirm before saving."""
+    context.user_data["state"] = "sched_buttons_preview"
+    rows = context.user_data.get("buttons") or []
+    markup_rows = [[InlineKeyboardButton(btn["text"], url=btn["url"])
+                    for btn in row] for row in rows]
+    markup_rows.append([
+        InlineKeyboardButton("تأكيد الجدولة", callback_data="btn:confirm"),
+        InlineKeyboardButton("تعديل الأزرار", callback_data="btn:edit")])
+    markup_rows.append([InlineKeyboardButton(
+        "بدون أزرار، تخطى", callback_data="btn:none")])
+    await update.effective_message.reply_text(
+        core.buttons_preview_text(rows),
+        reply_markup=InlineKeyboardMarkup(markup_rows))
 
 
 async def confirm_schedule(update: Update, context):
@@ -787,7 +926,15 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if head in action_map and not allowed(uid, action_map[head]):
         await deny(update)
         return
-    if data == "home":
+    if data == "help":
+        await show_help(update, context)
+    elif data == "help_guide":
+        await show_help_guide(update, context)
+    elif data == "contact":
+        await show_contact(update, context)
+    elif data == "ads":
+        await show_contact(update, context, ads=True)
+    elif data == "home":
         await show_home(update, context)
     elif data == "channels":
         await show_channels(update, context)
@@ -949,6 +1096,48 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "btn:none":
         context.user_data["buttons"] = []
         await confirm_schedule(update, context)
+    elif data == "btn:confirm":
+        await confirm_schedule(update, context)
+    elif data == "btn:edit":
+        await ask_buttons(update, context)
+    elif data == "btn:auto":
+        ch = context.user_data.get("channel") or {}
+        username = (ch.get("username") or "").lstrip("@")
+        if not username:
+            await query.edit_message_text(
+                "قناتك بدون معرف عام، اختر زر جاهز وأرسل رابطه.")
+            await ask_buttons(update, context)
+            return
+        context.user_data["buttons"] = core.preset_button(
+            "subscribe", f"https://t.me/{username}")
+        await preview_buttons(update, context)
+    elif data.startswith("btn:preset:"):
+        key = data.split(":", 2)[2]
+        label = dict(core.PRESET_BUTTONS).get(key, "")
+        context.user_data.update({"state": "sched_button_link",
+                                  "preset_key": key})
+        await query.edit_message_text(
+            f"اخترت زر «{label}».\n"
+            "أرسل الرابط اللي يفتحه الزر بس، مثل:\n"
+            "https://t.me/YourChannel",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("الرجوع لاختيار الأزرار",
+                                      callback_data="btn:edit")]]))
+    elif data == "btn:custom":
+        context.user_data["state"] = "sched_buttons_custom"
+        await query.edit_message_text(
+            "اكتب كل زر في سطر بهذي الطريقة:\n"
+            "اسم الزر | الرابط\n\n"
+            "مثال جاهز للنسخ:\n"
+            "الموقع | https://kahrabidia.com ;; "
+            "اشترك | https://t.me/Kahrabidia\n\n"
+            "العلامة ;; تعني زرين جنب بعض في نفس السطر. "
+            "وكل سطر جديد يعني صف أزرار جديد تحت اللي قبله.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("بدون أزرار، تخطى",
+                                      callback_data="btn:none")],
+                [InlineKeyboardButton("الرجوع لاختيار الأزرار",
+                                      callback_data="btn:edit")]]))
 
 
 # ---------------------------------------------------------------- messages
@@ -985,10 +1174,18 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data["recurrence"] = core.parse_recurrence(
                 msg.text or "")
             await ask_buttons(update, context)
-        elif state == "sched_buttons":
+        elif state == "sched_button_link":
+            context.user_data["buttons"] = core.preset_button(
+                context.user_data.get("preset_key", ""), msg.text or "")
+            await preview_buttons(update, context)
+        elif state in ("sched_buttons", "sched_buttons_custom"):
+            # typed buttons directly (custom screen or shortcut)
             context.user_data["buttons"] = core.parse_inline_buttons(
                 msg.text or "")
-            await confirm_schedule(update, context)
+            if context.user_data["buttons"]:
+                await preview_buttons(update, context)
+            else:
+                await confirm_schedule(update, context)
         elif state == "batch_collect":
             if (msg.text or "").strip() in ("تم", "done", "/done"):
                 context.user_data["state"] = "batch_config"
@@ -1117,6 +1314,7 @@ def main():
     app = Application.builder().token(TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("myid", cmd_myid))
+    app.add_handler(CommandHandler("help", show_help))
     app.add_handler(CommandHandler("backup", cmd_backup))
     app.add_handler(CommandHandler("restore", cmd_restore))
     app.add_handler(CommandHandler("stats", cmd_stats))
