@@ -18,11 +18,13 @@ import threading
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, Update)
+from telegram import (InlineKeyboardButton, InlineKeyboardMarkup,
+                      InputMediaPhoto, LabeledPrice, Update)
 from telegram.constants import ParseMode
 from telegram.error import TelegramError
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
-                          ContextTypes, MessageHandler, filters)
+                          ContextTypes, MessageHandler,
+                          PreCheckoutQueryHandler, filters)
 
 import core
 from store import make_store
@@ -59,6 +61,80 @@ def ads_url():
 
 store, media_storage = make_store()
 
+# ---------------------------------------------------------------- panel
+# Smooth navigation: one bot "panel" message per user is edited in place
+# for every screen (like the quiz bot), instead of sending a new message
+# at each step. The panel id survives state clears.
+def back_markup(target: str = "home", label: str = "الرجوع"):
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(label, callback_data=target)]])
+
+
+def clear_state(context):
+    """Clear flow state but keep the panel message identity."""
+    panel = {k: context.user_data.get(k)
+             for k in ("_panel_chat_id", "_panel_message_id")}
+    context.user_data.clear()
+    context.user_data.update({k: v for k, v in panel.items() if v})
+
+
+def _remember_panel(context, message):
+    if message is not None and getattr(message, "message_id", None):
+        context.user_data["_panel_chat_id"] = message.chat_id
+        context.user_data["_panel_message_id"] = message.message_id
+
+
+async def render(update: Update, context, text: str,
+                 reply_markup=None, fresh: bool = False):
+    """Show a screen by editing the existing panel message when possible.
+
+    Callback screens edit the pressed message. Screens reached after the
+    user types/sends content edit the remembered panel. Only a fresh
+    command (or a panel that can no longer be edited, e.g. a photo)
+    produces a new message, which then becomes the panel.
+    """
+    query = update.callback_query
+    if query is not None and not fresh:
+        try:
+            msg = await query.edit_message_text(
+                text, reply_markup=reply_markup)
+            _remember_panel(context, msg if hasattr(msg, "message_id")
+                            else query.message)
+            return msg
+        except TelegramError as exc:
+            if "not modified" in str(exc).lower():
+                _remember_panel(context, query.message)
+                return query.message
+            # Photo/document panel cannot turn into text: replace it.
+            try:
+                await query.message.delete()
+            except TelegramError:
+                pass
+            msg = await context.bot.send_message(
+                query.message.chat_id, text, reply_markup=reply_markup)
+            _remember_panel(context, msg)
+            return msg
+    panel_id = context.user_data.get("_panel_message_id")
+    panel_chat = context.user_data.get("_panel_chat_id")
+    if (not fresh and panel_id and update.effective_chat is not None
+            and panel_chat == update.effective_chat.id):
+        try:
+            msg = await context.bot.edit_message_text(
+                text, chat_id=panel_chat, message_id=panel_id,
+                reply_markup=reply_markup)
+            _remember_panel(context, msg if hasattr(msg, "message_id")
+                            else None)
+            return msg
+        except TelegramError as exc:
+            if "not modified" in str(exc).lower():
+                return None
+            # Panel deleted/too old/photo: fall through to a new panel.
+    msg = await update.effective_message.reply_text(
+        text, reply_markup=reply_markup)
+    _remember_panel(context, msg)
+    return msg
+
+
 
 # ---------------------------------------------------------------- roles
 def user_role(user_id: int) -> str | None:
@@ -69,16 +145,169 @@ def user_role(user_id: int) -> str | None:
 
 
 def allowed(user_id: int, action: str) -> bool:
-    return core.role_can(user_role(user_id), action)
+    role = user_role(user_id)
+    if action in ("backup", "restore", "manage_roles"):
+        return role == "owner"
+    if role:
+        return core.role_can(role, action)
+    # Any Telegram user gets the free plan in their own scoped workspace.
+    return action in ("view", "schedule", "publish_now", "manage_media",
+                      "manage_templates", "manage_channels", "delete_post")
 
 
-async def deny(update: Update):
+# ---------------------------------------------------------------- plans
+def is_team(user_id: int) -> bool:
+    return user_role(user_id) is not None
+
+
+def subscription(user_id: int) -> dict | None:
+    return store.get("subscriptions", str(user_id))
+
+
+def user_plan(user_id: int) -> str:
+    if user_id in OWNER_IDS:
+        return "owner"
+    return core.effective_plan(subscription(user_id))
+
+
+def plan_limit(user_id: int, kind: str):
+    if user_id in OWNER_IDS:
+        return None  # owner unlimited
+    return core.plan_limits(user_plan(user_id))[kind]
+
+
+def visible(doc: dict, user_id: int, field: str) -> bool:
+    return is_team(user_id) or doc.get(field) == user_id
+
+
+def channels_for(user_id: int) -> list[dict]:
+    return [c for c in channels() if visible(c, user_id, "added_by")]
+
+
+def posts_for(user_id: int) -> list[dict]:
+    return [p for p in store.list("posts")
+            if visible(p, user_id, "created_by")]
+
+
+def pending_count(user_id: int) -> int:
+    return sum(1 for p in store.list("posts")
+               if p.get("created_by") == user_id
+               and p.get("status") == "pending")
+
+
+def channel_count(user_id: int) -> int:
+    return sum(1 for c in store.list("channels")
+               if c.get("added_by") == user_id)
+
+
+async def limit_hit(update, context, kind: str, adding: int = 1) -> bool:
+    """True (and message shown) when the plan limit would be exceeded."""
+    uid = update.effective_user.id
+    limit = plan_limit(uid, kind)
+    current = channel_count(uid) if kind == "channels" else pending_count(uid)
+    if core.within_limit(current, limit, adding):
+        return False
+    label = "قناة" if kind == "channels" else "منشور مجدول"
+    await render(update, context,
+        f"وصلت حد خطتك ({core.plan_limits(user_plan(uid))['name']}): "
+        f"{current}/{limit} {label}.\n"
+        "رقّ خطتك أو جدّدها من زر الاشتراك عشان تكمل.",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("الاشتراك والترقية",
+                                  callback_data="plans")],
+            [InlineKeyboardButton("الرجوع", callback_data="home")]]))
+    return True
+
+
+async def show_plans(update: Update, context):
+    uid = update.effective_user.id
+    plan = user_plan(uid)
+    sub = subscription(uid)
+    if plan == "owner":
+        head = "خطتك: مالك البوت، بدون حدود."
+    else:
+        info = core.plan_limits(plan)
+        head = (f"خطتك الحالية: {info['name']}\n"
+                f"قنواتك: {channel_count(uid)}/{info['channels']} • "
+                f"منشورات مجدولة: {pending_count(uid)}/{info['posts']}")
+        if plan != "free" and sub:
+            head += (f"\nتنتهي: {core.format_dt(sub.get('expires_at'), TZ_NAME)}"
+                     "\nالتجديد قبل الانتهاء يضيف 30 يوم فوق الباقي.")
+    rows = []
+    for key in ("basic", "pro", "teams"):
+        info = core.PLANS[key]
+        verb = "تجديد" if plan == key else "اشترك"
+        rows.append([InlineKeyboardButton(
+            core.strip_emojis(
+                f"{verb} {info['name']}: {info['stars']} نجمة شهريًا، "
+                f"{info['channels']} قنوات، {info['posts']} منشور"),
+            callback_data=f"plan_buy:{key}")])
+    rows.append([InlineKeyboardButton("الرجوع", callback_data="home")])
+    await render(update, context,
+        head + "\n\nالخطط المدفوعة بالنجوم لمدة 30 يوم، "
+        "وتتفعل مباشرة بعد الدفع. المجانية: قناة وحدة و10 منشورات مجدولة.",
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def buy_plan(update: Update, context, plan_key: str):
+    uid = update.effective_user.id
+    info = core.PLANS.get(plan_key)
+    if not info or plan_key == "free":
+        await show_plans(update, context)
+        return
+    await context.bot.send_invoice(
+        chat_id=update.effective_chat.id,
+        title=f"اشتراك {info['name']}، بوت أتمتة القنوات",
+        description=(f"30 يوم: {info['channels']} قنوات و"
+                     f"{info['posts']} منشور مجدول."),
+        payload=f"sub:{plan_key}:{uid}",
+        provider_token="", currency="XTR",
+        prices=[LabeledPrice(f"اشتراك {info['name']}", info["stars"])],
+        start_parameter=f"sub-{plan_key}")
+
+
+async def on_pre_checkout(update: Update, context):
+    query = update.pre_checkout_query
+    parsed = core.parse_invoice_payload(query.invoice_payload)
+    ok = bool(parsed and parsed[1] == query.from_user.id
+              and query.currency == "XTR"
+              and query.total_amount == core.PLANS[parsed[0]]["stars"])
+    await query.answer(ok=ok,
+                       error_message=None if ok else "فاتورة غير صالحة، حاول من زر الاشتراك.")
+
+
+async def on_successful_payment(update: Update, context):
+    payment = update.message.successful_payment
+    parsed = core.parse_invoice_payload(payment.invoice_payload)
+    uid = update.effective_user.id
+    if not parsed or parsed[1] != uid or payment.currency != "XTR" \
+            or payment.total_amount != core.PLANS[parsed[0]]["stars"]:
+        await render(update, context,
+                     "استلمت الدفع لكن ما قدرت أتحقق منه. تواصل معنا من المساعدة.",
+                     reply_markup=BACK, fresh=True)
+        return
+    charge = payment.telegram_payment_charge_id
+    if store.get("payments", charge):  # idempotent: never double-extend
+        await show_plans(update, context)
+        return
+    plan_key = parsed[0]
+    sub = core.apply_payment(subscription(uid), plan_key, charge)
+    sub["user_id"] = uid
+    store.put("subscriptions", str(uid), sub)
+    store.put("payments", charge,
+              {"id": charge, "user_id": uid, "plan": plan_key,
+               "stars": payment.total_amount,
+               "paid_at": core.iso(datetime.now(timezone.utc))})
+    await render(update, context,
+        f"تم تفعيل اشتراك {core.PLANS[plan_key]['name']}.\n"
+        f"ينتهي: {core.format_dt(sub['expires_at'], TZ_NAME)}",
+        reply_markup=main_menu(user_role(uid)), fresh=True)
+
+
+async def deny(update: Update, context):
     text = ("ما عندك صلاحية. اطلب من صاحب البوت يضيفك "
             f"(رقمك: {update.effective_user.id}).")
-    if update.callback_query:
-        await update.callback_query.answer(text, show_alert=True)
-    elif update.message:
-        await update.message.reply_text(text)
+    await render(update, context, text, reply_markup=back_markup())
 
 
 # ---------------------------------------------------------------- menus
@@ -95,6 +324,7 @@ def main_menu(role: str | None) -> InlineKeyboardMarkup:
     ]
     ads = ads_url()
     rows.append([
+        InlineKeyboardButton("الاشتراك", callback_data="plans"),
         InlineKeyboardButton("المساعدة", callback_data="help"),
         InlineKeyboardButton("للإعلانات", url=ads) if ads else
         InlineKeyboardButton("للإعلانات", callback_data="ads"),
@@ -108,55 +338,31 @@ def main_menu(role: str | None) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-BACK = InlineKeyboardMarkup(
-    [[InlineKeyboardButton("الرجوع", callback_data="home")]])
+BACK = back_markup()
 
 
 async def show_home(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.clear()
+    clear_state(context)
+    fresh = update.callback_query is None
     role = user_role(update.effective_user.id)
-    if not core.role_can(role, "view"):
-        text = ("بوت أتمتة قنوات تلجرام.\n"
-                f"رقمك: {update.effective_user.id}\n"
-                "أرسله لصاحب البوت عشان يضيفك بصلاحية.")
-        markup = InlineKeyboardMarkup([[
-            InlineKeyboardButton("المساعدة", callback_data="help"),
-            InlineKeyboardButton("للإعلانات", url=ads_url())
-            if ads_url() else
-            InlineKeyboardButton("للإعلانات", callback_data="ads")]])
-        if update.callback_query:
-            await update.callback_query.edit_message_text(text, reply_markup=markup)
-        else:
-            await update.message.reply_text(text, reply_markup=markup)
-        return
+    plan = user_plan(update.effective_user.id)
+    plan_name = "مالك، بدون حدود" if plan == "owner" else \
+        core.plan_limits(plan)["name"]
     text = ("بوت أتمتة القنوات\n"
             "جدولة منشورات، دفعات صور يومية، قوالب، مكتبة وسائط، "
             "تنبيهات وإحصائيات.\n"
-            f"صلاحيتك: {role or 'بدون صلاحية'} • التخزين: {store.backend}")
-    if update.callback_query:
-        await update.callback_query.edit_message_text(
-            text, reply_markup=main_menu(role))
-    else:
-        await update.message.reply_text(text, reply_markup=main_menu(role))
+            f"خطتك: {plan_name} • التخزين: {store.backend}")
+    await render(update, context, text, reply_markup=main_menu(role),
+                 fresh=fresh)
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not allowed(update.effective_user.id, "view"):
-        await update.message.reply_text(
-            "بوت أتمتة قنوات تلجرام.\n"
-            f"رقمك: {update.effective_user.id}\n"
-            "أرسله لصاحب البوت عشان يضيفك بصلاحية.",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("المساعدة", callback_data="help"),
-                 InlineKeyboardButton("للإعلانات", url=ads_url())
-                 if ads_url() else
-                 InlineKeyboardButton("للإعلانات", callback_data="ads")]]))
-        return
     await show_home(update, context)
 
 
 async def cmd_myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(f"رقمك: {update.effective_user.id}")
+    await render(update, context, f"رقمك: {update.effective_user.id}",
+                 reply_markup=BACK, fresh=True)
 
 
 def help_menu() -> InlineKeyboardMarkup:
@@ -174,11 +380,8 @@ async def show_help(update: Update, context):
     text = ("المساعدة\n"
             "اختر شرح الاستخدام لعرض خطوات البوت بالصور، "
             "أو تواصل معنا للتواصل مع صاحب البوت.")
-    if update.callback_query:
-        await update.callback_query.edit_message_text(
-            text, reply_markup=help_menu())
-    else:
-        await update.message.reply_text(text, reply_markup=help_menu())
+    await render(update, context, text, reply_markup=help_menu(),
+                 fresh=update.callback_query is None)
 
 
 async def show_help_guide(update: Update, context):
@@ -196,26 +399,29 @@ async def show_help_guide(update: Update, context):
     ])
     try:
         with open(HELP_IMAGE, "rb") as fh:
-            await update.callback_query.message.reply_photo(
-                fh, caption=caption, reply_markup=markup)
-    except OSError:
-        await update.callback_query.message.reply_text(
-            caption, reply_markup=markup)
+            msg = await update.callback_query.edit_message_media(
+                InputMediaPhoto(fh, caption=caption), reply_markup=markup)
+        _remember_panel(context, msg if hasattr(msg, "message_id")
+                        else update.callback_query.message)
+    except (OSError, TelegramError):
+        await render(update, context, caption, reply_markup=markup)
 
 
 async def show_contact(update: Update, context, ads=False):
     url = ads_url() if ads else contact_url()
     label = "للإعلانات" if ads else "تواصل معنا"
+    back = back_markup("home" if ads else "help")
     if url:
         text = f"{label}: {url}"
         markup = InlineKeyboardMarkup([
             [InlineKeyboardButton(label, url=url)],
-            [InlineKeyboardButton("الرجوع", callback_data="home")]])
+            [InlineKeyboardButton("الرجوع",
+                                  callback_data="home" if ads else "help")]])
     else:
         text = ("رابط التواصل غير مضبوط بعد. "
                 "يضبطه صاحب البوت من إعدادات الاستضافة.")
-        markup = BACK
-    await update.callback_query.edit_message_text(text, reply_markup=markup)
+        markup = back
+    await render(update, context, text, reply_markup=markup)
 
 
 # ---------------------------------------------------------------- channels
@@ -226,22 +432,25 @@ def channels() -> list[dict]:
 
 async def show_channels(update: Update, context):
     rows = []
-    for ch in channels():
+    for ch in channels_for(update.effective_user.id):
         state = "" if ch.get("paused") else ""
         rows.append([InlineKeyboardButton(
-            f"{state} {ch.get('title')} ({ch.get('username') or ch['chat_id']})",
+            core.strip_emojis(
+                f"{state} {ch.get('title')} "
+                f"({ch.get('username') or ch['chat_id']})") or "قناة",
             callback_data=f"ch:{ch['id']}")])
     rows.append([InlineKeyboardButton("إضافة قناة",
                                       callback_data="ch_add")])
     rows.append([InlineKeyboardButton("الرجوع", callback_data="home")])
-    await update.callback_query.edit_message_text(
+    await render(update, context,
         "قنواتك:", reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def channel_detail(update: Update, context, ch_id: str):
     ch = store.get("channels", ch_id)
-    if not ch:
-        await update.callback_query.answer("القناة غير موجودة", show_alert=True)
+    if not ch or not visible(ch, update.effective_user.id, "added_by"):
+        await render(update, context, "القناة غير موجودة.",
+                     reply_markup=back_markup("channels"))
         return
     stats = core.compute_stats(store.list("posts"), store.list("logs"),
                                [ch])["channels"][str(ch["chat_id"])]
@@ -262,7 +471,7 @@ async def channel_detail(update: Update, context, ch_id: str):
                               callback_data=f"ch_del:{ch_id}")],
         [InlineKeyboardButton("الرجوع", callback_data="channels")],
     ]
-    await update.callback_query.edit_message_text(
+    await render(update, context,
         text, reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -272,20 +481,32 @@ async def add_channel(update: Update, context, ref: str):
     try:
         chat = await bot.get_chat(ref)
     except TelegramError as exc:
-        await update.message.reply_text(
+        await render(update, context,
             f"ما قدرت أوصل للقناة {ref}: {exc}\n"
-            "تأكد أن البوت أدمن فيها وأن المعرف صحيح.")
+            "تأكد أن البوت أدمن فيها وأن المعرف صحيح.",
+            reply_markup=back_markup("channels"))
         return
     try:
         member = await bot.get_chat_member(chat.id, bot.id)
         can_post = getattr(member, "can_post_messages", None)
         if member.status not in ("administrator", "creator") or can_post is False:
-            await update.message.reply_text(
+            await render(update, context,
                 "البوت مو أدمن بصلاحية نشر في هذي القناة. "
-                "ضيفه أدمن وفعّل «نشر الرسائل» ثم حاول مرة ثانية.")
+                "ضيفه أدمن وفعّل «نشر الرسائل» ثم حاول مرة ثانية.",
+                reply_markup=back_markup("channels"))
             return
     except TelegramError as exc:
-        await update.message.reply_text(f"تعذر التحقق من صلاحية البوت: {exc}")
+        await render(update, context,
+                     f"تعذر التحقق من صلاحية البوت: {exc}",
+                     reply_markup=back_markup("channels"))
+        return
+    uid = update.effective_user.id
+    if any(c.get("chat_id") == chat.id and c.get("added_by") == uid
+           for c in store.list("channels")):
+        await render(update, context, "هذي القناة مضافة عندك من قبل.",
+                     reply_markup=back_markup("channels"))
+        return
+    if await limit_hit(update, context, "channels"):
         return
     doc = {
         "id": core.new_id("ch_"), "chat_id": chat.id,
@@ -295,17 +516,19 @@ async def add_channel(update: Update, context, ref: str):
         "added_by": update.effective_user.id,
     }
     store.put("channels", doc["id"], doc)
-    context.user_data.clear()
-    await update.message.reply_text(
+    clear_state(context)
+    await render(update, context,
         f"أضفت القناة: {doc['title']} ({doc['username'] or doc['chat_id']})",
         reply_markup=main_menu(user_role(update.effective_user.id)))
 
 
-def channel_picker(prefix: str) -> InlineKeyboardMarkup:
-    rows = [[InlineKeyboardButton(f"{ch.get('title')}",
-                                  callback_data=f"{prefix}:{ch['id']}")]
-            for ch in channels() if not ch.get("paused")]
-    rows.append([InlineKeyboardButton("الرجوع", callback_data="home")])
+def channel_picker(prefix: str, user_id: int,
+                   back_target: str = "home") -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(
+        core.strip_emojis(ch.get("title") or "قناة") or "قناة",
+        callback_data=f"{prefix}:{ch['id']}")]
+        for ch in channels_for(user_id) if not ch.get("paused")]
+    rows.append([InlineKeyboardButton("الرجوع", callback_data=back_target)])
     return InlineKeyboardMarkup(rows)
 
 
@@ -313,7 +536,8 @@ def channel_picker(prefix: str) -> InlineKeyboardMarkup:
 def make_post(channel: dict, content: dict, when: datetime,
               caption: str = "", buttons=None, recurrence=None,
               template_id: str = "", batch_id: str = "",
-              batch_index: int = 0, batch_total: int = 0) -> dict:
+              batch_index: int = 0, batch_total: int = 0,
+              created_by: int | None = None) -> dict:
     digest = core.content_hash(content.get("type", ""),
                                content.get("file_unique_id", ""),
                                content.get("text", ""), caption)
@@ -327,6 +551,7 @@ def make_post(channel: dict, content: dict, when: datetime,
         "content_hash": digest, "status": "pending", "attempts": 0,
         "scheduled_at": core.iso(when), "next_retry_at": None,
         "created_at": core.iso(datetime.now(timezone.utc)),
+        "created_by": created_by,
     }
 
 
@@ -354,41 +579,50 @@ def extract_content(message) -> dict | None:
 
 
 async def start_schedule(update: Update, context, ch_id: str | None = None):
-    if not channels():
-        await update.callback_query.edit_message_text(
+    if not channels_for(update.effective_user.id):
+        await render(update, context,
             "ما عندك قنوات بعد. أضف قناة أولًا من «القنوات».",
             reply_markup=BACK)
         return
     if ch_id is None:
-        await update.callback_query.edit_message_text(
-            "اختر القناة:", reply_markup=channel_picker("sched_ch"))
+        await render(update, context,
+            "اختر القناة:", reply_markup=channel_picker("sched_ch", update.effective_user.id))
         return
     ch = store.get("channels", ch_id)
+    if not ch or not visible(ch, update.effective_user.id, "added_by"):
+        await show_channels(update, context)
+        return
     context.user_data.update({"state": "sched_content", "channel": ch})
-    await update.callback_query.edit_message_text(
+    await render(update, context,
         f"جدولة في {ch.get('title')}\n"
         "أرسل المنشور الآن: نص أو صورة أو فيديو أو ملف.\n"
-        "التعليق اللي مع الوسائط يصير وصف المنشور.", reply_markup=BACK)
+        "التعليق اللي مع الوسائط يصير وصف المنشور.",
+        reply_markup=back_markup("schedule"))
 
 
 async def schedule_content_received(update: Update, context):
     content = extract_content(update.message)
     if not content:
-        await update.message.reply_text("أرسل نص أو صورة أو فيديو أو ملف.")
+        await render(update, context, "أرسل نص أو صورة أو فيديو أو ملف.",
+                     reply_markup=back_markup("schedule"))
         return
     caption = update.message.caption or ""
-    context.user_data.update({"content": content, "caption": caption,
-                              "state": "sched_when"})
+    context.user_data.update({"content": content, "caption": caption})
+    await show_when(update, context, back_target="schedule")
+
+
+async def show_when(update: Update, context, back_target: str = "home"):
+    context.user_data["state"] = "sched_when"
     rows = [
         [InlineKeyboardButton("نشر فوري", callback_data="when:now"),
          InlineKeyboardButton("وقت محدد", callback_data="when:custom")],
         [InlineKeyboardButton("تطبيق قالب", callback_data="when:template")],
-        [InlineKeyboardButton("الرجوع", callback_data="home")],
+        [InlineKeyboardButton("الرجوع", callback_data=back_target)],
     ]
-    await update.message.reply_text(
-        "متى ينشر؟\nأو اكتب الوقت مباشرة مثل: بكرة 8 مساءً / "
-        "2027-01-05 20:00 / +2h",
-        reply_markup=InlineKeyboardMarkup(rows))
+    await render(update, context,
+                 "متى ينشر؟\nأو اكتب الوقت مباشرة مثل: بكرة 8 مساءً / "
+                 "2027-01-05 20:00 / +2h",
+                 reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def ask_recurrence(update: Update, context):
@@ -398,8 +632,9 @@ async def ask_recurrence(update: Update, context):
          InlineKeyboardButton("يوميًا", callback_data="rec:daily")],
         [InlineKeyboardButton("أسبوعيًا", callback_data="rec:weekly"),
          InlineKeyboardButton("كل N أيام", callback_data="rec:custom")],
+        [InlineKeyboardButton("الرجوع", callback_data="back:when")],
     ]
-    await update.effective_message.reply_text(
+    await render(update, context,
         "التكرار؟ أو اكتبه: كل 3 أيام / أيام السبت والاثنين",
         reply_markup=InlineKeyboardMarkup(rows))
 
@@ -421,7 +656,9 @@ async def ask_buttons(update: Update, context):
                                       callback_data="btn:custom")])
     rows.append([InlineKeyboardButton("بدون أزرار، تخطى",
                                       callback_data="btn:none")])
-    await update.effective_message.reply_text(
+    rows.append([InlineKeyboardButton("الرجوع",
+                                      callback_data="back:recurrence")])
+    await render(update, context,
         "أزرار تحت المنشور (اختياري)\n"
         "يعني زر يضغطه المتابع فيفتح رابط. مثال: زر «اشترك في القناة» "
         "يفتح قناتك، وزر «الموقع» يفتح موقعك.\n\n"
@@ -434,14 +671,17 @@ async def preview_buttons(update: Update, context):
     """Show the real buttons and ask to confirm before saving."""
     context.user_data["state"] = "sched_buttons_preview"
     rows = context.user_data.get("buttons") or []
-    markup_rows = [[InlineKeyboardButton(btn["text"], url=btn["url"])
+    markup_rows = [[InlineKeyboardButton(
+        core.strip_emojis(btn["text"]) or "رابط", url=btn["url"])
                     for btn in row] for row in rows]
     markup_rows.append([
         InlineKeyboardButton("تأكيد الجدولة", callback_data="btn:confirm"),
         InlineKeyboardButton("تعديل الأزرار", callback_data="btn:edit")])
     markup_rows.append([InlineKeyboardButton(
         "بدون أزرار، تخطى", callback_data="btn:none")])
-    await update.effective_message.reply_text(
+    markup_rows.append([InlineKeyboardButton(
+        "الرجوع", callback_data="btn:edit")])
+    await render(update, context,
         core.buttons_preview_text(rows),
         reply_markup=InlineKeyboardMarkup(markup_rows))
 
@@ -457,17 +697,20 @@ async def confirm_schedule(update: Update, context):
         if data["content"]["type"] == "text" and not data["content"].get("text"):
             data["content"]["text"] = caption
             caption = ""
+    if await limit_hit(update, context, "posts"):
+        return
     post = make_post(ch, data["content"], when, caption,
                      data.get("buttons"), data.get("recurrence"),
-                     data.get("template_id", ""))
+                     data.get("template_id", ""),
+                     created_by=update.effective_user.id)
     # dedup warning (not a hard block for an explicit manual schedule)
     dup = core.is_duplicate(store.list("logs"), ch["chat_id"],
                             post["content_hash"], DEDUP_WINDOW_HOURS)
     store.put("posts", post["id"], post)
-    context.user_data.clear()
+    clear_state(context)
     immediate = when <= datetime.now(timezone.utc) + timedelta(seconds=30)
     note = "\nتنبيه: نفس المحتوى نُشر قبل في هذي القناة." if dup else ""
-    await update.effective_message.reply_text(
+    await render(update, context,
         ("بينشر الآن." if immediate else
          f"مجدول: {core.format_dt(when, TZ_NAME)} في {ch.get('title')}")
         + note,
@@ -478,54 +721,69 @@ async def confirm_schedule(update: Update, context):
 
 # ---------------------------------------------------------------- batch
 async def start_batch(update: Update, context, ch_id: str | None = None):
-    if not channels():
-        await update.callback_query.edit_message_text(
+    if not channels_for(update.effective_user.id):
+        await render(update, context,
             "ما عندك قنوات بعد. أضف قناة أولًا.", reply_markup=BACK)
         return
     if ch_id is None:
-        await update.callback_query.edit_message_text(
-            "دفعة وسائط لأي قناة؟", reply_markup=channel_picker("batch_ch"))
+        await render(update, context,
+            "دفعة وسائط لأي قناة؟", reply_markup=channel_picker("batch_ch", update.effective_user.id))
         return
     ch = store.get("channels", ch_id)
+    if not ch or not visible(ch, update.effective_user.id, "added_by"):
+        await show_channels(update, context)
+        return
     context.user_data.update({"state": "batch_collect", "channel": ch,
                               "batch_items": []})
-    await update.callback_query.edit_message_text(
+    await render(update, context,
         f"دفعة لـ{ch.get('title')}\n"
         "أرسل الصور/الفيديوهات/الملفات واحد ورا الثاني "
         "(مثال: 15 صورة)، وبعد ما تخلص اضغط «تم».",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("تم، جدّلها", callback_data="batch_done")],
-            [InlineKeyboardButton("الرجوع", callback_data="home")]]))
+            [InlineKeyboardButton("الرجوع", callback_data="batch")]]))
 
 
 async def batch_item_received(update: Update, context):
     content = extract_content(update.message)
     if not content or content["type"] == "text":
-        await update.message.reply_text("الدفعة وسائط فقط: صورة/فيديو/ملف.")
+        await render(update, context, "الدفعة وسائط فقط: صورة/فيديو/ملف.",
+                     reply_markup=InlineKeyboardMarkup([
+                         [InlineKeyboardButton(
+                             "تم، جدّلها", callback_data="batch_done")],
+                         [InlineKeyboardButton(
+                             "الرجوع", callback_data="home")]]))
         return
     content["caption"] = update.message.caption or ""
     items = context.user_data.setdefault("batch_items", [])
     items.append(content)
-    await update.message.reply_text(
+    await render(update, context,
         f"استلمت {len(items)}. أرسل الباقي أو اضغط «تم».",
-        reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton(f"تم ({len(items)}) وجدّلها",
-                                 callback_data="batch_done")]]))
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton(f"تم ({len(items)}) وجدّلها",
+                                  callback_data="batch_done")],
+            [InlineKeyboardButton("الرجوع", callback_data="home")]]))
 
 
 async def batch_ask_config(update: Update, context):
     items = context.user_data.get("batch_items", [])
     if not items:
-        await update.callback_query.answer("ما أرسلت وسائط بعد",
-                                           show_alert=True)
+        await render(update, context,
+                     "ما أرسلت وسائط بعد. أرسل الصور أولًا ثم اضغط «تم».",
+                     reply_markup=InlineKeyboardMarkup([
+                         [InlineKeyboardButton(
+                             "تم، جدّلها", callback_data="batch_done")],
+                         [InlineKeyboardButton(
+                             "الرجوع", callback_data="home")]]))
         return
     context.user_data["state"] = "batch_config"
-    await update.callback_query.edit_message_text(
+    await render(update, context,
         f"عندك {len(items)} عنصر.\n"
         "اكتب بداية الجدولة والفاصل، مثال:\n"
         "بكرة 8 مساءً\n"
         "أو: 2027-01-05 20:00 كل 2 يوم\n"
-        "الافتراضي: عنصر كل يوم بنفس الوقت.")
+        "الافتراضي: عنصر كل يوم بنفس الوقت.",
+        reply_markup=back_markup("back:batch"))
 
 
 async def batch_create(update: Update, context, text: str):
@@ -537,6 +795,8 @@ async def batch_create(update: Update, context, text: str):
     if m:
         interval = int(m.group(1))
         text = text[:m.start()].strip()
+    if await limit_hit(update, context, "posts", adding=len(items)):
+        return
     start = core.parse_when(text or "بكرة 20:00", TZ_NAME)
     times = core.distribute_batch(len(items), start, interval)
     batch_id = core.new_id("batch_")
@@ -549,11 +809,12 @@ async def batch_create(update: Update, context, text: str):
                 "channel": ch.get("title", ""),
                 "date": when.strftime("%Y-%m-%d")})
         post = make_post(ch, item, when, caption, batch_id=batch_id,
-                         batch_index=i, batch_total=len(items))
+                         batch_index=i, batch_total=len(items),
+                         created_by=update.effective_user.id)
         store.put("posts", post["id"], post)
         save_media_item(item, caption, update.effective_user.id)
-    context.user_data.clear()
-    await update.message.reply_text(
+    clear_state(context)
+    await render(update, context,
         f"جدّلت {len(items)} عنصر في {ch.get('title')}:\n"
         f"الأول {core.format_dt(times[0], TZ_NAME)}\n"
         f"الأخير {core.format_dt(times[-1], TZ_NAME)}",
@@ -564,24 +825,28 @@ async def batch_create(update: Update, context, text: str):
 async def show_templates(update: Update, context):
     rows = []
     for t in store.list("templates"):
-        rows.append([InlineKeyboardButton(f"{t.get('name')}",
-                                          callback_data=f"tpl:{t['id']}")])
+        if not visible(t, update.effective_user.id, "added_by"):
+            continue
+        rows.append([InlineKeyboardButton(
+            core.strip_emojis(t.get("name") or "قالب") or "قالب",
+            callback_data=f"tpl:{t['id']}")])
     rows.append([InlineKeyboardButton("قالب جديد",
                                       callback_data="tpl_add")])
     rows.append([InlineKeyboardButton("الرجوع", callback_data="home")])
-    await update.callback_query.edit_message_text(
+    await render(update, context,
         "القوالب\nمتغيرات: {title} {channel} {date} {n} {total}",
         reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def template_detail(update: Update, context, tpl_id: str):
     t = store.get("templates", tpl_id)
-    if not t:
-        await update.callback_query.answer("القالب غير موجود", show_alert=True)
+    if not t or not visible(t, update.effective_user.id, "added_by"):
+        await render(update, context, "القالب غير موجود.",
+                     reply_markup=back_markup("templates"))
         return
     rows = [[InlineKeyboardButton("حذف", callback_data=f"tpl_del:{tpl_id}")],
             [InlineKeyboardButton("الرجوع", callback_data="templates")]]
-    await update.callback_query.edit_message_text(
+    await render(update, context,
         f"{t.get('name')}\n\n{t.get('body')}",
         reply_markup=InlineKeyboardMarkup(rows))
 
@@ -591,7 +856,8 @@ def save_media_item(content: dict, caption: str, user_id: int) -> dict:
     digest = core.content_hash(content.get("type", ""),
                                content.get("file_unique_id", ""), "", "")
     for existing in store.list("media"):
-        if existing.get("content_hash") == digest:
+        if existing.get("content_hash") == digest \
+                and existing.get("added_by") == user_id:
             return existing  # dedup library
     doc = {"id": core.new_id("media_"), "content": content,
            "caption": caption, "content_hash": digest,
@@ -620,18 +886,20 @@ async def upload_to_storage(context, doc: dict):
 
 
 async def show_media(update: Update, context):
-    items = sorted(store.list("media"),
+    items = sorted([m for m in store.list("media")
+                    if visible(m, update.effective_user.id, "added_by")],
                    key=lambda m: m.get("created_at") or "", reverse=True)
     rows = []
     for m in items[:30]:
-        label = (m.get("caption") or m["content"].get("file_name")
-                 or m["content"]["type"])[:40]
+        label = core.strip_emojis(
+            (m.get("caption") or m["content"].get("file_name")
+             or m["content"]["type"])[:40]) or m["content"]["type"]
         rows.append([InlineKeyboardButton(
             label, callback_data=f"media:{m['id']}")])
     rows.append([InlineKeyboardButton("رفع للمكتبة",
                                       callback_data="media_add")])
     rows.append([InlineKeyboardButton("الرجوع", callback_data="home")])
-    await update.callback_query.edit_message_text(
+    await render(update, context,
         f"مكتبة الوسائط ({len(items)})\n"
         f"التخزين: {'Firebase Storage' if media_storage.enabled else 'معرف تلجرام'}",
         reply_markup=InlineKeyboardMarkup(rows))
@@ -639,8 +907,8 @@ async def show_media(update: Update, context):
 
 async def media_detail(update: Update, context, media_id: str):
     m = store.get("media", media_id)
-    if not m:
-        await update.callback_query.answer("غير موجود", show_alert=True)
+    if not m or not visible(m, update.effective_user.id, "added_by"):
+        await render(update, context, "غير موجود.", reply_markup=BACK)
         return
     rows = [
         [InlineKeyboardButton("جدولة من المكتبة",
@@ -649,7 +917,7 @@ async def media_detail(update: Update, context, media_id: str):
                               callback_data=f"media_del:{media_id}")],
         [InlineKeyboardButton("الرجوع", callback_data="media")],
     ]
-    await update.callback_query.edit_message_text(
+    await render(update, context,
         f"{m['content']['type']}\n{m.get('caption') or ''}\n"
         f"أضيف: {core.format_dt(m.get('created_at'), TZ_NAME)}",
         reply_markup=InlineKeyboardMarkup(rows))
@@ -657,24 +925,26 @@ async def media_detail(update: Update, context, media_id: str):
 
 # ---------------------------------------------------------------- lists
 async def show_pending(update: Update, context):
-    posts = [p for p in store.list("posts") if p.get("status") == "pending"]
+    posts = [p for p in posts_for(update.effective_user.id)
+             if p.get("status") == "pending"]
     posts.sort(key=lambda p: p.get("scheduled_at") or "")
     rows = []
     for p in posts[:30]:
         rows.append([InlineKeyboardButton(
-            f"{core.format_dt(p['scheduled_at'], TZ_NAME)} • "
-            f"{p.get('channel_title')} • {p['content']['type']}",
+            core.strip_emojis(
+                f"{core.format_dt(p['scheduled_at'], TZ_NAME)} • "
+                f"{p.get('channel_title')} • {p['content']['type']}"),
             callback_data=f"post:{p['id']}")])
     rows.append([InlineKeyboardButton("الرجوع", callback_data="home")])
-    await update.callback_query.edit_message_text(
+    await render(update, context,
         f"المنشورات المجدولة ({len(posts)})",
         reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def post_detail(update: Update, context, post_id: str):
     p = store.get("posts", post_id)
-    if not p:
-        await update.callback_query.answer("غير موجود", show_alert=True)
+    if not p or not visible(p, update.effective_user.id, "created_by"):
+        await render(update, context, "غير موجود.", reply_markup=BACK)
         return
     text = (f"{core.format_dt(p['scheduled_at'], TZ_NAME)}\n"
             f"القناة: {p.get('channel_title')}\n"
@@ -687,15 +957,17 @@ async def post_detail(update: Update, context, post_id: str):
                               callback_data=f"post_del:{post_id}")],
         [InlineKeyboardButton("الرجوع", callback_data="pending")],
     ]
-    await update.callback_query.edit_message_text(
+    await render(update, context,
         text[:3500], reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def show_stats(update: Update, context):
-    stats = core.compute_stats(store.list("posts"), store.list("logs"),
-                               channels())
+    uid = update.effective_user.id
+    my_channels = channels_for(uid)
+    stats = core.compute_stats(posts_for(uid), store.list("logs"),
+                               my_channels)
     lines = ["الإحصائيات"]
-    for ch in channels():
+    for ch in my_channels:
         b = stats["channels"].get(str(ch["chat_id"]), {})
         subs = ""
         try:
@@ -711,12 +983,13 @@ async def show_stats(update: Update, context):
     t = stats["totals"]
     lines.append(f"\nالإجمالي: مجدول {t['pending']} • منشور {t['published']} "
                  f"• فاشل {t['failed']}")
-    await update.callback_query.edit_message_text(
+    await render(update, context,
         "\n".join(lines), reply_markup=BACK)
 
 
 async def show_log(update: Update, context):
-    logs = sorted(store.list("logs"),
+    logs = sorted([l for l in store.list("logs")
+                   if visible(l, update.effective_user.id, "created_by")],
                   key=lambda l: l.get("published_at") or "", reverse=True)[:20]
     lines = ["آخر سجل نشر"]
     for log in logs:
@@ -726,7 +999,7 @@ async def show_log(update: Update, context):
                      + (f" • {log.get('error')}" if log.get("error") else ""))
     if not logs:
         lines.append("لا شيء بعد.")
-    await update.callback_query.edit_message_text(
+    await render(update, context,
         "\n".join(lines)[:3500], reply_markup=BACK)
 
 
@@ -740,7 +1013,7 @@ async def show_roles(update: Update, context):
     rows.append([InlineKeyboardButton("إضافة بصلاحية",
                                       callback_data="role_add")])
     rows.append([InlineKeyboardButton("الرجوع", callback_data="home")])
-    await update.callback_query.edit_message_text(
+    await render(update, context,
         "الأدمن والصلاحيات\nowner > admin > editor > viewer\n"
         "اضغط اسم لحذفه.", reply_markup=InlineKeyboardMarkup(rows))
 
@@ -755,19 +1028,23 @@ async def send_backup(update: Update, context):
         filename=f"automation-backup-{datetime.now():%Y%m%d-%H%M}.json",
         caption="نسخة احتياطية (قنوات/قوالب/مجدولة/وسائط/صلاحيات). "
                 "للاستعادة: /restore ثم أرسل الملف.")
+    await render(update, context,
+                 "أرسلت النسخة الاحتياطية في الملف اللي فوق.",
+                 reply_markup=BACK)
 
 
 async def restore_backup(update: Update, context):
     doc = update.message.document
     if not doc:
-        await update.message.reply_text("أرسل ملف النسخة الاحتياطية JSON.")
+        await render(update, context, "أرسل ملف النسخة الاحتياطية JSON.",
+                     reply_markup=BACK)
         return
     tg_file = await doc.get_file()
     raw = bytes(await tg_file.download_as_bytearray())
     try:
         clean = core.validate_backup(json.loads(raw.decode("utf-8")))
     except (ValueError, UnicodeDecodeError) as exc:
-        await update.message.reply_text(f"{exc}")
+        await render(update, context, f"{exc}", reply_markup=BACK)
         return
     counts = {}
     for name, items in clean.items():
@@ -776,8 +1053,9 @@ async def restore_backup(update: Update, context):
             if doc_id:
                 store.put(name, str(doc_id), item)
         counts[name] = len(items)
-    context.user_data.clear()
-    await update.message.reply_text(f"استعدت النسخة: {counts}")
+    clear_state(context)
+    await render(update, context, f"استعدت النسخة: {counts}",
+                 reply_markup=main_menu(user_role(update.effective_user.id)))
 
 
 # ---------------------------------------------------------------- publisher
@@ -833,7 +1111,8 @@ async def publish_post(app: Application, post: dict) -> bool:
                 "channel_title": post.get("channel_title"),
                 "type": content["type"], "status": "failed",
                 "content_hash": post["content_hash"], "error": str(exc)[:300],
-                "published_at": core.iso(datetime.now(timezone.utc))})
+                "published_at": core.iso(datetime.now(timezone.utc)),
+                "created_by": post.get("created_by")})
             await alert_admins(
                 app, f"فشل نشر منشور في {post.get('channel_title')} "
                      f"بعد {MAX_ATTEMPTS} محاولات: {exc}")
@@ -852,7 +1131,8 @@ async def publish_post(app: Application, post: dict) -> bool:
         "channel_title": post.get("channel_title"),
         "type": content["type"], "status": "published",
         "content_hash": post["content_hash"], "message_id": msg.message_id,
-        "published_at": post["published_at"]})
+        "published_at": post["published_at"],
+        "created_by": post.get("created_by")})
     # recurring: queue next occurrence
     nxt = core.next_recurrence(core.parse_iso(post["scheduled_at"]),
                                post.get("recurrence"))
@@ -863,10 +1143,23 @@ async def publish_post(app: Application, post: dict) -> bool:
         channel_doc = ch or {"id": post.get("channel_doc"),
                              "chat_id": post["channel_id"],
                              "title": post.get("channel_title")}
-        follow = make_post(channel_doc, content, nxt, post.get("caption", ""),
-                           post.get("buttons"), post.get("recurrence"),
-                           post.get("template_id", ""))
-        store.put("posts", follow["id"], follow)
+        creator = post.get("created_by")
+        limit = plan_limit(creator, "posts") if creator else None
+        if creator and not core.within_limit(pending_count(creator), limit):
+            try:
+                await app.bot.send_message(
+                    creator,
+                    "وصلت حد منشورات خطتك، فما جدّلت التكرار الجاي. "
+                    "رقّ أو جدّد من زر الاشتراك.")
+            except TelegramError:
+                pass
+        else:
+            follow = make_post(channel_doc, content, nxt,
+                               post.get("caption", ""), post.get("buttons"),
+                               post.get("recurrence"),
+                               post.get("template_id", ""),
+                               created_by=creator)
+            store.put("posts", follow["id"], follow)
     return True
 
 
@@ -888,8 +1181,9 @@ async def alert_admins(app: Application, text: str):
 
 
 async def low_stock_check(app: Application):
-    stats = core.compute_stats(store.list("posts"), store.list("logs"),
-                               channels())
+    uid = update.effective_user.id
+    stats = core.compute_stats(posts_for(uid), store.list("logs"),
+                               channels_for(uid))
     low = [c for c in core.low_stock_channels(stats, LOW_THRESHOLD)
            if not (store.get("channels", "") or {}).get("paused")]
     # only alert once per channel per day
@@ -924,9 +1218,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                   "media_add": "manage_media", "role_add": "manage_roles"}
     head = data.split(":")[0]
     if head in action_map and not allowed(uid, action_map[head]):
-        await deny(update)
+        await deny(update, context)
         return
-    if data == "help":
+    if data == "plans":
+        await show_plans(update, context)
+    elif data.startswith("plan_buy:"):
+        await buy_plan(update, context, data.split(":", 1)[1])
+    elif data == "help":
         await show_help(update, context)
     elif data == "help_guide":
         await show_help_guide(update, context)
@@ -940,21 +1238,24 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_channels(update, context)
     elif data == "ch_add":
         context.user_data["state"] = "add_channel"
-        await query.edit_message_text(
+        await render(update, context,
             "أرسل معرف القناة مثل @Kahrabidia أو حوّل رسالة منها.\n"
-            "لازم البوت يكون أدمن فيها بصلاحية نشر.", reply_markup=BACK)
+            "لازم البوت يكون أدمن فيها بصلاحية نشر.",
+            reply_markup=back_markup("channels"))
     elif data.startswith("ch_pause:"):
         if not allowed(uid, "manage_channels"):
-            return await deny(update)
+            return await deny(update, context)
         ch = store.get("channels", data.split(":", 1)[1])
-        if ch:
+        if ch and visible(ch, uid, "added_by"):
             ch["paused"] = not ch.get("paused")
             store.put("channels", ch["id"], ch)
             await channel_detail(update, context, ch["id"])
     elif data.startswith("ch_del:"):
         if not allowed(uid, "manage_channels"):
-            return await deny(update)
-        store.delete("channels", data.split(":", 1)[1])
+            return await deny(update, context)
+        ch = store.get("channels", data.split(":", 1)[1])
+        if ch and visible(ch, uid, "added_by"):
+            store.delete("channels", ch["id"])
         await show_channels(update, context)
     elif data.startswith("ch:"):
         await channel_detail(update, context, data.split(":", 1)[1])
@@ -962,13 +1263,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await start_schedule(update, context)
     elif data.startswith("sched_ch:"):
         if not allowed(uid, "schedule"):
-            return await deny(update)
+            return await deny(update, context)
         await start_schedule(update, context, data.split(":", 1)[1])
     elif data == "batch":
         await start_batch(update, context)
     elif data.startswith("batch_ch:"):
         if not allowed(uid, "schedule"):
-            return await deny(update)
+            return await deny(update, context)
         await start_batch(update, context, data.split(":", 1)[1])
     elif data == "batch_done":
         await batch_ask_config(update, context)
@@ -976,11 +1277,14 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_templates(update, context)
     elif data == "tpl_add":
         context.user_data["state"] = "template_name"
-        await query.edit_message_text("اسم القالب؟", reply_markup=BACK)
+        await render(update, context, "اسم القالب؟",
+                     reply_markup=back_markup("templates"))
     elif data.startswith("tpl_del:"):
         if not allowed(uid, "manage_templates"):
-            return await deny(update)
-        store.delete("templates", data.split(":", 1)[1])
+            return await deny(update, context)
+        t = store.get("templates", data.split(":", 1)[1])
+        if t and visible(t, uid, "added_by"):
+            store.delete("templates", t["id"])
         await show_templates(update, context)
     elif data.startswith("tpl:"):
         await template_detail(update, context, data.split(":", 1)[1])
@@ -988,31 +1292,33 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_media(update, context)
     elif data == "media_add":
         context.user_data["state"] = "media_upload"
-        await query.edit_message_text(
-            "أرسل صورة أو فيديو أو ملف لحفظه في المكتبة.", reply_markup=BACK)
+        await render(update, context,
+            "أرسل صورة أو فيديو أو ملف لحفظه في المكتبة.",
+            reply_markup=back_markup("media"))
     elif data.startswith("media_sched:"):
         if not allowed(uid, "schedule"):
-            return await deny(update)
+            return await deny(update, context)
         m = store.get("media", data.split(":", 1)[1])
-        if not m:
+        if not m or not visible(m, uid, "added_by"):
+            await render(update, context, "غير موجود.",
+                         reply_markup=back_markup("media"))
             return
         context.user_data.update({"content": m["content"],
                                   "caption": m.get("caption", "")})
-        await query.edit_message_text(
-            "اختر القناة:", reply_markup=channel_picker("media_ch"))
+        await render(update, context,
+            "اختر القناة:", reply_markup=channel_picker("media_ch", update.effective_user.id, back_target="media"))
     elif data.startswith("media_ch:"):
         ch = store.get("channels", data.split(":", 1)[1])
-        context.user_data.update({"channel": ch, "state": "sched_when"})
-        await query.edit_message_text(
-            "متى ينشر؟ اكتب: الآن / بكرة 8 مساءً / 2027-01-05 20:00",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("نشر فوري", callback_data="when:now")],
-                [InlineKeyboardButton("الرجوع", callback_data="home")]]))
+        if not ch or not visible(ch, uid, "added_by"):
+            await show_media(update, context)
+            return
+        context.user_data["channel"] = ch
+        await show_when(update, context, back_target="media")
     elif data.startswith("media_del:"):
         if not allowed(uid, "manage_media"):
-            return await deny(update)
+            return await deny(update, context)
         m = store.get("media", data.split(":", 1)[1])
-        if m:
+        if m and visible(m, uid, "added_by"):
             media_storage.delete(m.get("storage_path", ""))
             store.delete("media", m["id"])
         await show_media(update, context)
@@ -1022,9 +1328,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_pending(update, context)
     elif data.startswith("post_now:"):
         if not allowed(uid, "publish_now"):
-            return await deny(update)
+            return await deny(update, context)
         p = store.get("posts", data.split(":", 1)[1])
-        if p:
+        if p and visible(p, uid, "created_by"):
             p["scheduled_at"] = core.iso(datetime.now(timezone.utc))
             p["next_retry_at"] = None
             store.put("posts", p["id"], p)
@@ -1032,8 +1338,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_pending(update, context)
     elif data.startswith("post_del:"):
         if not allowed(uid, "delete_post"):
-            return await deny(update)
-        store.delete("posts", data.split(":", 1)[1])
+            return await deny(update, context)
+        p = store.get("posts", data.split(":", 1)[1])
+        if p and visible(p, uid, "created_by"):
+            store.delete("posts", p["id"])
         await show_pending(update, context)
     elif data.startswith("post:"):
         await post_detail(update, context, data.split(":", 1)[1])
@@ -1047,29 +1355,49 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_roles(update, context)
     elif data == "role_add":
         context.user_data["state"] = "role_add"
-        await query.edit_message_text(
+        await render(update, context,
             "اكتب رقم المستخدم والصلاحية، مثال:\n123456789 editor\n"
-            "الصلاحيات: admin / editor / viewer", reply_markup=BACK)
+            "الصلاحيات: admin / editor / viewer",
+            reply_markup=back_markup("roles"))
     elif data.startswith("role_del:"):
         if not allowed(uid, "manage_roles"):
-            return await deny(update)
+            return await deny(update, context)
         store.delete("roles", data.split(":", 1)[1])
         await show_roles(update, context)
+    elif data == "back:when":
+        await show_when(update, context)
+    elif data == "back:recurrence":
+        await ask_recurrence(update, context)
+    elif data == "back:batch":
+        context.user_data["state"] = "batch_collect"
+        count = len(context.user_data.get("batch_items", []))
+        await render(update, context,
+                     f"استلمت {count}. أرسل الباقي أو اضغط «تم».",
+                     reply_markup=InlineKeyboardMarkup([
+                         [InlineKeyboardButton(
+                             f"تم ({count}) وجدّلها",
+                             callback_data="batch_done")],
+                         [InlineKeyboardButton(
+                             "الرجوع", callback_data="home")]]))
     elif data == "when:now":
         context.user_data["when"] = datetime.now(timezone.utc)
         await ask_recurrence(update, context)
     elif data == "when:custom":
         context.user_data["state"] = "sched_when"
-        await query.edit_message_text(
+        await render(update, context,
             "اكتب الوقت: بكرة 8 مساءً / 2027-01-05 20:00 / +2h",
-            reply_markup=BACK)
+            reply_markup=back_markup("back:when"))
     elif data == "when:template":
-        rows = [[InlineKeyboardButton(t.get("name"),
-                                      callback_data=f"usetpl:{t['id']}")]
-                for t in store.list("templates")]
+        rows = [[InlineKeyboardButton(
+            core.strip_emojis(t.get("name") or "قالب") or "قالب",
+            callback_data=f"usetpl:{t['id']}")]
+                for t in store.list("templates")
+                if visible(t, uid, "added_by")]
         rows.append([InlineKeyboardButton("بدون قالب",
                                           callback_data="usetpl:none")])
-        await query.edit_message_text(
+        rows.append([InlineKeyboardButton("الرجوع",
+                                          callback_data="back:when")])
+        await render(update, context,
             "اختر قالب الوصف:", reply_markup=InlineKeyboardMarkup(rows))
     elif data.startswith("usetpl:"):
         tpl_id = data.split(":", 1)[1]
@@ -1078,17 +1406,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if t:
                 context.user_data.update({"template_body": t["body"],
                                           "template_id": tpl_id})
-        context.user_data["state"] = "sched_when"
-        await query.edit_message_text(
-            "متى ينشر؟ اكتب: الآن / بكرة 8 مساءً / 2027-01-05 20:00",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("نشر فوري", callback_data="when:now")],
-                [InlineKeyboardButton("الرجوع", callback_data="home")]]))
+        await show_when(update, context)
     elif data.startswith("rec:"):
         kind = data.split(":", 1)[1]
         if kind == "custom":
             context.user_data["state"] = "sched_recurrence"
-            await query.edit_message_text("اكتب: كل 3 أيام", reply_markup=BACK)
+            await render(update, context, "اكتب: كل 3 أيام",
+                         reply_markup=back_markup("back:recurrence"))
             return
         context.user_data["recurrence"] = (
             None if kind == "none" else {"kind": kind})
@@ -1104,8 +1428,6 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ch = context.user_data.get("channel") or {}
         username = (ch.get("username") or "").lstrip("@")
         if not username:
-            await query.edit_message_text(
-                "قناتك بدون معرف عام، اختر زر جاهز وأرسل رابطه.")
             await ask_buttons(update, context)
             return
         context.user_data["buttons"] = core.preset_button(
@@ -1116,7 +1438,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         label = dict(core.PRESET_BUTTONS).get(key, "")
         context.user_data.update({"state": "sched_button_link",
                                   "preset_key": key})
-        await query.edit_message_text(
+        await render(update, context,
             f"اخترت زر «{label}».\n"
             "أرسل الرابط اللي يفتحه الزر بس، مثل:\n"
             "https://t.me/YourChannel",
@@ -1125,7 +1447,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                       callback_data="btn:edit")]]))
     elif data == "btn:custom":
         context.user_data["state"] = "sched_buttons_custom"
-        await query.edit_message_text(
+        await render(update, context,
             "اكتب كل زر في سطر بهذي الطريقة:\n"
             "اسم الزر | الرابط\n\n"
             "مثال جاهز للنسخ:\n"
@@ -1138,6 +1460,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                       callback_data="btn:none")],
                 [InlineKeyboardButton("الرجوع لاختيار الأزرار",
                                       callback_data="btn:edit")]]))
+    else:
+        # Old button from a previous version: land on the main menu.
+        await show_home(update, context)
 
 
 # ---------------------------------------------------------------- messages
@@ -1157,12 +1482,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             ref = core.validate_channel_ref(msg.text or "")
         except ValueError as exc:
-            await msg.reply_text(str(exc))
+            await render(update, context, str(exc),
+                         reply_markup=back_markup("channels"))
             return
         await add_channel(update, context, ref)
-        return
-    if not allowed(uid, "view"):
-        await deny(update)
         return
     try:
         if state == "sched_content":
@@ -1189,9 +1512,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif state == "batch_collect":
             if (msg.text or "").strip() in ("تم", "done", "/done"):
                 context.user_data["state"] = "batch_config"
-                await msg.reply_text(
-                    "اكتب بداية الجدولة، مثال: بكرة 8 مساءً\n"
-                    "أو: 2027-01-05 20:00 كل 2 يوم")
+                await render(update, context,
+                             "اكتب بداية الجدولة، مثال: بكرة 8 مساءً\n"
+                             "أو: 2027-01-05 20:00 كل 2 يوم",
+                             reply_markup=back_markup("back:batch"))
             else:
                 await batch_item_received(update, context)
         elif state == "batch_config":
@@ -1199,69 +1523,79 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif state == "template_name":
             context.user_data.update({"template_name": (msg.text or "").strip(),
                                       "state": "template_body"})
-            await msg.reply_text(
-                "نص القالب. متغيرات: {title} {channel} {date} {n} {total}\n"
-                "مثال:\n{title}\n\nتابعنا في {channel} #كهربيديا")
+            await render(update, context,
+                         "نص القالب. متغيرات: {title} {channel} {date} "
+                         "{n} {total}\n"
+                         "مثال:\n{title}\n\nتابعنا في {channel} #كهربيديا",
+                         reply_markup=back_markup("templates"))
         elif state == "template_body":
             doc = {"id": core.new_id("tpl_"),
                    "name": context.user_data.get("template_name", "قالب"),
-                   "body": msg.text or "",
+                   "body": msg.text or "", "added_by": uid,
                    "created_at": core.iso(datetime.now(timezone.utc))}
             store.put("templates", doc["id"], doc)
-            context.user_data.clear()
-            await msg.reply_text(f"حفظت القالب: {doc['name']}",
+            clear_state(context)
+            await render(update, context, f"حفظت القالب: {doc['name']}",
                                  reply_markup=main_menu(user_role(uid)))
         elif state == "media_upload":
             content = extract_content(msg)
             if not content or content["type"] == "text":
-                await msg.reply_text("أرسل صورة أو فيديو أو ملف.")
+                await render(update, context,
+                             "أرسل صورة أو فيديو أو ملف.",
+                             reply_markup=back_markup("media"))
                 return
             doc = save_media_item(content, msg.caption or "", uid)
             await upload_to_storage(context, doc)
-            context.user_data.clear()
-            await msg.reply_text("حفظته في مكتبة الوسائط.",
+            clear_state(context)
+            await render(update, context, "حفظته في مكتبة الوسائط.",
                                  reply_markup=main_menu(user_role(uid)))
         elif state == "role_add":
             parts = (msg.text or "").split()
             if len(parts) != 2 or not parts[0].isdigit() \
                     or parts[1] not in ("admin", "editor", "viewer"):
-                await msg.reply_text("الصيغة: 123456789 editor")
+                await render(update, context, "الصيغة: 123456789 editor",
+                             reply_markup=back_markup("roles"))
                 return
             store.put("roles", parts[0],
                       {"user_id": int(parts[0]), "role": parts[1]})
-            context.user_data.clear()
-            await msg.reply_text(f"أضفت {parts[0]} بصلاحية {parts[1]}",
+            clear_state(context)
+            await render(update, context, f"أضفت {parts[0]} بصلاحية {parts[1]}",
                                  reply_markup=main_menu(user_role(uid)))
         elif state == "restore":
             await restore_backup(update, context)
         else:
             await show_home(update, context)
     except ValueError as exc:
-        await msg.reply_text(f"خطأ: {exc}")
+        await render(update, context,
+                     f"خطأ: {exc}\nحاول مرة ثانية أو اضغط الرجوع.",
+                     reply_markup=BACK)
 
 
 async def cmd_backup(update: Update, context):
     if not allowed(update.effective_user.id, "backup"):
-        return await deny(update)
+        return await deny(update, context)
     await send_backup(update, context)
 
 
 async def cmd_restore(update: Update, context):
     if not allowed(update.effective_user.id, "restore"):
-        return await deny(update)
+        return await deny(update, context)
     context.user_data["state"] = "restore"
-    await update.message.reply_text("أرسل ملف النسخة الاحتياطية JSON.")
+    await render(update, context, "أرسل ملف النسخة الاحتياطية JSON.",
+                 reply_markup=BACK)
 
 
 async def cmd_stats(update: Update, context):
     if not allowed(update.effective_user.id, "view"):
-        return await deny(update)
+        return await deny(update, context)
     # reuse stats renderer via a fake callback-less path
     stats = core.compute_stats(store.list("posts"), store.list("logs"),
                                channels())
     t = stats["totals"]
-    await update.message.reply_text(
-        f"مجدول {t['pending']} • منشور {t['published']} • فاشل {t['failed']}")
+    await render(update, context,
+                 f"مجدول {t['pending']} • منشور {t['published']} • "
+                 f"فاشل {t['failed']}",
+                 reply_markup=BACK)
 
 
 # ---------------------------------------------------------------- runtime
@@ -1318,6 +1652,10 @@ def main():
     app.add_handler(CommandHandler("backup", cmd_backup))
     app.add_handler(CommandHandler("restore", cmd_restore))
     app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("plans", show_plans))
+    app.add_handler(PreCheckoutQueryHandler(on_pre_checkout))
+    app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT,
+                                   on_successful_payment))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, on_message))
     app.run_polling(drop_pending_updates=True)

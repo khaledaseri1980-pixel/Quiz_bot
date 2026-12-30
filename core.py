@@ -405,3 +405,58 @@ def buttons_preview_text(rows) -> str:
     lines.append("الأزرار اللي تحت هذي الرسالة هي نفسها اللي بتظهر "
                  "في القناة، جرّب تضغطها.")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- plans
+# Telegram Stars subscriptions. "posts" = pending scheduled posts the
+# user may hold at once. Owner is unlimited (handled in bot.py).
+PLANS = {
+    "free": {"name": "المجانية", "stars": 0, "channels": 1, "posts": 10},
+    "basic": {"name": "الأساسية", "stars": 150, "channels": 3, "posts": 100},
+    "pro": {"name": "الاحترافية", "stars": 400, "channels": 10,
+            "posts": 1000},
+    "teams": {"name": "الفرق", "stars": 1000, "channels": 25,
+              "posts": 5000},
+}
+SUBSCRIPTION_DAYS = 30
+
+
+def effective_plan(sub: dict | None,
+                   base: datetime | None = None) -> str:
+    """Paid plan key while unexpired, otherwise free."""
+    if not sub or sub.get("plan") not in PLANS or sub.get("plan") == "free":
+        return "free"
+    expiry = parse_iso(sub.get("expires_at"))
+    base = base or datetime.now(timezone.utc)
+    return sub["plan"] if expiry and expiry > base else "free"
+
+
+def plan_limits(plan_key: str) -> dict:
+    return PLANS.get(plan_key, PLANS["free"])
+
+
+def within_limit(current: int, limit: int | None, adding: int = 1) -> bool:
+    return limit is None or current + adding <= limit
+
+
+def renewed_expiry(sub: dict | None,
+                   base: datetime | None = None) -> datetime:
+    """Renewal stacks: extend from current expiry if still active."""
+    base = base or datetime.now(timezone.utc)
+    expiry = parse_iso((sub or {}).get("expires_at"))
+    start = expiry if expiry and expiry > base else base
+    return start + timedelta(days=SUBSCRIPTION_DAYS)
+
+
+def apply_payment(sub: dict | None, plan_key: str, charge_id: str,
+                  base: datetime | None = None) -> dict:
+    if plan_key not in PLANS or plan_key == "free":
+        raise ValueError("خطة مدفوعة غير معروفة")
+    base = base or datetime.now(timezone.utc)
+    return {"plan": plan_key, "expires_at": iso(renewed_expiry(sub, base)),
+            "last_charge_id": charge_id, "updated_at": iso(base)}
+
+
+def parse_invoice_payload(payload: str) -> tuple[str, int] | None:
+    m = re.fullmatch(r"sub:(basic|pro|teams):(\d+)", payload or "")
+    return (m.group(1), int(m.group(2))) if m else None
