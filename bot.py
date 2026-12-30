@@ -2644,24 +2644,65 @@ async def error_handler(update, ctx):
         f"إجمالي الأخطاء منذ التشغيل: {ERROR_COUNT}. التفاصيل في سجلات الاستضافة.")
 
 # ---------- main menu UX ----------
+def _back_row():
+    return [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]
+
 def main_menu_kb():
+    """Compact grouped menu: core actions first, the rest behind 3 groups."""
     B = InlineKeyboardButton
     return InlineKeyboardMarkup([
-        [B("📝 اختبار جديد", callback_data="menu:quiz"), B("✅❌ صح/خطأ", callback_data="menu:truefalse")],
-        [B("🎓 امتحان", callback_data="menu:exam"), B("⏱ مؤقت", callback_data="menu:timed")],
-        [B("🃏 بطاقات", callback_data="menu:cards"), B("📄 ملخص", callback_data="menu:summary")],
-        [B("🔍 أخطائي", callback_data="menu:mistakes"), B("📊 نتائجي", callback_data="menu:results")],
-        [B("🏆 الترتيب", callback_data="menu:leaderboard"), B("🎁 دعوة صديق", callback_data="menu:referral")],
-        [B("🎚 المستوى", callback_data="menu:difficulty"), B("🌐 لغة الأسئلة", callback_data="menu:language")],
-        [B("🪙 رصيدي", callback_data="menu:balance"), B("⭐ شراء توكنز", callback_data="menu:buy")],
-        [B("🌟 سؤال اليوم المجاني", callback_data="menu:daily"), B("🔥 سلسلتي وشاراتي", callback_data="menu:badges")],
-        [B("🎯 نقاط ضعفي", callback_data="menu:weakness"), B("📄 تصدير PDF", callback_data="menu:export")],
-        [B("⚔️ تحدي صديق", callback_data="menu:challenge"), B("⏰ تذكير مذاكرة", callback_data="menu:remind")],
-        [B("👩‍🏫 فصولي/مجموعاتي", callback_data="menu:class"), B("👥 وضع المجموعة", callback_data="menu:group")],
-        [B("🎟 كوبون خصم", callback_data="menu:coupon"), B("🔔 إشعارات العودة", callback_data="menu:notify")],
-        [B("🆘 دعم / بلاغ", callback_data="menu:support"), B("❓ مساعدة", callback_data="menu:help")],
+        [B("📝 اختبار جديد", callback_data="menu:quiz")],
+        [B("✅❌ صح/خطأ", callback_data="menu:truefalse"),
+         B("🃏 بطاقات حفظ", callback_data="menu:cards")],
+        [B("🎓 امتحان", callback_data="menu:exam"),
+         B("⏱ اختبار مؤقت", callback_data="menu:timed")],
+        [B("📚 تقدمي ومراجعتي", callback_data="menu:study"),
+         B("⚙️ إعداداتي", callback_data="menu:settings")],
+        [B("🪙 رصيدي", callback_data="menu:balance"),
+         B("⭐ شراء توكنز", callback_data="menu:buy")],
+        [B("🎁 المزيد والدعم", callback_data="menu:more"),
+         B("❓ مساعدة", callback_data="menu:help")],
         [B("✖️ إلغاء الحالي", callback_data="menu:cancel")],
     ])
+
+def study_menu_kb():
+    B = InlineKeyboardButton
+    return InlineKeyboardMarkup([
+        [B("🌟 سؤال اليوم المجاني", callback_data="menu:daily"),
+         B("🔍 أخطائي", callback_data="menu:mistakes")],
+        [B("📊 نتائجي", callback_data="menu:results"),
+         B("🏆 الترتيب", callback_data="menu:leaderboard")],
+        [B("🎯 نقاط ضعفي", callback_data="menu:weakness"),
+         B("🔥 سلسلتي وشاراتي", callback_data="menu:badges")],
+        [B("🗒 ملخص", callback_data="menu:summary"),
+         B("📤 تصدير PDF", callback_data="menu:export")],
+        _back_row(),
+    ])
+
+def settings_menu_kb():
+    B = InlineKeyboardButton
+    return InlineKeyboardMarkup([
+        [B("🎚 مستوى الصعوبة", callback_data="menu:difficulty"),
+         B("🌐 لغة الأسئلة", callback_data="menu:language")],
+        [B("⏰ تذكير مذاكرة", callback_data="menu:remind"),
+         B("🔔 إشعارات العودة", callback_data="menu:notify")],
+        _back_row(),
+    ])
+
+def more_menu_kb():
+    B = InlineKeyboardButton
+    return InlineKeyboardMarkup([
+        [B("🎁 دعوة صديق", callback_data="menu:referral"),
+         B("⚔️ تحدي صديق", callback_data="menu:challenge")],
+        [B("👩‍🏫 فصولي/مجموعاتي", callback_data="menu:class"),
+         B("👥 وضع المجموعة", callback_data="menu:group")],
+        [B("🎟 كوبون خصم", callback_data="menu:coupon"),
+         B("🆘 دعم / بلاغ", callback_data="menu:support")],
+        _back_row(),
+    ])
+
+def back_menu_kb():
+    return InlineKeyboardMarkup([_back_row()])
 
 MENU_MODES = {"quiz": ("quiz", DEFAULT_QUESTIONS, 0, 0),
               "truefalse": ("truefalse", DEFAULT_QUESTIONS, 0, 0),
@@ -2690,8 +2731,14 @@ async def on_menu_cb(update, ctx):
     shim = _Shim()
     if action == "main":
         await cq.edit_message_text("🏠 القائمة الرئيسية — اختر وش تبغى:", reply_markup=main_menu_kb())
+    elif action == "study":
+        await cq.edit_message_text("📚 تقدمي ومراجعتي:", reply_markup=study_menu_kb())
+    elif action == "settings":
+        await cq.edit_message_text("⚙️ إعداداتي:", reply_markup=settings_menu_kb())
+    elif action == "more":
+        await cq.edit_message_text("🎁 المزيد والدعم:", reply_markup=more_menu_kb())
     elif action == "help":
-        await cq.edit_message_text(HELP, reply_markup=main_menu_kb())
+        await cq.edit_message_text(HELP, reply_markup=back_menu_kb())
     elif action == "cancel":
         key = (cq.message.chat_id, cq.from_user.id)
         sess = SESSIONS.pop(key, None)
@@ -2846,18 +2893,10 @@ async def on_admin_cb(update, ctx):
 
 # ---------- content handlers ----------
 WELCOME = (
-    "أهلًا بك في بوت الاختبارات 📝🎓\n\n"
-    "أنا أساعدك تذاكر من محتواك نفسه: أرسل لي ملف PDF أو صورة فيها نص/أسئلة 📷 أو نصًا مكتوبًا، "
-    "وأحوّله لك إلى:\n"
-    "• 📝 اختبار اختيار من متعدد بتصحيح وشرح فوري\n"
-    "• ✅❌ أسئلة صح/خطأ\n"
-    "• 🎓 امتحان كامل بمؤقت ونتيجة ومراجعة أخطاء في النهاية\n"
-    "• 🃏 بطاقات حفظ • 📄 ملخص للمحتوى\n\n"
-    "تقدر تختار مستوى الصعوبة 🎚 ولغة الأسئلة 🌐 (عربي/English/تلقائي)، "
-    "وأخطاؤك تنحفظ لتراجعها، ونتائجك وترتيبك بين الأبطال يظهرون لك.\n\n"
-    f"🎁 عندك {FREE_TOKENS} توكن مجانًا للبداية (كل سؤال/بطاقة = توكن واحد)، "
-    "وتقدر تكسب توكنز إضافية بدعوة أصدقائك 🎁 أو الشراء بنجوم تلجرام ⭐.\n\n"
-    "ابدأ: أرسل محتواك الحين، أو اختر من القائمة تحت 👇")
+    "أهلًا بك في اختبرني 📝\n"
+    "أرسل PDF أو صورة أو نصًا، وأحوّله لاختبار بتصحيح وشرح فوري.\n"
+    f"🎁 رصيدك الابتدائي {FREE_TOKENS} توكن مجانًا.\n\n"
+    "اختر من القائمة، أو أرسل محتواك مباشرة 👇")
 
 HELP = (
     "أهلًا! أنا بوت الاختبارات 📝\n\n"
@@ -2920,7 +2959,7 @@ async def start(update, ctx):
 async def help_cmd(update, ctx):
     if blocked(update): return
     ensure_user(update.effective_user.id, display_name(update.effective_user))
-    await update.message.reply_text(HELP, reply_markup=main_menu_kb())
+    await update.message.reply_text(HELP, reply_markup=back_menu_kb())
 
 def _apply_pending(ctx, mode, count, seconds, exam_minutes):
     """Menu-chosen mode waiting for content; caption directive wins if explicit."""
