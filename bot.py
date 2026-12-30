@@ -246,6 +246,16 @@ BUTTON_TRANSLATIONS_EN = {
     "أسماء الأزرار": "Button labels",
     "معاينة المظهر": "Preview appearance",
     "تأكيد حذف بياناتي": "Confirm deleting my data",
+    "تحديد للإلغاء": "Select to cancel", "إلغاء الكل": "Cancel all",
+    "تحديد منشورات": "Select posts", "نشر الكل الآن": "Publish all now",
+    "تغيير موعد الكل": "Reschedule all",
+    "تأكيد النشر الآن": "Confirm publish now",
+    "تأكيد تغيير الموعد": "Confirm reschedule",
+    "الرجوع لتغيير الموعد": "Back to reschedule",
+    "تحديد الكل": "Select all", "إلغاء التحديد": "Clear selection",
+    "تأكيد الإلغاء": "Confirm cancellation",
+    "الرجوع للتحديد": "Back to selection",
+    "الرجوع للمجدولة": "Back to scheduled",
     "تأكيد إعادة التعيين": "Confirm reset",
     "العربية": "Arabic",
 }
@@ -347,6 +357,11 @@ def localize_button_label(label: str, lang: str) -> str:
         (r"^اشترك في (.+)$", r"Join \1"),
         (r"^تم \((\d+)\) وجدّلها$", r"Done (\1), schedule them"),
         (r"^الكل \((\d+)\)$", r"All (\1)"),
+        (r"^إلغاء المحدد \((\d+)\)$", r"Cancel selected (\1)"),
+        (r"^انشر المحدد الآن \((\d+)\)$",
+         r"Publish selected now (\1)"),
+        (r"^تغيير موعد المحدد \((\d+)\)$",
+         r"Reschedule selected (\1)"),
         (r"^الصور \((\d+)\)$", r"Photos (\1)"),
         (r"^الفيديو \((\d+)\)$", r"Videos (\1)"),
         (r"^الملفات \((\d+)\)$", r"Files (\1)"),
@@ -2921,6 +2936,7 @@ async def batch_create(update: Update, context, text: str = ""):
     times = core.distribute_batch(len(items), start, interval)
     batch_id = core.new_id("batch_")
     template_body = data.get("batch_template", "")
+    new_posts = []
     for i, (item, when) in enumerate(zip(items, times), start=1):
         caption = item.pop("caption", "")
         if template_body:
@@ -2933,8 +2949,9 @@ async def batch_create(update: Update, context, text: str = ""):
                          batch_id=batch_id,
                          batch_index=i, batch_total=len(items),
                          created_by=update.effective_user.id)
-        store.put("posts", post["id"], post)
+        new_posts.append(post)
         save_media_item(item, caption, update.effective_user.id)
+    await store.aput_many("posts", new_posts)
     clear_state(context)
     await render(update, context,
         f"جدولت {len(items)} عنصر في {ch.get('title')}:\n"
@@ -3243,21 +3260,239 @@ async def media_detail(update: Update, context, media_id: str):
 
 
 # ---------------------------------------------------------------- lists
-async def show_pending(update: Update, context):
-    posts = [p for p in posts_for(update.effective_user.id)
-             if p.get("status") == "pending"]
+def pending_posts(user_id: int) -> list[dict]:
+    posts = [p for p in posts_for(user_id) if p.get("status") == "pending"]
     posts.sort(key=lambda p: p.get("scheduled_at") or "")
+    return posts
+
+
+def _post_label(update, p: dict) -> str:
+    return core.strip_emojis(
+        f"{core.format_dt(p['scheduled_at'], user_timezone(update.effective_user.id))} • "
+        f"{p.get('channel_title')} • {p['content']['type']}")
+
+
+async def show_pending(update: Update, context, notice: str = ""):
+    posts = pending_posts(update.effective_user.id)
     rows = []
+    if posts:
+        rows.append([
+            InlineKeyboardButton("تحديد منشورات",
+                                 callback_data="pending_select"),
+            InlineKeyboardButton("نشر الكل الآن",
+                                 callback_data="pending_action:publish:all")])
+        rows.append([
+            InlineKeyboardButton(
+                "تغيير موعد الكل",
+                callback_data="pending_action:reschedule:all"),
+            InlineKeyboardButton("إلغاء الكل",
+                                 callback_data="pending_action:cancel:all")])
     for p in posts[:30]:
         rows.append([InlineKeyboardButton(
-            core.strip_emojis(
-                f"{core.format_dt(p['scheduled_at'], user_timezone(update.effective_user.id))} • "
-                f"{p.get('channel_title')} • {p['content']['type']}"),
-            callback_data=f"post:{p['id']}")])
+            _post_label(update, p), callback_data=f"post:{p['id']}")])
     rows.append([InlineKeyboardButton("الرجوع", callback_data="home")])
+    text = f"المنشورات المجدولة ({len(posts)})"
+    if notice:
+        text = notice + "\n\n" + text
+    await render(update, context, text,
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+def pending_chosen(update, context, mode: str) -> list[dict]:
+    posts = pending_posts(update.effective_user.id)
+    if mode == "all":
+        return posts
+    selected = set(context.user_data.get("pending_selected", []))
+    return [p for p in posts if p["id"] in selected]
+
+
+async def show_pending_select(update: Update, context):
+    posts = pending_posts(update.effective_user.id)
+    valid = {p["id"] for p in posts}
+    selected = [pid for pid in context.user_data.get("pending_selected", [])
+                if pid in valid]
+    context.user_data["pending_selected"] = selected
+    page = max(1, int(context.user_data.get("pending_select_page", 1)))
+    pages = max(1, (len(posts) + 9) // 10)
+    page = min(page, pages)
+    context.user_data["pending_select_page"] = page
+    rows = [[
+        InlineKeyboardButton("تحديد الكل",
+                             callback_data="pending_select_all"),
+        InlineKeyboardButton("إلغاء التحديد",
+                             callback_data="pending_select_none")]]
+    for p in posts[(page - 1) * 10:page * 10]:
+        mark = "[x] " if p["id"] in selected else "[ ] "
+        rows.append([InlineKeyboardButton(
+            mark + _post_label(update, p),
+            callback_data=f"pending_toggle:{p['id']}")])
+    if pages > 1:
+        nav = []
+        if page > 1:
+            nav.append(InlineKeyboardButton(
+                "السابق", callback_data=f"pending_select_page:{page - 1}"))
+        nav.append(InlineKeyboardButton(
+            f"صفحة {page} من {pages}",
+            callback_data="pending_select_page:current"))
+        if page < pages:
+            nav.append(InlineKeyboardButton(
+                "التالي", callback_data=f"pending_select_page:{page + 1}"))
+        rows.append(nav)
+    n = len(selected)
+    rows.append([InlineKeyboardButton(
+        f"انشر المحدد الآن ({n})",
+        callback_data="pending_action:publish:selected")])
+    rows.append([
+        InlineKeyboardButton(
+            f"تغيير موعد المحدد ({n})",
+            callback_data="pending_action:reschedule:selected"),
+        InlineKeyboardButton(
+            f"إلغاء المحدد ({n})",
+            callback_data="pending_action:cancel:selected")])
+    rows.append([InlineKeyboardButton("الرجوع", callback_data="pending")])
     await render(update, context,
-        f"المنشورات المجدولة ({len(posts)})",
+        "تحديد منشورات\n"
+        "اضغط المنشور لتحديده أو إلغاء تحديده، أو حدد الكل، "
+        "ثم اختر نشرها الآن أو تغيير موعدها أو إلغاءها.\n"
+        f"المحدد: {n} من {len(posts)}",
         reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_pending_bulk_when(update: Update, context, mode: str):
+    chosen = pending_chosen(update, context, mode)
+    if not chosen:
+        await show_pending_select(update, context)
+        return
+    context.user_data.update({"pending_bulk_mode": mode,
+                              "pending_bulk_action": "reschedule"})
+    context.user_data.pop("pending_bulk_when", None)
+    rows = []
+    for row in WHEN_BUTTONS:
+        buttons = []
+        for label, data in row:
+            if data == "when:now":
+                continue
+            key = "custom" if data == "when:custom" else data.split(":")[-1]
+            buttons.append(InlineKeyboardButton(
+                label, callback_data=f"pending_bulk_when:{key}"))
+        if buttons:
+            rows.append(buttons)
+    back = "pending" if mode == "all" else "pending_select"
+    rows.append([InlineKeyboardButton("الرجوع", callback_data=back)])
+    scope = "كل المنشورات المجدولة" if mode == "all" else "المنشورات المحددة"
+    await render(update, context,
+        f"تغيير موعد {scope} ({len(chosen)})\n"
+        "اختر الموعد الجديد لكلها بزر.",
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_pending_bulk_confirm(update: Update, context,
+                                    action: str, mode: str):
+    chosen = pending_chosen(update, context, mode)
+    if not chosen:
+        await show_pending_select(update, context)
+        return
+    context.user_data.update({"pending_bulk_mode": mode,
+                              "pending_bulk_action": action})
+    titles = {
+        "publish": f"تأكيد نشر {len(chosen)} منشور الآن؟",
+        "cancel": f"تأكيد إلغاء {len(chosen)} منشور مجدول؟",
+        "reschedule": f"تأكيد تغيير موعد {len(chosen)} منشور؟",
+    }
+    notes = {
+        "publish": "ستُنشر فورًا في قنواتها.",
+        "cancel": "لن تُنشر هذه المنشورات بعد الإلغاء.",
+        "reschedule": "",
+    }
+    lines = [titles[action], ""]
+    if action == "reschedule":
+        when = context.user_data.get("pending_bulk_when")
+        if not when:
+            await show_pending_bulk_when(update, context, mode)
+            return
+        lines.append("الموعد الجديد لكلها: " + core.format_dt(
+            when, user_timezone(update.effective_user.id)))
+        lines.append("")
+    lines += ["- " + _post_label(update, p) for p in chosen[:10]]
+    if len(chosen) > 10:
+        lines.append(f"... و{len(chosen) - 10} منشورات أخرى")
+    if notes[action]:
+        lines += ["", notes[action]]
+    confirm_labels = {"publish": "تأكيد النشر الآن",
+                      "cancel": "تأكيد الإلغاء",
+                      "reschedule": "تأكيد تغيير الموعد"}
+    if action == "reschedule":
+        back, back_label = (f"pending_action:reschedule:{mode}",
+                            "الرجوع لتغيير الموعد")
+    elif mode == "all":
+        back, back_label = "pending", "الرجوع للمجدولة"
+    else:
+        back, back_label = "pending_select", "الرجوع للتحديد"
+    rows = [[InlineKeyboardButton(
+                confirm_labels[action],
+                callback_data="pending_bulk_confirm"),
+             InlineKeyboardButton(back_label, callback_data=back)]]
+    await render(update, context, "\n".join(lines)[:3500],
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+# Backwards-compatible name for the original cancel-only flow.
+async def show_pending_cancel_confirm(update: Update, context, mode: str):
+    await show_pending_bulk_confirm(update, context, "cancel", mode)
+
+
+async def execute_pending_bulk(update: Update, context):
+    action = context.user_data.get("pending_bulk_action")
+    mode = context.user_data.get("pending_bulk_mode")
+    chosen = pending_chosen(update, context, mode) if mode else []
+    chosen = [p for p in chosen
+              if visible(p, update.effective_user.id, "created_by")]
+    notice = "ما فيه منشورات لتنفيذ الإجراء."
+    if action == "cancel" and chosen:
+        await store.adelete_many("posts", [p["id"] for p in chosen])
+        notice = f"ألغيت {len(chosen)} منشور مجدول."
+    elif action == "publish" and chosen:
+        now = datetime.now(timezone.utc)
+        for p in chosen:
+            p["scheduled_at"] = core.iso(now)
+            p["next_retry_at"] = None
+            p["status"] = "pending"
+        await store.aput_many("posts", chosen)
+        published = 0
+        for p in chosen:
+            if await publish_post(context.application, p):
+                published += 1
+        notice = (f"نشرت {published} من {len(chosen)} منشور الآن."
+                  if published == len(chosen) else
+                  f"نشرت {published} من {len(chosen)} منشور الآن، "
+                  "والباقي لم يُنشر (قناة موقوفة أو مكرر أو فشل).")
+    elif action == "reschedule" and chosen:
+        when_raw = context.user_data.get("pending_bulk_when")
+        if when_raw:
+            when = core.parse_iso(when_raw)
+            for p in chosen:
+                p["scheduled_at"] = core.iso(when)
+                p["next_retry_at"] = None
+                p["status"] = "pending"
+            await store.aput_many("posts", chosen)
+            notice = (f"غيّرت موعد {len(chosen)} منشور إلى: "
+                      + core.format_dt(
+                          when, user_timezone(update.effective_user.id)))
+            if when <= datetime.now(timezone.utc) + timedelta(seconds=30):
+                for p in chosen:
+                    await publish_post(context.application, p)
+    for key in ("pending_selected", "pending_bulk_mode",
+                "pending_bulk_action", "pending_bulk_when",
+                "pending_cancel_mode", "pending_select_page", "state"):
+        context.user_data.pop(key, None)
+    await show_pending(update, context, notice=notice)
+
+
+async def execute_pending_cancel(update: Update, context):
+    context.user_data["pending_bulk_action"] = "cancel"
+    context.user_data["pending_bulk_mode"] = context.user_data.get(
+        "pending_cancel_mode")
+    await execute_pending_bulk(update, context)
 
 
 async def post_detail(update: Update, context, post_id: str,
@@ -3597,7 +3832,7 @@ def backup_bytes() -> bytes:
 
 async def send_backup(update: Update, context,
                       back_target: str = "home"):
-    raw = backup_bytes()
+    raw = await asyncio.to_thread(backup_bytes)
     await context.bot.send_document(
         update.effective_chat.id,
         document=io.BytesIO(raw),
@@ -3624,10 +3859,10 @@ async def restore_backup(update: Update, context):
         return
     counts = {}
     for name, items in clean.items():
-        for item in items:
-            doc_id = item.get("id") or item.get("user_id")
-            if doc_id:
-                store.put(name, str(doc_id), item)
+        valid = [item for item in items
+                 if item.get("id") or item.get("user_id")]
+        if valid:
+            await store.aput_many(name, valid)
         counts[name] = len(items)
     clear_state(context)
     await render(update, context, f"استعدت النسخة: {counts}",
@@ -3758,7 +3993,7 @@ async def publish_post(app: Application, post: dict) -> bool:
 
 
 async def publish_due(app: Application):
-    for post in core.due_posts(store.list("posts")):
+    for post in core.due_posts(await store.alist("posts")):
         await publish_post(app, post)
 
 
@@ -3848,7 +4083,7 @@ async def auto_backup_check(app: Application):
     marker = store.get("settings", "auto_backup") or {"id": "auto_backup"}
     if not core.auto_backup_due(marker.get("last_sent_date"), today):
         return
-    raw = backup_bytes()
+    raw = await asyncio.to_thread(backup_bytes)
     sent_any = False
     for uid in OWNER_IDS:
         if not get_user_settings(uid).get("auto_backup", True):
@@ -4205,6 +4440,82 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await media_detail(update, context, data.split(":", 1)[1])
     elif data == "pending":
         await show_pending(update, context)
+    elif data in ("pending_select", "pending_select_all",
+                  "pending_select_none", "pending_cancel_selected",
+                  "pending_cancel_all", "pending_cancel_confirm",
+                  "pending_bulk_confirm") or \
+            data.startswith(("pending_toggle:", "pending_select_page:",
+                             "pending_action:", "pending_bulk_when:")):
+        # Permission follows the bulk action; selecting itself is harmless.
+        action = context.user_data.get("pending_bulk_action")
+        if data.startswith("pending_action:"):
+            action = data.split(":")[1]
+        elif data in ("pending_cancel_selected", "pending_cancel_all",
+                      "pending_cancel_confirm"):
+            action = "cancel"
+        elif data.startswith("pending_bulk_when:"):
+            action = "reschedule"
+        needed = {"publish": "publish_now", "reschedule": "schedule",
+                  "cancel": "delete_post"}.get(action)
+        if needed and not allowed(uid, needed):
+            return await deny(update, context)
+        if data == "pending_select":
+            await show_pending_select(update, context)
+        elif data == "pending_select_all":
+            context.user_data["pending_selected"] = [
+                p["id"] for p in pending_posts(uid)]
+            await show_pending_select(update, context)
+        elif data == "pending_select_none":
+            context.user_data["pending_selected"] = []
+            await show_pending_select(update, context)
+        elif data.startswith("pending_toggle:"):
+            pid = data.split(":", 1)[1]
+            selected = list(context.user_data.get("pending_selected", []))
+            if pid in selected:
+                selected.remove(pid)
+            elif any(p["id"] == pid for p in pending_posts(uid)):
+                selected.append(pid)
+            context.user_data["pending_selected"] = selected
+            await show_pending_select(update, context)
+        elif data.startswith("pending_select_page:"):
+            target = data.split(":", 1)[1]
+            if target != "current":
+                context.user_data["pending_select_page"] = int(target)
+            await show_pending_select(update, context)
+        elif data.startswith("pending_action:"):
+            _tag, bulk_action, mode = data.split(":", 2)
+            if bulk_action == "reschedule":
+                await show_pending_bulk_when(update, context, mode)
+            else:
+                await show_pending_bulk_confirm(
+                    update, context, bulk_action, mode)
+        elif data.startswith("pending_bulk_when:"):
+            key = data.split(":", 1)[1]
+            mode = context.user_data.get("pending_bulk_mode", "selected")
+            if key == "custom":
+                context.user_data["state"] = "bulk_resched_when"
+                await render(update, context,
+                    "اكتب الموعد الجديد لكل المنشورات: بكرة 8 مساءً / "
+                    "2027-01-05 20:00 / +2h\n"
+                    "أو ارجع واختر بزر.",
+                    reply_markup=back_markup(
+                        f"pending_action:reschedule:{mode}"))
+            else:
+                context.user_data["pending_bulk_when"] = core.iso(
+                    preset_when(key, user_timezone(uid)))
+                await show_pending_bulk_confirm(
+                    update, context, "reschedule", mode)
+        elif data == "pending_cancel_selected":
+            await show_pending_bulk_confirm(update, context, "cancel",
+                                            "selected")
+        elif data == "pending_cancel_all":
+            await show_pending_bulk_confirm(update, context, "cancel", "all")
+        else:  # pending_bulk_confirm / legacy pending_cancel_confirm
+            if data == "pending_cancel_confirm":
+                context.user_data["pending_bulk_action"] = "cancel"
+                context.user_data["pending_bulk_mode"] = \
+                    context.user_data.get("pending_cancel_mode")
+            await execute_pending_bulk(update, context)
     elif data.startswith("post_now:"):
         if not allowed(uid, "publish_now"):
             return await deny(update, context)
@@ -4467,6 +4778,13 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 update, context,
                 context.user_data.get("resched_post_id", ""),
                 core.parse_when(msg.text or "", user_timezone(uid)))
+        elif state == "bulk_resched_when":
+            context.user_data.pop("state", None)
+            context.user_data["pending_bulk_when"] = core.iso(
+                core.parse_when(msg.text or "", user_timezone(uid)))
+            await show_pending_bulk_confirm(
+                update, context, "reschedule",
+                context.user_data.get("pending_bulk_mode", "selected"))
         elif state == "sched_when":
             context.user_data["when"] = core.parse_when(msg.text or "", user_timezone(uid))
             await ask_recurrence(update, context)
@@ -4727,6 +5045,7 @@ async def post_init(app: Application):
     except TelegramError as exc:
         # A menu failure must never stop scheduling/publishing.
         print(f"[bot] setMyCommands failed: {exc}")
+    asyncio.create_task(store.awarm())
     asyncio.create_task(scheduler_loop(app))
     print(f"[bot] store={store.backend} "
           f"storage={'firebase' if media_storage.enabled else 'telegram-id'}")

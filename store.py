@@ -13,9 +13,11 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import threading
+import time
 from copy import deepcopy
 
 COLLECTIONS = ("channels", "templates", "posts", "media", "roles", "logs",
@@ -65,6 +67,22 @@ class JsonStore:
     def list(self, collection: str) -> list[dict]:
         return [deepcopy(d) for d in self._data[collection].values()]
 
+    def put_many(self, collection: str, docs: list[dict]) -> int:
+        with self._lock:
+            for doc in docs:
+                doc_id = doc.get("id") or doc.get("user_id")
+                if doc_id is not None:
+                    self._data[collection][str(doc_id)] = deepcopy(doc)
+            self._save()
+        return len(docs)
+
+    def delete_many(self, collection: str, doc_ids: list) -> int:
+        with self._lock:
+            for doc_id in doc_ids:
+                self._data[collection].pop(str(doc_id), None)
+            self._save()
+        return len(doc_ids)
+
 
 class FirestoreStore:
     backend = "firestore"
@@ -81,14 +99,232 @@ class FirestoreStore:
         return snap.to_dict() if snap.exists else None
 
     def delete(self, collection: str, doc_id: str) -> bool:
-        ref = self.db.collection(collection).document(str(doc_id))
-        existed = ref.get().exists
-        ref.delete()
-        return existed
+        # One write, no pre-read: Firestore delete is idempotent.
+        self.db.collection(collection).document(str(doc_id)).delete()
+        return True
 
     def list(self, collection: str) -> list[dict]:
         return [snap.to_dict() for snap in
                 self.db.collection(collection).stream()]
+
+    def put_many(self, collection: str, docs: list[dict]) -> int:
+        col = self.db.collection(collection)
+        for start in range(0, len(docs), 500):
+            batch = self.db.batch()
+            for doc in docs[start:start + 500]:
+                doc_id = doc.get("id") or doc.get("user_id")
+                if doc_id is not None:
+                    batch.set(col.document(str(doc_id)), doc)
+            batch.commit()
+        return len(docs)
+
+    def delete_many(self, collection: str, doc_ids: list) -> int:
+        col = self.db.collection(collection)
+        for start in range(0, len(doc_ids), 500):
+            batch = self.db.batch()
+            for doc_id in doc_ids[start:start + 500]:
+                batch.delete(col.document(str(doc_id)))
+            batch.commit()
+        return len(doc_ids)
+
+
+# Short TTLs: this bot is the only writer, and every write goes through
+# the cache (write-through), so cached data stays correct for its own
+# changes. TTL only bounds staleness from manual Firestore edits or a
+# second instance. Override all with AUTOMATION_CACHE_TTL_SECONDS.
+CACHE_TTLS = {"posts": 15, "logs": 15, "users": 30, "roles": 30,
+              "subscriptions": 30, "settings": 30, "channels": 60,
+              "templates": 60, "media": 60, "payments": 60}
+
+
+class CachedStore:
+    """TTL cache + single-flight reads + async wrappers over a store.
+
+    Repeated get/list calls inside one request (settings, role, plan,
+    channel/post lists are read many times per screen) hit memory
+    instead of Firestore. Concurrent misses for the same key collapse
+    into one underlying read. Writes update the cache in place.
+    """
+
+    def __init__(self, inner, ttls=None, clock=time.monotonic):
+        self.inner = inner
+        self.backend = inner.backend
+        override = os.environ.get("AUTOMATION_CACHE_TTL_SECONDS", "").strip()
+        self.ttls = dict(CACHE_TTLS if ttls is None else ttls)
+        if override:
+            try:
+                seconds = max(0.0, float(override))
+                self.ttls = {name: seconds for name in COLLECTIONS}
+            except ValueError:
+                pass
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._key_locks: dict[str, threading.Lock] = {}
+        self._docs: dict[tuple, tuple] = {}    # (col,id)->(expiry,doc|None)
+        self._lists: dict[str, tuple] = {}     # col->(expiry,[docs])
+        self.hits = 0
+        self.misses = 0
+
+    def _ttl(self, collection: str) -> float:
+        return float(self.ttls.get(collection, 30))
+
+    def _key_lock(self, key: str) -> threading.Lock:
+        with self._lock:
+            return self._key_locks.setdefault(key, threading.Lock())
+
+    def _fresh_doc(self, collection, doc_id):
+        entry = self._docs.get((collection, str(doc_id)))
+        if entry and entry[0] > self._clock():
+            return True, entry[1]
+        # A fresh collection list also answers doc reads (incl. missing).
+        listing = self._lists.get(collection)
+        if listing and listing[0] > self._clock():
+            for doc in listing[1]:
+                if str(doc.get("id") or doc.get("user_id")) == str(doc_id):
+                    return True, doc
+            return True, None
+        return False, None
+
+    def get(self, collection: str, doc_id: str) -> dict | None:
+        found, doc = self._fresh_doc(collection, doc_id)
+        if found:
+            self.hits += 1
+            return deepcopy(doc) if doc else None
+        with self._key_lock(f"doc:{collection}:{doc_id}"):
+            found, doc = self._fresh_doc(collection, doc_id)
+            if found:
+                self.hits += 1
+                return deepcopy(doc) if doc else None
+            self.misses += 1
+            doc = self.inner.get(collection, doc_id)
+            self._docs[(collection, str(doc_id))] = (
+                self._clock() + self._ttl(collection), deepcopy(doc))
+            return deepcopy(doc) if doc else None
+
+    def list(self, collection: str) -> list[dict]:
+        entry = self._lists.get(collection)
+        if entry and entry[0] > self._clock():
+            self.hits += 1
+            return deepcopy(entry[1])
+        with self._key_lock(f"list:{collection}"):
+            entry = self._lists.get(collection)
+            if entry and entry[0] > self._clock():
+                self.hits += 1
+                return deepcopy(entry[1])
+            self.misses += 1
+            docs = self.inner.list(collection)
+            expiry = self._clock() + self._ttl(collection)
+            self._lists[collection] = (expiry, deepcopy(docs))
+            for doc in docs:
+                doc_id = doc.get("id") or doc.get("user_id")
+                if doc_id is not None:
+                    self._docs[(collection, str(doc_id))] = (
+                        expiry, deepcopy(doc))
+            return deepcopy(docs)
+
+    def _cache_put(self, collection: str, doc: dict, doc_id=None):
+        doc_id = doc_id or doc.get("id") or doc.get("user_id")
+        if doc_id is None:
+            return
+        expiry = self._clock() + self._ttl(collection)
+        self._docs[(collection, str(doc_id))] = (expiry, deepcopy(doc))
+        entry = self._lists.get(collection)
+        if entry:
+            docs = [d for d in entry[1]
+                    if str(d.get("id") or d.get("user_id")) != str(doc_id)]
+            docs.append(deepcopy(doc))
+            self._lists[collection] = (expiry, docs)
+
+    def put(self, collection: str, doc_id: str, doc: dict) -> dict:
+        result = self.inner.put(collection, doc_id, doc)
+        self._cache_put(collection, doc, doc_id)
+        return result
+
+    def put_many(self, collection: str, docs: list[dict]) -> int:
+        if hasattr(self.inner, "put_many"):
+            count = self.inner.put_many(collection, docs)
+        else:
+            for doc in docs:
+                self.inner.put(collection,
+                               str(doc.get("id") or doc.get("user_id")), doc)
+            count = len(docs)
+        for doc in docs:
+            self._cache_put(collection, doc)
+        return count
+
+    def delete(self, collection: str, doc_id: str) -> bool:
+        result = self.inner.delete(collection, doc_id)
+        self._cache_delete(collection, [doc_id])
+        return result
+
+    def delete_many(self, collection: str, doc_ids: list) -> int:
+        if hasattr(self.inner, "delete_many"):
+            count = self.inner.delete_many(collection, doc_ids)
+        else:
+            for doc_id in doc_ids:
+                self.inner.delete(collection, doc_id)
+            count = len(doc_ids)
+        self._cache_delete(collection, doc_ids)
+        return count
+
+    def _cache_delete(self, collection: str, doc_ids: list):
+        ids = {str(i) for i in doc_ids}
+        expiry = self._clock() + self._ttl(collection)
+        for doc_id in ids:
+            self._docs[(collection, doc_id)] = (expiry, None)
+        entry = self._lists.get(collection)
+        if entry:
+            docs = [d for d in entry[1]
+                    if str(d.get("id") or d.get("user_id")) not in ids]
+            self._lists[collection] = (expiry, docs)
+
+    def invalidate(self, collection: str | None = None):
+        if collection is None:
+            self._docs.clear()
+            self._lists.clear()
+        else:
+            self._lists.pop(collection, None)
+            for key in [k for k in self._docs if k[0] == collection]:
+                del self._docs[key]
+
+    def cache_stats(self) -> dict:
+        return {"hits": self.hits, "misses": self.misses,
+                "docs": len(self._docs), "lists": len(self._lists)}
+
+    # Async API: blocking Firestore/JSON work runs in a worker thread,
+    # never on the event loop. Cache hits return immediately.
+    async def aget(self, collection: str, doc_id: str):
+        found, doc = self._fresh_doc(collection, doc_id)
+        if found:
+            self.hits += 1
+            return deepcopy(doc) if doc else None
+        return await asyncio.to_thread(self.get, collection, doc_id)
+
+    async def alist(self, collection: str):
+        entry = self._lists.get(collection)
+        if entry and entry[0] > self._clock():
+            self.hits += 1
+            return deepcopy(entry[1])
+        return await asyncio.to_thread(self.list, collection)
+
+    async def aput(self, collection: str, doc_id: str, doc: dict):
+        return await asyncio.to_thread(self.put, collection, doc_id, doc)
+
+    async def aput_many(self, collection: str, docs: list[dict]):
+        return await asyncio.to_thread(self.put_many, collection, docs)
+
+    async def adelete(self, collection: str, doc_id: str):
+        return await asyncio.to_thread(self.delete, collection, doc_id)
+
+    async def adelete_many(self, collection: str, doc_ids: list):
+        return await asyncio.to_thread(
+            self.delete_many, collection, doc_ids)
+
+    async def awarm(self, collections=COLLECTIONS):
+        """Preload collections in parallel so first screens are instant."""
+        await asyncio.gather(
+            *(self.alist(name) for name in collections),
+            return_exceptions=True)
 
 
 def configured_bucket(env=None) -> str | None:
@@ -159,7 +395,7 @@ def make_store() -> tuple[object, MediaStorage]:
         app = None
     if app is None:
         path = os.environ.get("AUTOMATION_DATA_PATH", "data.json")
-        return JsonStore(path), MediaStorage()
+        return CachedStore(JsonStore(path)), MediaStorage()
     from firebase_admin import firestore
 
     bucket = None
@@ -172,4 +408,4 @@ def make_store() -> tuple[object, MediaStorage]:
         except Exception as exc:
             print(f"[store] Firebase Storage unavailable ({exc}); "
                   "media library will use Telegram file_id only")
-    return FirestoreStore(firestore.client()), MediaStorage(bucket)
+    return CachedStore(FirestoreStore(firestore.client())), MediaStorage(bucket)
