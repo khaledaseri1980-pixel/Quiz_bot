@@ -29,6 +29,12 @@ services:
         value: /app/data/quiz.db
       - key: QUIZ_FREE_TOKENS
         value: "50"
+      - key: QUIZ_PLAN100_STARS
+        value: "50"
+      - key: QUIZ_PLAN300_STARS
+        value: "120"
+      - key: QUIZ_PLAN1000_STARS
+        value: "350"
       - key: QUIZ_MAX_PDF_MB
         value: "20"
       - key: QUIZ_MAX_PDF_PAGES

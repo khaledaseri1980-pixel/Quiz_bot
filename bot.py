@@ -36,7 +36,7 @@ def _env_float(name, default, lo, hi):
     except Exception: return default
 
 MAX_QUESTIONS = _env_int("QUIZ_MAX_QUESTIONS", 10, 1, 100)
-DEFAULT_QUESTIONS = _env_int("QUIZ_DEFAULT_QUESTIONS", 5, 1, 100)
+DEFAULT_QUESTIONS = min(MAX_QUESTIONS, _env_int("QUIZ_DEFAULT_QUESTIONS", 5, 1, 100))
 # Absolute safety caps (anti-abuse / hosting + LLM cost). Within these caps,
 # larger content is allowed and simply costs more tokens (see pricing below).
 MAX_PDF_MB = _env_float("QUIZ_MAX_PDF_MB", 20, 0.1, 50)
@@ -51,6 +51,12 @@ DEFAULT_TIMER = _env_int("QUIZ_DEFAULT_TIMER_SECONDS", 30, 5, 300)
 DB_PATH = os.getenv("QUIZ_DB_PATH", "quiz.db")
 BLOCKED_USERS = {int(x) for x in os.getenv("QUIZ_BLOCKED_USERS", "").replace(",", " ").split() if x.isdigit()}
 ADMIN_IDS = {int(x) for x in os.getenv("QUIZ_ADMIN_IDS", "").replace(",", " ").split() if x.isdigit()}
+def is_admin(user_id) -> bool:
+    """Owner/admin ids: unlimited tokens, no deduction or usage limits."""
+    try: return bool(user_id) and int(user_id) in ADMIN_IDS
+    except Exception: return False
+def balance_label(user_id, bal=None):
+    return "∞ (أدمن)" if is_admin(user_id) else str(bal)
 FREE_TOKENS = _env_int("QUIZ_FREE_TOKENS", 50, 0, 100000)          # one-time welcome credit
 COST_PER_QUESTION = _env_int("QUIZ_COST_PER_QUESTION", 1, 0, 10000)
 COST_PER_CARD = _env_int("QUIZ_COST_PER_CARD", 1, 0, 10000)
@@ -74,11 +80,9 @@ COST_IMAGE_BLOCK = _env_int("QUIZ_COST_IMAGE_BLOCK", 1, 0, 10000)
 FREE_DAILY_GENERATIONS = _env_int("QUIZ_FREE_DAILY_GENERATIONS", 5, 0, 10000)
 PAID_DAILY_GENERATIONS = _env_int("QUIZ_PAID_DAILY_GENERATIONS", 50, 0, 10000)
 # token packs: (id, tokens, price in Telegram Stars)
-PLANS = [("pack50", 50, _env_int("QUIZ_PLAN50_STARS", 50, 1, 1000000)),
-         ("pack150", 150, _env_int("QUIZ_PLAN150_STARS", 120, 1, 1000000)),
-         ("pack500", 500, _env_int("QUIZ_PLAN500_STARS", 350, 1, 1000000))]
-MONTHLY_TOKENS = _env_int("QUIZ_MONTHLY_TOKENS", 300, 1, 1000000)
-MONTHLY_STARS = _env_int("QUIZ_MONTHLY_STARS", 200, 1, 1000000)
+PLANS = [("pack100", 100, _env_int("QUIZ_PLAN100_STARS", 50, 1, 1000000)),
+         ("pack300", 300, _env_int("QUIZ_PLAN300_STARS", 120, 1, 1000000)),
+         ("pack1000", 1000, _env_int("QUIZ_PLAN1000_STARS", 350, 1, 1000000))]
 DIFFICULTIES = {"easy": "سهل 🟢", "medium": "متوسط 🟡", "hard": "صعب 🔴"}
 LANGUAGES = {"auto": "🔄 تلقائي / Auto", "ar": "🇸🇦 العربية", "en": "🇬🇧 English"}
 UI_LANGUAGES = {"ar": "🇸🇦 العربية", "en": "🇬🇧 English"}  # bot interface language (separate from question language)
@@ -89,6 +93,7 @@ REFERRAL_MAX = _env_int("QUIZ_REFERRAL_MAX", 20, 0, 100000)             # lifeti
 REFERRAL_DAILY_MAX = _env_int("QUIZ_REFERRAL_DAILY_MAX", 5, 0, 10000)  # rewarded referrals/day
 EXAM_DEFAULT_QUESTIONS = _env_int("QUIZ_EXAM_DEFAULT_QUESTIONS", 20, 1, 200)
 EXAM_MAX_QUESTIONS = _env_int("QUIZ_EXAM_MAX_QUESTIONS", 30, 1, 200)
+EXAM_DEFAULT_QUESTIONS = min(EXAM_MAX_QUESTIONS, EXAM_DEFAULT_QUESTIONS)
 EXAM_DEFAULT_MINUTES = _env_int("QUIZ_EXAM_DEFAULT_MINUTES", 30, 1, 600)
 EXAM_PASS_PCT = _env_int("QUIZ_EXAM_PASS_PCT", 60, 0, 100)
 REMINDER_TZ_OFFSET = _env_float("QUIZ_REMINDER_TZ_OFFSET", 3, -12, 14)  # Saudi default UTC+3
@@ -113,7 +118,9 @@ ERROR_COUNT = 0
 _last_error_alert: dict[str, float] = {}
 EXTRA_PLANS = [("teacher", TEACHER_TOKENS, TEACHER_STARS), ("group", GROUP_TOKENS, GROUP_STARS)]
 ALL_PLANS = PLANS + EXTRA_PLANS
-PLAN_LABELS = {"teacher": "👩‍🏫 باقة معلم", "group": "👥 باقة مجموعة/مدرسة"}
+PLAN_LABELS = {"pack100": "🪙 باقة صغيرة", "pack300": "🪙 باقة متوسطة",
+               "pack1000": "🪙 باقة كبيرة", "teacher": "👩‍🏫 باقة معلم",
+               "group": "👥 باقة مجموعة/مدرسة"}
 _generation_sem = asyncio.Semaphore(MAX_CONCURRENT)
 _last_request: dict[int, float] = {}
 _daily: dict[int, deque] = defaultdict(deque)
@@ -167,6 +174,8 @@ _install_log_redaction()
 
 def rate_allowed(user_id, bucket, limit, window_seconds):
     """Sliding-window per-user rate limit. Returns (ok, retry_after_seconds)."""
+    if is_admin(user_id):
+        return True, 0
     if limit <= 0:
         return False, int(window_seconds)
     now = time.time()
@@ -346,6 +355,16 @@ def user_exists(user_id):
 def charge(user_id, name, cost, kind):
     """Atomically deduct cost if affordable. Returns (ok, balance_after_or_current)."""
     ensure_user(user_id, name)
+    if is_admin(user_id):
+        # Unlimited owner/admin: record the generation for stats at zero
+        # cost, but never deduct balance or total_spent.
+        try:
+            with _db_lock, db() as c:
+                c.execute("INSERT INTO usage(user_id,kind,cost,created) VALUES(?,?,0,?)",
+                          (user_id, kind, _now()))
+        except Exception:
+            log.exception("admin usage record failed")
+        return True, get_balance(user_id)
     if cost <= 0: return True, get_balance(user_id)
     try:
         with _db_lock, db() as c:
@@ -362,7 +381,7 @@ def charge(user_id, name, cost, kind):
         log.exception("charge failed"); return False, get_balance(user_id)
 
 def refund(user_id, cost, kind, delete_usage=True):
-    if cost <= 0: return
+    if cost <= 0 or is_admin(user_id): return  # admin was never charged
     try:
         with _db_lock, db() as c:
             c.execute("UPDATE users SET balance=balance+?, total_spent=MAX(total_spent-?,0) WHERE user_id=?",
@@ -608,11 +627,31 @@ def limits_text(ui="ar"):
     """Ordered short caps + pricing, shown before upload."""
     if ui == "en":
         return (f"📏 Maximum\n• PDF: {MAX_PDF_MB:g} MB / {MAX_PDF_PAGES} pages\n"
-                f"• Text: {MAX_TEXT_CHARS:,} chars\n• Image: {MAX_IMAGE_MB:g} MB\n\n"
+                f"• Text: {MAX_TEXT_CHARS:,} chars\n• Image: {MAX_IMAGE_MB:g} MB\n"
+                f"• Questions/cards: {MAX_QUESTIONS} · Exam: {EXAM_MAX_QUESTIONS}\n\n"
                 + pricing_text(ui))
     return (f"📏 الحدود القصوى\n• PDF: {MAX_PDF_MB:g} ميجا / {MAX_PDF_PAGES} صفحة\n"
-            f"• نص: {MAX_TEXT_CHARS:,} حرف\n• صورة: {MAX_IMAGE_MB:g} ميجا\n\n"
+            f"• نص: {MAX_TEXT_CHARS:,} حرف\n• صورة: {MAX_IMAGE_MB:g} ميجا\n"
+            f"• أسئلة/بطاقات: {MAX_QUESTIONS} · امتحان: {EXAM_MAX_QUESTIONS}\n\n"
             + pricing_text(ui))
+
+def count_cap(mode, user_id=None):
+    """Maximum questions/cards for a mode; admin/owner has no count limit."""
+    if is_admin(user_id): return 10 ** 9
+    return EXAM_MAX_QUESTIONS if mode == "exam" else MAX_QUESTIONS
+
+def _normalize_digits(text):
+    return str(text or "").translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
+
+def count_warning_text(requested, mode, ui="ar"):
+    cap = count_cap(mode)
+    unit_en = "cards" if mode == "cards" else "questions"
+    unit_ar = "بطاقة" if mode == "cards" else "سؤال"
+    if ui == "en":
+        return (f"⚠️ You asked for {requested} {unit_en}, but the maximum is {cap}.\n"
+                "Nothing was charged. Choose a number up to the maximum 👇")
+    return (f"⚠️ طلبت {requested} {unit_ar}، والحد الأقصى {cap}.\n"
+            "ما خصمنا منك شيء. اختر عددًا حتى الحد الأقصى 👇")
 
 def _blocks_over(amount, included, block):
     """Started blocks beyond the included amount (0 when within it)."""
@@ -633,7 +672,8 @@ def content_cost_breakdown(text_chars=0, pdf_pages=0, file_mb=0, image_mb=0,
             "total": text_fee + pages_fee + file_fee + image_fee}
 
 def generation_limit(user_id):
-    """Daily generation cap: paying users get the higher limit."""
+    """Daily generation cap: paying users get the higher limit; admin none."""
+    if is_admin(user_id): return 10 ** 9
     bought = 0
     try:
         with _db_lock, db() as c:
@@ -2675,21 +2715,22 @@ def make_questions(text, n, difficulty='medium', language='auto', kind='mcq', ca
     return (llm_questions(text, n, difficulty, language)
             or extractive_questions(text, n, difficulty, language))
 
-def make_exam_questions(text, n, difficulty='medium', language='auto'):
+def make_exam_questions(text, n, difficulty='medium', language='auto', cap=None):
     """Mixed exam: ~70% multiple-choice + ~30% true/false, shuffled."""
-    n = max(1, min(n, EXAM_MAX_QUESTIONS))
+    cap = cap or EXAM_MAX_QUESTIONS
+    n = max(1, min(n, cap))
     tf_n = max(1, round(n * 0.3)) if n >= 4 else 0
     if tf_n:
         # MCQ + true/false are independent LLM calls: run them in parallel
         # instead of waiting for one then the other.
         with ThreadPoolExecutor(max_workers=2) as ex:
             f_mcq = ex.submit(make_questions, text, n - tf_n, difficulty, language,
-                              cap=EXAM_MAX_QUESTIONS)
+                              cap=cap)
             f_tf = ex.submit(make_questions, text, tf_n, difficulty, language,
-                             kind="tf", cap=EXAM_MAX_QUESTIONS)
+                             kind="tf", cap=cap)
             qs = f_mcq.result() + f_tf.result()
     else:
-        qs = make_questions(text, n, difficulty, language, cap=EXAM_MAX_QUESTIONS)
+        qs = make_questions(text, n, difficulty, language, cap=cap)
     # Dedup across MCQ + true/false (same question / same vocabulary target).
     seen, unique = set(), []
     for q in qs:
@@ -2699,8 +2740,8 @@ def make_exam_questions(text, n, difficulty='medium', language='auto'):
     random.shuffle(unique)
     return unique[:n]
 
-def make_cards(text, n, difficulty='medium', language='auto'):
-    n = max(1, min(n, MAX_QUESTIONS))
+def make_cards(text, n, difficulty='medium', language='auto', cap=None):
+    n = max(1, min(n, cap or MAX_QUESTIONS))
     return (llm_cards(text, n, difficulty, language)
             or extractive_cards(text, n, difficulty, language))
 
@@ -2752,6 +2793,10 @@ async def guard(update: Update) -> bool:
     user = update.effective_user
     if not user or user.id in BLOCKED_USERS:
         return False
+    if is_admin(user.id):
+        touch_user(user.id, display_name(user),
+                   update.effective_chat.id if update.effective_chat else None)
+        return True
     now = time.time()
     elapsed = now - _last_request.get(user.id, 0)
     if elapsed < COOLDOWN_SECONDS:
@@ -2775,9 +2820,6 @@ async def guard(update: Update) -> bool:
 def blocked(update) -> bool:
     u = update.effective_user
     return not u or u.id in BLOCKED_USERS
-
-def is_admin(user_id) -> bool:
-    return bool(user_id) and int(user_id) in ADMIN_IDS
 
 async def require_admin(update, private_only=True) -> bool:
     """Admin-only gate; sensitive admin screens only in private chat so
@@ -2894,7 +2936,7 @@ def parse_directive(raw: str):
     | '10 صعب انجليزي' | 'true false english'"""
     mode, count, seconds, difficulty, language = "quiz", DEFAULT_QUESTIONS, 0, None, None
     exam_minutes = 0
-    text = raw or ""
+    text = _normalize_digits(raw or "")
     for pat, lang in [(r"بالعربي|عربي|arabic", "ar"), (r"بالانجليزي|بالإنجليزي|انجليزي|إنجليزي|english", "en"),
                       (r"تلقائي|auto", "auto")]:
         if re.search(pat, text, re.I):
@@ -2924,8 +2966,9 @@ def parse_directive(raw: str):
         if mode == "exam" and len(nums) > 1:
             exam_minutes = int(nums[1])
             text = re.sub(r"\b\d{1,3}\b", "", text, count=1)
-    cap = EXAM_MAX_QUESTIONS if mode == "exam" else MAX_QUESTIONS
-    return (mode, max(1, min(count, cap)),
+    # Preserve an over-max request: callers warn with the cap and charge
+    # nothing instead of silently generating a different count.
+    return (mode, count,
             max(5, min(seconds, 300)) if seconds else 0,
             text.strip(" \n:-"), difficulty, language,
             max(1, min(exam_minutes, 180)) if exam_minutes else 0)
@@ -3209,6 +3252,15 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
     LLM generation. Oversized content is rejected (never silently cut)."""
     if await _reply_social_or_short(update, text):
         return
+    user = update.effective_user
+    if count < 1 or count > count_cap(mode, user.id):
+        # Over-max request: warn, offer the picker, charge nothing.
+        ctx.user_data["last_text"] = text
+        ctx.user_data["last_content_meta"] = dict(source_meta or {})
+        await update.message.reply_text(
+            count_warning_text(count, mode, ui_lang(user.id)),
+            reply_markup=count_picker_kb(mode, user.id))
+        return
     if not isinstance(update.message, _NavMessage):
         status = await update.message.reply_text("أجهز… ⏳")
         update = _NavUpdate(message=status, user=update.effective_user,
@@ -3243,6 +3295,8 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
         include_processing=charge_processing)
     cost = cost_for(mode, count, is_image and charge_processing, breakdown["total"])
     breakdown_label = cost_breakdown_text(mode, count, is_image and charge_processing, breakdown, ui)
+    if is_admin(user.id):
+        cost, breakdown_label = 0, "أدمن: بدون خصم ∞"
     # per-user daily generation limit (free vs paying balance holders)
     bal = get_balance(user.id, display_name(user))
     limit = generation_limit(user.id)
@@ -3269,13 +3323,13 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
     try:
         async with _generation_sem:
             if mode == "cards":
-                cards = await asyncio.to_thread(make_cards, text, count, difficulty, eff_lang)
+                cards = await asyncio.to_thread(make_cards, text, count, difficulty, eff_lang, cap=count)
             elif mode == "exam":
-                qs = await asyncio.to_thread(make_exam_questions, text, count, difficulty, eff_lang)
+                qs = await asyncio.to_thread(make_exam_questions, text, count, difficulty, eff_lang, cap=count)
             elif mode == "truefalse":
-                qs = await asyncio.to_thread(make_questions, text, count, difficulty, eff_lang, "tf")
+                qs = await asyncio.to_thread(make_questions, text, count, difficulty, eff_lang, "tf", cap=count)
             else:
-                qs = await asyncio.to_thread(make_questions, text, count, difficulty, eff_lang)
+                qs = await asyncio.to_thread(make_questions, text, count, difficulty, eff_lang, cap=count)
     except Exception:
         log.exception("generation failed mode=%s", mode)
         cards, qs = [], []
@@ -3298,7 +3352,7 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
         await send_card(key, ctx, edit_msg=update.message._msg,
                         intro=(f"جهزت {len(cards)} بطاقة 🃏 • المستوى: {DIFFICULTIES[difficulty]} • "
                                f"اللغة: {LANGUAGES[eff_lang]} • خصمنا {cost} توكن "
-                               f"({breakdown_label})، باقي {bal} 🪙"))
+                               f"({breakdown_label})، باقي {balance_label(user.id, bal)} 🪙"))
         return
     if not qs:
         refund(user.id, cost, mode)
@@ -3315,7 +3369,7 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
             cost -= missing_cost; bal += missing_cost
     await begin_quiz_questions(update, ctx, qs, mode=mode, per_q_seconds=seconds,
                                difficulty=difficulty, language=eff_lang, exam_minutes=exam_minutes,
-                               notice=f"🪙 خصمنا {cost} توكن ({breakdown_label})، باقي {bal}")
+                               notice=f"🪙 خصمنا {cost} توكن ({breakdown_label})، باقي {balance_label(user.id, bal)}")
 
 # ---------- flashcards flow ----------
 async def send_card(key, ctx, edit_msg=None, intro=""):
@@ -3540,7 +3594,7 @@ async def summary_cmd(update, ctx):
             f"وصلت حد اليوم ({generation_limit(user.id)} عملية توليد). جرّب بكرة 🙏",
             reply_markup=main_menu_kb(user.id)); return
     size_fee = content_cost_breakdown(text_chars=len(text), include_processing=False)["total"]
-    total_cost = COST_SUMMARY + size_fee
+    total_cost = 0 if is_admin(user.id) else COST_SUMMARY + size_fee
     ok, bal = charge(user.id, display_name(user), total_cost, f"summary:chars{len(text)}")
     if not ok:
         await update.message.reply_text(
@@ -3564,7 +3618,7 @@ async def summary_cmd(update, ctx):
                                         reply_markup=main_menu_kb(user.id)); return
     ctx.user_data["last_summary"] = summary
     await update.message.reply_text(
-        summary + f"\n\n🪙 خصمنا {total_cost} توكن (الأساسي {COST_SUMMARY} + الحجم {size_fee})، باقي {bal}",
+        summary + (f"\n\n🪙 أدمن: بدون خصم ∞" if is_admin(user.id) else f"\n\n🪙 خصمنا {total_cost} توكن (الأساسي {COST_SUMMARY} + الحجم {size_fee})، باقي {bal}"),
         reply_markup=_back_kb("tests", "↩️ أنواع الاختبار"))
 
 async def balance_cmd(update, ctx):
@@ -3572,7 +3626,7 @@ async def balance_cmd(update, ctx):
     user = update.effective_user
     bal = get_balance(user.id, display_name(user))
     await update.message.reply_text(
-        f"🪙 رصيدك: {bal} توكن\n" + pricing_text(ui_lang(user.id)) +
+        f"🪙 رصيدك: {balance_label(user.id, bal)} توكن\n" + pricing_text(ui_lang(user.id)) +
         f"\nعمليات اليوم: {generations_today(user.id)}",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("⭐ شراء توكنز", callback_data="menu:buy")],
@@ -3585,9 +3639,6 @@ def plans_kb():
         label = PLAN_LABELS.get(pid, f"🪙 {t} توكن")
         rows.append([InlineKeyboardButton(f"{label}: {t} توكن — {stars} ⭐",
                                           callback_data=f"buy:{pid}")])
-    rows.append([InlineKeyboardButton(
-        f"👑 اشتراك شهري: {MONTHLY_TOKENS} توكن/شهر — {MONTHLY_STARS} ⭐",
-        callback_data="buy:monthly")])
     rows.append([InlineKeyboardButton("↩️ التوكنز", callback_data="menu:tokens"),
                  InlineKeyboardButton("🏠 القائمة", callback_data="menu:main")])
     return InlineKeyboardMarkup(rows)
@@ -3598,7 +3649,7 @@ async def buy_cmd(update, ctx):
     touch_user(user.id, display_name(user), update.effective_chat.id)
     bal = get_balance(user.id, display_name(user))
     await update.message.reply_text(
-        f"⭐ شراء توكنز\n🪙 رصيدك الحالي: {bal} توكن\n" + pricing_text(ui_lang(user.id)) +
+        f"⭐ شراء توكنز\n🪙 رصيدك الحالي: {balance_label(user.id, bal)} توكن\n" + pricing_text(ui_lang(user.id)) +
         "\nاختر باقة (الدفع بنجوم تلجرام ⭐):",
         reply_markup=plans_kb())
 
@@ -3612,19 +3663,17 @@ async def on_buy_cb(update, ctx):
     await cq.answer()
     ctx.user_data.pop("pending_input", None)
     plan = cq.data.split(":")[1]
-    if plan == "monthly":
-        title, tokens, stars, sub = "اشتراك شهري", MONTHLY_TOKENS, MONTHLY_STARS, 2592000
-        desc = f"{tokens} توكن كل شهر لتوليد الأسئلة والبطاقات والملخصات. يتجدد تلقائيًا ويمكن إلغاؤه من إعدادات تلجرام."
-    else:
-        found = [p for p in ALL_PLANS if p[0] == plan]
-        if not found: return
-        _, tokens, stars, sub = found[0][0], found[0][1], found[0][2], None
-        title = f"{PLAN_LABELS.get(plan, str(tokens)+' توكن')} — {tokens} توكن"
-        desc = f"{tokens} توكن لتوليد الأسئلة والبطاقات والملخصات في بوت الاختبارات."
+    found = [p for p in ALL_PLANS if p[0] == plan]
+    if not found:
+        await _cq_edit(cq, "هذه الباقة ما عادت متاحة. اختر باقة من الباقات الحالية:",
+                       reply_markup=plans_kb())
+        return
+    _, tokens, stars = found[0]
+    title = f"{PLAN_LABELS.get(plan, str(tokens)+' توكن')} — {tokens} توكن"
+    desc = f"{tokens} توكن لتوليد الأسئلة والبطاقات والملخصات في بوت الاختبارات."
     kwargs = dict(chat_id=cq.message.chat_id, title=title, description=desc,
                   payload=f"tokens:{plan}:{tokens}", currency="XTR",
                   prices=[LabeledPrice(title, stars)])
-    if sub: kwargs["subscription_period"] = sub
     try:
         await ctx.bot.send_invoice(**kwargs)
     except Exception:
@@ -3638,9 +3687,7 @@ async def on_buy_cb(update, ctx):
 def plan_catalog():
     """plan_id -> (tokens, stars). Payment amounts are validated against
     this catalog, never trusted from the invoice payload alone."""
-    cat = {pid: (tokens, stars) for pid, tokens, stars in ALL_PLANS}
-    cat["monthly"] = (MONTHLY_TOKENS, MONTHLY_STARS)
-    return cat
+    return {pid: (tokens, stars) for pid, tokens, stars in ALL_PLANS}
 
 def parse_payment_payload(payload):
     parts = (payload or "").split(":")
@@ -4230,12 +4277,15 @@ def transfer_tokens(from_id, to_ids, amount_each, reason):
     total = amount_each * len(to_ids)
     ensure_user(from_id)
     with _db_lock, db() as c:
-        cur = c.execute("UPDATE users SET balance=balance-? WHERE user_id=? AND balance>=?",
-                        (total, from_id, total))
-        bal = c.execute("SELECT balance FROM users WHERE user_id=?", (from_id,)).fetchone()["balance"]
-        if cur.rowcount == 0: return False, bal
-        c.execute("INSERT INTO ledger(user_id,delta,reason,created) VALUES(?,?,?,?)",
-                  (from_id, -total, reason, _now()))
+        if is_admin(from_id):
+            bal = c.execute("SELECT balance FROM users WHERE user_id=?", (from_id,)).fetchone()["balance"]
+        else:
+            cur = c.execute("UPDATE users SET balance=balance-? WHERE user_id=? AND balance>=?",
+                            (total, from_id, total))
+            bal = c.execute("SELECT balance FROM users WHERE user_id=?", (from_id,)).fetchone()["balance"]
+            if cur.rowcount == 0: return False, bal
+            c.execute("INSERT INTO ledger(user_id,delta,reason,created) VALUES(?,?,?,?)",
+                      (from_id, -total, reason, _now()))
         for uid in to_ids:
             c.execute("INSERT OR IGNORE INTO users(user_id,name,balance,created) VALUES(?,?,?,?)",
                       (uid, "", FREE_TOKENS, _now()))
@@ -4695,19 +4745,24 @@ async def groupquiz_cmd(update, ctx):
     if not text or social_or_short_kind(text):
         await update.message.reply_text(
             "أرسل المحتوى (PDF/نص/صورة) هنا في القروب أولًا، ثم اكتب /groupquiz 👥"); return
+    nums = [int(a) for a in ctx.args if a.isdigit()]
+    count = nums[0] if nums else DEFAULT_QUESTIONS
+    if count < 1 or count > count_cap("quiz", user.id):
+        await update.message.reply_text(
+            count_warning_text(count, "quiz", ui_lang(user.id)) +
+            f"\nأعد الأمر بعدد حتى {count_cap('quiz', user.id)}: /groupquiz {count_cap('quiz', user.id)}")
+        return
     if not await guard(update):
         return
     if generations_today(user.id) >= generation_limit(user.id):
         await update.message.reply_text(
             f"وصلت حد اليوم ({generation_limit(user.id)} عملية توليد). جرّب بكرة 🙏"); return
-    nums = [int(a) for a in ctx.args if a.isdigit()]
-    count = max(1, min(nums[0] if nums else DEFAULT_QUESTIONS, MAX_QUESTIONS))
     seconds = max(10, min(nums[1] if len(nums) > 1 else DEFAULT_TIMER, 120))
     if len(text) > MAX_TEXT_CHARS:
         await update.message.reply_text(
             f"⚠️ المحتوى أكبر من الحد الأقصى ({MAX_TEXT_CHARS:,} حرف). قسّمه وأرسله من جديد."); return
     size_fee = content_cost_breakdown(text_chars=len(text), include_processing=False)["total"]
-    cost = cost_for("quiz", count, content_fee=size_fee)
+    cost = 0 if is_admin(user.id) else cost_for("quiz", count, content_fee=size_fee)
     ok, bal = charge(user.id, display_name(user), cost, f"groupquiz:chars{len(text)}")
     if not ok:
         await update.message.reply_text(
@@ -4716,7 +4771,7 @@ async def groupquiz_cmd(update, ctx):
     try:
         async with _generation_sem:
             qs = await asyncio.to_thread(make_questions, text, count,
-                                         get_difficulty(user.id), get_language(user.id))
+                                         get_difficulty(user.id), get_language(user.id), cap=count)
     except Exception:
         log.exception("group generation failed"); qs = []
     if not qs:
@@ -4730,7 +4785,7 @@ async def groupquiz_cmd(update, ctx):
     old = GROUP_SESSIONS.pop(chat.id, None)
     if old and old.task and not old.task.done(): old.task.cancel()
     GROUP_SESSIONS[chat.id] = GroupSession(starter_id=user.id, questions=qs, per_q_seconds=seconds)
-    intro = (f"👥 اختبار مجموعة: {len(qs)} أسئلة، {seconds} ثانية لكل سؤال. خصمنا {cost} توكن (باقي {bal}). "
+    intro = (f"👥 اختبار مجموعة: {len(qs)} أسئلة، {seconds} ثانية لكل سؤال. خصمنا {cost} توكن (باقي {balance_label(user.id, bal)}). "
              "كل عضو يجاوب مرة وحدة لكل سؤال، والصحيحة بنقطة. جاهزين؟ 🎯")
     if isinstance(update.message, _NavMessage):
         GROUP_SESSIONS[chat.id].message_id = update.message.message_id
@@ -4920,6 +4975,29 @@ async def handle_pending_input(update, ctx):
                            "أُلغي.\n" + MAIN_MENU_TEXT, main_menu_kb())
         return True
     kind = pending.get("kind", "")
+    if kind == "question_count":
+        mode = pending.get("mode", "quiz")
+        uid = update.effective_user.id
+        m = re.search(r"\d+", _normalize_digits(text))
+        if not m or int(m.group()) < 1:
+            await _retry_pending(update, ctx, pending,
+                "⚠️ اكتب رقمًا صحيحًا أكبر من صفر." if ui_lang(uid) != "en"
+                else "⚠️ Type a whole number greater than zero.")
+            return True
+        count = int(m.group())
+        if count > count_cap(mode, uid):
+            # Warn with the maximum; no deduction, no cooldown consumed.
+            # Keep the prompt alive so another number can be typed, and
+            # offer the preset buttons (including the maximum) too.
+            pending["message_id"] = await _edit_prompt(
+                ctx, pending, update, count_warning_text(count, mode, ui_lang(uid)),
+                count_picker_kb(mode, uid))
+            pending["chat_id"] = update.effective_chat.id
+            ctx.user_data["pending_input"] = pending
+            return True
+        ctx.user_data.pop("pending_input", None)
+        await _start_mode_with_count(update, ctx, mode, count, pending=pending)
+        return True
     if kind.startswith("class_"):
         await handle_class_pending(update, ctx, pending); return True
     if kind == "support":
@@ -5412,6 +5490,106 @@ MENU_MODES = {"quiz": ("quiz", DEFAULT_QUESTIONS, 0, 0),
 MODE_LABEL = {"quiz": "اختبار 📝", "truefalse": "صح/خطأ ✅❌", "exam": "امتحان 🎓",
               "timed": "اختبار مؤقت ⏱", "cards": "بطاقات 🃏"}
 
+def count_picker_text(mode, user_id=None, requested=None):
+    ui = ui_lang(user_id) if user_id else "ar"
+    cap = count_cap(mode, user_id)
+    unit_en = "cards" if mode == "cards" else "questions"
+    unit_ar = "بطاقة" if mode == "cards" else "سؤال"
+    if requested is not None and requested > cap:
+        return count_warning_text(requested, mode, ui)
+    if is_admin(user_id):
+        return (f"{MODE_LABEL[mode]}\n\n🔢 How many {unit_en}? Admin: unlimited ∞, no charge 👇"
+                if ui == "en" else
+                f"{MODE_LABEL[mode]}\n\n🔢 كم {unit_ar} تبغى؟ الأدمن: غير محدود ∞ وبدون خصم 👇")
+    per = COST_PER_CARD if mode == "cards" else COST_PER_QUESTION
+    if ui == "en":
+        return (f"{MODE_LABEL[mode]}\n\n🔢 How many {unit_en}? Maximum {cap}.\n"
+                f"Each costs {per} token(s), plus any size fee. Choose 👇")
+    return (f"{MODE_LABEL[mode]}\n\n🔢 كم {unit_ar} تبغى؟ الحد الأقصى {cap}.\n"
+            f"كل واحد بـ{per} توكن، غير رسم الحجم إن وجد. اختر 👇")
+
+def count_picker_kb(mode, user_id=None):
+    ui = ui_lang(user_id) if user_id else "ar"
+    cap = count_cap(mode, user_id)
+    presets = [n for n in (3, 5, 10, 15, 20, 30) if n <= cap]
+    if cap <= 1000 and cap not in presets:
+        presets.append(cap)
+    presets = sorted(set(presets))
+    rows = [[InlineKeyboardButton(str(n), callback_data=f"count:{mode}:{n}")
+             for n in presets[i:i+3]] for i in range(0, len(presets), 3)]
+    rows.append([InlineKeyboardButton(
+        "✏️ Another number" if ui == "en" else "✏️ عدد آخر أكتبه بنفسي",
+        callback_data=f"count:{mode}:custom")])
+    rows.append([InlineKeyboardButton(
+        "↩️ Quiz types" if ui == "en" else "↩️ أنواع الاختبار", callback_data="menu:tests"),
+        InlineKeyboardButton("🏠 Menu" if ui == "en" else "🏠 القائمة الرئيسية",
+                             callback_data="menu:main")])
+    return InlineKeyboardMarkup(rows)
+
+async def _start_mode_with_count(update, ctx, mode, count, cq=None, pending=None):
+    """Chosen count: generate from last content, or wait for content."""
+    _, _, seconds, exam_minutes = MENU_MODES[mode]
+    uid = update.effective_user.id
+    if ctx.user_data.get("last_text"):
+        await _from_last(update, ctx, mode, count, seconds, exam_minutes=exam_minutes)
+        return
+    ctx.user_data["pending"] = (mode, count, seconds, exam_minutes)
+    unit = "cards" if mode == "cards" else "questions"
+    prompt = (f"You chose: {MODE_LABEL[mode]} — {count} {unit}\n\n"
+              "Send a PDF, image or text now and I will prepare it 👇\n" + limits_text("en")
+              if ui_lang(uid) == "en" else
+              f"اخترت: {MODE_LABEL[mode]} — {count} {'بطاقة' if mode=='cards' else 'سؤال'}\n\n"
+              "أرسل الحين PDF أو صورة أو نص، وأجهزه لك مباشرة 👇\n" + limits_text("ar"))
+    kb = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("↩️ رجوع لعدد الأسئلة", callback_data=f"count:{mode}:pick")],
+         [InlineKeyboardButton("↩️ الرجوع", callback_data="menu:cancel"),
+          InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]])
+    if cq is not None:
+        await _cq_edit(cq, prompt, reply_markup=kb)
+    elif pending is not None:
+        await _edit_prompt(ctx, pending, update, prompt, kb)
+    else:
+        await update.message.reply_text(prompt, reply_markup=kb)
+
+async def on_count_cb(update, ctx):
+    cq = update.callback_query
+    if cq.from_user.id in BLOCKED_USERS:
+        await cq.answer("محظور.", show_alert=True); return
+    await cq.answer()
+    parts = cq.data.split(":")
+    if len(parts) != 3 or parts[1] not in MENU_MODES:
+        return
+    mode, choice = parts[1], parts[2]
+    uid = cq.from_user.id
+    shim = _NavUpdate(cq)
+    if choice == "pick":
+        ctx.user_data.pop("pending_input", None)
+        await _cq_edit(cq, count_picker_text(mode, uid), reply_markup=count_picker_kb(mode, uid))
+        return
+    if choice == "custom":
+        cap = count_cap(mode, uid)
+        prompt = (f"✏️ Type the number of {'cards' if mode=='cards' else 'questions'} "
+                  f"({'unlimited for admin' if is_admin(uid) else 'maximum ' + str(cap)}):"
+                  if ui_lang(uid) == "en" else
+                  f"✏️ اكتب عدد {'البطاقات' if mode=='cards' else 'الأسئلة'} "
+                  f"({'غير محدود للأدمن' if is_admin(uid) else 'الحد الأقصى ' + str(cap)}):")
+        await _cq_edit(cq, prompt, reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("↩️ رجوع للاختيارات", callback_data=f"count:{mode}:pick")],
+             [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]]))
+        _set_pending(ctx, "question_count", cq.message, prompt=prompt,
+                     cancel="menu:tests", mode=mode)
+        return
+    if not choice.isdigit():
+        return
+    count = int(choice)
+    ctx.user_data.pop("pending_input", None)
+    if count < 1 or count > count_cap(mode, uid):
+        # Tampered/stale button: warn with the cap, charge nothing.
+        await _cq_edit(cq, count_picker_text(mode, uid, requested=count),
+                       reply_markup=count_picker_kb(mode, uid))
+        return
+    await _start_mode_with_count(shim, ctx, mode, count, cq=cq)
+
 async def menu_cmd(update, ctx):
     if blocked(update): return
     ctx.user_data.pop("pending_input", None)
@@ -5456,23 +5634,10 @@ async def on_menu_cb(update, ctx):
                                    + menu_text("main", uid),
                                    reply_markup=main_menu_kb(uid))
     elif action in MENU_MODES:
-        mode, count, seconds, exam_minutes = MENU_MODES[action]
-        if ctx.user_data.get("last_text"):
-            await _from_last(shim, ctx, mode, count, seconds, exam_minutes=exam_minutes)
-        else:
-            ctx.user_data["pending"] = (mode, count, seconds, exam_minutes)
-            uid = cq.from_user.id
-            prompt = (f"You chose: {MODE_LABEL[mode]}\n\nSend a PDF, image or text now "
-                      f"and I will prepare it right away 👇\n" + limits_text("en")
-                      if ui_lang(uid) == "en" else
-                      f"اخترت: {MODE_LABEL[mode]}\n\nأرسل الحين PDF أو صورة أو نص، "
-                      f"وأجهزه لك مباشرة 👇\n" + limits_text("ar"))
-            await _cq_edit(cq, 
-                prompt,
-                reply_markup=InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("↩️ رجوع لأنواع الاختبار", callback_data="menu:tests")],
-                     [InlineKeyboardButton("↩️ الرجوع", callback_data="menu:cancel"),
-                      InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]]))
+        # User chooses the question/card count before any generation/charge.
+        uid = cq.from_user.id
+        await _cq_edit(cq, count_picker_text(action, uid),
+                       reply_markup=count_picker_kb(action, uid))
     elif action == "summary": await summary_cmd(shim, ctx)
     elif action == "mistakes": await show_mistakes(shim, ctx)
     elif action == "results": await results_cmd(shim, ctx)
@@ -5634,6 +5799,7 @@ HELP = (
     "• 👥 وضع المجموعة: اختبار داخل قروب تلجرام\n"
     "• 🆘 دعم/بلاغ: اكتب رسالتك وتوصل للإدارة\n\n"
     + limits_text("ar") + "\n" + cooldown_text("ar") + "\n\n"
+    f"🔢 عدد الأسئلة: اختره بالأزرار بعد اختيار نوع الاختبار، أو اكتب عددك بنفسك. الحد الأقصى {MAX_QUESTIONS} سؤال/بطاقة و{EXAM_MAX_QUESTIONS} للامتحان؛ إذا طلبت أكثر ينبهك البوت بالحد الأقصى وما يخصم شيء.\n"
     "حيلة: اكتب في تعليق الملف/الصورة: «صح وخطأ 10» أو «امتحان 20 30» أو «بطاقات 8» أو «10 صعب انجليزي».")
 
 WELCOME_EN = (
@@ -5660,6 +5826,9 @@ HELP_EN = (
     "• 👥 Group mode: a quiz inside a Telegram group\n"
     "• 🆘 Support/report: write a message and it reaches the admins\n\n"
     + limits_text("en") + "\n" + cooldown_text("en") + "\n\n"
+    f"🔢 Question count: pick it with buttons after choosing a quiz type, or type your own. "
+    f"Maximum {MAX_QUESTIONS} questions/cards and {EXAM_MAX_QUESTIONS} for an exam; asking for more "
+    "warns you with the maximum and charges nothing.\n"
     "Tip: write in a file/image caption: \"truefalse 10\", \"exam 20 30\", "
     "\"cards 8\" or \"10 hard english\".")
 
@@ -5705,10 +5874,10 @@ async def start(update, ctx):
     else:
         bal = get_balance(user.id)
         if ui_lang(user.id) == "en":
-            msg = (f"Welcome back 👋 Your balance is {bal} tokens 🪙\n"
+            msg = (f"Welcome back 👋 Your balance is {balance_label(user.id, bal)} tokens 🪙\n"
                    "Send new content (PDF/image/text) or choose from the menu 👇")
         else:
-            msg = (f"أهلًا بعودتك 👋 رصيدك {bal} توكن 🪙\n"
+            msg = (f"أهلًا بعودتك 👋 رصيدك {balance_label(user.id, bal)} توكن 🪙\n"
                    "أرسل محتوى جديد (PDF/صورة/نص) أو اختر من القائمة 👇")
         await update.message.reply_text(msg + note, reply_markup=main_menu_kb(user.id))
 
@@ -5740,6 +5909,14 @@ async def on_text(update, ctx):
     # never consume the wait, tokens, or a pending menu choice.
     if candidate and await _reply_social_or_short(update, candidate):
         return
+    if directive_applies and (count < 1 or count > count_cap(mode, update.effective_user.id)):
+        if rest.strip():
+            ctx.user_data["last_text"] = rest
+            ctx.user_data["last_content_meta"] = {}
+        await update.message.reply_text(
+            count_warning_text(count, mode, ui_lang(update.effective_user.id)),
+            reply_markup=count_picker_kb(mode, update.effective_user.id))
+        return
     if not await guard(update):
         return
     if directive_applies:
@@ -5755,6 +5932,12 @@ async def on_text(update, ctx):
         await begin_content(update, ctx, raw, mode, count, seconds, exam_minutes=exam_min)
 
 async def on_pdf(update, ctx):
+    mode, count, seconds, _, diff, lang, exam_min = parse_directive(update.message.caption or "")
+    if count < 1 or count > count_cap(mode, update.effective_user.id):
+        await update.message.reply_text(
+            count_warning_text(count, mode, ui_lang(update.effective_user.id)),
+            reply_markup=count_picker_kb(mode, update.effective_user.id))
+        return
     if not await guard(update):
         return
     doc = update.message.document
@@ -5768,7 +5951,6 @@ async def on_pdf(update, ctx):
             f"⚠️ This PDF is {actual:.1f} MB; the limit is {MAX_PDF_MB:g} MB "
             f"and {MAX_PDF_PAGES} pages. Compress or split it and try again.")
         return
-    mode, count, seconds, _, diff, lang, exam_min = parse_directive(update.message.caption or "")
     mode, count, seconds, exam_min = _apply_pending(ctx, mode, count, seconds, exam_min)
     user = update.effective_user
     file_mb = (doc.file_size or 0) / (1024 * 1024)
@@ -5781,7 +5963,7 @@ async def on_pdf(update, ctx):
         await update.message.reply_text(
             f"وصلت حد اليوم ({generation_limit(user.id)} عملية توليد). جرّب بكرة 🙏",
             reply_markup=main_menu_kb(user.id)); return
-    if bal < min_cost:
+    if not is_admin(user.id) and bal < min_cost:
         await update.message.reply_text(
             f"🪙 رصيدك {bal} توكن، وهذه العملية تحتاج على الأقل {min_cost} توكن "
             "(قد تزيد حسب عدد الصفحات وطول النص). قلّل الأسئلة/الحجم أو اشحن توكنز.",
@@ -5824,9 +6006,15 @@ async def on_pdf(update, ctx):
                                      "file_mb": len(data) / (1024 * 1024)})
 
 async def on_image(update, ctx):
+    msg = update.message
+    mode, count, seconds, _, diff, lang, exam_min = parse_directive(msg.caption or "")
+    if count < 1 or count > count_cap(mode, update.effective_user.id):
+        await msg.reply_text(
+            count_warning_text(count, mode, ui_lang(update.effective_user.id)),
+            reply_markup=count_picker_kb(mode, update.effective_user.id))
+        return
     if not await guard(update):
         return
-    msg = update.message
     if msg.photo:
         photo = msg.photo[-1]  # largest
         size, mime, file_id = photo.file_size, "image/jpeg", photo.file_id
@@ -5842,7 +6030,6 @@ async def on_image(update, ctx):
             f"⚠️ This image is {actual:.1f} MB; the limit is {MAX_IMAGE_MB:g} MB. "
             "Compress it and try again.")
         return
-    mode, count, seconds, _, diff, lang, exam_min = parse_directive(msg.caption or "")
     mode, count, seconds, exam_min = _apply_pending(ctx, mode, count, seconds, exam_min)
     user = update.effective_user
     image_mb = (size or 0) / (1024 * 1024)
@@ -5855,7 +6042,7 @@ async def on_image(update, ctx):
         await msg.reply_text(
             f"وصلت حد اليوم ({generation_limit(user.id)} عملية توليد). جرّب بكرة 🙏",
             reply_markup=main_menu_kb(user.id)); return
-    if bal < min_cost:
+    if not is_admin(user.id) and bal < min_cost:
         await msg.reply_text(
             f"🪙 رصيدك {bal} توكن، والصورة تحتاج على الأقل {min_cost} توكن "
             "(قد تزيد حسب طول النص المستخرج). قلّل الأسئلة أو اشحن توكنز.",
@@ -5893,6 +6080,11 @@ async def _from_last(update, ctx, mode, count, seconds, exam_minutes=0):
     text = ctx.user_data.get("last_text")
     if text and await _reply_social_or_short(update, text):
         return
+    if count < 1 or count > count_cap(mode, update.effective_user.id):
+        await update.message.reply_text(
+            count_warning_text(count, mode, ui_lang(update.effective_user.id)),
+            reply_markup=count_picker_kb(mode, update.effective_user.id))
+        return
     if not await guard(update):
         return
     if not text:
@@ -5928,7 +6120,7 @@ async def exam_cmd(update, ctx):
     nums = [int(a) for a in ctx.args if a.isdigit()]
     count = nums[0] if nums else EXAM_DEFAULT_QUESTIONS
     minutes = nums[1] if len(nums) > 1 else EXAM_DEFAULT_MINUTES
-    await _from_last(update, ctx, "exam", min(count, EXAM_MAX_QUESTIONS), 0,
+    await _from_last(update, ctx, "exam", count, 0,
                      exam_minutes=max(1, min(minutes, 180)))
 
 async def on_answer(update, ctx):
@@ -6024,6 +6216,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_lang_cb, pattern=r"^lang:"))
     app.add_handler(CallbackQueryHandler(on_ui_lang_cb, pattern=r"^uilang:"))
     app.add_handler(CallbackQueryHandler(on_menu_cb, pattern=r"^menu:"))
+    app.add_handler(CallbackQueryHandler(on_count_cb, pattern=r"^count:"))
     app.add_handler(CallbackQueryHandler(on_class_cb, pattern=r"^class:"))
     app.add_handler(MessageHandler(filters.Document.PDF, on_pdf))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_image))
