@@ -37,14 +37,18 @@ def _env_float(name, default, lo, hi):
 
 MAX_QUESTIONS = _env_int("QUIZ_MAX_QUESTIONS", 10, 1, 100)
 DEFAULT_QUESTIONS = min(MAX_QUESTIONS, _env_int("QUIZ_DEFAULT_QUESTIONS", 5, 1, 100))
-# Absolute safety caps (anti-abuse / hosting + LLM cost). Within these caps,
-# larger content is allowed and simply costs more tokens (see pricing below).
-MAX_PDF_MB = _env_float("QUIZ_MAX_PDF_MB", 20, 0.1, 50)
-MAX_PDF_PAGES = _env_int("QUIZ_MAX_PDF_PAGES", 200, 1, 1000)
-MAX_IMAGE_MB = _env_float("QUIZ_MAX_IMAGE_MB", 10, 0.1, 20)
-MAX_TEXT_CHARS = _env_int("QUIZ_MAX_TEXT_CHARS", 60000, 1000, 200000)
+# Absolute safety caps (anti-abuse / hosting + LLM cost), as agreed with the
+# owner: PDF 5 MB / 50 pages, image 5 MB, text 60,000 chars. Text was
+# raised from 15,000 with size pricing: chars beyond the included base
+# (INCLUDED_TEXT_CHARS) are charged per started block, and the total cost
+# is shown to the user BEFORE generation/charge. Clamp ceilings match the
+# caps so a stale hosting variable cannot silently raise them further.
+MAX_PDF_MB = _env_float("QUIZ_MAX_PDF_MB", 5, 0.1, 5)
+MAX_PDF_PAGES = _env_int("QUIZ_MAX_PDF_PAGES", 50, 1, 50)
+MAX_IMAGE_MB = _env_float("QUIZ_MAX_IMAGE_MB", 5, 0.1, 5)
+MAX_TEXT_CHARS = _env_int("QUIZ_MAX_TEXT_CHARS", 60000, 1000, 60000)
 LLM_MAX_INPUT_CHARS = max(1000, min(MAX_TEXT_CHARS,
-    _env_int("QUIZ_LLM_MAX_INPUT_CHARS", 60000, 1000, 200000)))
+    _env_int("QUIZ_LLM_MAX_INPUT_CHARS", 60000, 1000, 60000)))
 COOLDOWN_SECONDS = _env_int("QUIZ_COOLDOWN_SECONDS", 60, 0, 3600)  # anti-spam wait between generations
 MAX_CONCURRENT = _env_int("QUIZ_MAX_CONCURRENT", 3, 1, 20)
 # Intelligence pipeline: extra LLM candidates are generated in the SAME call
@@ -734,6 +738,24 @@ def cost_breakdown_text(mode, count, is_image, breakdown, ui="ar"):
     if size_fee: parts.append(f"الحجم +{size_fee}")
     return " + ".join(parts)
 
+def cost_preview_text(mode, count, breakdown, is_image, ui="ar",
+                      text_chars=0, balance=None, admin=False):
+    """Cost shown BEFORE generation (and before charging): base + size fee
+    for content beyond the included base, so a long text is never a
+    surprise deduction."""
+    total = cost_for(mode, count, is_image, breakdown["total"])
+    label = cost_breakdown_text(mode, count, is_image, breakdown, ui)
+    if admin:
+        return ("🪙 أدمن: بدون خصم ∞ — أجهز… ⏳" if ui != "en"
+                else "🪙 Admin: no charge ∞ — preparing… ⏳")
+    if ui == "en":
+        bal = f" · balance {balance}" if balance is not None else ""
+        return (f"🪙 Cost before generating: {total} tokens ({label})"
+                f" · content {text_chars:,} chars{bal}\nPreparing… ⏳")
+    bal = f" · رصيدك {balance}" if balance is not None else ""
+    return (f"🪙 التكلفة قبل التوليد: {total} توكن ({label})"
+            f" · المحتوى {text_chars:,} حرف{bal}\nأجهز… ⏳")
+
 # ---------- models / sessions ----------
 @dataclass
 class Question:
@@ -1306,6 +1328,8 @@ def strip_non_study_material(text):
             continue
         if ("|" in line or "\t" in line) and re.search(r"\d", line):
             out.append(raw); continue  # table row, not a back-index entry
+        if _PLAIN_PRICE_RE.match(line) or _PLAIN_SCHEDULE_RE.match(line):
+            out.append(raw); continue  # separator-less menu/schedule row
         if _INDEX_LINE_RE.match(line) and len(line.split()) <= 6 \
                 and not re.search(r"[:：=<>+*/×÷-]", line):
             continue
@@ -1320,6 +1344,7 @@ def strip_non_study_material(text):
                    if len(ln) >= 25 or _STUDY_LINE_RE.search(ln)
                    or re.match(r"^[^:：]{1,40}[:：]\s*\S", ln)
                    or (("|" in ln or "\t" in ln) and re.search(r"\d", ln))
+                   or _PLAIN_PRICE_RE.match(ln) or _PLAIN_SCHEDULE_RE.match(ln)
                    or re.match(r"(?:def |class |import |from \w+ import|return\b)", ln)]
     # A bare vocabulary/checklist is many short lines: that is content.
     return cleaned if substantive or len(kept) >= 8 else ""
@@ -2568,7 +2593,7 @@ def _hard_gate_reasons(q, kind="mcq", source="", classification=None, opts=None)
         reasons.append("empty/oversized question")
     if len(opts) != want or any(not o or len(o) > 300 for o in opts):
         reasons.append("wrong option count/shape")
-    opt_keys = [o.strip().lower() if re.search(r"[%*/+=<>]", o) else nrm
+    opt_keys = [o.strip().lower() if re.search(r"[%*/+=<>-]", o) else nrm
                 for o, nrm in zip(opts, norms)]
     if len(set(opt_keys)) != len(opt_keys):
         reasons.append("duplicate options")
@@ -3359,14 +3384,17 @@ _GENERIC_TERMS = set(
 def _sentences(text):
     out, seen = [], set()
     for raw in re.split(r"(?<=[.!؟?])\s+|\n+", text or ""):
+        bullet = raw.strip()[:1] in "-*•"
         s = raw.strip().lstrip("#-*• ").strip()
         # Never quiz prompt-injection lines, table rows (handled as table
         # questions), code lines, or URLs in the extractive fallback.
-        if len(s) <= 35 or _INJECTION_RE.search(s):
+        if len(s) <= (14 if bullet else 18) or len(s.split()) < (3 if bullet else 4) or _INJECTION_RE.search(s):
             continue
         if s.count("|") >= 2 or s.count("\t") >= 2:
             continue
-        if re.match(r"(?i)(?:def |class |import |from \w+ import|return\b|print\s*\(|https?://|www\.)", s):
+        if re.match(r"(?i)(?:def |class |import |from \w+ import|return\b|print\s*\(|function\s+\w+\s*\(|(?:const|let|var)\s+\w+\s*=|https?://|www\.)", s):
+            continue
+        if re.match(r"(?:س|ج|سؤال|جواب|الإجابة|Q|A|Question|Answer)\s*[:：]", s):
             continue
         key = re.sub(r"[^\w]+", " ", s.lower()).strip()
         if key and key not in seen:
@@ -4264,6 +4292,101 @@ def _definition_extractive(text, n, language, kind='mcq', difficulty='medium'):
                                 evidence_ok=True))
     return out
 
+def _qa_entries(text):
+    """Ready-made Q&A pairs (س:/ج:, سؤال:/جواب:, Q:/A:) in the source."""
+    entries, seen = [], set()
+    pat = re.compile(
+        r"(?:^|\n)\s*(?:س|سؤال|Q|Question)\s*[:：.\-]\s*(.+?)\s*"
+        r"(?:\n|(?<=[؟?])\s+)\s*(?:ج|جواب|الإجابة|A|Answer)\s*[:：.\-]\s*(.+?)"
+        r"(?=\n\s*(?:س|سؤال|Q|Question)\s*[:：.\-]|\Z)", re.S | re.I)
+    # Bare form without س: prefix: "ما عاصمة إيطاليا؟ الإجابة: روما."
+    bare = re.compile(
+        r"(?:^|\n)\s*([^\n؟?]{8,}؟)\s*(?:الإجابة|الجواب|Answer)\s*[:：]\s*([^\n]+)",
+        re.I)
+    for m in bare.finditer(text or ""):
+        q = re.sub(r"\s+", " ", m.group(1)).strip()
+        a = re.sub(r"\s+", " ", m.group(2)).strip().rstrip(".")
+        if not a or len(a) > 120 or _INJECTION_RE.search(q + a):
+            continue
+        key = _norm_for_dedup(q)
+        if key and key not in seen:
+            seen.add(key); entries.append((q, a))
+    for m in pat.finditer(text or ""):
+        q = re.sub(r"\s+", " ", m.group(1)).strip()
+        a = re.sub(r"\s+", " ", m.group(2)).strip().rstrip(".")
+        if len(q) < 8 or not a or len(a) > 120 or _INJECTION_RE.search(q + a):
+            continue
+        key = _norm_for_dedup(q)
+        if key and key not in seen:
+            seen.add(key); entries.append((q, a))
+    return entries
+
+def _qa_extractive(text, n, language, kind='mcq', difficulty='medium'):
+    entries = _qa_entries(text)
+    if len(entries) < 2:
+        return []
+    order = list(entries); random.shuffle(order)
+    out = []
+    for i, (q, a) in enumerate(order[:n]):
+        others = [x[1] for x in entries
+                  if _norm_for_dedup(x[1]) != _norm_for_dedup(a)]
+        ar = bool(re.search(r"[\u0600-\u06ff]", q))
+        evidence = f"{q} {a}"[:400]
+        if kind == 'cards':
+            out.append(Card(q, a, concept=q[:60], evidence=evidence,
+                            evidence_ok=True))
+        elif kind == 'tf' and others:
+            make_false = (i % 2 == 1)
+            shown = others[0] if make_false else a
+            stmt = f"{q} {shown}" if q.endswith(("؟", "?")) else f"{q}: {shown}"
+            out.append(Question(stmt, list(TF_OPTIONS["ar" if ar else "en"]),
+                                1 if make_false else 0,
+                                f"💡 الشرح: الإجابة الصحيحة: {a}" if ar
+                                else f"💡 Explanation: the correct answer is {a}",
+                                kind='tf', concept=q[:60], evidence=evidence,
+                                evidence_ok=True))
+        elif kind == 'mcq' and len(set(map(_norm_for_dedup, others))) >= 3:
+            distractors = random.sample(
+                list({ _norm_for_dedup(o): o for o in others}.values()), 3)
+            options = distractors + [a]; random.shuffle(options)
+            out.append(Question(q, options, options.index(a),
+                                f"💡 الشرح: الإجابة الصحيحة: {a}" if ar
+                                else f"💡 Explanation: the correct answer is {a}",
+                                concept=q[:60], evidence=evidence,
+                                evidence_ok=True))
+    return out
+
+_PLAIN_PRICE_RE = re.compile(
+    r"^(.{2,50}?)\s+(\d+(?:[.,]\d+)?\s*(?:ريال|دولار|درهم|SAR|USD|\$))\s*$")
+_PLAIN_SCHEDULE_RE = re.compile(
+    r"^(السبت|الأحد|الاحد|الاثنين|الثلاثاء|الأربعاء|الاربعاء|الخميس|الجمعة|"
+    r"Saturday|Sunday|Monday|Tuesday|Wednesday|Thursday|Friday)\s+"
+    r"(.{2,40}?)\s+(\d{1,2}(?::\d{2})?\s*(?:صباحًا|صباحا|مساءً|مساء|am|pm)?)\s*$",
+    re.I)
+
+def _plain_line_tables(text):
+    """Separator-less line tables: menu prices ("برجر لحم 25 ريال") and
+    schedules ("السبت رياضيات 8 صباحًا"), 3+ consecutive lines."""
+    tables, prices, sched = [], [], []
+    def flush():
+        if len(prices) >= 3:
+            tables.append([("", ["الصنف", "السعر"])] + list(prices))
+        if len(sched) >= 3:
+            tables.append([("", ["اليوم", "المادة", "الوقت"])] + list(sched))
+        prices.clear(); sched.clear()
+    for raw in (text or "").splitlines():
+        line = raw.strip().lstrip("-*• ").strip()
+        m = _PLAIN_SCHEDULE_RE.match(line)
+        if m and len(line) <= 70:
+            sched.append((line, [m.group(1), m.group(2).strip(),
+                                 m.group(3).strip()])); continue
+        m = _PLAIN_PRICE_RE.match(line)
+        if m and len(line) <= 70 and len(m.group(1).split()) <= 5:
+            prices.append((line, [m.group(1).strip(), m.group(2).strip()])); continue
+        flush()
+    flush()
+    return tables
+
 def _table_rows(text):
     tables, current = [], []
     for line in (text or "").splitlines():
@@ -4274,7 +4397,7 @@ def _table_rows(text):
             if len(current) >= 3: tables.append(current)
             current = []
     if len(current) >= 3: tables.append(current)
-    return tables
+    return tables + _plain_line_tables(text)
 
 def _table_extractive(text, n, language, kind='mcq', difficulty='medium'):
     out = []
@@ -4371,6 +4494,13 @@ def _code_extractive(text, n, language, kind='mcq', difficulty='medium'):
                 break
         if ret:
             funcs.append((m.group(1), m.group(2), ret, line.strip()))
+    # JavaScript: function name(args) { return expr; } / const name = (args) => expr;
+    for line in lines:
+        m = re.match(r"\s*function\s+(\w+)\s*\(([^)]*)\)\s*\{\s*return\s+(.+?);?\s*\}\s*$", line)
+        if not m:
+            m = re.match(r"\s*(?:const|let|var)\s+(\w+)\s*=\s*\(([^)]*)\)\s*=>\s*(.+?);?\s*$", line)
+        if m and m.group(1) not in {f[0] for f in funcs}:
+            funcs.append((m.group(1), m.group(2), m.group(3).strip(), line.strip()))
     out = []
     for i, (name, args, ret, raw) in enumerate(funcs[:n]):
         mutations = [ret.replace(old, new, 1)
@@ -4413,6 +4543,11 @@ def _answer_score(term, sentence, freq, difficulty):
         score -= 12.0
     if re.match(r"و[\u0600-\u06ff]{4,}$", term):
         score -= 2.0  # conjunction-glued verb, weak cloze target
+    # Dialogue speaker labels ("قال المعلم:") test nothing about content.
+    if re.search(r"(?:قال|قالت|أجاب|سأل|رد)\s+" + re.escape(term) + r"(?!\w)", sentence):
+        score -= 10.0
+    if term in ("المعلم", "الطالب", "المعلمة", "الطالبة", "أحسنت"):
+        score -= 6.0
     if re.match(r"[A-Z][a-z]+", term) and not sentence.startswith(term):
         score += 4.0
     if ":" in sentence and term in sentence.split(":", 1)[0]:
@@ -4459,7 +4594,8 @@ def extractive_questions(text: str, n: int, difficulty='medium', language='auto'
     vocab_qs = _vocab_extractive(text, n, language, 'mcq', difficulty, weak_terms)
     if vocab_qs is not None:
         return vocab_qs
-    structured = (_definition_extractive(text, n, language, 'mcq', difficulty)
+    structured = (_qa_extractive(text, n, language, 'mcq', difficulty)
+                  + _definition_extractive(text, n, language, 'mcq', difficulty)
                   + _table_extractive(text, n, language, 'mcq', difficulty)
                   + _code_extractive(text, n, language, 'mcq', difficulty))
     sentences = _rank_sentences(_sentences(text), n, difficulty, weak_terms)
@@ -4497,7 +4633,8 @@ def extractive_cards(text: str, n: int, difficulty='medium', language='auto', us
     vocab_cards = _vocab_extractive(text, n, language, 'cards', difficulty, weak_terms)
     if vocab_cards is not None:
         return vocab_cards
-    structured = (_definition_extractive(text, n, language, 'cards', difficulty)
+    structured = (_qa_extractive(text, n, language, 'cards', difficulty)
+                  + _definition_extractive(text, n, language, 'cards', difficulty)
                   + _table_extractive(text, n, language, 'cards', difficulty)
                   + _code_extractive(text, n, language, 'cards', difficulty))
     sentences = _rank_sentences(_sentences(text), n, difficulty, weak_terms)
@@ -4522,7 +4659,8 @@ def extractive_truefalse(text: str, n: int, difficulty='medium', language='auto'
     vocab_qs = _vocab_extractive(text, n, language, 'tf', difficulty, weak_terms)
     if vocab_qs is not None:
         return vocab_qs
-    structured = (_definition_extractive(text, n, language, 'tf', difficulty)
+    structured = (_qa_extractive(text, n, language, 'tf', difficulty)
+                  + _definition_extractive(text, n, language, 'tf', difficulty)
                   + _table_extractive(text, n, language, 'tf', difficulty)
                   + _code_extractive(text, n, language, 'tf', difficulty))
     lang = resolve_language(language, text)
@@ -5181,6 +5319,10 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
             f"وصلت حد اليوم ({limit} عملية توليد). جرّب بكرة، أو اشحن توكنز لرفع الحد 🙏",
             reply_markup=main_menu_kb())
         return
+    # Show the full cost (base + size fee) BEFORE charging/generating.
+    await update.message.reply_text(cost_preview_text(
+        mode, count, breakdown, is_image and charge_processing, ui,
+        text_chars=len(text), balance=bal, admin=is_admin(user.id)))
     ok, bal = charge(user.id, display_name(user), cost,
                      f"{mode}:{difficulty}:{eff_lang}:chars{len(text)}")
     if not ok:
@@ -5471,6 +5613,11 @@ async def summary_cmd(update, ctx):
             reply_markup=main_menu_kb(user.id)); return
     size_fee = content_cost_breakdown(text_chars=len(text), include_processing=False)["total"]
     total_cost = 0 if is_admin(user.id) else COST_SUMMARY + size_fee
+    _bal0 = get_balance(user.id, display_name(user))
+    await update.message.reply_text(
+        "🪙 أدمن: بدون خصم ∞ — أجهز الملخص… 📝" if is_admin(user.id) else
+        f"🪙 التكلفة قبل التوليد: {total_cost} توكن (الأساسي {COST_SUMMARY} + الحجم {size_fee})"
+        f" · المحتوى {len(text):,} حرف · رصيدك {_bal0}\nأجهز الملخص… 📝")
     ok, bal = charge(user.id, display_name(user), total_cost, f"summary:chars{len(text)}")
     if not ok:
         await update.message.reply_text(
@@ -5480,10 +5627,8 @@ async def summary_cmd(update, ctx):
                                             [InlineKeyboardButton("⭐ شراء توكنز", callback_data="menu:buy")],
                                             [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]])); return
     if not isinstance(update.message, _NavMessage):
-        _status = await update.message.reply_text("أجهز الملخص… 📝")
-        update = _NavUpdate(message=_status, user=user, chat=update.effective_chat)
-    else:
-        await update.message.reply_text("أجهز الملخص… 📝")
+        # Preview message above is the status; wrap the last reply if any.
+        pass
     try:
         async with _generation_sem:
             summary = await asyncio.to_thread(make_summary, text, get_language(user.id), user_id=user.id)
@@ -6639,6 +6784,10 @@ async def groupquiz_cmd(update, ctx):
             f"⚠️ المحتوى أكبر من الحد الأقصى ({MAX_TEXT_CHARS:,} حرف). قسّمه وأرسله من جديد."); return
     size_fee = content_cost_breakdown(text_chars=len(text), include_processing=False)["total"]
     cost = 0 if is_admin(user.id) else cost_for("quiz", count, content_fee=size_fee)
+    await update.message.reply_text(
+        "🪙 أدمن: بدون خصم ∞ — أجهز اختبار المجموعة… 👥" if is_admin(user.id) else
+        f"🪙 التكلفة قبل التوليد: {cost} توكن (الأساسي {count*COST_PER_QUESTION} + الحجم {size_fee})"
+        f" · المحتوى {len(text):,} حرف\nأجهز اختبار المجموعة… 👥")
     ok, bal = charge(user.id, display_name(user), cost, f"groupquiz:chars{len(text)}")
     if not ok:
         await update.message.reply_text(
@@ -7653,11 +7802,13 @@ async def on_admin_cb(update, ctx):
                                    reply_markup=admin_kb())
 
 # ---------- content handlers ----------
+# Welcome = the idea only, short. Limits/cost detail is NOT shown here;
+# it appears when the user actually uses the bot (send-content prompt,
+# tests menu), in /help, and in over-limit error messages.
 WELCOME = (
     "أهلًا بك في اختبرني 📝\n"
-    "أرسل PDF أو صورة أو نصًا أو قائمة كلمات، وأفهم نوع المحتوى وأحوّله لاختبار مناسب بتصحيح وشرح فوري.\n"
-    f"🎁 رصيدك الابتدائي {FREE_TOKENS} توكن مجانًا.\n"
-    + limits_text("ar") + "\n\n"
+    "أرسل PDF أو صورة أو نصًا أو قائمة كلمات، وأحوّله لاختبار بتصحيح وشرح فوري.\n"
+    f"🎁 رصيدك الابتدائي {FREE_TOKENS} توكن مجانًا.\n\n"
     "اختر من القائمة، أو أرسل محتواك مباشرة 👇")
 
 HELP = (
@@ -7680,10 +7831,9 @@ HELP = (
 
 WELCOME_EN = (
     "Welcome to Quiz Me 📝\n"
-    "Send a PDF, image, text or word list; I infer the content type and turn it into a fitting quiz with instant "
+    "Send a PDF, image, text or word list and I will turn it into a quiz with instant "
     "marking and explanations.\n"
-    f"🎁 Your starting balance is {FREE_TOKENS} free tokens.\n"
-    + limits_text("en") + "\n\n"
+    f"🎁 Your starting balance is {FREE_TOKENS} free tokens.\n\n"
     "Choose from the menu, or send your content directly 👇")
 
 HELP_EN = (
