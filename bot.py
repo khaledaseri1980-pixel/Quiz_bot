@@ -12,8 +12,9 @@ Optional LLM: GEMINI_API_KEY (+ GEMINI_MODEL) preferred, OPENAI_API_KEY
 summary/flashcards and image vision use whichever key is set (Gemini first).
 Without any LLM key, falls back to extractive cloze generation + OCR.
 """
-import asyncio, base64, io, json, math, os, random, re, logging, secrets, sqlite3, threading, time
-from collections import defaultdict, deque
+import asyncio, base64, copy, hashlib, io, json, math, os, random, re, logging, secrets, sqlite3, threading, time
+from collections import OrderedDict, defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 
@@ -720,6 +721,8 @@ def ocr_image(data: bytes) -> str:
             log.warning("image rejected: too many pixels")
             return ""
         img = img.convert("L")
+        if max(img.size) > 2600:  # huge photos: OCR speed, negligible accuracy loss
+            img.thumbnail((2600, 2600))
         if max(img.size) < 1600:  # upscale small images for OCR accuracy
             scale = 1600 / max(img.size)
             img = img.resize((int(img.width*scale), int(img.height*scale)))
@@ -752,7 +755,39 @@ def _gemini_parts(content):
                 parts.append({"text": f"[image: {url}]"})
     return parts or [{"text": ""}]
 
-def _gemini_chat(messages, timeout=60, json_mode=False):
+_gen_cache = OrderedDict()
+_gen_cache_lock = threading.Lock()
+def _cache_get(key):
+    with _gen_cache_lock:
+        v = _gen_cache.get(key)
+        if v is not None:
+            _gen_cache.move_to_end(key)
+            return copy.deepcopy(v)
+    return None
+def _cache_put(key, value):
+    if not value: return
+    with _gen_cache_lock:
+        _gen_cache[key] = copy.deepcopy(value)
+        _gen_cache.move_to_end(key)
+        while len(_gen_cache) > 32:
+            _gen_cache.popitem(last=False)
+def _cache_key(kind, text, n, difficulty, language):
+    h = hashlib.sha256(text.encode('utf-8', 'ignore')).hexdigest()
+    return (kind, h, n, difficulty, language,
+            os.getenv('GEMINI_MODEL','') if os.getenv('GEMINI_API_KEY') else os.getenv('OPENAI_MODEL',''))
+def _representative_text(text, n):
+    """Evenly sample a long document instead of sending all 60k chars for a
+    few questions: same coverage (start/middle/end), far less LLM latency.
+    Budget scales with question count so quality/coverage is preserved."""
+    budget = max(9000, min(LLM_MAX_INPUT_CHARS, 1800 * max(1, n)))
+    if len(text) <= budget:
+        return text
+    chunks = 6
+    size = budget // chunks
+    starts = [round(i * (len(text) - size) / (chunks - 1)) for i in range(chunks)]
+    return "\n\n[...]\n\n".join(text[st:st+size] for st in starts)
+
+def _gemini_chat(messages, timeout=60, json_mode=False, max_output_tokens=8192, thinking_budget=None):
     """Google Gemini generateContent REST (no SDK needed). Key in header,
     never in the URL. Model: GEMINI_MODEL (default gemini-2.5-flash)."""
     import urllib.request, urllib.parse
@@ -766,8 +801,12 @@ def _gemini_chat(messages, timeout=60, json_mode=False):
         else:
             contents.append({"role": "model" if role == "assistant" else "user",
                              "parts": _gemini_parts(msg.get("content", ""))})
-    body = {"contents": contents,
-            "generationConfig": {"temperature": 0.4, "maxOutputTokens": 8192}}
+    gen = {"temperature": 0.4, "maxOutputTokens": max(512, min(8192, max_output_tokens))}
+    if thinking_budget is not None:
+        # Extraction is grounded in the supplied text; long hidden thinking
+        # is the main latency on 2.5-flash and adds little quality here.
+        gen["thinkingConfig"] = {"thinkingBudget": thinking_budget}
+    body = {"contents": contents, "generationConfig": gen}
     if system:
         body["systemInstruction"] = {"parts": system}
     if json_mode:
@@ -802,12 +841,14 @@ def _openai_chat(messages, timeout=60):
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)["choices"][0]["message"]["content"]
 
-def llm_chat(messages, timeout=60, json_mode=False):
+def llm_chat(messages, timeout=60, json_mode=False, max_output_tokens=8192, thinking_budget=None):
     """Gemini first (GEMINI_API_KEY), OpenAI-compatible fallback.
     Returns None when no key is set (callers then use extractive fallback)."""
     if os.getenv("GEMINI_API_KEY"):
         try:
-            return _gemini_chat(messages, timeout=timeout, json_mode=json_mode)
+            return _gemini_chat(messages, timeout=timeout, json_mode=json_mode,
+                                max_output_tokens=max_output_tokens,
+                                thinking_budget=thinking_budget)
         except Exception as e:
             if not os.getenv("OPENAI_API_KEY"):
                 raise
@@ -823,11 +864,31 @@ def llm_provider() -> str:
         return f"OpenAI ({os.getenv('OPENAI_MODEL', 'gpt-4o-mini')})"
     return "بدون LLM (استخلاصي)"
 
+def _shrink_image_for_vision(data: bytes, mime: str):
+    """Cap vision upload at 2048px/JPEG q88: text stays readable, upload and
+    vision latency drop a lot on phone photos. Falls back to original."""
+    if len(data) <= 700_000:
+        return data, mime
+    try:
+        from PIL import Image, ImageOps
+        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+        img = Image.open(io.BytesIO(data))
+        if img.width * img.height > MAX_IMAGE_PIXELS:
+            return data, mime
+        img = ImageOps.exif_transpose(img).convert("RGB")
+        img.thumbnail((2048, 2048))
+        out = io.BytesIO(); img.save(out, "JPEG", quality=88, optimize=True)
+        shrunk = out.getvalue()
+        return (shrunk, "image/jpeg") if len(shrunk) < len(data) else (data, mime)
+    except Exception:
+        return data, mime
+
 def vision_image_text(data: bytes, mime: str = "image/jpeg") -> str:
     """Optional vision LLM: transcribe image (incl. existing questions) verbatim."""
     if not (os.getenv("GEMINI_API_KEY") or os.getenv("OPENAI_API_KEY")):
         return ""
     try:
+        data, mime = _shrink_image_for_vision(data, mime)
         b64 = base64.b64encode(data).decode()
         content = llm_chat([{"role": "user", "content": [
             {"type": "text", "text": "Transcribe ALL text in this image verbatim, "
@@ -860,6 +921,9 @@ def _lang_instruction(language):
                 language, "in the same language as the text")
 
 def llm_questions(text: str, n: int, difficulty='medium', language='auto', kind='mcq'):
+    ck = _cache_key('q:'+kind, text, n, difficulty, language)
+    hit = _cache_get(ck)
+    if hit is not None: return hit
     try:
         content = llm_chat([{"role": "user", "content":
             f"From the text below, create {n} "
@@ -878,7 +942,9 @@ def llm_questions(text: str, n: int, difficulty='medium', language='auto', kind=
             "short explanation of WHY the correct answer is right (2-3 sentences, teaching style, "
             "referencing the text). Reply ONLY with JSON: "
             '{"questions":[{"text":str,"options":[str,str,str,str],'
-            '"correct":int,"explanation":str}]}\n\nTEXT:\n' + text[:LLM_MAX_INPUT_CHARS]}], json_mode=True)
+            '"correct":int,"explanation":str}]}\n\nTEXT:\n' + _representative_text(text, n)}],
+            json_mode=True, max_output_tokens=max(1200, 420*n),
+            thinking_budget=512 if difficulty == 'hard' else 0)
         if not content:
             return None
         qs = []
@@ -888,23 +954,29 @@ def llm_questions(text: str, n: int, difficulty='medium', language='auto', kind=
             if len(opts) == want and 0 <= int(q["correct"]) < want:
                 qs.append(Question(str(q["text"]), opts, int(q["correct"]),
                                    str(q.get("explanation", "")), kind=kind))
+        if qs: _cache_put(ck, qs)
         return qs or None
     except Exception as e:
         log.warning("LLM questions failed, using fallback: %s", redact(e))
         return None
 
 def llm_cards(text: str, n: int, difficulty='medium', language='auto'):
+    ck = _cache_key('cards', text, n, difficulty, language)
+    hit = _cache_get(ck)
+    if hit is not None: return hit
     try:
         content = llm_chat([{"role": "user", "content":
             f"From the text below, create {n} study flashcards (difficulty: {difficulty}) "
             f"{_lang_instruction(language)}. Front: a term or short question. Back: concise answer/"
             "definition based only on the text. Reply ONLY with JSON: "
-            '{"cards":[{"front":str,"back":str}]}\n\nTEXT:\n' + text[:LLM_MAX_INPUT_CHARS]}], json_mode=True)
+            '{"cards":[{"front":str,"back":str}]}\n\nTEXT:\n' + _representative_text(text, n)}],
+            json_mode=True, max_output_tokens=max(900, 260*n), thinking_budget=0)
         if not content:
             return None
         cards = [Card(str(c["front"]), str(c["back"]))
                  for c in _parse_json(content)["cards"][:n]
                  if c.get("front") and c.get("back")]
+        if cards: _cache_put(ck, cards)
         return cards or None
     except Exception as e:
         log.warning("LLM cards failed, using fallback: %s", redact(e))
@@ -1010,9 +1082,17 @@ def make_exam_questions(text, n, difficulty='medium', language='auto'):
     """Mixed exam: ~70% multiple-choice + ~30% true/false, shuffled."""
     n = max(1, min(n, EXAM_MAX_QUESTIONS))
     tf_n = max(1, round(n * 0.3)) if n >= 4 else 0
-    qs = make_questions(text, n - tf_n, difficulty, language, cap=EXAM_MAX_QUESTIONS)
     if tf_n:
-        qs += make_questions(text, tf_n, difficulty, language, kind="tf", cap=EXAM_MAX_QUESTIONS)
+        # MCQ + true/false are independent LLM calls: run them in parallel
+        # instead of waiting for one then the other.
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            f_mcq = ex.submit(make_questions, text, n - tf_n, difficulty, language,
+                              cap=EXAM_MAX_QUESTIONS)
+            f_tf = ex.submit(make_questions, text, tf_n, difficulty, language,
+                             kind="tf", cap=EXAM_MAX_QUESTIONS)
+            qs = f_mcq.result() + f_tf.result()
+    else:
+        qs = make_questions(text, n, difficulty, language, cap=EXAM_MAX_QUESTIONS)
     random.shuffle(qs)
     return qs[:n]
 
@@ -1027,7 +1107,8 @@ def make_summary(text, language='auto'):
             f"Summarize the text below {_lang_instruction(language)} for a student: main idea, "
             "key points as bullets, important terms with brief definitions, and "
             "3 likely exam questions with brief answers. Base it only on the text; "
-            "do not invent facts. Be concise.\n\nTEXT:\n" + text[:LLM_MAX_INPUT_CHARS]}])
+            "do not invent facts. Be concise.\n\nTEXT:\n" + _representative_text(text, 12)}],
+            max_output_tokens=1800, thinking_budget=0)
         if content: return content.strip()[:3900]
     except Exception as e: log.warning("LLM summary failed: %s", redact(e))
     sents = sorted(_sentences(text), key=len, reverse=True)[:8]
@@ -1085,9 +1166,27 @@ async def require_admin(update, private_only=True) -> bool:
 def display_name(user) -> str:
     return (user.first_name or user.username or "مستخدم")[:30]
 
+async def _safe_edit(message, text, reply_markup=None, **kwargs):
+    """Edit a bot message in place. Returns True on success / no-change.
+    Never spawns a duplicate menu message on a transient edit error."""
+    text = (text or "")[:4096]
+    edit_kwargs = {k: v for k, v in kwargs.items()
+                   if k in ("parse_mode", "entities", "link_preview_options")}
+    try:
+        await message.edit_text(text, reply_markup=reply_markup, **edit_kwargs)
+        return True
+    except Exception as e:
+        if "not modified" in str(e).lower():
+            return True
+        log.warning("edit-in-place failed: %s", redact(e))
+        return False
+
+async def _cq_edit(cq, text, reply_markup=None, **kwargs):
+    return await _safe_edit(cq.message, text, reply_markup=reply_markup, **kwargs)
+
 class _NavMessage:
-    """Button-navigation message: reply_text edits the tapped message in
-    place instead of sending a new menu/screen each time."""
+    """Button-navigation message: reply_text edits the tapped/status message
+    in place instead of sending a new menu/screen each time."""
     def __init__(self, message):
         object.__setattr__(self, "_msg", message)
     def __getattr__(self, name):
@@ -1096,38 +1195,36 @@ class _NavMessage:
         setattr(object.__getattribute__(self, "_msg"), name, value)
     async def reply_text(self, text, **kwargs):
         msg = object.__getattribute__(self, "_msg")
-        edit_kwargs = {k: v for k, v in kwargs.items()
-                       if k in ("reply_markup", "parse_mode", "entities",
-                                "disable_web_page_preview", "link_preview_options")}
-        try:
-            await msg.edit_text(text, **edit_kwargs)
+        if await _safe_edit(msg, text, **kwargs):
             return msg
-        except Exception as e:
-            if "not modified" in str(e).lower():
-                return msg
-            log.warning("nav edit failed; sending new message", exc_info=True)
+        # Only if the old message is gone/uneditable do we send a replacement;
+        # transient errors must not duplicate menus.
         return await msg.reply_text(text, **kwargs)
+    async def edit_text(self, text, **kwargs):
+        msg = object.__getattribute__(self, "_msg")
+        await _safe_edit(msg, text, **kwargs)
+        return msg
     async def reply_document(self, document, **kwargs):
-        # A document cannot replace a text message: send the file, then turn
-        # the navigation message into the completion screen.
         msg = object.__getattribute__(self, "_msg")
         kb = kwargs.pop("reply_markup", None)
         sent = await msg.reply_document(document, **kwargs)
         if kb is not None:
-            try:
-                await msg.edit_text(kwargs.get("caption") or "تم ✅", reply_markup=kb)
-            except Exception:
-                pass
+            await _safe_edit(msg, kwargs.get("caption") or "تم ✅", reply_markup=kb)
         return sent
 
 class _NavUpdate:
-    """Update shim for button taps: handlers replying via update.message
-    edit the tapped message in place (see _NavMessage)."""
-    def __init__(self, cq):
-        self.effective_chat = cq.message.chat
-        self.effective_user = cq.from_user
-        self.message = _NavMessage(cq.message)
-        self.callback_query = cq
+    """Update shim: handlers replying via update.message edit one message."""
+    def __init__(self, cq=None, message=None, user=None, chat=None):
+        if cq is not None:
+            self.effective_chat = cq.message.chat
+            self.effective_user = cq.from_user
+            self.message = _NavMessage(cq.message)
+            self.callback_query = cq
+        else:
+            self.effective_chat = chat or message.chat
+            self.effective_user = user
+            self.message = _NavMessage(message)
+            self.callback_query = None
 
 def _set_pending(ctx, kind, message, prompt="", cancel="menu:main", **extra):
     ctx.user_data["pending_input"] = {
@@ -1202,7 +1299,7 @@ def parse_directive(raw: str):
             max(1, min(exam_minutes, 180)) if exam_minutes else 0)
 
 # ---------- quiz flow ----------
-async def send_question(key, ctx):
+async def send_question(key, ctx, intro=""):
     chat_id, _ = key
     s = SESSIONS[key]
     q = s.questions[s.idx]
@@ -1217,8 +1314,20 @@ async def send_question(key, ctx):
         remain = max(0, int(s.total_seconds - (time.time() - s.started)))
         head = (f"🎓 امتحان — السؤال {s.idx+1}/{len(s.questions)}"
                 f" • الوقت المتبقي {remain//60}:{remain%60:02d}")
-    msg = await ctx.bot.send_message(chat_id, f"{head}\n\n{q.text}", reply_markup=kb)
-    s.message_id = msg.message_id
+    body = (intro + "\n\n" if intro else "") + f"{head}\n\n{q.text}"
+    if s.message_id:
+        # Same message for the whole quiz: edit, never a new question message.
+        try:
+            await ctx.bot.edit_message_text(body[:4096], chat_id=chat_id,
+                                            message_id=s.message_id, reply_markup=kb)
+        except Exception as e:
+            if "not modified" not in str(e).lower():
+                log.warning("question edit failed: %s", redact(e))
+                msg = await ctx.bot.send_message(chat_id, body, reply_markup=kb)
+                s.message_id = msg.message_id
+    else:
+        msg = await ctx.bot.send_message(chat_id, body, reply_markup=kb)
+        s.message_id = msg.message_id
     if s.per_q_seconds:
         s.timer_task = asyncio.create_task(_timeout(key, ctx, s.idx, s.per_q_seconds))
 
@@ -1247,11 +1356,6 @@ async def _resolve(key, ctx, chosen, cq=None):
         while len(s.answers) <= s.idx:
             s.answers.append(-1)
         s.answers[s.idx] = chosen
-        body = f"🎓 امتحان — السؤال {s.idx+1}/{len(s.questions)}\n\n{q.text}\n\n✔️ سُجّلت إجابتك"
-        try:
-            if cq: await cq.edit_message_text(body)
-            else: await ctx.bot.edit_message_text(body, chat_id=chat_id, message_id=s.message_id)
-        except Exception: log.warning("exam edit failed", exc_info=True)
         s.idx += 1
         if s.idx < len(s.questions):
             await send_question(key, ctx)
@@ -1273,16 +1377,18 @@ async def _resolve(key, ctx, chosen, cq=None):
     verdict += f"\n{q.explanation}" if q.explanation else \
         f"\n💡 الشرح: الإجابة الصحيحة «{q.options[q.correct]}»."
     body = f"السؤال {s.idx+1}/{len(s.questions)}\n\n{q.text}\n\n{verdict}"
-    try:
+    if s.idx + 1 < len(s.questions):
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("التالي ⏭", callback_data="ans:next")],
+            [InlineKeyboardButton("↩️ الرجوع", callback_data="menu:cancel")]])
         if cq:
-            await cq.edit_message_text(body)
+            await _cq_edit(cq, body, reply_markup=kb)
         else:
-            await ctx.bot.edit_message_text(body, chat_id=chat_id, message_id=s.message_id)
-    except Exception:
-        log.warning("edit verdict failed", exc_info=True)
-    s.idx += 1
-    if s.idx < len(s.questions):
-        await send_question(key, ctx)
+            try:
+                await ctx.bot.edit_message_text(body[:4096], chat_id=chat_id,
+                                                message_id=s.message_id, reply_markup=kb)
+            except Exception as e:
+                log.warning("edit verdict failed: %s", redact(e))
         return
     # finished: save result + summary + mistake-review buttons
     elapsed = time.time() - s.started
@@ -1322,7 +1428,13 @@ async def _resolve(key, ctx, chosen, cq=None):
             [InlineKeyboardButton("⚔️ تحدَّ صديقًا بنفس الأسئلة", callback_data="challenge:create")],
             [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]])
     del SESSIONS[key]
-    await ctx.bot.send_message(chat_id, "\n".join(lines), reply_markup=kb)
+    final = body + "\n\n" + "\n".join(lines)
+    try:
+        await ctx.bot.edit_message_text(final[:4096], chat_id=chat_id,
+                                        message_id=s.message_id, reply_markup=kb)
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            await ctx.bot.send_message(chat_id, final, reply_markup=kb)
 
 async def _exam_timeout(key, ctx):
     s = SESSIONS.get(key)
@@ -1330,7 +1442,6 @@ async def _exam_timeout(key, ctx):
     try: await asyncio.sleep(s.total_seconds)
     except asyncio.CancelledError: return
     if SESSIONS.get(key) is s and not s.finished:
-        await ctx.bot.send_message(key[0], "⏰ انتهى وقت الامتحان! تُسلَّم إجاباتك الآن.")
         await finish_exam(key, ctx)
 
 async def finish_exam(key, ctx, cq=None):
@@ -1382,12 +1493,17 @@ async def finish_exam(key, ctx, cq=None):
     kb_rows.append([InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")])
     kb = InlineKeyboardMarkup(kb_rows)
     del SESSIONS[key]
-    await ctx.bot.send_message(chat_id, "\n".join(lines)[:4000], reply_markup=kb)
+    try:
+        await ctx.bot.edit_message_text("\n".join(lines)[:4096], chat_id=chat_id,
+                                        message_id=s.message_id, reply_markup=kb)
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            await ctx.bot.send_message(chat_id, "\n".join(lines)[:4000], reply_markup=kb)
 
 async def begin_quiz_questions(update, ctx, qs, mode="quiz", per_q_seconds=0,
                                difficulty='medium', language='ar', exam_minutes=0,
                                challenge_code="", creator_id=0, creator_name="",
-                               creator_score=-1):
+                               creator_score=-1, notice=""):
     key = (update.effective_chat.id, update.effective_user.id)
     old = SESSIONS.get(key)
     if old:
@@ -1415,16 +1531,21 @@ async def begin_quiz_questions(update, ctx, qs, mode="quiz", per_q_seconds=0,
     else:
         kind = f"اختبار مؤقت ({per_q_seconds} ثانية/سؤال)" if per_q_seconds else "اختبار"
         label = f"جهز {kind}: {len(qs)} أسئلة • المستوى: {DIFFICULTIES[difficulty]} • اللغة: {lang_label}. بالتوفيق! 🎯"
-    await update.message.reply_text(label)
+    if isinstance(update.message, _NavMessage):
+        SESSIONS[key].message_id = update.message.message_id
     if exam and total_seconds:
         SESSIONS[key].exam_task = asyncio.create_task(_exam_timeout(key, ctx))
-    await send_question(key, ctx)
+    await send_question(key, ctx, intro=(notice + "\n" + label) if notice else label)
 
 async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None,
                         is_image=False, language=None, exam_minutes=0,
                         source_meta=None, charge_processing=True):
     """Generate from content, charging base + size fee atomically before any
     LLM generation. Oversized content is rejected (never silently cut)."""
+    if not isinstance(update.message, _NavMessage):
+        status = await update.message.reply_text("أجهز… ⏳")
+        update = _NavUpdate(message=status, user=update.effective_user,
+                            chat=update.effective_chat)
     user = update.effective_user
     ui = ui_lang(user.id)
     if len(text) > MAX_TEXT_CHARS:
@@ -1490,10 +1611,10 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
             return
         key = (update.effective_chat.id, user.id)
         DECKS[key] = Deck(cards=cards)
-        await update.message.reply_text(
-            f"جهزت {len(cards)} بطاقة 🃏 • المستوى: {DIFFICULTIES[difficulty]} • اللغة: {LANGUAGES[eff_lang]} • "
-            f"خصمنا {cost} توكن ({breakdown_label})، باقي {bal} 🪙")
-        await send_card(key, ctx)
+        await send_card(key, ctx, edit_msg=update.message._msg,
+                        intro=(f"جهزت {len(cards)} بطاقة 🃏 • المستوى: {DIFFICULTIES[difficulty]} • "
+                               f"اللغة: {LANGUAGES[eff_lang]} • خصمنا {cost} توكن "
+                               f"({breakdown_label})، باقي {bal} 🪙"))
         return
     if not qs:
         refund(user.id, cost, mode)
@@ -1501,12 +1622,12 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
             "ما قدرت أطلع أسئلة من هذا المحتوى، ورجعنا لك التوكنز. جرّب نصًا أطول أو صورة أوضح.",
             reply_markup=main_menu_kb())
         return
-    await update.message.reply_text(f"🪙 خصمنا {cost} توكن ({breakdown_label})، باقي {bal}")
     await begin_quiz_questions(update, ctx, qs, mode=mode, per_q_seconds=seconds,
-                               difficulty=difficulty, language=eff_lang, exam_minutes=exam_minutes)
+                               difficulty=difficulty, language=eff_lang, exam_minutes=exam_minutes,
+                               notice=f"🪙 خصمنا {cost} توكن ({breakdown_label})، باقي {bal}")
 
 # ---------- flashcards flow ----------
-async def send_card(key, ctx, edit_msg=None):
+async def send_card(key, ctx, edit_msg=None, intro=""):
     chat_id, _ = key
     d = DECKS[key]
     card = d.cards[d.idx]
@@ -1514,9 +1635,9 @@ async def send_card(key, ctx, edit_msg=None):
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("اقلب البطاقة 🔄", callback_data="card:flip")],
         [InlineKeyboardButton("↩️ الرجوع", callback_data="menu:cancel")]])
-    body = f"🃏 بطاقة {d.idx+1}/{len(d.cards)}\n\n{card.front}"
+    body = (intro + "\n\n" if intro else "") + f"🃏 بطاقة {d.idx+1}/{len(d.cards)}\n\n{card.front}"
     if edit_msg:
-        await edit_msg.edit_text(body, reply_markup=kb)
+        await _safe_edit(edit_msg, body, reply_markup=kb)
     else:
         await ctx.bot.send_message(chat_id, body, reply_markup=kb)
 
@@ -1531,7 +1652,7 @@ async def on_card(update, ctx):
         # unknown deck stored in user_data at finish
         cards = ctx.user_data.pop("unknown_cards", [])
         if not cards:
-            await cq.edit_message_text("ما فيه بطاقات للمراجعة.", reply_markup=main_menu_kb())
+            await _cq_edit(cq, "ما فيه بطاقات للمراجعة.", reply_markup=main_menu_kb())
             return
         DECKS[key] = Deck(cards=cards)
         await send_card(key, ctx, edit_msg=cq.message)
@@ -1545,7 +1666,7 @@ async def on_card(update, ctx):
             [InlineKeyboardButton("أعرفها ✅", callback_data="card:know"),
              InlineKeyboardButton("ما أعرفها ❌", callback_data="card:dont")],
             [InlineKeyboardButton("↩️ الرجوع", callback_data="menu:cancel")]])
-        await cq.edit_message_text(
+        await _cq_edit(cq, 
             f"🃏 بطاقة {d.idx+1}/{len(d.cards)}\n\n{card.front}\n\n———\n{card.back}",
             reply_markup=kb)
         return
@@ -1569,7 +1690,7 @@ async def on_card(update, ctx):
         kb_rows.append([InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")])
         kb = InlineKeyboardMarkup(kb_rows)
         del DECKS[key]
-        await cq.edit_message_text(
+        await _cq_edit(cq, 
             f"انتهت البطاقات! 🃏\nعرفتها: {d.known}/{total} ({pct}%)\n"
             "أرسل محتوى جديد لبطاقات جديدة، أو ارجع للقائمة 👇", reply_markup=kb)
 
@@ -1611,7 +1732,7 @@ async def retry_mistakes(update, ctx, cq=None):
     if not rows:
         msg = "ما عندك أخطاء محفوظة لإعادتها 🎉"
         if cq:
-            await cq.edit_message_text(msg, reply_markup=_back_kb("study", "↩️ حسابي وتقدمي"))
+            await _cq_edit(cq, msg, reply_markup=_back_kb("study", "↩️ حسابي وتقدمي"))
         else:
             await update.message.reply_text(msg, reply_markup=_back_kb("study", "↩️ حسابي وتقدمي"))
         return
@@ -1638,12 +1759,12 @@ async def on_mistakes_cb(update, ctx):
     action = cq.data.split(":")[1]
     if action == "show":
         rows = await asyncio.to_thread(get_mistakes, cq.from_user.id, 10)
-        await cq.edit_message_text(mistakes_text(rows), reply_markup=mistakes_kb(rows))
+        await _cq_edit(cq, mistakes_text(rows), reply_markup=mistakes_kb(rows))
     elif action == "retry":
         await retry_mistakes(update, ctx, cq=cq)
     elif action == "clear":
         await asyncio.to_thread(clear_mistakes, cq.from_user.id)
-        await cq.edit_message_text("انمسحت أخطاؤك المحفوظة 🗑",
+        await _cq_edit(cq, "انمسحت أخطاؤك المحفوظة 🗑",
                                    reply_markup=_back_kb("study", "↩️ حسابي وتقدمي"))
 
 # ---------- results / leaderboard ----------
@@ -1731,7 +1852,11 @@ async def summary_cmd(update, ctx):
                                         reply_markup=InlineKeyboardMarkup([
                                             [InlineKeyboardButton("⭐ شراء توكنز", callback_data="menu:buy")],
                                             [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]])); return
-    await update.message.reply_text("أجهز الملخص… 📝")
+    if not isinstance(update.message, _NavMessage):
+        _status = await update.message.reply_text("أجهز الملخص… 📝")
+        update = _NavUpdate(message=_status, user=user, chat=update.effective_chat)
+    else:
+        await update.message.reply_text("أجهز الملخص… 📝")
     async with _generation_sem:
         summary = await asyncio.to_thread(make_summary, text, get_language(user.id))
     ctx.user_data["last_summary"] = summary
@@ -1801,7 +1926,7 @@ async def on_buy_cb(update, ctx):
         await ctx.bot.send_invoice(**kwargs)
     except Exception:
         log.exception("send_invoice failed")
-        await cq.edit_message_text(
+        await _cq_edit(cq, 
             "ما قدرت أفتح الدفع حاليًا. جرّب مرة ثانية.",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("⭐ رجوع للباقات", callback_data="menu:buy")],
@@ -1934,7 +2059,7 @@ async def on_diff_cb(update, ctx):
     diff = cq.data.split(":")[1] if ":" in cq.data else ""
     if diff in DIFFICULTIES:
         set_difficulty(cq.from_user.id, diff)
-        await cq.edit_message_text(f"مستواك الآن: {DIFFICULTIES[diff]}",
+        await _cq_edit(cq, f"مستواك الآن: {DIFFICULTIES[diff]}",
                                    reply_markup=_back_kb("settings", "↩️ الإعدادات"))
 
 async def language_cmd(update, ctx):
@@ -1987,7 +2112,7 @@ async def on_lang_cb(update, ctx):
                "It applies to new quizzes, flashcards and summaries." if ui == "en" else
                f"🌐 لغة الأسئلة الآن: {LANGUAGES[lang]}\n"
                "تنطبق على الاختبارات والبطاقات والملخصات الجديدة.")
-        await cq.edit_message_text(msg, reply_markup=_back_kb("settings", user_id=cq.from_user.id))
+        await _cq_edit(cq, msg, reply_markup=_back_kb("settings", user_id=cq.from_user.id))
 
 async def ui_language_cmd(update, ctx):
     """🗣 لغة البوت — bot interface language: ar | en (separate setting)."""
@@ -2033,7 +2158,7 @@ async def on_ui_lang_cb(update, ctx):
         msg = (f"🗣 Bot language: {UI_LANGUAGES[lang]}\nMenus are now in English."
                if lang == "en" else
                f"🗣 لغة البوت الآن: {UI_LANGUAGES[lang]}\nالقوائم صارت بالعربي.")
-        await cq.edit_message_text(msg + "\n\n" + menu_text("main", cq.from_user.id),
+        await _cq_edit(cq, msg + "\n\n" + menu_text("main", cq.from_user.id),
                                    reply_markup=main_menu_kb(cq.from_user.id))
 
 async def referral_cmd(update, ctx):
@@ -2108,12 +2233,12 @@ async def on_remind_cb(update, ctx):
     if val == "off":
         with _db_lock, db() as c:
             c.execute("UPDATE reminders SET enabled=0 WHERE user_id=?", (cq.from_user.id,))
-        await cq.edit_message_text("🔕 أوقفنا تذكير المذاكرة.",
+        await _cq_edit(cq, "🔕 أوقفنا تذكير المذاكرة.",
                                    reply_markup=_back_kb("settings", "↩️ الإعدادات")); return
     hhmm = parse_hhmm(val)
     if hhmm:
         await asyncio.to_thread(set_reminder, cq.from_user.id, cq.message.chat_id, hhmm)
-        await cq.edit_message_text(f"⏰ تمام! بنذكّرك كل يوم الساعة {hhmm} (توقيت السعودية).",
+        await _cq_edit(cq, f"⏰ تمام! بنذكّرك كل يوم الساعة {hhmm} (توقيت السعودية).",
                                    reply_markup=_back_kb("settings", "↩️ الإعدادات"))
 
 def due_reminders(now_local=None):
@@ -2171,7 +2296,7 @@ async def on_notify_cb(update, ctx):
     with _db_lock, db() as c:
         c.execute("UPDATE users SET notify_optin=?, last_chat_id=? WHERE user_id=?",
                   (1 if val == "on" else 0, cq.message.chat_id, cq.from_user.id))
-    await cq.edit_message_text("🔔 فعّلنا إشعارات العودة." if val == "on" else "🔕 أوقفنا إشعارات العودة.",
+    await _cq_edit(cq, "🔔 فعّلنا إشعارات العودة." if val == "on" else "🔕 أوقفنا إشعارات العودة.",
                                reply_markup=_back_kb("settings", "↩️ الإعدادات"))
 
 async def _send_reminders(bot):
@@ -2874,12 +2999,13 @@ async def groupquiz_cmd(update, ctx):
     old = GROUP_SESSIONS.pop(chat.id, None)
     if old and old.task and not old.task.done(): old.task.cancel()
     GROUP_SESSIONS[chat.id] = GroupSession(starter_id=user.id, questions=qs, per_q_seconds=seconds)
-    await update.message.reply_text(
-        f"👥 اختبار مجموعة: {len(qs)} أسئلة، {seconds} ثانية لكل سؤال. خصمنا {cost} توكن (باقي {bal}). "
-        "كل عضو يجاوب مرة وحدة لكل سؤال، والصحيحة بنقطة. جاهزين؟ 🎯")
-    await send_group_question(chat.id, ctx)
+    intro = (f"👥 اختبار مجموعة: {len(qs)} أسئلة، {seconds} ثانية لكل سؤال. خصمنا {cost} توكن (باقي {bal}). "
+             "كل عضو يجاوب مرة وحدة لكل سؤال، والصحيحة بنقطة. جاهزين؟ 🎯")
+    if isinstance(update.message, _NavMessage):
+        GROUP_SESSIONS[chat.id].message_id = update.message.message_id
+    await send_group_question(chat.id, ctx, intro=intro)
 
-async def send_group_question(chat_id, ctx):
+async def send_group_question(chat_id, ctx, intro=""):
     g = GROUP_SESSIONS.get(chat_id)
     if not g or g.finished: return
     q = g.questions[g.idx]
@@ -2889,10 +3015,18 @@ async def send_group_question(chat_id, ctx):
          for i, opt in enumerate(q.options)]
         + [[InlineKeyboardButton("⏭ إنهاء السؤال الآن (للبادئ)", callback_data="group:skip"),
             InlineKeyboardButton("↩️ الرجوع (للبادئ)", callback_data="group:cancel")]])
-    msg = await ctx.bot.send_message(
-        chat_id, f"👥 السؤال {g.idx+1}/{len(g.questions)} ⏱ {g.per_q_seconds} ثانية\n\n{q.text}",
-        reply_markup=kb)
-    g.message_id = msg.message_id
+    body = (intro + "\n\n" if intro else "") + f"👥 السؤال {g.idx+1}/{len(g.questions)} ⏱ {g.per_q_seconds} ثانية\n\n{q.text}"
+    if g.message_id:
+        try:
+            await ctx.bot.edit_message_text(body[:4096], chat_id=chat_id,
+                                            message_id=g.message_id, reply_markup=kb)
+        except Exception as e:
+            if "not modified" not in str(e).lower():
+                msg = await ctx.bot.send_message(chat_id, body, reply_markup=kb)
+                g.message_id = msg.message_id
+    else:
+        msg = await ctx.bot.send_message(chat_id, body, reply_markup=kb)
+        g.message_id = msg.message_id
     g.task = asyncio.create_task(_group_timeout(chat_id, ctx, g.idx))
 
 async def _group_timeout(chat_id, ctx, idx):
@@ -2914,14 +3048,16 @@ async def reveal_group_question(chat_id, ctx):
     body = (f"👥 السؤال {g.idx+1}/{len(g.questions)}\n\n{q.text}\n\n"
             f"✅ الصحيحة: {chr(65+q.correct)}. {q.options[q.correct]}\n{q.explanation}\n\n"
             f"🏆 الترتيب:\n{board_text}")
+    last = g.idx + 1 >= len(g.questions)
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+        "🏁 النتيجة (للبادئ)" if last else "التالي ⏭ (للبادئ)",
+        callback_data="group:next")]])
     try:
-        await ctx.bot.edit_message_text(body[:4000], chat_id=chat_id, message_id=g.message_id)
-    except Exception: log.warning("group reveal edit failed", exc_info=True)
-    g.idx += 1
-    if g.idx < len(g.questions):
-        await send_group_question(chat_id, ctx)
-    else:
-        await finish_group(chat_id, ctx)
+        await ctx.bot.edit_message_text(body[:4096], chat_id=chat_id,
+                                        message_id=g.message_id, reply_markup=kb)
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            log.warning("group reveal edit failed: %s", redact(e))
 
 async def finish_group(chat_id, ctx):
     g = GROUP_SESSIONS.pop(chat_id, None)
@@ -2941,7 +3077,12 @@ async def finish_group(chat_id, ctx):
         lines.append(f"\nمبروك {g.names.get(board[0][0], '')} 🎉")
     else:
         lines.append("ما أحد جاوب 😅 جرّبوا مرة ثانية")
-    await ctx.bot.send_message(chat_id, "\n".join(lines))
+    try:
+        await ctx.bot.edit_message_text("\n".join(lines)[:4096], chat_id=chat_id,
+                                        message_id=g.message_id)
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            await ctx.bot.send_message(chat_id, "\n".join(lines))
 
 async def on_group_answer(update, ctx):
     cq = update.callback_query
@@ -2953,9 +3094,20 @@ async def on_group_answer(update, ctx):
             await cq.answer("أُلغي اختبار المجموعة.")
             if g.task and not g.task.done(): g.task.cancel()
             GROUP_SESSIONS.pop(chat_id, None)
-            await cq.edit_message_text("✖️ أُلغي اختبار المجموعة.")
+            await _cq_edit(cq, "✖️ أُلغي اختبار المجموعة.")
         else:
             await cq.answer("زر الرجوع للبادئ فقط 🙏", show_alert=True)
+        return
+    if cq.data == "group:next":
+        if g and cq.from_user.id == g.starter_id:
+            await cq.answer()
+            g.idx += 1
+            if g.idx < len(g.questions):
+                await send_group_question(chat_id, ctx)
+            else:
+                await finish_group(chat_id, ctx)
+        else:
+            await cq.answer("زر التالي للبادئ فقط 🙏", show_alert=True)
         return
     if cq.data == "group:skip":
         if g and cq.from_user.id == g.starter_id:
@@ -3542,18 +3694,18 @@ async def on_menu_cb(update, ctx):
     # Handlers replying via update.message edit this same message in place.
     shim = _NavUpdate(cq)
     if action == "tests":
-        await cq.edit_message_text(menu_text("tests", cq.from_user.id), reply_markup=tests_menu_kb(cq.from_user.id))
+        await _cq_edit(cq, menu_text("tests", cq.from_user.id), reply_markup=tests_menu_kb(cq.from_user.id))
     elif action == "tokens":
-        await cq.edit_message_text(menu_text("tokens", cq.from_user.id), reply_markup=tokens_menu_kb(cq.from_user.id))
+        await _cq_edit(cq, menu_text("tokens", cq.from_user.id), reply_markup=tokens_menu_kb(cq.from_user.id))
     elif action == "study":
-        await cq.edit_message_text(menu_text("study", cq.from_user.id), reply_markup=study_menu_kb(cq.from_user.id))
+        await _cq_edit(cq, menu_text("study", cq.from_user.id), reply_markup=study_menu_kb(cq.from_user.id))
     elif action == "settings":
-        await cq.edit_message_text(menu_text("settings", cq.from_user.id), reply_markup=settings_menu_kb(cq.from_user.id))
+        await _cq_edit(cq, menu_text("settings", cq.from_user.id), reply_markup=settings_menu_kb(cq.from_user.id))
     elif action == "more":
-        await cq.edit_message_text(menu_text("more", cq.from_user.id), reply_markup=more_menu_kb(cq.from_user.id))
+        await _cq_edit(cq, menu_text("more", cq.from_user.id), reply_markup=more_menu_kb(cq.from_user.id))
     elif action == "help":
         uid = cq.from_user.id
-        await cq.edit_message_text(HELP_EN if ui_lang(uid) == "en" else HELP,
+        await _cq_edit(cq, HELP_EN if ui_lang(uid) == "en" else HELP,
                                    reply_markup=_back_kb("more", user_id=uid))
     elif action == "cancel":
         key = (cq.message.chat_id, cq.from_user.id)
@@ -3564,7 +3716,7 @@ async def on_menu_cb(update, ctx):
         DECKS.pop(key, None)
         ctx.user_data.pop("pending", None)
         uid = cq.from_user.id
-        await cq.edit_message_text(("Cancelled.\n" if ui_lang(uid) == "en" else "أُلغي الحالي.\n")
+        await _cq_edit(cq, ("Cancelled.\n" if ui_lang(uid) == "en" else "أُلغي الحالي.\n")
                                    + menu_text("main", uid),
                                    reply_markup=main_menu_kb(uid))
     elif action in MENU_MODES:
@@ -3579,7 +3731,7 @@ async def on_menu_cb(update, ctx):
                       if ui_lang(uid) == "en" else
                       f"اخترت: {MODE_LABEL[mode]}\n\nأرسل الحين PDF أو صورة أو نص، "
                       f"وأجهزه لك مباشرة 👇\n" + limits_text("ar"))
-            await cq.edit_message_text(
+            await _cq_edit(cq, 
                 prompt,
                 reply_markup=InlineKeyboardMarkup(
                     [[InlineKeyboardButton("↩️ رجوع لأنواع الاختبار", callback_data="menu:tests")],
@@ -3607,7 +3759,7 @@ async def on_menu_cb(update, ctx):
     elif action == "notify": ctx.args = []; await notify_cmd(shim, ctx)
     elif action == "support": ctx.args = []; await support_cmd(shim, ctx)
     else:  # main + any stale button from an older version
-        await cq.edit_message_text(menu_text("main", cq.from_user.id),
+        await _cq_edit(cq, menu_text("main", cq.from_user.id),
                                    reply_markup=main_menu_kb(cq.from_user.id))
 
 async def myid_cmd(update, ctx):
@@ -3708,9 +3860,9 @@ async def on_admin_cb(update, ctx):
     cq = update.callback_query; await cq.answer()
     ctx.user_data.pop("pending_input", None)
     if not is_admin(cq.from_user.id) or cq.from_user.id in BLOCKED_USERS:
-        await cq.edit_message_text("هذا للإدارة فقط.", reply_markup=main_menu_kb()); return
+        await _cq_edit(cq, "هذا للإدارة فقط.", reply_markup=main_menu_kb()); return
     if cq.message.chat.type != "private":
-        await cq.edit_message_text("لوحة الإدارة في محادثة خاصة مع البوت فقط 🔒",
+        await _cq_edit(cq, "لوحة الإدارة في محادثة خاصة مع البوت فقط 🔒",
                                    reply_markup=main_menu_kb()); return
     action = cq.data.split(":")[1] if ":" in cq.data else "stats"
     shim = _NavUpdate(cq)
@@ -3720,7 +3872,7 @@ async def on_admin_cb(update, ctx):
     elif action == "backup": await backup_cmd(shim, ctx)
     elif action == "status": await status_cmd(shim, ctx)
     else:
-        await cq.edit_message_text(await asyncio.to_thread(admin_stats_text),
+        await _cq_edit(cq, await asyncio.to_thread(admin_stats_text),
                                    reply_markup=admin_kb())
 
 # ---------- content handlers ----------
@@ -3894,7 +4046,8 @@ async def on_pdf(update, ctx):
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("⭐ شراء توكنز", callback_data="menu:buy")],
                 [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]])); return
-    await update.message.reply_text("أقرأ الملف وأجهز… ⏳")
+    _status = await update.message.reply_text("أقرأ الملف وأجهز… ⏳")
+    update = _NavUpdate(message=_status, user=user, chat=update.effective_chat)
     f = await doc.get_file()
     data = bytes(await f.download_as_bytearray())
     if len(data) > MAX_PDF_MB * 1024 * 1024:  # file_size was missing/unreliable
@@ -3962,20 +4115,21 @@ async def on_image(update, ctx):
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("⭐ شراء توكنز", callback_data="menu:buy")],
                 [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]])); return
-    await msg.reply_text("أقرأ الصورة وأستخرج الأسئلة… 📷⏳")
+    _status = await update.message.reply_text("أقرأ الصورة وأستخرج الأسئلة… 📷⏳")
+    update = _NavUpdate(message=_status, user=user, chat=update.effective_chat)
     f = await ctx.bot.get_file(file_id)
     data = bytes(await f.download_as_bytearray())
     if len(data) > MAX_IMAGE_MB * 1024 * 1024:
-        await msg.reply_text(
+        await update.message.reply_text(
             f"⚠️ الصورة أكبر من الحد الأقصى ({MAX_IMAGE_MB:g} ميجا). صغّرها وحاول مرة ثانية.")
         return
     if not valid_image_signature(data):
-        await msg.reply_text("⚠️ هذا الملف مو صورة سليمة (JPG/PNG/WebP). أرسل صورة صحيحة.")
+        await update.message.reply_text("⚠️ هذا الملف مو صورة سليمة (JPG/PNG/WebP). أرسل صورة صحيحة.")
         return
     async with _generation_sem:
         text = await asyncio.to_thread(extract_image_text, data, mime)
     if len(text.strip()) < 40:
-        await msg.reply_text(
+        await update.message.reply_text(
             "ما قدرت أقرأ نصًا كافيًا من الصورة 😕\n"
             "جرّب صورة أوضح وأقرب للنص وإضاءة زينة، أو أرسل النص مكتوبًا.")
         return
@@ -4026,6 +4180,14 @@ async def exam_cmd(update, ctx):
 async def on_answer(update, ctx):
     cq = update.callback_query
     await cq.answer()
+    if cq.data == "ans:next":
+        key = (cq.message.chat_id, cq.from_user.id)
+        s = SESSIONS.get(key)
+        if s and s.answered and s.idx + 1 < len(s.questions):
+            s.idx += 1
+            s.message_id = cq.message.message_id
+            await send_question(key, ctx)
+        return
     key = (cq.message.chat_id, cq.from_user.id)
     s = SESSIONS.get(key)
     if cq.from_user.id in BLOCKED_USERS:
@@ -4120,7 +4282,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_notify_cb, pattern=r"^notify:"))
     app.add_handler(CallbackQueryHandler(on_challenge_cb, pattern=r"^challenge:"))
     app.add_handler(CallbackQueryHandler(on_admin_cb, pattern=r"^admin:"))
-    app.add_handler(CallbackQueryHandler(on_group_answer, pattern=r"^(gans:|group:skip|group:cancel)"))
+    app.add_handler(CallbackQueryHandler(on_group_answer, pattern=r"^(gans:|group:skip|group:cancel|group:next)"))
     webhook_url = os.getenv("WEBHOOK_URL", "").rstrip("/")
     if webhook_url:
         if not webhook_url.startswith("https://"):
