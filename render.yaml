@@ -27,6 +27,14 @@ services:
         sync: false
       - key: QUIZ_DB_PATH
         value: /app/data/quiz.db
+      # Optional durable PostgreSQL (Render Postgres/Supabase/Neon):
+      # set DATABASE_URL and data survives redeploys without a paid disk.
+      # Unset = SQLite at QUIZ_DB_PATH (ephemeral on free tier).
+      - key: DATABASE_URL
+        sync: false
+      # Optional Sentry error reporting; unset = disabled.
+      - key: SENTRY_DSN
+        sync: false
       - key: QUIZ_FREE_TOKENS
         value: "50"
       - key: QUIZ_PLAN100_STARS
@@ -37,6 +45,8 @@ services:
         value: "350"
       - key: QUIZ_MAX_PDF_MB
         value: "10"
+      - key: QUIZ_PDF_OCR_MAX_PAGES
+        value: "24"
       - key: QUIZ_MAX_TEXT_CHARS
         value: "60000"
       - key: QUIZ_MAX_IMAGE_MB

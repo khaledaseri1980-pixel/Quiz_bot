@@ -1,0 +1,11 @@
+# Heavy optional libraries: NOT installed by default (Render free).
+# Code is guarded and falls back without them:
+#   matplotlib  -> Pillow progress chart instead
+#   ocrmypdf    -> built-in PyMuPDF+Tesseract OCR instead (also needs
+#                  ghostscript in the image and QUIZ_OCRMYPDF=1)
+#   scikit-learn-> stdlib TF-IDF implementation instead (sklearn+scipy+
+#                  numpy is ~70MB+ of wheels for the same selection job)
+# To enable one, move its line into requirements.txt and redeploy.
+matplotlib>=3.8,<4
+ocrmypdf>=16,<18
+scikit-learn>=1.5,<2

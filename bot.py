@@ -156,7 +156,8 @@ def _cancel_task(task):
         pass
 
 _SECRET_ENV_NAMES = ("TELEGRAM_BOT_TOKEN", "GEMINI_API_KEY", "OPENAI_API_KEY",
-                     "WEBHOOK_SECRET", "QUIZ_STATUS_TOKEN")
+                     "WEBHOOK_SECRET", "QUIZ_STATUS_TOKEN", "SENTRY_DSN",
+                     "DATABASE_URL")
 def redact(text) -> str:
     """Strip secrets from anything headed to logs / admin alerts."""
     out = str(text or "")
@@ -191,6 +192,216 @@ def _install_log_redaction():
 
 _install_log_redaction()
 
+# ---------- optional Sentry (only if SENTRY_DSN is set) ----------
+# sentry-sdk is small (~1 MB wheel); without a DSN nothing is imported or
+# sent. PII is off, tracing off, log-event capture off (manual capture in
+# error_handler only), and every event is scrubbed through redact() so a
+# bot token / API key / DATABASE_URL can never leave in a stack trace.
+SENTRY_ENABLED = False
+def _sentry_before_send(event, hint):
+    def scrub(obj):
+        if isinstance(obj, str): return redact(obj)
+        if isinstance(obj, dict): return {k: scrub(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)): return [scrub(v) for v in obj]
+        return obj
+    try: return scrub(event)
+    except Exception: return None
+def _init_sentry():
+    global SENTRY_ENABLED
+    dsn = (os.getenv("SENTRY_DSN") or "").strip()
+    if not dsn:
+        return False
+    try:
+        import sentry_sdk
+        from sentry_sdk.integrations.logging import LoggingIntegration
+        sentry_sdk.init(
+            dsn=dsn, send_default_pii=False, traces_sample_rate=0.0,
+            environment=os.getenv("SENTRY_ENVIRONMENT", "production"),
+            release=os.getenv("SENTRY_RELEASE") or None,
+            before_send=_sentry_before_send,
+            integrations=[LoggingIntegration(level=logging.INFO,
+                                             event_level=None)])
+        SENTRY_ENABLED = True
+        log.info("Sentry error reporting enabled")
+    except Exception:
+        log.exception("Sentry init failed; continuing without it")
+    return SENTRY_ENABLED
+_init_sentry()
+# ---------- extra libraries (lightweight in requirements, heavy guarded)
+# In requirements (small wheels): rapidfuzz, arabic-reshaper, python-bidi,
+# tenacity, cachetools, apscheduler, qrcode, loguru, prometheus-client.
+# Guarded/optional (requirements-optional.txt, code works without them):
+# matplotlib (Pillow chart fallback), ocrmypdf (own OCR fallback),
+# scikit-learn (TF-IDF implemented in stdlib; sklearn+scipy+numpy is
+# ~70MB+ of wheels for the same job on Render free).
+def _optional_import(name):
+    try:
+        __import__(name); return True
+    except Exception:
+        return False
+LIB_FLAGS = {name: _optional_import(mod) for name, mod in [
+    ("rapidfuzz", "rapidfuzz"), ("arabic_reshaper", "arabic_reshaper"),
+    ("python_bidi", "bidi"), ("tenacity", "tenacity"),
+    ("cachetools", "cachetools"), ("apscheduler", "apscheduler"),
+    ("matplotlib", "matplotlib"), ("qrcode", "qrcode"),
+    ("loguru", "loguru"), ("prometheus", "prometheus_client"),
+    ("ocrmypdf", "ocrmypdf"), ("sklearn", "sklearn")]}
+_METRICS = {}
+_metrics_lock = threading.Lock()
+_PROM = {}
+if LIB_FLAGS["prometheus"]:
+    try:
+        from prometheus_client import Counter as _PromCounter
+        _PROM["errors"] = _PromCounter("quiz_errors_total", "Unhandled errors")
+        _PROM["llm"] = _PromCounter("quiz_llm_requests_total",
+                                    "LLM requests", ["provider", "status"])
+        _PROM["cache"] = _PromCounter("quiz_cache_total", "Cache", ["result"])
+    except Exception:
+        _PROM = {}
+def _metric(name, labels=None, value=1):
+    key = name + (str(sorted((labels or {}).items())) if labels else "")
+    with _metrics_lock:
+        _METRICS[key] = _METRICS.get(key, 0) + value
+    try:
+        if name == "errors" and "errors" in _PROM: _PROM["errors"].inc(value)
+        elif name == "llm" and "llm" in _PROM:
+            _PROM["llm"].labels(**(labels or {})).inc(value)
+        elif name == "cache" and "cache" in _PROM:
+            _PROM["cache"].labels(**(labels or {})).inc(value)
+    except Exception:
+        pass
+def metrics_text():
+    if _PROM:
+        try:
+            from prometheus_client import generate_latest
+            return generate_latest().decode()
+        except Exception:
+            pass
+    lines = ["# quiz bot metrics (prometheus text format)"]
+    with _metrics_lock:
+        items = sorted(_METRICS.items())
+    for key, val in items:
+        lines.append(f"quiz_{key} {val}")
+    lines.append(f"quiz_uptime_seconds {int(time.time() - START_TIME)}")
+    lines.append(f"quiz_errors_since_start {ERROR_COUNT}")
+    return "\n".join(lines) + "\n"
+def _init_loguru():
+    """Optional loguru sink (QUIZ_LOGURU=1): structured stderr logs with
+    the same secret redaction. Off by default; stdlib logging stays."""
+    if os.getenv("QUIZ_LOGURU", "0") != "1" or not LIB_FLAGS["loguru"]:
+        return False
+    try:
+        import sys as _sys
+        from loguru import logger as _logger
+        def _sink(message):
+            _sys.stderr.write(redact(str(message)))
+        _logger.remove()
+        _logger.add(_sink, level="INFO",
+                    format="{time:YYYY-MM-DD HH:mm:ss} {level} {message}")
+        class _Intercept(logging.Handler):
+            def emit(self, record):
+                _logger.opt(depth=6).log(record.levelname,
+                                         redact(record.getMessage()))
+        logging.getLogger().addHandler(_Intercept())
+        log.info("loguru sink enabled")
+        return True
+    except Exception:
+        log.exception("loguru init failed; stdlib logging only")
+        return False
+_init_loguru()
+def shape_arabic_text(text):
+    """Reshape + bidi-order Arabic for image rendering (charts/QR labels).
+    No-op when arabic-reshaper/python-bidi are absent."""
+    text = str(text or "")
+    if not re.search(r"[\u0600-\u06FF]", text):
+        return text
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+        return get_display(arabic_reshaper.reshape(text))
+    except Exception:
+        return text
+def fuzzy_ratio(a, b):
+    """0..1 fuzzy similarity: rapidfuzz token-set when present, difflib
+    fallback. Catches reworded duplicates TF-IDF misses on short text."""
+    a, b = str(a or ""), str(b or "")
+    if not a or not b:
+        return 0.0
+    try:
+        from rapidfuzz import fuzz
+        return fuzz.token_set_ratio(a, b) / 100.0
+    except Exception:
+        import difflib
+        return difflib.SequenceMatcher(None, a.lower(), b.lower()).ratio()
+def qr_png_bytes(link, label=""):
+    """QR PNG for referral/class invite links (qrcode lib, Pillow label
+    with shaped Arabic). Returns bytes or None."""
+    try:
+        import qrcode
+        img = qrcode.make(link).convert("RGB")
+        if label:
+            from PIL import Image, ImageDraw
+            canvas = Image.new("RGB", (img.width, img.height + 60), "white")
+            canvas.paste(img, (0, 0))
+            draw = ImageDraw.Draw(canvas)
+            text = shape_arabic_text(label)
+            draw.text((img.width // 2, img.height + 18), text,
+                      fill="black", anchor="ma")
+            img = canvas
+        buf = io.BytesIO(); img.save(buf, format="PNG")
+        return buf.getvalue()
+    except Exception:
+        log.exception("qr generation failed"); return None
+def progress_chart_png(rows):
+    """Progress chart PNG: matplotlib when installed, else a Pillow bar
+    chart (same data, no heavy dependency). rows: oldest->newest pcts."""
+    pcts = [max(0, min(100, int(r))) for r in rows or []]
+    if not pcts:
+        return None
+    if LIB_FLAGS["matplotlib"]:
+        try:
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+            fig, ax = plt.subplots(figsize=(7, 3.2), dpi=140)
+            ax.plot(range(1, len(pcts) + 1), pcts, marker="o", color="#2563eb")
+            ax.fill_between(range(1, len(pcts) + 1), pcts, alpha=0.15)
+            ax.set_ylim(0, 100); ax.set_ylabel("%"); ax.grid(alpha=0.3)
+            ax.set_title(shape_arabic_text("تقدمك في الاختبارات"))
+            buf = io.BytesIO(); fig.savefig(buf, format="PNG",
+                                           bbox_inches="tight")
+            plt.close(fig)
+            return buf.getvalue()
+        except Exception:
+            log.exception("matplotlib chart failed; Pillow fallback")
+    try:
+        from PIL import Image, ImageDraw
+        w, h, pad = 900, 420, 60
+        img = Image.new("RGB", (w, h), "white")
+        d = ImageDraw.Draw(img)
+        d.text((w // 2, 18), shape_arabic_text("تقدمك في الاختبارات"),
+               fill="black", anchor="ma")
+        bw = max(18, (w - 2 * pad) // max(1, len(pcts)) - 8)
+        for i, pct in enumerate(pcts):
+            x = pad + i * (bw + 8)
+            bh = int((h - 2 * pad) * pct / 100)
+            d.rectangle([x, h - pad - bh, x + bw, h - pad], fill="#2563eb")
+            d.text((x + bw // 2, h - pad - bh - 16), str(pct),
+                   fill="black", anchor="ma")
+        d.line([pad, h - pad, w - pad, h - pad], fill="black")
+        buf = io.BytesIO(); img.save(buf, format="PNG")
+        return buf.getvalue()
+    except Exception:
+        log.exception("progress chart failed"); return None
+
+def _capture_exception(exc):
+    if SENTRY_ENABLED and exc is not None:
+        try:
+            import sentry_sdk
+            sentry_sdk.capture_exception(exc)
+        except Exception:
+            pass
+
 def rate_allowed(user_id, bucket, limit, window_seconds):
     """Sliding-window per-user rate limit. Returns (ok, retry_after_seconds)."""
     if is_admin(user_id):
@@ -212,9 +423,111 @@ def rate_allowed(user_id, bucket, limit, window_seconds):
         return True, 0
 
 # ---------- storage (results / leaderboard / mistakes) ----------
+# SQLite by default (QUIZ_DB_PATH). If DATABASE_URL is set, PostgreSQL via
+# psycopg (small binary wheel, no server needed in the image) is used
+# instead, so balances/results survive Render redeploys without a paid
+# disk. The SQL in this file is written once in SQLite dialect and
+# translated here (? -> %s, INSERT OR IGNORE -> ON CONFLICT DO NOTHING,
+# date('now'), scalar MAX, DDL types). If DATABASE_URL is set but
+# unreachable at startup, the bot falls back to SQLite and says so in
+# /status (db_type) instead of crashing -- fix the URL and redeploy.
 _db_lock = threading.Lock()
+DATABASE_URL = (os.getenv("DATABASE_URL") or os.getenv("QUIZ_DATABASE_URL")
+                or "").strip()
+_PG_ENABLED = bool(DATABASE_URL)
+_PG_FALLBACK = False
+try:
+    import psycopg as _psycopg
+    from psycopg.rows import dict_row as _pg_dict_row
+    DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError, _psycopg.errors.UniqueViolation)
+except Exception:
+    _psycopg = None
+    DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError,)
+
+def db_type():
+    if _PG_ENABLED: return "postgresql"
+    return "sqlite-fallback" if _PG_FALLBACK else "sqlite"
+
+class _Row(dict):
+    """dict row that also supports r[0] like sqlite3.Row."""
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return list(self.values())[key]
+        return super().__getitem__(key)
+
+def _pg_translate(sql):
+    sql = sql.strip()
+    ignore = False
+    if re.match(r"(?i)INSERT\s+OR\s+IGNORE\s+INTO\b", sql):
+        sql = re.sub(r"(?i)^INSERT\s+OR\s+IGNORE\s+INTO\b",
+                     "INSERT INTO", sql)
+        ignore = True
+    sql = sql.replace("date('now')", "CURRENT_DATE::text")
+    sql = re.sub(r"\bMAX\(([^(),]+),", r"GREATEST(\1,", sql)
+    sql = sql.replace("excluded.", "EXCLUDED.")
+    if re.match(r"(?i)ALTER\s+TABLE\s+\w+\s+ADD\s+COLUMN\b", sql) \
+            and "IF NOT EXISTS" not in sql.upper():
+        sql = re.sub(r"(?i)(ADD\s+COLUMN)\b", r"\1 IF NOT EXISTS", sql)
+    if re.match(r"(?i)CREATE\s+TABLE", sql):
+        sql = re.sub(r"(?i)\bINTEGER\s+PRIMARY\s+KEY\b",
+                     "BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY", sql)
+        sql = re.sub(r"(?i)\bINTEGER\b", "BIGINT", sql)
+    sql = sql.replace("?", "%s")
+    if ignore:
+        sql += " ON CONFLICT DO NOTHING"
+    return sql
+
+class _PgCursor:
+    def __init__(self, cur):
+        self._cur = cur
+        self.rowcount = cur.rowcount
+        self.lastrowid = None
+    def fetchone(self):
+        r = self._cur.fetchone()
+        return _Row(r) if r is not None else None
+    def fetchall(self):
+        return [_Row(r) for r in self._cur.fetchall()]
+
+class _PgConn:
+    """Minimal sqlite3-connection shim over psycopg: execute/executescript
+    + context manager commit/rollback, so all call sites stay unchanged."""
+    def __init__(self, conn):
+        self._conn = conn
+    def execute(self, sql, params=()):
+        translated = _pg_translate(sql)
+        returning = bool(re.match(
+            r"(?i)INSERT\s+INTO\s+(support_tickets|results|mistakes|payments|"
+            r"usage|ledger|referrals)\b", translated)) \
+            and "ON CONFLICT" not in translated.upper()
+        if returning:
+            translated += " RETURNING id"
+        cur = self._conn.execute(translated, tuple(params or ()))
+        wrapped = _PgCursor(cur)
+        if returning:
+            row = cur.fetchone()
+            wrapped.lastrowid = row["id"] if row else None
+        return wrapped
+    def executescript(self, script):
+        for stmt in script.split(";"):
+            if stmt.strip():
+                self.execute(stmt)
+    def __enter__(self):
+        return self
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type: self._conn.rollback()
+            else: self._conn.commit()
+        finally:
+            self._conn.close()
+        return False
 
 def db():
+    if _PG_ENABLED:
+        if _psycopg is None:
+            raise RuntimeError("DATABASE_URL set but psycopg not installed")
+        conn = _psycopg.connect(DATABASE_URL, connect_timeout=10,
+                                row_factory=_pg_dict_row)
+        return _PgConn(conn)
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=30000")
@@ -222,9 +535,21 @@ def db():
     return conn
 
 def init_db():
+    global _PG_ENABLED, _PG_FALLBACK
+    if _PG_ENABLED:
+        try:
+            with db() as c:
+                c.execute("SELECT 1").fetchone()
+            log.info("PostgreSQL storage enabled via DATABASE_URL")
+        except Exception as e:
+            _PG_ENABLED, _PG_FALLBACK = False, True
+            log.exception("DATABASE_URL unreachable; falling back to SQLite "
+                          "(fix DATABASE_URL and redeploy for durable data)")
+            _capture_exception(e)
     try:
-        d = os.path.dirname(os.path.abspath(DB_PATH))
-        os.makedirs(d, exist_ok=True)
+        if not _PG_ENABLED:
+            d = os.path.dirname(os.path.abspath(DB_PATH))
+            os.makedirs(d, exist_ok=True)
         with _db_lock, db() as c:
             c.executescript("""
             CREATE TABLE IF NOT EXISTS results(
@@ -265,6 +590,11 @@ def init_db():
             CREATE TABLE IF NOT EXISTS support_tickets(
               id INTEGER PRIMARY KEY, user_id INTEGER, name TEXT, username TEXT,
               text TEXT, status TEXT DEFAULT 'open', created TEXT);
+            CREATE TABLE IF NOT EXISTS review_items(
+              user_id INTEGER, item_key TEXT, kind TEXT, front TEXT, back TEXT,
+              fsrs_state TEXT, due TEXT, reps INTEGER DEFAULT 0,
+              lapses INTEGER DEFAULT 0, updated TEXT,
+              PRIMARY KEY(user_id, item_key));
             """)
             c.executescript("""
             CREATE INDEX IF NOT EXISTS idx_usage_user_created ON usage(user_id, created);
@@ -274,6 +604,7 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_classes_owner ON classes(owner_id);
             CREATE INDEX IF NOT EXISTS idx_members_user ON class_members(user_id);
             CREATE INDEX IF NOT EXISTS idx_support_status ON support_tickets(status, id);
+            CREATE INDEX IF NOT EXISTS idx_review_due ON review_items(user_id, due);
             """)
             for col, ddl in [("difficulty", "ALTER TABLE results ADD COLUMN difficulty TEXT DEFAULT 'medium'"),
                              ("language", "ALTER TABLE users ADD COLUMN language TEXT DEFAULT 'auto'"),
@@ -288,8 +619,9 @@ def init_db():
                              ("last_reengaged", "ALTER TABLE users ADD COLUMN last_reengaged TEXT")]:
                 try: c.execute(ddl)
                 except Exception: pass
-        try: os.chmod(DB_PATH, 0o600)
-        except Exception: pass
+        if not _PG_ENABLED:
+            try: os.chmod(DB_PATH, 0o600)
+            except Exception: pass
     except Exception:
         log.exception("DB init failed; results/leaderboard/mistakes disabled")
 
@@ -315,6 +647,7 @@ def save_mistake(user_id, name, q, chosen):
             c.execute("DELETE FROM mistakes WHERE user_id=? AND id NOT IN"
                       " (SELECT id FROM mistakes WHERE user_id=? ORDER BY id DESC LIMIT 100)",
                       (user_id, user_id))
+        record_review(user_id, "mistake", q.text, _mistake_back(q), "again")
     except Exception:
         log.exception("save_mistake failed")
 
@@ -342,6 +675,121 @@ def clear_mistakes(user_id):
             c.execute("DELETE FROM mistakes WHERE user_id=?", (user_id,))
     except Exception:
         log.exception("clear_mistakes failed")
+
+# ---------- FSRS spaced repetition (flashcards + mistakes) ----------
+# fsrs (py-fsrs) is a tiny pure-Python package (~30 KB wheel, the same
+# algorithm family Anki uses): no model download, negligible RAM. Every
+# flashcard self-rating (know/don't) and every mistake outcome feeds it;
+# due items surface under حسابي وتقدمي ← مراجعة اليوم. If the package is
+# ever missing, a simple doubling-interval fallback keeps scheduling
+# working instead of breaking the bot.
+try:
+    import fsrs as _fsrs
+    _FSRS_SCHEDULER = _fsrs.Scheduler()
+except Exception:
+    _fsrs = None
+    _FSRS_SCHEDULER = None
+
+def _review_key(kind, front, back):
+    raw = f"{kind}\x00{(front or '').strip().lower()}\x00{(back or '').strip().lower()}"
+    return hashlib.sha256(raw.encode("utf-8", "ignore")).hexdigest()[:32]
+
+def _fsrs_next_state(prev_json, rating_name, now=None):
+    """Return (state_json, due_iso). rating: again|hard|good|easy."""
+    now = now or datetime.now(timezone.utc)
+    if _fsrs is not None:
+        try:
+            card = _fsrs.Card.from_dict(json.loads(prev_json)) if prev_json \
+                else _fsrs.Card()
+            rating = {"again": _fsrs.Rating.Again, "hard": _fsrs.Rating.Hard,
+                      "good": _fsrs.Rating.Good,
+                      "easy": _fsrs.Rating.Easy}[rating_name]
+            card, _log = _FSRS_SCHEDULER.review_card(card, rating,
+                                                     review_datetime=now)
+            state = card.to_dict()
+            return json.dumps(state), state["due"]
+        except Exception:
+            log.exception("fsrs review failed; interval fallback")
+    # Fallback: again -> 10 min, then 1/3/7/16/35... days by reps.
+    try: prev = json.loads(prev_json) if prev_json else {}
+    except Exception: prev = {}
+    reps = int(prev.get("fallback_reps", 0))
+    if rating_name == "again":
+        due = now + timedelta(minutes=10); reps = 0
+    else:
+        days = [1, 3, 7, 16, 35, 75][min(reps, 5)]
+        if rating_name == "hard": days = max(1, days // 2)
+        if rating_name == "easy": days *= 2
+        due = now + timedelta(days=days); reps += 1
+    state = {"fallback_reps": reps, "due": due.isoformat()}
+    return json.dumps(state), state["due"]
+
+def record_review(user_id, kind, front, back, rating_name):
+    """Upsert one FSRS item. Returns due ISO or '' on failure (never raises
+    into the quiz/card flow)."""
+    front, back = (front or "").strip()[:1000], (back or "").strip()[:2000]
+    if not user_id or not front:
+        return ""
+    key = _review_key(kind, front, back)
+    try:
+        with _db_lock, db() as c:
+            row = c.execute(
+                "SELECT fsrs_state,reps,lapses FROM review_items"
+                " WHERE user_id=? AND item_key=?", (user_id, key)).fetchone()
+            state_json, due = _fsrs_next_state(
+                row["fsrs_state"] if row else "", rating_name)
+            reps = (row["reps"] if row else 0) + 1
+            lapses = (row["lapses"] if row else 0) + \
+                (1 if rating_name == "again" else 0)
+            if row:
+                c.execute("UPDATE review_items SET kind=?,front=?,back=?,"
+                          "fsrs_state=?,due=?,reps=?,lapses=?,updated=?"
+                          " WHERE user_id=? AND item_key=?",
+                          (kind, front, back, state_json, due, reps, lapses,
+                           _now(), user_id, key))
+            else:
+                c.execute("INSERT INTO review_items(user_id,item_key,kind,"
+                          "front,back,fsrs_state,due,reps,lapses,updated)"
+                          " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                          (user_id, key, kind, front, back, state_json, due,
+                           reps, lapses, _now()))
+            # Bound growth: keep the 1000 most recently updated per user.
+            c.execute("DELETE FROM review_items WHERE user_id=? AND item_key"
+                      " NOT IN (SELECT item_key FROM review_items"
+                      " WHERE user_id=? ORDER BY updated DESC LIMIT 1000)",
+                      (user_id, user_id))
+        return due
+    except Exception:
+        log.exception("record_review failed"); return ""
+
+def get_due_reviews(user_id, limit=20):
+    try:
+        with _db_lock, db() as c:
+            return c.execute(
+                "SELECT * FROM review_items WHERE user_id=? AND due<=?"
+                " ORDER BY due LIMIT ?",
+                (user_id, datetime.now(timezone.utc).isoformat(),
+                 limit)).fetchall()
+    except Exception:
+        log.exception("get_due_reviews failed"); return []
+
+def due_review_count(user_id):
+    try:
+        with _db_lock, db() as c:
+            return c.execute(
+                "SELECT COUNT(*) n FROM review_items WHERE user_id=?"
+                " AND due<=?",
+                (user_id, datetime.now(timezone.utc).isoformat())
+                ).fetchone()["n"]
+    except Exception:
+        return 0
+
+def _mistake_back(q):
+    try:
+        return (q.options[q.correct] + ("\n" + q.explanation
+                if q.explanation else ""))[:2000]
+    except Exception:
+        return ""
 
 
 # ---------- wallet / credits / limits ----------
@@ -757,9 +1205,28 @@ def truncation_warning_text(original_chars=0, selected_chars=0, ui="ar"):
     return (f"⚠️ المحتوى طويل: النص الأصلي {original_chars:,} حرف، فاخترت أهم أجزائه "
             f"موزعة على كامل الملف حتى {selected_chars:,} حرف بدل رفضه.\n")
 
+def extraction_note_text(meta, ui="ar"):
+    """Transparency note when a PDF needed OCR/repair (broken font
+    encoding), shown with the pre-charge cost message."""
+    meta = meta or {}
+    method = meta.get("extraction_method") or ""
+    if method == "ocr":
+        pages, total = meta.get("ocr_pages") or 0, meta.get("pdf_pages") or 0
+        if ui == "en":
+            return (f"⚠️ This PDF's text layer uses a broken font encoding, "
+                    f"so I read {pages} of {total} rendered pages with OCR "
+                    f"instead of generating from garbled symbols.\n")
+        return (f"⚠️ نص هذا الـPDF مخزن بترميز خط مكسور، فقرأت {pages} من "
+                f"{total} صفحة مرسومة بـOCR بدل توليد أسئلة من رموز مشوهة.\n")
+    if method.startswith("alt:") or method == "repaired":
+        return ("ℹ️ I repaired this file's text encoding before reading it.\n"
+                if ui == "en" else
+                "ℹ️ أصلحت ترميز نص هذا الملف قبل قراءته.\n")
+    return ""
+
 def cost_preview_text(mode, count, breakdown, is_image, ui="ar",
                       text_chars=0, balance=None, admin=False,
-                      original_text_chars=0):
+                      original_text_chars=0, extraction_note=""):
     """Cost shown BEFORE generation (and before charging): base + size fee
     for content beyond the included base, so a long text is never a
     surprise deduction. Long material is smart-selected, warned about in
@@ -767,7 +1234,8 @@ def cost_preview_text(mode, count, breakdown, is_image, ui="ar",
     pages/file size."""
     total = cost_for(mode, count, is_image, breakdown["total"])
     label = cost_breakdown_text(mode, count, is_image, breakdown, ui)
-    warning = truncation_warning_text(original_text_chars, text_chars, ui)
+    warning = extraction_note + truncation_warning_text(
+        original_text_chars, text_chars, ui)
     if admin:
         return warning + ("🪙 أدمن: بدون خصم ∞ — أجهز… ⏳" if ui != "en"
                 else "🪙 Admin: no charge ∞ — preparing… ⏳")
@@ -805,6 +1273,7 @@ class Card:
     evidence: str = ""
     verified: bool = False
     evidence_ok: bool = False
+    review_kind: str = "card"       # FSRS item kind (card|mistake)
 
 @dataclass
 class Session:
@@ -854,6 +1323,61 @@ _SELECT_MARKERS = [
     (1.4, r"(?im)^\s*(?:q|question|س|سؤال|a|answer|ج|جواب|إجابة)\s*\d*\s*[:.)\-]|[؟?]"),
     (1.2, r"[|\t]"),
 ]
+
+# ---------- lightweight semantic similarity (TF-IDF) ----------
+# sentence-transformers was evaluated and rejected for Render free: it
+# pulls torch+transformers (hundreds of MB) plus a model download and
+# RAM the free tier does not have. Instead: sparse TF-IDF over word
+# unigrams/bigrams + character 3-5 grams (helps Arabic morphology and
+# spelling variants), cosine similarity, pure stdlib, milliseconds.
+_SEM_STOP = {"في", "من", "إلى", "على", "أن", "ما", "لا", "هو", "هي", "هذا",
+             "هذه", "مع", "عن", "بعد", "قبل", "عند", "بين", "كل", "أي",
+             "the", "of", "and", "to", "in", "is", "are", "a", "an", "for",
+             "on", "with", "as", "by", "that", "this", "from", "or", "be"}
+def _sem_tokens(text):
+    s = re.sub(r"[\u064b-\u065f\u0670\u0640]", "", str(text or "").lower())
+    s = re.sub(r"[^\w]+", " ", s)
+    words = [w for w in s.split() if len(w) >= 2 and w not in _SEM_STOP]
+    feats = list(words)
+    feats += [words[i] + " " + words[i + 1] for i in range(len(words) - 1)]
+    for w in words:
+        if len(w) >= 4:
+            feats += ["#" + w[i:i + 3] for i in range(len(w) - 2)]
+    return feats
+
+def _tfidf_vectors(texts):
+    """L2-normalised sparse TF-IDF vectors (dict feature->weight)."""
+    docs = [_sem_tokens(t) for t in texts or []]
+    n = max(1, len(docs))
+    df = {}
+    for feats in docs:
+        for f in set(feats):
+            df[f] = df.get(f, 0) + 1
+    vectors = []
+    for feats in docs:
+        tf = {}
+        for f in feats:
+            tf[f] = tf.get(f, 0) + 1
+        vec = {}
+        for f, count in tf.items():
+            idf = math.log((n + 1) / (df[f] + 0.5)) + 1.0
+            vec[f] = (1.0 + math.log(count)) * max(idf, 0.05)
+        norm = math.sqrt(sum(v * v for v in vec.values())) or 1.0
+        vectors.append({f: v / norm for f, v in vec.items()})
+    return vectors
+
+def _cosine(a, b):
+    if not a or not b:
+        return 0.0
+    if len(a) > len(b):
+        a, b = b, a
+    return sum(v * b.get(f, 0.0) for f, v in a.items())
+
+def semantic_similarity(a, b):
+    """0..1 TF-IDF cosine between two texts (paraphrase-aware enough for
+    dedup/selection; not a neural embedding)."""
+    va, vb = _tfidf_vectors([a, b])
+    return _cosine(va, vb)
 
 def _selection_blocks(text, target=1000):
     """Split long material into ordered blocks without losing structure:
@@ -960,6 +1484,10 @@ def smart_select_text(text, budget=None):
     except Exception:
         term_sets = [set() for _ in blocks]
     scores = [_block_importance(b) for b in blocks]
+    try:
+        block_vectors = _tfidf_vectors(blocks)
+    except Exception:
+        block_vectors = [{} for _ in blocks]
     segments = 12
     seg_of = [min(segments - 1, int(pos * segments / total)) for pos in offsets]
     separator = "\n\n[...]\n\n"
@@ -990,7 +1518,11 @@ def smart_select_text(text, budget=None):
                 continue
             terms = term_sets[i]
             novelty = len(terms - used_terms) / max(1, len(terms))
-            value = scores[i] + 1.6 * novelty
+            # Semantic novelty: penalise blocks that say the same thing
+            # as an already-selected block even in different words.
+            max_sim = max((_cosine(block_vectors[i], block_vectors[j])
+                           for j in selected), default=0.0)
+            value = scores[i] + 1.6 * novelty - 2.5 * max(0.0, max_sim - 0.55)
             if seg_of[i] not in covered_segments:
                 value += 1.0
             value -= len(blocks[i]) / 4000.0
@@ -1020,22 +1552,233 @@ def fit_content_text(text, source_meta=None):
         meta["text_truncated"] = True
     return text, meta
 
-def extract_pdf_meta_detailed(data: bytes):
-    """Return dict(text, pdf_pages, original_text_chars,
-    selected_text_chars, text_truncated).
+# ---------- garbled-text detection / repair ----------
+# Some PDFs (old Arabic books especially) store glyphs in a custom font
+# encoding with no usable ToUnicode map: extraction yields Private-Use
+# codepoints or random CJK-like symbols instead of Arabic, even though
+# the rendered page looks perfect. Generating questions from that is
+# worse than refusing, so extracted text is quality-checked, repaired
+# when the damage is reversible (mojibake, presentation forms, visual
+# order), re-extracted with alternative engines, and finally OCR'd from
+# the rendered pages. Only if all of that fails is the file refused --
+# before any token charge.
+PDF_OCR_MAX_PAGES = _env_int("QUIZ_PDF_OCR_MAX_PAGES", 24, 0, 100)
+_COMMON_CJK = set(
+    "的一是了不在有人我他这个上们来到时大地为子中你说生国年着就那和要她出也得里后自以会家可下而过天去能对小多然于心学么之都好看起发当没成只如事把还用第样道想作种开美总从无情己面最女但现前些所同日手又行意动方期它头经长儿回位分爱老因很给名法间斯知世什两次使身者被高已亲其进此话常与活正感")
+_COMMON_AR_WORDS = {
+    "في", "من", "إلى", "على", "أن", "إن", "ما", "لا", "هو", "هي", "كان",
+    "يكون", "هذا", "هذه", "ذلك", "مع", "عن", "بعد", "قبل", "عند", "لدى",
+    "بين", "غير", "كل", "أي", "ذو", "ذات", "نحو", "لدى", "لدي", "لها",
+    "له", "بها", "به", "فيها", "فيه", "منها", "منه", "عليها", "عليه",
+    "التي", "الذي", "الذين", "لم", "لن", "قد", "لقد", "إذا", "إذ", "لو",
+    "كما", "حتى", "أو", "ثم", "بل", "لكن", "لأن", "بسبب", "يجب", "يمكن",
+}
+_COMMON_EN_WORDS = {
+    "the", "of", "and", "to", "in", "is", "are", "a", "an", "for", "on",
+    "with", "as", "by", "that", "this", "from", "or", "be", "it", "at",
+    "which", "can", "when", "if", "each", "other", "than", "then", "into",
+}
 
-    PDF acceptance is by file size only (checked by the caller) with no
-    page-count limit. Extracted text longer than the processing budget
-    is NOT rejected: important sections across the whole file are
-    smart-selected up to MAX_TEXT_CHARS, and the caller warns the user
-    and shows token cost before generation. Page count feeds pricing.
-    Stored page text is compacted periodically so a highly compressible
-    10 MB PDF cannot exhaust memory while its original length is counted.
-    """
-    if not data[:1024].lstrip().startswith(b"%PDF-"):
-        raise ValueError("⚠️ هذا الملف مو PDF سليم. أرسل ملف PDF صحيح.")
-    from PyPDF2 import PdfReader
-    reader = PdfReader(io.BytesIO(data))
+def text_quality(text, expect_arabic=False):
+    """Score extracted text and flag gibberish (broken font encoding).
+
+    Returns dict(score 0-100, garbled bool, reasons list, ratios...).
+    Legitimate Arabic/English/CJK/code/table material must not flag:
+    CJK only flags with extra damage signals (replacement/private-use
+    chars, near-zero common-character share, or an Arabic filename
+    whose extraction contains almost no Arabic)."""
+    text = text or ""
+    sample = text[:200000]
+    nonspace = [c for c in sample if not c.isspace()]
+    n = len(nonspace)
+    counts = {"arabic": 0, "latin": 0, "cjk": 0, "kana": 0, "hangul": 0,
+              "hebrew": 0, "cyrillic": 0, "greek": 0, "presentation": 0,
+              "private": 0, "replacement": 0, "control": 0, "halfwidth": 0,
+              "mojibake": 0, "digit": 0, "symbol": 0, "letter": 0}
+    common_cjk = 0
+    for c in nonspace:
+        o = ord(c)
+        if c == "\ufffd":
+            counts["replacement"] += 1
+        elif 0xE000 <= o <= 0xF8FF:
+            counts["private"] += 1
+        elif o < 32 or 0x7F <= o <= 0x9F:
+            counts["control"] += 1
+        elif 0xFB50 <= o <= 0xFDFF or 0xFE70 <= o <= 0xFEFF:
+            counts["presentation"] += 1; counts["letter"] += 1
+        elif 0x600 <= o <= 0x6FF or 0x750 <= o <= 0x77F or 0x8A0 <= o <= 0x8FF:
+            counts["arabic"] += 1; counts["letter"] += 1
+        elif 0x4E00 <= o <= 0x9FFF or 0x3400 <= o <= 0x4DBF:
+            counts["cjk"] += 1; counts["letter"] += 1
+            if c in _COMMON_CJK:
+                common_cjk += 1
+        elif 0x3040 <= o <= 0x30FF:
+            counts["kana"] += 1; counts["letter"] += 1
+        elif 0xFF61 <= o <= 0xFF9F:
+            counts["halfwidth"] += 1
+        elif 0xAC00 <= o <= 0xD7AF:
+            counts["hangul"] += 1; counts["letter"] += 1
+        elif 0x590 <= o <= 0x5FF:
+            counts["hebrew"] += 1; counts["letter"] += 1
+        elif 0x400 <= o <= 0x4FF:
+            counts["cyrillic"] += 1; counts["letter"] += 1
+        elif 0x370 <= o <= 0x3FF:
+            counts["greek"] += 1; counts["letter"] += 1
+        elif c in "ØÙÃÂÐÑ":
+            counts["mojibake"] += 1; counts["latin"] += 1; counts["letter"] += 1
+        elif c.isalpha():
+            counts["latin"] += 1; counts["letter"] += 1
+        elif c.isdigit():
+            counts["digit"] += 1
+        else:
+            counts["symbol"] += 1
+    cid_hits = len(re.findall(r"\(cid:\d+\)", sample))
+    letters = max(1, counts["letter"])
+    denom = max(1, n)
+    ratio = {k: v / denom for k, v in counts.items()}
+    script_ratio = {k: counts[k] / letters for k in
+                    ("arabic", "latin", "cjk", "kana", "hangul",
+                     "hebrew", "cyrillic", "greek", "presentation")}
+    words = re.findall(r"[^\W\d_]+", sample.lower(), re.UNICODE)
+    common_hits = sum(1 for w in words
+                      if w in _COMMON_AR_WORDS or w in _COMMON_EN_WORDS)
+    reasons = []
+    if n >= 80:
+        if ratio["private"] > 0.02:
+            reasons.append("private-use glyphs (custom font encoding)")
+        if ratio["replacement"] > 0.01:
+            reasons.append("replacement characters")
+        if ratio["control"] > 0.01:
+            reasons.append("control characters")
+        if cid_hits >= 3 and cid_hits * 8 > n * 0.02:
+            reasons.append("(cid:) glyph placeholders")
+        if script_ratio["presentation"] > 0.25:
+            reasons.append("Arabic presentation forms / visual order")
+        if counts["mojibake"] >= 10 and counts["mojibake"] / letters > 0.03 \
+                and script_ratio["arabic"] < 0.05:
+            reasons.append("mojibake (UTF-8 read as Latin-1)")
+        if script_ratio["cjk"] > 0.45 and script_ratio["arabic"] < 0.05:
+            common_ratio = common_cjk / max(1, counts["cjk"])
+            damage = ratio["replacement"] + ratio["private"] \
+                + ratio["halfwidth"] + ratio["control"]
+            if expect_arabic:
+                reasons.append("Arabic file extracted as CJK-like symbols")
+            elif damage > 0.01:
+                reasons.append("CJK-like symbols with encoding damage")
+            elif counts["cjk"] > 100 and common_ratio < 0.03 \
+                    and script_ratio["kana"] < 0.02:
+                reasons.append("random CJK-like glyphs, not real text")
+        if ratio["symbol"] > 0.45 and ratio["letter"] < 0.35:
+            reasons.append("mostly symbols")
+        if ratio["halfwidth"] > 0.05:
+            reasons.append("halfwidth glyph junk")
+    score = 45.0
+    score += 25.0 * max(script_ratio.values())
+    score += min(15.0, common_hits * 1.5)
+    if counts["cjk"]:
+        score += 15.0 * (common_cjk / max(1, counts["cjk"]))
+    score -= min(60.0, ratio["private"] * 200)
+    score -= min(40.0, ratio["replacement"] * 300)
+    score -= min(30.0, ratio["control"] * 300)
+    score -= min(25.0, script_ratio["presentation"] * 40)
+    score -= min(25.0, (counts["mojibake"] / letters) * 200)
+    score -= min(20.0, ratio["symbol"] * 30)
+    if reasons:
+        score = min(score, 35.0)
+    return {"score": round(max(0.0, min(100.0, score)), 1),
+            "garbled": bool(reasons), "reasons": reasons,
+            "chars": len(text), "nonspace": n,
+            "arabic_ratio": round(script_ratio["arabic"], 3),
+            "cjk_ratio": round(script_ratio["cjk"], 3),
+            "private_ratio": round(ratio["private"], 3),
+            "replacement_ratio": round(ratio["replacement"], 3)}
+
+def is_garbled_text(text, expect_arabic=False):
+    return text_quality(text, expect_arabic=expect_arabic)["garbled"]
+
+def garbled_content_message(ui="ar", ocr_attempted=True):
+    """Refusal shown BEFORE any charge when no readable text exists."""
+    if ui == "en":
+        tried = ("I tried alternative extraction, encoding repair, and "
+                 "OCR of the rendered pages, but could not get enough "
+                 "readable text." if ocr_attempted else
+                 "I tried alternative extraction and encoding repair, "
+                 "but could not get enough readable text.")
+        return ("⚠️ I could not read this file's text: it is stored with "
+                "a broken font encoding (it extracts as garbled symbols "
+                "instead of letters). " + tried + "\n"
+                "Nothing was charged.\n"
+                "Try: send the pages as images 📷, send another copy of "
+                "the PDF (re-exported or OCR'd), or paste the text.")
+    tried = ("وجربت الاستخراج البديل وإصلاح الترميز وقراءة الصفحات بـOCR "
+             "وما طلع نص مقروء كافٍ." if ocr_attempted else
+             "وجربت الاستخراج البديل وإصلاح الترميز وما طلع نص مقروء كافٍ.")
+    return ("⚠️ ما قدرت أقرأ نص هذا الملف: النص مخزن داخله بترميز خط "
+            "مكسور (يطلع رموز مشوهة بدل الحروف). " + tried + "\n"
+            "ما خصمت منك أي توكن.\n"
+            "جرّب: أرسل الصفحات كصور 📷، أو نسخة PDF ثانية (مصدّرة من "
+            "جديد أو ممسوحة OCR)، أو الصق النص مكتوبًا.")
+
+def repair_extracted_text(text):
+    """Try reversible repairs; return the best-scoring candidate.
+
+    Handles UTF-8-as-Latin-1 mojibake, Arabic presentation forms in
+    visual order, reversed Arabic words, (cid:) placeholders and bidi
+    control junk. Private-use/CJK glyph soup is NOT reversible here --
+    that needs OCR of the rendered pages."""
+    import unicodedata
+    text = text or ""
+    if not text.strip():
+        return text
+    base_q = text_quality(text)
+    candidates = [text]
+    cleaned = re.sub(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", text)
+    cleaned = re.sub(r"\(cid:\d+\)", " ", cleaned)
+    candidates.append(unicodedata.normalize("NFKC", cleaned))
+    if any(c in text for c in "ØÙÃÂ"):
+        for enc in ("latin-1", "cp1252"):
+            try:
+                candidates.append(text.encode(enc).decode("utf-8"))
+            except Exception:
+                pass
+    # Arabic presentation forms stored in visual (display) order:
+    # reversing each line then NFKC restores logical order.
+    if base_q["garbled"] or any(0xFB50 <= ord(c) <= 0xFEFF for c in text[:5000]):
+        candidates.append("\n".join(
+            unicodedata.normalize("NFKC", line[::-1])
+            for line in cleaned.splitlines()))
+        candidates.append(re.sub(
+            r"[\u0600-\u06FF]+", lambda m: m.group(0)[::-1], cleaned))
+    best, best_q = text, base_q
+    for cand in candidates[1:]:
+        if not cand or cand == text:
+            continue
+        q = text_quality(cand)
+        better = (not q["garbled"] and best_q["garbled"]) or \
+            q["score"] > best_q["score"] + 3
+        if better:
+            best, best_q = cand, q
+    return best
+
+def _compact_page_parts(parts):
+    """Join page texts, bounding memory on pathological files while
+    counting the original length (smart-select keeps coverage)."""
+    stored, stored_chars, original_chars, compacted = [], 0, 0, False
+    for chunk in parts:
+        original_chars += len(chunk) + 1
+        if chunk.strip():
+            stored.append(chunk)
+            stored_chars += len(chunk) + 1
+        if stored_chars > 900_000:
+            joined = smart_select_text("\n".join(stored), 300_000)
+            stored, stored_chars = [joined], len(joined)
+            compacted = True
+    full = "\n".join(stored)
+    if not compacted:
+        original_chars = len(full)
+    return full, original_chars
+
+def _reader_text(reader, page_indexes=None):
     if getattr(reader, "is_encrypted", False):
         try:
             if not reader.decrypt(""):
@@ -1044,36 +1787,283 @@ def extract_pdf_meta_detailed(data: bytes):
             raise
         except Exception:
             raise ValueError("⚠️ هذا الـPDF محمي بكلمة مرور. أرسل نسخة بدون حماية.")
-    parts, stored_chars, original_chars, compacted = [], 0, 0, False
-    for page in reader.pages:
+    pages = reader.pages
+    indexes = page_indexes if page_indexes is not None else range(len(pages))
+    parts = []
+    for i in indexes:
         try:
-            chunk = page.extract_text() or ""
+            parts.append(pages[i].extract_text() or "")
         except Exception:
-            chunk = ""  # one corrupt page must not kill the whole file
-        original_chars += len(chunk) + 1
-        if chunk.strip():
-            parts.append(chunk)
-            stored_chars += len(chunk) + 1
-        # Bound memory on pathological files: compact what is stored so
-        # far to a representative selection, keep counting the original.
-        if stored_chars > 900_000:
-            compacted_text = smart_select_text("\n".join(parts), 300_000)
-            parts, stored_chars = [compacted_text], len(compacted_text)
-            compacted = True
-    full_text = "\n".join(parts)
-    if not compacted:
-        original_chars = len(full_text)
+            parts.append("")  # one corrupt page must not kill the file
+    return parts, len(pages)
+
+def _extract_with_reader(data, module_name, page_indexes=None):
+    module = __import__(module_name)
+    reader = module.PdfReader(io.BytesIO(data))
+    parts, total = _reader_text(reader, page_indexes)
+    full, original = _compact_page_parts(parts)
+    return full, total, original
+
+def _extract_with_fitz(data, page_indexes=None):
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        import fitz
+    doc = fitz.open(stream=data, filetype="pdf")
+    try:
+        if getattr(doc, "needs_pass", False) and not doc.authenticate(""):
+            raise ValueError("⚠️ هذا الـPDF محمي بكلمة مرور. أرسل نسخة بدون حماية.")
+        indexes = page_indexes if page_indexes is not None \
+            else range(len(doc))
+        parts = []
+        for i in indexes:
+            try:
+                parts.append(doc[i].get_text("text") or "")
+            except Exception:
+                parts.append("")
+        full, original = _compact_page_parts(parts)
+        return full, len(doc), original
+    finally:
+        try:
+            doc.close()
+        except Exception:
+            pass
+
+def _extract_with_pdfminer(data, page_indexes=None):
+    from pdfminer.high_level import extract_text as _miner_extract
+    kwargs = {}
+    if page_indexes is not None:
+        kwargs["page_numbers"] = list(page_indexes)
+    text = _miner_extract(io.BytesIO(data), **kwargs) or ""
+    return text, None, len(text)
+
+_ALT_EXTRACTORS = [
+    ("pypdf", lambda data, idx=None: _extract_with_reader(data, "pypdf", idx)),
+    ("pymupdf", _extract_with_fitz),
+    ("pdfminer", _extract_with_pdfminer),
+]
+
+def _enhance_for_ocr(img, variant="enhanced"):
+    """Pillow enhancement for OCR: upscale small, autocontrast, sharpen,
+    denoise; 'threshold' variant kills light watermarks/backgrounds."""
+    from PIL import ImageOps, ImageFilter
+    img = img.convert("L")
+    if max(img.size) < 1700:
+        scale = min(3.0, 1700 / max(1, max(img.size)))
+        img = img.resize((int(img.width * scale), int(img.height * scale)))
+    img = ImageOps.autocontrast(img)
+    if variant == "threshold":
+        return img.point(lambda p: 255 if p > 190 else 0)
+    img = img.filter(ImageFilter.MedianFilter(size=3))
+    img = img.filter(ImageFilter.UnsharpMask(radius=2, percent=150,
+                                             threshold=3))
+    return img
+
+def _ocr_pil_image(img, psm=None, variants=False):
+    """Tesseract OCR (Arabic+English) on a PIL image. With variants=True
+    (user photos) OCRs enhanced + threshold versions and keeps the more
+    readable result by text_quality."""
+    import pytesseract
+    config = f"--psm {psm}" if psm else ""
+    def run(image):
+        try:
+            return (pytesseract.image_to_string(
+                image, lang="ara+eng", config=config) or "").strip()
+        except Exception:
+            return (pytesseract.image_to_string(
+                image, config=config) or "").strip()
+    if not variants:
+        return run(_enhance_for_ocr(img))
+    best, best_score = "", -1.0
+    for variant in ("enhanced", "threshold"):
+        text = run(_enhance_for_ocr(img, variant))
+        score = text_quality(text)["score"] + min(len(text), 2000) / 100.0
+        if score > best_score:
+            best, best_score = text, score
+    return best
+
+def _ocrmypdf_text(data):
+    """Optional ocrmypdf rescue (QUIZ_OCRMYPDF=1 + package + ghostscript).
+    Heavy: not in default requirements. Returns text or ''."""
+    if os.getenv("QUIZ_OCRMYPDF", "0") != "1" or not LIB_FLAGS["ocrmypdf"]:
+        return ""
+    try:
+        import tempfile, ocrmypdf
+        with tempfile.TemporaryDirectory() as td:
+            src, dst = os.path.join(td, "in.pdf"), os.path.join(td, "out.pdf")
+            with open(src, "wb") as f: f.write(data)
+            ocrmypdf.ocr(src, dst, language=["ara", "eng"],
+                         skip_text=True, progress_bar=False)
+            with open(dst, "rb") as f: out = f.read()
+        text, _pages, _orig = _extract_with_reader(out, "pypdf")
+        return text or ""
+    except Exception:
+        log.exception("ocrmypdf rescue failed"); return ""
+
+def _ocr_pdf_text(data, total_pages):
+    """OCR rendered PDF pages (the fix for broken font encoding: the
+    page renders correctly even when its text layer is glyph soup).
+
+    Returns (text, pages_ocrd, attempted). Pages are evenly sampled
+    across the document when it exceeds PDF_OCR_MAX_PAGES; a 3-page
+    probe runs first so a hopeless file fails fast. Light watermarks
+    are thresholded away before OCR."""
+    if not PDF_OCR_MAX_PAGES or not total_pages:
+        return "", 0, False
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        try:
+            import fitz
+        except ImportError:
+            return "", 0, False
+    try:
+        import pytesseract
+        pytesseract.get_tesseract_version()
+    except Exception:
+        return "", 0, False
+    from PIL import Image
+    if total_pages <= PDF_OCR_MAX_PAGES:
+        indexes = list(range(total_pages))
+    else:
+        indexes = sorted({round(i * (total_pages - 1)
+                                / (PDF_OCR_MAX_PAGES - 1))
+                          for i in range(PDF_OCR_MAX_PAGES)})
+    doc = fitz.open(stream=data, filetype="pdf")
+    parts, done = [], 0
+    try:
+        if getattr(doc, "needs_pass", False) and not doc.authenticate(""):
+            return "", 0, True
+        for pos, i in enumerate(indexes):
+            try:
+                page = doc[i]
+                zoom = max(1.5, min(3.0, 1700 / max(1.0, page.rect.width)))
+                pix = page.get_pixmap(
+                    matrix=fitz.Matrix(zoom, zoom),
+                    colorspace=fitz.csGRAY, alpha=False)
+                img = Image.frombytes("L", (pix.width, pix.height),
+                                      pix.samples)
+                # Threshold: black text stays, light diagonal
+                # watermarks (common in old Arabic books) disappear.
+                img = img.point(lambda p: 255 if p > 190 else 0)
+                parts.append(_ocr_pil_image(img, psm=6))
+            except Exception:
+                log.warning("PDF OCR page %s failed", i)
+                parts.append("")
+            done += 1
+            if pos == 2:  # probe: 3 pages must yield readable text
+                probe = "\n".join(parts)
+                if len(probe.strip()) < 150 or is_garbled_text(probe):
+                    return "", done, True
+    finally:
+        try:
+            doc.close()
+        except Exception:
+            pass
+    return "\n".join(p for p in parts if p.strip()), done, True
+
+def extract_pdf_meta_detailed(data: bytes, filename="", ui="ar"):
+    """Return dict(text, pdf_pages, original_text_chars,
+    selected_text_chars, text_truncated, extraction_method, ...).
+
+    PDF acceptance is by file size only (checked by the caller) with no
+    page-count limit. Extracted text longer than the processing budget
+    is NOT rejected: important sections across the whole file are
+    smart-selected up to MAX_TEXT_CHARS, and the caller warns the user
+    and shows token cost before generation. Page count feeds pricing.
+
+    Garbled extraction (broken Arabic font encoding -> private-use or
+    CJK-like glyph soup) is detected and never generated from: repair
+    is tried, then alternative extractors (pypdf / PyMuPDF / pdfminer,
+    probed on sample pages first), then OCR of the rendered pages.
+    If nothing readable comes out, ValueError with a clear message is
+    raised before any token charge."""
+    if not data[:1024].lstrip().startswith(b"%PDF-"):
+        raise ValueError("⚠️ هذا الملف مو PDF سليم. أرسل ملف PDF صحيح.")
+    expect_arabic = bool(re.search(r"[\u0600-\u06FF]", filename or ""))
+    # Primary extractor (PyPDF2; pypdf if PyPDF2 is unavailable).
+    try:
+        raw, total_pages, original_chars = _extract_with_reader(data, "PyPDF2")
+    except ImportError:
+        raw, total_pages, original_chars = _extract_with_reader(data, "pypdf")
+    full_text = raw
+    method = "text"
+    text = repair_extracted_text(full_text)
+    if text != full_text:
+        method = "repaired"
+        full_text, original_chars = text, max(original_chars, len(text))
+    quality = text_quality(full_text, expect_arabic=expect_arabic)
+    if quality["garbled"] or len(full_text.strip()) < 100:
+        log.warning("PDF extraction weak/garbled: %s", quality)
+        # Alternative extractors, probed on sample pages first so a
+        # 135-page glyph-soup file does not pay three full extractions.
+        probe_idx = list(range(min(2, max(0, total_pages - 1)),
+                               min(total_pages, 12))) or [0]
+        best_alt, best_alt_q = "", None
+        for name, extractor in _ALT_EXTRACTORS:
+            try:
+                probe, _, _ = extractor(data, probe_idx)
+            except ValueError:
+                raise
+            except Exception as e:
+                log.warning("alt extractor %s unavailable/failed: %s",
+                            name, redact(e))
+                continue
+            probe = repair_extracted_text(probe or "")
+            probe_q = text_quality(probe, expect_arabic=expect_arabic)
+            if probe_q["garbled"] or len(probe.strip()) < 150:
+                continue
+            try:
+                alt_raw, _, _ = extractor(data)
+            except Exception as e:
+                log.warning("alt extractor %s full failed: %s",
+                            name, redact(e))
+                continue
+            alt_text, alt_original = _compact_page_parts(
+                repair_extracted_text(alt_raw or "").split("\n"))
+            alt_q = text_quality(alt_text, expect_arabic=expect_arabic)
+            if not alt_q["garbled"] and len(alt_text.strip()) >= 100 and \
+                    (best_alt_q is None
+                     or alt_q["score"] > best_alt_q["score"]):
+                best_alt, best_alt_q = alt_text, alt_q
+                original_chars = max(original_chars, alt_original)
+                method = f"alt:{name}"
+        if best_alt:
+            full_text, quality = best_alt, best_alt_q
+    ocr_pages, ocr_attempted, ocr_sampled = 0, False, False
+    if quality["garbled"] or len(full_text.strip()) < 100:
+        _omy = _ocrmypdf_text(data)
+        if _omy and len(_omy.strip()) >= 100 and not is_garbled_text(_omy):
+            full_text, quality, method = _omy, text_quality(_omy), "ocrmypdf"
+    if quality["garbled"] or len(full_text.strip()) < 100:
+        ocr_text, ocr_pages, ocr_attempted = _ocr_pdf_text(data, total_pages)
+        ocr_sampled = bool(ocr_pages and total_pages > ocr_pages)
+        if ocr_text and len(ocr_text.strip()) >= 100 \
+                and not is_garbled_text(ocr_text):
+            full_text = ocr_text
+            original_chars = max(original_chars, len(ocr_text))
+            quality = text_quality(full_text)
+            method = "ocr"
+    if quality["garbled"] or len(full_text.strip()) < 100:
+        if quality["garbled"] or ocr_attempted:
+            raise ValueError(garbled_content_message(
+                ui, ocr_attempted=ocr_attempted))
+        # Short but clean text: caller shows its insufficient-text note.
     selected = smart_select_text(full_text, MAX_TEXT_CHARS) \
         if len(full_text) > MAX_TEXT_CHARS else full_text
-    return {"text": selected, "pdf_pages": len(reader.pages),
+    return {"text": selected, "pdf_pages": total_pages,
             "original_text_chars": original_chars,
             "selected_text_chars": len(selected),
-            "text_truncated": original_chars > len(selected)}
+            "text_truncated": original_chars > len(selected) or ocr_sampled,
+            "extraction_method": method,
+            "ocr_pages": ocr_pages, "ocr_sampled": ocr_sampled,
+            "text_quality": quality["score"]}
 
-def extract_pdf_meta(data: bytes):
+def extract_pdf_meta(data: bytes, filename=""):
     """Return (selected_text, page_count); page count feeds size pricing.
-    Long extracted text is smart-selected, never rejected for length."""
-    info = extract_pdf_meta_detailed(data)
+    Long extracted text is smart-selected, never rejected for length;
+    garbled extraction is repaired/OCR'd or refused (ValueError)."""
+    info = extract_pdf_meta_detailed(data, filename=filename)
     return info["text"], info["pdf_pages"]
 
 def extract_pdf(data: bytes) -> str:
@@ -1082,8 +2072,7 @@ def extract_pdf(data: bytes) -> str:
 def ocr_image(data: bytes) -> str:
     """Tesseract OCR (Arabic+English). Needs tesseract binary (in Dockerfile)."""
     try:
-        import pytesseract
-        from PIL import Image, ImageOps
+        from PIL import Image
         Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
         img = Image.open(io.BytesIO(data))
         if img.width * img.height > MAX_IMAGE_PIXELS:
@@ -1095,15 +2084,11 @@ def ocr_image(data: bytes) -> str:
         if max(img.size) < 1600:  # upscale small images for OCR accuracy
             scale = 1600 / max(img.size)
             img = img.resize((int(img.width*scale), int(img.height*scale)))
-        img = ImageOps.autocontrast(img)
-        try:
-            text = pytesseract.image_to_string(img, lang="ara+eng")
-        except Exception:
-            text = pytesseract.image_to_string(img)  # ara data missing -> default
-        return (text or "").strip()[:MAX_TEXT_CHARS]
+        return _ocr_pil_image(img, variants=True)[:MAX_TEXT_CHARS]
     except Exception as e:
         log.warning("OCR failed: %s", redact(e))
         return ""
+
 
 def _gemini_parts(content):
     """OpenAI-style message content -> Gemini parts (text + inline images)."""
@@ -1124,22 +2109,30 @@ def _gemini_parts(content):
                 parts.append({"text": f"[image: {url}]"})
     return parts or [{"text": ""}]
 
-_gen_cache = OrderedDict()
+try:
+    from cachetools import TTLCache as _TTLCache
+    _gen_cache = _TTLCache(maxsize=32, ttl=3600)
+except Exception:
+    _gen_cache = OrderedDict()
 _gen_cache_lock = threading.Lock()
 def _cache_get(key):
     with _gen_cache_lock:
         v = _gen_cache.get(key)
         if v is not None:
-            _gen_cache.move_to_end(key)
+            if isinstance(_gen_cache, OrderedDict):
+                _gen_cache.move_to_end(key)
+            _metric("cache", {"result": "hit"})
             return copy.deepcopy(v)
+    _metric("cache", {"result": "miss"})
     return None
 def _cache_put(key, value):
     if not value: return
     with _gen_cache_lock:
         _gen_cache[key] = copy.deepcopy(value)
-        _gen_cache.move_to_end(key)
-        while len(_gen_cache) > 32:
-            _gen_cache.popitem(last=False)
+        if isinstance(_gen_cache, OrderedDict):
+            _gen_cache.move_to_end(key)
+            while len(_gen_cache) > 32:
+                _gen_cache.popitem(last=False)
 def _cache_key(kind, text, n, difficulty, language):
     h = hashlib.sha256(text.encode('utf-8', 'ignore')).hexdigest()
     return (kind, h, n, difficulty, language,
@@ -1203,6 +2196,38 @@ def _prepare_llm_messages(messages):
         msgs.insert(0, {"role": "system", "content": _LLM_SYSTEM})
     return msgs
 
+def _http_json(req, timeout, provider):
+    """urlopen + JSON with retries (tenacity when present, same manual
+    policy otherwise): only transient 429/5xx/network, 3 attempts,
+    exponential backoff. Non-transient HTTP errors raise immediately."""
+    import urllib.request, urllib.error
+    def attempt():
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r)
+    def transient(exc):
+        if isinstance(exc, urllib.error.HTTPError):
+            return exc.code in (429, 500, 502, 503, 504)
+        return isinstance(exc, (urllib.error.URLError, TimeoutError,
+                                ConnectionError))
+    try:
+        from tenacity import (retry, retry_if_exception, stop_after_attempt,
+                              wait_exponential)
+        return retry(retry=retry_if_exception(transient),
+                     stop=stop_after_attempt(3),
+                     wait=wait_exponential(multiplier=1, min=1, max=4),
+                     reraise=True)(attempt)()
+    except ImportError:
+        last = None
+        for i in range(3):
+            try:
+                return attempt()
+            except Exception as e:
+                last = e
+                if not transient(e) or i == 2:
+                    raise
+                time.sleep(min(4, 2 ** i))
+        raise last
+
 class _ProviderError(RuntimeError):
     def __init__(self, provider, message, status=None):
         super().__init__(f"{provider}: {message}")
@@ -1236,9 +2261,10 @@ def _gemini_request(messages, timeout=60, json_mode=False, max_output_tokens=819
         url, data=json.dumps(body).encode(),
         headers={"x-goog-api-key": key, "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = json.load(r)
+        data = _http_json(req, timeout, "gemini")
+        _metric("llm", {"provider": "gemini", "status": "ok"})
     except urllib.error.HTTPError as e:
+        _metric("llm", {"provider": "gemini", "status": str(e.code)})
         raise _ProviderError("gemini", f"HTTP {e.code}", e.code)
     texts, finish = [], ""
     for cand in data.get("candidates") or []:
@@ -1270,8 +2296,7 @@ def _openai_request(messages, timeout=60, json_mode=False, max_output_tokens=819
         req = urllib.request.Request(
             base + "/chat/completions", data=json.dumps(payload).encode(),
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.load(r)
+        return _http_json(req, timeout, "openai")
     try:
         try:
             data = _call(json_mode)
@@ -2241,7 +3266,11 @@ _CLASSIFY_LABELS = ("vocabulary, definitions, grammar, dialogue, story, science,
     "math, code, table, procedure, history, law, religious, argument, "
     "ready_questions, ready_qa, lecture, slides, comparison, solved_examples, "
     "checklist, recipe, menu_prices, schedule, poetry, general")
-_semantic_cache = {}
+try:
+    from cachetools import TTLCache as _TTLCache2
+    _semantic_cache = _TTLCache2(maxsize=32, ttl=3600)
+except Exception:
+    _semantic_cache = {}
 def _semantic_classify(text, base=None):
     """Semantic multi-label classification via the LLM, merged with the
     deterministic scores. Auto mode only spends a call when the regex
@@ -2470,6 +3499,11 @@ def _select_idea_chunks(chunks, n, weak_terms=None):
         return []
     weak = {_norm_for_dedup(w) for w in (weak_terms or [])}
     core_ids = {e["idea_id"] for e in _coverage_map(chunks, n) if e["target_slots"]}
+    try:
+        chunk_vectors = {ch["id"]: v for ch, v in zip(chunks, _tfidf_vectors(
+            [ch["heading"] + " " + ch["text"] for ch in chunks]))}
+    except Exception:
+        chunk_vectors = {}
     selected, used_terms, covered_segments, covered_core = [], set(), set(), set()
     segments = max(1, min(n, 6))
     pool = list(chunks)
@@ -2492,6 +3526,11 @@ def _select_idea_chunks(chunks, n, weak_terms=None):
                 value += 2.5
             if ch in selected:
                 value -= 3.0
+            elif selected and chunk_vectors:
+                max_sim = max((_cosine(chunk_vectors.get(ch["id"], {}),
+                                       chunk_vectors.get(x["id"], {}))
+                               for x in selected), default=0.0)
+                value -= 3.0 * max(0.0, max_sim - 0.55)  # same idea, other words
             if best_value is None or value > best_value:
                 best, best_value = ch, value
         selected.append(best)
@@ -3195,12 +4234,20 @@ def _review_questions(qs, n, kind='mcq', source="", classification=None,
                            evidence_ok=getattr(q, "evidence_ok", False))
         scored.append((score, clean_q))
     scored.sort(key=lambda item: -item[0])
-    selected, seen_keys, seen_tokens = [], set(), []
+    selected, seen_keys, seen_tokens, seen_vectors, seen_texts = [], set(), [], [], []
     idea_counts, type_counts, position_counts = {}, {}, {}
     concept_counts, evidence_counts = {}, {}
     # TF statements can differ by one key word and flip truth, so their
     # semantic-duplicate bar is much higher than MCQ.
     dup_threshold = 0.92 if kind == "tf" else 0.80
+    sem_threshold = 0.94 if kind == "tf" else 0.72
+    try:
+        _vecs = _tfidf_vectors(
+            [q.text + " " + (q.concept or "") + " " +
+             (q.options[q.correct] if q.options else "") for _sc, q in scored])
+        q_vectors = {id(q): v for (_sc, q), v in zip(scored, _vecs)}
+    except Exception:
+        q_vectors = {}
     pool = list(scored)
     while pool and len(selected) < n:
         best_idx, best_value = None, None
@@ -3211,7 +4258,19 @@ def _review_questions(qs, n, kind='mcq', source="", classification=None,
                     any(_jaccard(tokens, prev_tokens) >= dup_threshold
                         and not (q.concept and prev_concept
                                  and _norm_for_dedup(q.concept) != prev_concept)
-                        for prev_tokens, prev_concept in seen_tokens):
+                        for prev_tokens, prev_concept in seen_tokens) or \
+                    any(fuzzy_ratio(q.text, prev_text)
+                        >= (0.97 if kind == "tf" else 0.90)
+                        and not (q.concept and prev_concept
+                                 and _norm_for_dedup(q.concept) != prev_concept)
+                        for prev_text, prev_concept in seen_texts) or \
+                    any(_cosine(q_vectors.get(id(q), {}), prev_vec)
+                        >= sem_threshold
+                        and not (q.concept and prev_concept
+                                 and _norm_for_dedup(q.concept) != prev_concept
+                                 and _cosine(q_vectors.get(id(q), {}),
+                                             prev_vec) < 0.93)
+                        for prev_vec, prev_concept in seen_vectors):
                 continue
             # Dynamic value: quality, minus repetition of idea/type/answer
             # position, minus true/false imbalance. This keeps the best
@@ -3251,6 +4310,9 @@ def _review_questions(qs, n, kind='mcq', source="", classification=None,
         _score, q = pool.pop(best_idx)
         seen_keys.add(_question_dedup_key(q))
         seen_tokens.append((_token_set(q.text), _norm_for_dedup(q.concept)))
+        seen_vectors.append((q_vectors.get(id(q), {}),
+                             _norm_for_dedup(q.concept)))
+        seen_texts.append((q.text, _norm_for_dedup(q.concept)))
         selected.append(q)
         if getattr(q, "idea_id", 0):
             idea_counts[q.idea_id] = idea_counts.get(q.idea_id, 0) + 1
@@ -3304,7 +4366,12 @@ def _review_cards(cards, n, weak_terms=None, classification=None):
                                    verified=getattr(c, "verified", False),
                                    evidence_ok=getattr(c, "evidence_ok", False))))
     scored.sort(key=lambda item: -item[0])
-    selected, seen, seen_tokens = [], set(), []
+    try:
+        _cvecs = _tfidf_vectors([c.front + " " + c.back for _sc, c in scored])
+        card_vectors = {id(c): v for (_sc, c), v in zip(scored, _cvecs)}
+    except Exception:
+        card_vectors = {}
+    selected, seen, seen_tokens, seen_cvectors, seen_fronts = [], set(), [], [], []
     for score, card in scored:
         if len(selected) >= n:
             break
@@ -3314,10 +4381,24 @@ def _review_cards(cards, n, weak_terms=None, classification=None):
                 any(_jaccard(tokens, prev_tokens) >= 0.75
                     and not (card.concept and prev_concept
                              and _norm_for_dedup(card.concept) != prev_concept)
-                    for prev_tokens, prev_concept in seen_tokens):
+                    for prev_tokens, prev_concept in seen_tokens) or \
+                any(fuzzy_ratio(card.front, prev_front) >= 0.90
+                    and not (card.concept and prev_concept
+                             and _norm_for_dedup(card.concept) != prev_concept)
+                    for prev_front, prev_concept in seen_fronts) or \
+                any(_cosine(card_vectors.get(id(card), {}), prev_vec) >= 0.75
+                    and not (card.concept and prev_concept
+                             and _norm_for_dedup(card.concept) != prev_concept
+                             and _cosine(card_vectors.get(id(card), {}),
+                                         prev_vec) < 0.93)
+                    for prev_vec, prev_concept in seen_cvectors):
             issues += 1
             continue
-        seen.add(key); seen_tokens.append((tokens, _norm_for_dedup(card.concept))); selected.append(card)
+        seen.add(key); seen_tokens.append((tokens, _norm_for_dedup(card.concept)))
+        seen_cvectors.append((card_vectors.get(id(card), {}),
+                              _norm_for_dedup(card.concept)))
+        seen_fronts.append((card.front, _norm_for_dedup(card.concept)))
+        selected.append(card)
     issues += max(0, len(scored) - len(selected))
     return selected, issues
 
@@ -4966,6 +6047,10 @@ def extractive_truefalse(text: str, n: int, difficulty='medium', language='auto'
     return _merge_extractive(structured, qs, n)
 
 def make_questions(text, n, difficulty='medium', language='auto', kind='mcq', cap=None, user_id=None):
+    if is_garbled_text(text):
+        text = repair_extracted_text(text)
+        if is_garbled_text(text):
+            return []  # never generate from gibberish
     n = max(1, min(n, cap or MAX_QUESTIONS))
     if kind == "tf":
         qs = (llm_questions(text, n, difficulty, language, kind="tf", user_id=user_id)
@@ -5015,6 +6100,10 @@ def make_exam_questions(text, n, difficulty='medium', language='auto', cap=None,
     return qs[:n]
 
 def make_cards(text, n, difficulty='medium', language='auto', cap=None, user_id=None):
+    if is_garbled_text(text):
+        text = repair_extracted_text(text)
+        if is_garbled_text(text):
+            return []
     n = max(1, min(n, cap or MAX_QUESTIONS))
     cards = (llm_cards(text, n, difficulty, language, user_id=user_id)
              or extractive_cards(text, n, difficulty, language, user_id=user_id))
@@ -5022,6 +6111,10 @@ def make_cards(text, n, difficulty='medium', language='auto', cap=None, user_id=
     return kept
 
 def make_summary(text, language='auto', user_id=None):
+    if is_garbled_text(text):
+        text = repair_extracted_text(text)
+        if is_garbled_text(text):
+            return garbled_content_message("ar", ocr_attempted=False)
     text = strip_non_study_material(text)
     entries, ratio = _vocab_info(text)
     try:
@@ -5330,6 +6423,8 @@ async def _resolve(key, ctx, chosen, cq=None):
         verdict = "✅ صحيح!"
         if q.mistake_id:
             await asyncio.to_thread(delete_mistake, q.mistake_id, user_id)
+            await asyncio.to_thread(record_review, user_id, "mistake",
+                                    q.text, _mistake_back(q), "good")
     else:
         head = "⏰ انتهى الوقت!" if chosen < 0 else "❌ خطأ."
         verdict = f"{head} الصحيحة: {chr(65+q.correct)}. {q.options[q.correct]}"
@@ -5337,6 +6432,9 @@ async def _resolve(key, ctx, chosen, cq=None):
         if not q.mistake_id:  # retry-mistakes wrong again: keep original row, no dup
             name = display_name(cq.from_user) if cq else ""
             await asyncio.to_thread(save_mistake, user_id, name, q, chosen)
+        else:
+            await asyncio.to_thread(record_review, user_id, "mistake",
+                                    q.text, _mistake_back(q), "again")
     verdict += f"\n{q.explanation}" if q.explanation else \
         f"\n💡 الشرح: الإجابة الصحيحة «{q.options[q.correct]}»."
     body = f"السؤال {s.idx+1}/{len(s.questions)}\n\n{q.text}\n\n{verdict}"
@@ -5544,6 +6642,14 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
     if await _reply_social_or_short(update, text):
         return
     user = update.effective_user
+    if is_garbled_text(text):
+        text = repair_extracted_text(text)
+    if is_garbled_text(text):
+        # Never generate from gibberish; refuse before any charge.
+        await update.message.reply_text(
+            garbled_content_message(ui_lang(user.id), ocr_attempted=False),
+            reply_markup=main_menu_kb(user.id))
+        return
     if count < 1 or count > count_cap(mode, user.id):
         # Over-max request: warn, offer the picker, charge nothing.
         ctx.user_data["last_text"] = text
@@ -5591,7 +6697,8 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
     await update.message.reply_text(cost_preview_text(
         mode, count, breakdown, is_image and charge_processing, ui,
         text_chars=len(text), balance=bal, admin=is_admin(user.id),
-        original_text_chars=meta.get("original_text_chars", len(text))))
+        original_text_chars=meta.get("original_text_chars", len(text)),
+        extraction_note=extraction_note_text(meta, ui)))
     ok, bal = charge(user.id, display_name(user), cost,
                      f"{mode}:{difficulty}:{eff_lang}:chars{len(text)}")
     if not ok:
@@ -5703,6 +6810,10 @@ async def on_card(update, ctx):
             reply_markup=kb)
         return
     if action in ("know", "dont") and d.flipped:
+        await asyncio.to_thread(
+            record_review, cq.from_user.id,
+            getattr(card, "review_kind", "card") or "card",
+            card.front, card.back, "good" if action == "know" else "again")
         if action == "know":
             d.known += 1
         else:
@@ -5784,6 +6895,25 @@ async def retry_mistakes(update, ctx, cq=None):
         message = _NavMessage(cq.message) if cq else update.message
     await begin_quiz_questions(_Shim(), ctx, qs, mode="mistakes")
 
+async def due_reviews_cmd(update, ctx):
+    """FSRS due items as a flashcard deck (free: no generation, no charge)."""
+    if blocked(update):
+        return
+    user = update.effective_user
+    rows = await asyncio.to_thread(get_due_reviews, user.id, 20)
+    if not rows:
+        await update.message.reply_text(
+            "🧠 ما عندك مراجعة مستحقة الحين 🎉\n"
+            "بطاقاتك وأخطاؤك تُجدول تلقائيًا (FSRS) وتظهر هنا وقت مراجعتها.",
+            reply_markup=_back_kb("study", "↩️ حسابي وتقدمي"))
+        return
+    cards = [Card(r["front"], r["back"], review_kind=r["kind"] or "card")
+             for r in rows]
+    key = (update.effective_chat.id, user.id)
+    DECKS[key] = Deck(cards=cards)
+    await send_card(key, ctx, edit_msg=getattr(update.message, "_msg", None),
+                    intro=f"🧠 مراجعة اليوم: {len(cards)} عنصر مستحق (FSRS)")
+
 async def on_mistakes_cb(update, ctx):
     cq = update.callback_query
     await cq.answer()
@@ -5832,6 +6962,16 @@ async def results_cmd(update, ctx):
                      f"{mode_ar.get(r['mode'], r['mode'])} {diff} — {mins}:{secs:02d}")
     await update.message.reply_text("\n".join(lines),
                                     reply_markup=_back_kb("study", "↩️ حسابي وتقدمي"))
+    if len(rows) >= 2:
+        chart = await asyncio.to_thread(
+            progress_chart_png, [r["pct"] for r in reversed(rows)])
+        if chart:
+            try:
+                await update.message.reply_photo(
+                    InputFile(io.BytesIO(chart), filename="progress.png"),
+                    caption="📈 تقدمك في آخر اختباراتك")
+            except Exception:
+                log.warning("progress chart send failed", exc_info=True)
 
 async def leaderboard_cmd(update, ctx):
     if blocked(update):
@@ -5872,11 +7012,18 @@ async def summary_cmd(update, ctx):
         await update.message.reply_text("أرسل PDF أو نص أو صورة أولًا، ثم اختر «ملخص المحتوى» من قائمة الاختبار.",
                                         reply_markup=_back_kb("tests", "↩️ أنواع الاختبار")); return
     user = update.effective_user
+    if is_garbled_text(text):
+        text = repair_extracted_text(text)
+    if is_garbled_text(text):
+        await update.message.reply_text(
+            garbled_content_message(ui_lang(user.id), ocr_attempted=False),
+            reply_markup=main_menu_kb(user.id)); return
     text, meta = fit_content_text(text, ctx.user_data.get("last_content_meta"))
     ctx.user_data["last_text"] = text
     ctx.user_data["last_content_meta"] = meta
-    warning = truncation_warning_text(meta.get("original_text_chars"),
-                                      len(text), ui_lang(user.id))
+    warning = extraction_note_text(meta, ui_lang(user.id)) + \
+        truncation_warning_text(meta.get("original_text_chars"),
+                                len(text), ui_lang(user.id))
     if generations_today(user.id) >= generation_limit(user.id):
         await update.message.reply_text(
             f"وصلت حد اليوم ({generation_limit(user.id)} عملية توليد). جرّب بكرة 🙏",
@@ -6215,6 +7362,14 @@ async def referral_cmd(update, ctx):
         f"دعوت: {st['invited']} | مكافآت محسوبة: {st['rewarded']} | كسبت: {st['earned']} توكن 🪙\n"
         f"الحد: {REFERRAL_DAILY_MAX} مكافآت/يوم و{REFERRAL_MAX} إجمالًا (باقي لك {st['remaining']}).",
         reply_markup=_back_kb("tokens", "↩️ التوكنز"))
+    qr = await asyncio.to_thread(qr_png_bytes, link, "ادعُ صديقك واكسب توكنز")
+    if qr:
+        try:
+            await update.message.reply_photo(
+                InputFile(io.BytesIO(qr), filename="referral-qr.png"),
+                caption="📷 رمز QR لرابط دعوتك — شاركه صورة")
+        except Exception:
+            log.warning("referral QR send failed", exc_info=True)
 
 # ---------- reminders / re-engagement ----------
 def parse_hhmm(raw):
@@ -6413,7 +7568,38 @@ async def _background_loop(app):
             log.exception("background loop error")
         await asyncio.sleep(60)
 
+async def _background_tick(app, hourly=False):
+    await _send_reminders(app.bot)
+    if hourly:
+        await _send_reengagement(app.bot)
+        if backup_due():
+            path = await asyncio.to_thread(make_backup)
+            log.info("auto backup done: %s", path)
+            await notify_admins_for_app(app,
+                f"💾 نسخة احتياطية تلقائية جاهزة: {os.path.basename(path)}\n"
+                "⚠️ النسخة على نفس قرص الاستضافة؛ نزّل /backup دوريًا واحفظها خارجه، "
+                "خصوصًا قبل البيع/إعادة النشر.")
+
 async def _post_init(app):
+    """APScheduler (AsyncIOScheduler) drives reminders every minute and
+    re-engagement/backup hourly; if apscheduler is absent the original
+    asyncio loop runs instead -- behaviour identical either way."""
+    if LIB_FLAGS["apscheduler"]:
+        try:
+            from apscheduler.schedulers.asyncio import AsyncIOScheduler
+            scheduler = AsyncIOScheduler(timezone="UTC")
+            scheduler.add_job(_background_tick, "interval", minutes=1,
+                              args=[app], id="reminders",
+                              max_instances=1, coalesce=True)
+            scheduler.add_job(_background_tick, "interval", hours=1,
+                              args=[app], kwargs={"hourly": True},
+                              id="hourly", max_instances=1, coalesce=True)
+            scheduler.start()
+            app.bot_data["scheduler"] = scheduler
+            log.info("APScheduler background jobs started")
+            return
+        except Exception:
+            log.exception("APScheduler failed; asyncio loop fallback")
     app.bot_data["background_task"] = asyncio.create_task(_background_loop(app))
 
 # ---------- friend challenges ----------
@@ -6423,12 +7609,15 @@ def create_challenge(creator_id, creator_name, questions_data, creator_score):
         for _ in range(10):
             code = secrets.token_hex(4)
             try:
+                if _PG_ENABLED: c.execute("SAVEPOINT sp_code")
                 c.execute("INSERT INTO challenges(code,creator_id,creator_name,creator_score,total,questions,created,expires)"
                           " VALUES(?,?,?,?,?,?,?,?)",
                           (code, creator_id, creator_name, creator_score, len(questions_data),
                            json.dumps(questions_data, ensure_ascii=False), _now(), expires))
+                if _PG_ENABLED: c.execute("RELEASE SAVEPOINT sp_code")
                 return code
-            except sqlite3.IntegrityError:
+            except DB_INTEGRITY_ERRORS:
+                if _PG_ENABLED: c.execute("ROLLBACK TO SAVEPOINT sp_code")
                 continue
     raise RuntimeError("could not allocate challenge code")
 
@@ -6540,10 +7729,13 @@ def create_class(owner_id, name):
         for _ in range(10):
             code = secrets.token_hex(4).upper()  # 8 hex chars
             try:
+                if _PG_ENABLED: c.execute("SAVEPOINT sp_code")
                 c.execute("INSERT INTO classes(code,owner_id,name,created) VALUES(?,?,?,?)",
                           (code, owner_id, name[:60], _now()))
+                if _PG_ENABLED: c.execute("RELEASE SAVEPOINT sp_code")
                 break
-            except sqlite3.IntegrityError:
+            except DB_INTEGRITY_ERRORS:
+                if _PG_ENABLED: c.execute("ROLLBACK TO SAVEPOINT sp_code")
                 continue
         else:
             raise RuntimeError("could not allocate class code")
@@ -6656,7 +7848,8 @@ async def _class_detail_screen(ctx, user, code, prefix=""):
         link = f"https://t.me/{me.username}?start=class_{cls['code']}"
         lines += ["", "رابط انضمام الطلاب:", link,
                   "أو يضغط الطالب «انضمام لفصل برمز» ويدخل الرمز فوق."]
-        rows += [[B("👥 الطلاب", callback_data=f"class:students:{cls['code']}")],
+        rows += [[B("📷 رمز QR للانضمام", callback_data=f"class:qr:{cls['code']}")],
+                 [B("👥 الطلاب", callback_data=f"class:students:{cls['code']}")],
                  [B("🎁 توزيع توكنز", callback_data=f"class:give:{cls['code']}"),
                   B("📣 إعلان للطلاب", callback_data=f"class:announce:{cls['code']}")]]
     else:
@@ -6840,6 +8033,22 @@ async def on_class_cb(update, ctx):
         await prompt_class_input(shim, ctx, "class_join")
     elif action == "open" and code:
         await show_class_detail(shim, ctx, code)
+    elif action == "qr" and code:
+        cls, _ = _class_fetch(code)
+        if cls and cls["owner_id"] == cq.from_user.id:
+            me = await ctx.bot.get_me()
+            link = f"https://t.me/{me.username}?start=class_{cls['code']}"
+            qr = await asyncio.to_thread(
+                qr_png_bytes, link, f"انضم لفصل {cls['name']}")
+            if qr:
+                await ctx.bot.send_photo(
+                    cq.message.chat_id,
+                    InputFile(io.BytesIO(qr), filename="class-qr.png"),
+                    caption=f"📷 رمز QR لانضمام طلاب فصل «{cls['name']}»\n{link}")
+            else:
+                await shim.message.reply_text(link)
+        else:
+            await show_class_detail(shim, ctx, code)
     elif action == "students" and code:
         screen = _class_students_screen(cq.from_user, code)
         if screen:
@@ -7049,11 +8258,18 @@ async def groupquiz_cmd(update, ctx):
         await update.message.reply_text(
             f"وصلت حد اليوم ({generation_limit(user.id)} عملية توليد). جرّب بكرة 🙏"); return
     seconds = max(10, min(nums[1] if len(nums) > 1 else DEFAULT_TIMER, 120))
+    if is_garbled_text(text):
+        text = repair_extracted_text(text)
+    if is_garbled_text(text):
+        await update.message.reply_text(
+            garbled_content_message(ui_lang(user.id), ocr_attempted=False))
+        return
     text, meta = fit_content_text(text, ctx.user_data.get("last_content_meta"))
     ctx.user_data["last_text"] = text
     ctx.user_data["last_content_meta"] = meta
-    warning = truncation_warning_text(meta.get("original_text_chars"),
-                                      len(text), ui_lang(user.id))
+    warning = extraction_note_text(meta, ui_lang(user.id)) + \
+        truncation_warning_text(meta.get("original_text_chars"),
+                                len(text), ui_lang(user.id))
     size_fee = content_cost_breakdown(text_chars=len(text), include_processing=False)["total"]
     cost = 0 if is_admin(user.id) else cost_for("quiz", count, content_fee=size_fee)
     await update.message.reply_text(
@@ -7374,6 +8590,7 @@ def make_backup():
     return dest_path
 
 def backup_due():
+    if _PG_ENABLED: return False  # provider backups (Render/Supabase/Neon)
     if BACKUP_INTERVAL_HOURS <= 0: return False
     files = list_backups()
     if not files: return True
@@ -7384,6 +8601,11 @@ async def backup_cmd(update, ctx):
     ok_rate, retry = rate_allowed(update.effective_user.id, "backup", 3, 3600)
     if not ok_rate:
         await update.message.reply_text(f"نسخ احتياطية كثيرة. انتظر {retry//60 + 1} دقيقة."); return
+    if _PG_ENABLED:
+        await update.message.reply_text(
+            "قاعدة البيانات PostgreSQL 💾 النسخ الاحتياطي من مزوّد القاعدة "
+            "(Render/Supabase/Neon) — فعّل النسخ التلقائي عنده، ما فيه ملف "
+            "SQLite أرسله لك.", reply_markup=admin_kb()); return
     await update.message.reply_text("أجهز نسخة احتياطية من قاعدة البيانات… 💾")
     try:
         path = await asyncio.to_thread(make_backup)
@@ -7405,6 +8627,8 @@ def status_data():
     data = {"ok": True, "uptime_seconds": int(time.time() - START_TIME),
             "errors": ERROR_COUNT, "db_ok": False, "users": None,
             "quizzes": None, "last_backup": None, "time_utc": _now(),
+            "db_type": db_type(), "sentry": SENTRY_ENABLED,
+            "libs": {k: bool(v) for k, v in LIB_FLAGS.items()},
             "llm": llm_provider()}
     try:
         with _db_lock, db() as c:
@@ -7414,10 +8638,11 @@ def status_data():
             data["quizzes"] = c.execute("SELECT COUNT(*) n FROM results").fetchone()["n"]
     except Exception:
         data["ok"] = False
-    files = list_backups()
-    if files:
-        data["last_backup"] = datetime.fromtimestamp(
-            os.path.getmtime(files[0]), timezone.utc).isoformat()
+    if not _PG_ENABLED:
+        files = list_backups()
+        if files:
+            data["last_backup"] = datetime.fromtimestamp(
+                os.path.getmtime(files[0]), timezone.utc).isoformat()
     return data
 
 def status_html():
@@ -7451,6 +8676,14 @@ def start_status_server(host=None, port=None):
                 status_code = 200 if ok else 503
                 body = json.dumps({"ok": ok}).encode()
                 ctype = "application/json"
+            elif path == "/metrics":
+                token = os.getenv("QUIZ_STATUS_TOKEN", "")
+                provided = self.headers.get("X-Status-Token", "")
+                if not token or not secrets.compare_digest(provided, token):
+                    self.send_response(401); self.end_headers()
+                    self.wfile.write(b"unauthorized"); return
+                body = metrics_text().encode()
+                ctype = "text/plain; version=0.0.4; charset=utf-8"
             elif path in ("/status", "/api/status"):
                 token = os.getenv("QUIZ_STATUS_TOKEN", "")
                 provided = self.headers.get("X-Status-Token", "")
@@ -7491,6 +8724,8 @@ async def status_cmd(update, ctx):
                   f"أخطاء منذ التشغيل: {d['errors']}",
                   f"آخر نسخة احتياطية: {(d['last_backup'] or 'لا يوجد')[:19]}",
                   f"الذكاء الاصطناعي: {d['llm']}",
+                  f"نوع القاعدة: {d.get('db_type')} | Sentry: "
+                  f"{'مفعّل' if d.get('sentry') else 'غير مفعّل'}",
                   f"صفحة الحالة: المنفذ {STATUS_PORT} (/status و /health)"]
     await update.message.reply_text("\n".join(lines), reply_markup=main_menu_kb())
 
@@ -7498,6 +8733,8 @@ async def error_handler(update, ctx):
     global ERROR_COUNT
     ERROR_COUNT += 1
     err = ctx.error
+    _metric("errors")
+    _capture_exception(err)
     log.error("Unhandled error: %s: %s", type(err).__name__ if err else "unknown",
               redact(err))
     key = type(err).__name__ if err else "unknown"
@@ -7543,6 +8780,7 @@ MENU_TEXTS = {
     "🎁 دعوة صديق — توكنز مجانية"),
   "study": ("👤 حسابي وتقدمي\n"
     "\n"
+    "🧠 مراجعة اليوم — المستحق بجدولة FSRS\n"
     "🔍 أخطائي — راجعها وأعدها\n"
     "📊 نتائجي — آخر اختباراتك\n"
     "🏆 الترتيب — الأفضل بالنقاط\n"
@@ -7579,6 +8817,7 @@ MENU_TEXTS = {
     "🎁 Invite a friend — free tokens"),
   "study": ("👤 My account & progress\n"
     "\n"
+    "🧠 Today's review — FSRS due items\n"
     "🔍 My mistakes — review and retry\n"
     "📊 My results — recent quizzes\n"
     "🏆 Leaderboard — top by points\n"
@@ -7720,6 +8959,7 @@ def study_menu_kb(user_id=None):
     B = InlineKeyboardButton
     if user_id and ui_lang(user_id) == "en":
         return InlineKeyboardMarkup([
+            [B("🧠 Today's review", callback_data="menu:due")],
             [B("🔍 My mistakes", callback_data="menu:mistakes"),
              B("📊 My results", callback_data="menu:results")],
             [B("🏆 Leaderboard", callback_data="menu:leaderboard"),
@@ -7728,6 +8968,7 @@ def study_menu_kb(user_id=None):
             _back_row(user_id),
         ])
     return InlineKeyboardMarkup([
+        [B("🧠 مراجعة اليوم", callback_data="menu:due")],
         [B("🔍 أخطائي", callback_data="menu:mistakes"),
          B("📊 نتائجي", callback_data="menu:results")],
         [B("🏆 الترتيب", callback_data="menu:leaderboard"),
@@ -7936,6 +9177,7 @@ async def on_menu_cb(update, ctx):
         await _cq_edit(cq, count_picker_text(action, uid),
                        reply_markup=count_picker_kb(action, uid))
     elif action == "summary": await summary_cmd(shim, ctx)
+    elif action == "due": await due_reviews_cmd(shim, ctx)
     elif action == "mistakes": await show_mistakes(shim, ctx)
     elif action == "results": await results_cmd(shim, ctx)
     elif action == "leaderboard": await leaderboard_cmd(shim, ctx)
@@ -8288,7 +9530,9 @@ async def on_pdf(update, ctx):
             "Compress or split it and try again.")
         return
     try:
-        pdf_info = await asyncio.to_thread(extract_pdf_meta_detailed, data)
+        pdf_info = await asyncio.to_thread(
+            extract_pdf_meta_detailed, data,
+            filename=doc.file_name or "", ui=ui_lang(user.id))
         text, pdf_pages = pdf_info["text"], pdf_info["pdf_pages"]
     except ValueError as e:
         await update.message.reply_text(str(e)); return
@@ -8305,7 +9549,10 @@ async def on_pdf(update, ctx):
                                      "file_mb": len(data) / (1024 * 1024),
                                      "original_text_chars": pdf_info["original_text_chars"],
                                      "selected_text_chars": pdf_info["selected_text_chars"],
-                                     "text_truncated": pdf_info["text_truncated"]})
+                                     "text_truncated": pdf_info["text_truncated"],
+                                     "extraction_method": pdf_info.get("extraction_method", ""),
+                                     "ocr_pages": pdf_info.get("ocr_pages", 0),
+                                     "ocr_sampled": pdf_info.get("ocr_sampled", False)})
 
 async def on_image(update, ctx):
     msg = update.message
@@ -8483,6 +9730,7 @@ def main():
     app.add_handler(CommandHandler(["menu", "main"], menu_cmd))
     app.add_handler(CommandHandler(["cards", "flashcards"], cards_cmd))
     app.add_handler(CommandHandler(["mistakes", "review"], show_mistakes))
+    app.add_handler(CommandHandler(["due", "today"], due_reviews_cmd))
     app.add_handler(CommandHandler("retry", lambda u, c: retry_mistakes(u, c)))
     app.add_handler(CommandHandler(["results", "myresults"], results_cmd))
     app.add_handler(CommandHandler(["leaderboard", "top"], leaderboard_cmd))
