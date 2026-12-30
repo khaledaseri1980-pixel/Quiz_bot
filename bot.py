@@ -135,6 +135,28 @@ def redact(text) -> str:
                  r"\1[redacted]", out)
     return out[:1000]
 
+class _RedactLogFilter(logging.Filter):
+    """Redact secrets from every log record (incl. httpx/telegram library
+    logs, which otherwise print the full api.telegram.org/bot<TOKEN>/ URL)."""
+    def filter(self, record):
+        try:
+            record.msg = redact(record.getMessage())
+            record.args = ()
+        except Exception:
+            pass
+        return True
+
+def _install_log_redaction():
+    f = _RedactLogFilter()
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(f)
+    # Library request logs are noisy and embed the bot token in the URL;
+    # keep warnings/errors only (still redacted by the filter above).
+    for name in ("httpx", "httpcore", "telegram", "telegram.ext"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+_install_log_redaction()
+
 def rate_allowed(user_id, bucket, limit, window_seconds):
     """Sliding-window per-user rate limit. Returns (ok, retry_after_seconds)."""
     if limit <= 0:
@@ -4189,17 +4211,19 @@ def status_html():
 <p>آخر نسخة احتياطية: {d['last_backup'] or 'لا يوجد بعد'}</p>
 <p>أخطاء منذ التشغيل: {d['errors']}</p></div></body></html>"""
 
-def start_status_server():
-    if STATUS_PORT <= 0: return None
+def start_status_server(host=None, port=None):
+    host = STATUS_HOST if host is None else host
+    port = STATUS_PORT if port is None else port
+    if port <= 0: return None
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             path = self.path.split("?")[0]
-            if path in ("/health", "/healthz"):
+            if path in ("/", "/health", "/healthz"):
                 # Public liveness only: no counts, errors, backup or LLM detail.
                 body = json.dumps({"ok": status_data()["db_ok"]}).encode()
                 ctype = "application/json"
-            elif path in ("/", "/status", "/api/status"):
+            elif path in ("/status", "/api/status"):
                 token = os.getenv("QUIZ_STATUS_TOKEN", "")
                 provided = self.headers.get("X-Status-Token", "")
                 if not token or not secrets.compare_digest(provided, token):
@@ -4219,12 +4243,12 @@ def start_status_server():
             self.end_headers(); self.wfile.write(body)
         def log_message(self, *args): pass
     try:
-        server = ThreadingHTTPServer((STATUS_HOST, STATUS_PORT), Handler)
+        server = ThreadingHTTPServer((host, port), Handler)
     except Exception:
-        log.exception("status server failed to start on %s", STATUS_PORT); return None
+        log.exception("status server failed to start on %s:%s", host, port); return None
     threading.Thread(target=server.serve_forever, daemon=True, name="status-server").start()
-    log.info("Status page on %s:%s (/health public; /status needs X-Status-Token)",
-             STATUS_HOST, STATUS_PORT)
+    log.info("Health/status server on %s:%s (/health public; /status needs X-Status-Token)",
+             host, port)
     return server
 
 async def status_cmd(update, ctx):
@@ -5130,7 +5154,6 @@ def main():
     app.add_handler(CommandHandler(["backup", "dbbackup"], backup_cmd))
     app.add_handler(CommandHandler(["status", "health"], status_cmd))
     app.add_error_handler(error_handler)
-    start_status_server()
     app.add_handler(PreCheckoutQueryHandler(pre_checkout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, on_paid))
     app.add_handler(CallbackQueryHandler(on_buy_cb, pattern=r"^buy:"))
@@ -5151,6 +5174,16 @@ def main():
     app.add_handler(CallbackQueryHandler(on_admin_cb, pattern=r"^admin:"))
     app.add_handler(CallbackQueryHandler(on_group_answer, pattern=r"^(gans:|group:skip|group:cancel|group:next)"))
     webhook_url = os.getenv("WEBHOOK_URL", "").rstrip("/")
+    if not webhook_url and os.getenv("PORT"):
+        # Render (and similar) run this as a Web Service and wait for a
+        # process to bind $PORT on 0.0.0.0; polling alone never binds, so
+        # the deploy hangs ~15 min then fails. Serve /health on $PORT in a
+        # thread while polling continues in the main thread.
+        render_port = _env_int("PORT", 10000, 1, 65535)
+        if start_status_server("0.0.0.0", render_port) is None:
+            raise SystemExit(f"could not bind PORT {render_port} for health endpoint")
+    else:
+        start_status_server()
     if webhook_url:
         if not webhook_url.startswith("https://"):
             raise SystemExit("WEBHOOK_URL must start with https://")
