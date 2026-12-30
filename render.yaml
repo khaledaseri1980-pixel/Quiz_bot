@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: quiz-yourself-bot
+    runtime: docker
+    plan: free
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: WEBHOOK_URL
+        sync: false
+      - key: WEBHOOK_SECRET
+        generateValue: true
+      - key: QUIZ_DAILY_LIMIT
+        value: "20"
+      - key: QUIZ_COOLDOWN_SECONDS
+        value: "20"

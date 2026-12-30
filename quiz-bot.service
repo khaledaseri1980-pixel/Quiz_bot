@@ -1,0 +1,16 @@
+[Unit]
+Description=Telegram Quiz Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Adjust paths/user to your machine:
+WorkingDirectory=/home/hatch/workspace/quiz-bot
+EnvironmentFile=/home/hatch/workspace/quiz-bot/.env
+ExecStart=/home/hatch/workspace/quiz-bot/.venv/bin/python bot.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

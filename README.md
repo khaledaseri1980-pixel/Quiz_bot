@@ -1,2 +1,82 @@
-# Quiz_bot
-A bot receives a PDF file or text message and converts it into a test. 
+# بوت اختبارات تلجرام 📝
+
+أرسل للبوت ملف **PDF** أو **نص/أسئلة**، فيولّد اختبار اختيار من متعدد
+بأزرار تفاعلية، ويصحح فورًا ويعطيك النتيجة في النهاية.
+
+## إنشاء البوت (BotFather)
+1. افتح تلجرام وابحث عن **@BotFather**.
+2. أرسل `/newbot` واختر اسمًا ومعرّفًا ينتهي بـ `bot`.
+3. BotFather يعطيك **توكن**. لا ترسله في أي محادثة — حطه في ملف `.env` فقط
+   (أو في الخزنة الآمنة Secure Vault إذا طلبته من Muse).
+
+## التشغيل
+```bash
+cd ~/workspace/quiz-bot
+cp .env.example .env   # ثم املأ TELEGRAM_BOT_TOKEN
+chmod +x run.sh
+./run.sh
+```
+`run.sh` ينشئ بيئة افتراضية `.venv` ويثبت المتطلبات ويشغّل البوت (polling).
+
+## الاستخدام
+- أرسل PDF → اختبار من محتواه. اكتب عدد الأسئلة في تعليق الملف (مثل `10`).
+- أرسل نصًا → اختبار منه. أول سطر رقم = عدد الأسئلة.
+- `/quiz 10` → إعادة توليد أسئلة من آخر محتوى بعدد مختلف.
+- جاوب بالضغط على الأزرار؛ التصحيح فوري والنتيجة في النهاية.
+
+## أسئلة أذكى (اختياري)
+بدون أي مفتاح، البوت يستخدم توليدًا استخلاصيًا (أكمل الفراغ من جمل النص).
+لأسئلة فهم حقيقية، أضف في `.env` مفتاح API متوافقًا مع OpenAI:
+```
+OPENAI_API_KEY=...
+OPENAI_MODEL=gpt-4o-mini
+# OPENAI_BASE_URL=https://api.openai.com/v1   # لأي مزود متوافق
+```
+
+## إعدادات `.env`
+| المتغير | الافتراضي | المعنى |
+|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | — (إلزامي) | توكن BotFather |
+| `OPENAI_API_KEY` | — | اختياري، لأسئلة LLM |
+| `QUIZ_DEFAULT_QUESTIONS` | 5 | عدد الأسئلة الافتراضي |
+| `QUIZ_MAX_QUESTIONS` | 10 | الحد الأقصى |
+
+## تشغيل دائم (systemd)
+```bash
+cd ~/workspace/quiz-bot && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+sudo cp quiz-bot.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now quiz-bot
+journalctl -u quiz-bot -f
+```
+عدّل المسارات في `quiz-bot.service` إذا نقلت المجلد.
+
+## ملاحظات
+- الـPDF لازم يكون فيه نص قابل للاستخراج؛ الصفحات المصوّرة (صور) ما تشتغل.
+- الجلسات في الذاكرة؛ إعادة التشغيل تنهي أي اختبار جارٍ.
+
+## النشر للناس (استضافة 24 ساعة)
+
+البوت يحتاج خدمة تشغّله باستمرار. التوكن ينحط في متغيرات الاستضافة فقط — أبدًا في الكود أو المحادثة.
+
+### الخيار 1: Render (مجاني، Web Service + Webhook)
+1. ارفع مجلد `quiz-bot` لمستودع GitHub خاص (بدون ملف `.env`).
+2. في render.com: ‏New ← Blueprint، واختر المستودع — بيقرأ `render.yaml` تلقائيًا.
+3. في Environment حط `TELEGRAM_BOT_TOKEN` (و`OPENAI_API_KEY` اختياري).
+4. بعد أول نشر، انسخ رابط الخدمة مثل `https://quiz-yourself-bot.onrender.com`
+   وحطه في متغير `WEBHOOK_URL` ثم أعد النشر (Manual Deploy).
+5. افتح البوت في تلجرام وجرّب `/start` ثم أرسل PDF.
+- ملاحظة: الخطة المجانية تنام بعد خمول، وأول رسالة بعد النوم تتأخر ~دقيقة لين تصحى الخدمة. للتشغيل الفوري دائمًا رقِّ الخطة أو استخدم Railway.
+
+### الخيار 2: Railway (رخيص، Polling بدون Webhook)
+1. في railway.com: ‏New Project ← Deploy from GitHub repo واختر المستودع (يقرأ `railway.json` و`Dockerfile`).
+2. في Variables حط `TELEGRAM_BOT_TOKEN` فقط (لا تحط `WEBHOOK_URL` — بيشتغل Polling).
+3. انتظر اكتمال النشر وجرّب البوت.
+- Railway يعطي رصيد تجريبي ثم خطة مدفوعة رخيصة؛ راجع الأسعار الحالية في موقعهم قبل الاشتراك.
+
+### حماية الاستخدام العام (مفعّلة افتراضيًا)
+- جلسة مستقلة لكل مستخدم (ما أحد يقدر يجاوب عن غيره أو يخرب اختباره).
+- انتظار 20 ثانية بين الطلبات، وحد 20 اختبارًا باليوم لكل مستخدم.
+- PDF بحد أقصى 10 ميجا و100 صفحة، ونص بحد 30000 حرف، و3 عمليات توليد متزامنة كحد أقصى.
+- حظر مستخدمين مسيئين: `QUIZ_BLOCKED_USERS=معرف1,معرف2`.
+- كل الحدود قابلة للتعديل من متغيرات البيئة (شوف `.env.example`).
+- `/cancel` يلغي الاختبار الحالي.
