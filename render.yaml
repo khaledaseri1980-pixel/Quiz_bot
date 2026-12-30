@@ -5,6 +5,7 @@ services:
     plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: python bot.py
+    healthCheckPath: /health
     envVars:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
@@ -18,6 +19,8 @@ services:
       - key: AUTOMATION_CONTACT_USERNAME
         sync: false
       - key: AUTOMATION_ADS_USERNAME
+        sync: false
+      - key: AUTOMATION_UPDATES_CHANNEL
         sync: false
       - key: AUTOMATION_TZ
         value: Asia/Riyadh

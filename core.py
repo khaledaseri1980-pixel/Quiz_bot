@@ -33,6 +33,8 @@ _ACTION_MIN = {
 def role_can(role: str | None, action: str) -> bool:
     if role not in _ROLE_RANK:
         return False
+    if role in ("owner", "admin"):
+        return True  # owner/admin: every feature, no plan limits
     need = _ACTION_MIN.get(action, "owner")
     return _ROLE_RANK[role] >= _ROLE_RANK[need]
 
@@ -282,15 +284,24 @@ def compute_stats(posts: list[dict], logs: list[dict],
     for ch in channels:
         cid = str(ch.get("chat_id"))
         per_channel[cid] = {"title": ch.get("title") or cid, "pending": 0,
-                            "published": 0, "failed": 0, "last_published": None}
+                            "published": 0, "failed": 0, "skipped": 0,
+                            "last_published": None, "next_scheduled": None}
     for p in posts:
         bucket = per_channel.setdefault(
             str(p.get("channel_id")),
             {"title": str(p.get("channel_id")), "pending": 0,
-             "published": 0, "failed": 0, "last_published": None})
+             "published": 0, "failed": 0, "skipped": 0,
+             "last_published": None, "next_scheduled": None})
         status = p.get("status", "pending")
-        if status in bucket:
+        if status == "skipped_duplicate":
+            bucket["skipped"] += 1
+        elif status in bucket:
             bucket[status] += 1
+        if status == "pending" and p.get("scheduled_at"):
+            ts = str(p["scheduled_at"])
+            if bucket["next_scheduled"] is None or \
+                    ts < str(bucket["next_scheduled"]):
+                bucket["next_scheduled"] = p["scheduled_at"]
     for log in logs:
         if log.get("status") != "published":
             continue
@@ -460,3 +471,153 @@ def apply_payment(sub: dict | None, plan_key: str, charge_id: str,
 def parse_invoice_payload(payload: str) -> tuple[str, int] | None:
     m = re.fullmatch(r"sub:(basic|pro|teams):(\d+)", payload or "")
     return (m.group(1), int(m.group(2))) if m else None
+
+
+# ------------------------------------------------- forced join / ads
+# Free-plan users must join the owner's channels; paid plans and the
+# owner/admin are exempt, and any future in-bot ads are shown to the
+# free plan only.
+FORCED_JOIN_CHANNELS = (
+    {"username": "EnglishIdiomDaily",
+     "title": "Daily English Idioms | تعبير إنجليزي يومي"},
+    {"username": "Kahrabidia", "title": "كهربيديا | موسوعة الكهرباء"},
+)
+PAID_EXEMPTION_NOTE = ("الاشتراك المدفوع يعفيك من الاشتراك الإجباري "
+                       "في القنوات ومن الإعلانات.")
+
+
+def needs_forced_join(plan_key: str) -> bool:
+    """Only the free plan is gated; paid/owner plans are exempt."""
+    return plan_key == "free"
+
+
+def ads_visible(plan_key: str) -> bool:
+    """Future in-bot ads are shown to the free plan only."""
+    return plan_key == "free"
+
+
+# ------------------------------------------------- anti-spam fair limits
+# actions = button presses + messages per minute; schedules_per_hour =
+# posts created per hour. Owner/admin are unlimited (handled in bot.py).
+FAIR_LIMITS = {
+    "free": {"actions_per_minute": 40, "schedules_per_hour": 30},
+    "basic": {"actions_per_minute": 60, "schedules_per_hour": 120},
+    "pro": {"actions_per_minute": 90, "schedules_per_hour": 400},
+    "teams": {"actions_per_minute": 120, "schedules_per_hour": 1000},
+}
+
+
+def fair_limit(plan_key: str, kind: str) -> int:
+    return FAIR_LIMITS.get(plan_key, FAIR_LIMITS["free"])[kind]
+
+
+class RateLimiter:
+    """Sliding-window limiter keyed by user; pure and testable."""
+
+    def __init__(self):
+        self._events: dict = {}
+
+    def allow(self, key, limit: int, window_seconds: float = 60,
+              base: datetime | None = None) -> bool:
+        base = base or datetime.now(timezone.utc)
+        cutoff = base - timedelta(seconds=window_seconds)
+        events = [t for t in self._events.get(key, []) if t > cutoff]
+        if len(events) >= limit:
+            self._events[key] = events
+            return False
+        events.append(base)
+        self._events[key] = events
+        return True
+
+    def retry_after_seconds(self, key, window_seconds: float = 60,
+                            base: datetime | None = None) -> int:
+        base = base or datetime.now(timezone.utc)
+        events = self._events.get(key, [])
+        if not events:
+            return 0
+        return max(1, int((events[0] + timedelta(seconds=window_seconds)
+                           - base).total_seconds()) + 1)
+
+
+# ------------------------------------------------- owner dashboard
+def _doc_user_id(doc: dict):
+    for field in ("user_id", "created_by", "added_by", "id"):
+        value = doc.get(field)
+        if value is not None and str(value).isdigit():
+            return int(value)
+    return None
+
+
+def owner_dashboard(users, subscriptions, payments, channels, posts,
+                    logs, base: datetime | None = None) -> dict:
+    """Aggregate users / subscriptions / revenue for the owner."""
+    base = base or datetime.now(timezone.utc)
+    user_ids = set()
+    for docs in (users, subscriptions, payments):
+        for doc in docs or []:
+            uid = _doc_user_id(doc)
+            if uid:
+                user_ids.add(uid)
+    for doc in list(channels or []) + list(posts or []):
+        uid = _doc_user_id(doc)
+        if uid:
+            user_ids.add(uid)
+    by_plan = {key: 0 for key in PLANS}
+    active_paid = 0
+    for sub in subscriptions or []:
+        plan = effective_plan(sub, base)
+        if plan != "free":
+            by_plan[plan] += 1
+            active_paid += 1
+    by_plan["free"] = max(0, len(user_ids) - active_paid)
+    revenue_total = sum(int(p.get("stars") or 0) for p in payments or [])
+    revenue_30d = sum(
+        int(p.get("stars") or 0) for p in payments or []
+        if (parse_iso(p.get("paid_at")) or base) >= base - timedelta(days=30))
+    new_7d = sum(
+        1 for u in users or []
+        if (parse_iso(u.get("first_seen")) or base - timedelta(days=8))
+        >= base - timedelta(days=7))
+    status_counts = {"pending": 0, "published": 0, "failed": 0}
+    for post in posts or []:
+        if post.get("status") in status_counts:
+            status_counts[post["status"]] += 1
+    return {
+        "total_users": len(user_ids),
+        "new_users_7d": new_7d,
+        "active_paid": active_paid,
+        "by_plan": by_plan,
+        "revenue_stars_total": revenue_total,
+        "revenue_stars_30d": revenue_30d,
+        "payments_count": len(payments or []),
+        "channels": len(channels or []),
+        "posts": status_counts,
+        "published_logs": sum(1 for log in logs or []
+                              if log.get("status") == "published"),
+        "failed_logs": sum(1 for log in logs or []
+                           if log.get("status") == "failed"),
+    }
+
+
+def stats_export_csv(dashboard: dict, payments) -> str:
+    """Owner stats export: summary rows, then every payment."""
+    lines = ["section,key,value"]
+    for key in ("total_users", "new_users_7d", "active_paid",
+                "revenue_stars_total", "revenue_stars_30d",
+                "payments_count", "channels", "published_logs",
+                "failed_logs"):
+        lines.append(f"summary,{key},{dashboard.get(key, 0)}")
+    for plan, count in (dashboard.get("by_plan") or {}).items():
+        lines.append(f"plan,{plan},{count}")
+    for status, count in (dashboard.get("posts") or {}).items():
+        lines.append(f"posts,{status},{count}")
+    lines.append("payment_id,user_id,plan,stars,paid_at")
+    for p in payments or []:
+        lines.append(",".join(str(p.get(k, "")) for k in
+                              ("id", "user_id", "plan", "stars", "paid_at")))
+    return "\n".join(lines) + "\n"
+
+
+def auto_backup_due(last_sent_date: str | None, today: str) -> bool:
+    """One automatic backup per day."""
+    return last_sent_date != today

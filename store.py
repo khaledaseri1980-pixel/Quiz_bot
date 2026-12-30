@@ -19,7 +19,7 @@ import threading
 from copy import deepcopy
 
 COLLECTIONS = ("channels", "templates", "posts", "media", "roles", "logs",
-               "settings", "subscriptions", "payments")
+               "settings", "subscriptions", "payments", "users")
 
 
 class JsonStore:
