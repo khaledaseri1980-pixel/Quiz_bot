@@ -891,8 +891,13 @@ def vision_image_text(data: bytes, mime: str = "image/jpeg") -> str:
         data, mime = _shrink_image_for_vision(data, mime)
         b64 = base64.b64encode(data).decode()
         content = llm_chat([{"role": "user", "content": [
-            {"type": "text", "text": "Transcribe ALL text in this image verbatim, "
-             "preserving questions and options if present. Reply with the text only."},
+            {"type": "text", "text": "Transcribe ALL text in this scanned image verbatim, "
+             "in its original language(s) — mixed Arabic/English stays mixed. "
+             "Preserve structure: table rows/columns (use | between cells), "
+             "vocabulary entries with part of speech and level, formulas and "
+             "symbols, code indentation, dates, numbered steps, and questions "
+             "with their options. Do not translate, summarize, or guess: mark "
+             "genuinely illegible parts as [غير واضح]. Reply with the text only."},
             {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}]}],
             timeout=90)
         return (content or "").strip()[:MAX_TEXT_CHARS]
@@ -910,6 +915,109 @@ def extract_image_text(data: bytes, mime: str = "image/jpeg") -> str:
         return ""
     return vision_image_text(data, mime) or ocr_image(data)
 
+
+# ---------- front matter / index / authors vs study content ----------
+# A book's table of contents, back index, title/copyright page, dedication,
+# acknowledgements, bibliography and author bylines are NOT study material:
+# never generate questions from them (no "who wrote it / which page / what
+# chapter comes after X"). Definitions, rules and ready questions ARE study
+# material and must be kept even when they look like short labelled lines.
+_SKIP_HEADING_RE = re.compile(
+    r"^(?:فهرس(?:\s+المحتويات|\s+الموضوعات)?|المحتويات|محتويات\s+الكتاب|"
+    r"قائمة\s+المحتويات|الفهرس|كشاف|دليل\s+المحتويات|"
+    r"table\s+of\s+contents|contents|index|"
+    r"المراجع|المصادر(?:\s+والمراجع)?|قائمة\s+(?:المراجع|المصادر)|"
+    r"bibliography|references|works\s+cited|"
+    r"حقوق\s+(?:النشر|الطبع)|جميع\s+الحقوق\s+محفوظة|copyright|"
+    r"إهداء|الاهداء|dedication|شكر\s+وتقدير|كلمة\s+شكر|acknowledge?ments?|"
+    r"عن\s+المؤلف(?:ة)?|نبذة\s+عن\s+المؤلف(?:ة)?|سيرة\s+المؤلف(?:ة)?|"
+    r"about\s+the\s+authors?|author\s+biograph(?:y|ies)|"
+    r"قائمة\s+(?:الجداول|الأشكال|الصور|الخرائط)|"
+    r"list\s+of\s+(?:tables|figures|illustrations)|"
+    r"بيانات\s+(?:النشر|الفهرسة)|صفحة\s+العنوان|title\s+page)"
+    r"\s*[:：.]?\s*$", re.I)
+# A heading that ends a skipped section and starts real content again.
+_CONTENT_HEADING_RE = re.compile(
+    r"^(?:الفصل|الباب|الوحدة|الدرس|المحاضرة|المقدمة|التمهيد|"
+    r"تعريفات?|مصطلحات|القواعد|قواعد|أسئلة|تدريبات|تمارين|"
+    r"chapter|unit|lesson|lecture|introduction|definitions?|glossary|"
+    r"rules?|grammar|questions?|exercises?)\b[^\n]{0,80}$", re.I)
+_AUTHOR_LINE_RE = re.compile(
+    r"^(?:تأليف|المؤلف(?:ون|ة)?|مؤلف(?:ون)?|إعداد|اعداد|تحقيق|ترجمة|مراجعة|"
+    r"إشراف|اشراف|تقديم|بقلم|كتب(?:ه|تها)?|author(?:s)?|by|edited\s+by|"
+    r"written\s+by|prepared\s+by|translated\s+by)\s*[:：\-–—]?\s*\S[^\n]{0,90}$", re.I)
+_PUBLISH_LINE_RE = re.compile(
+    r"^(?:دار\s+النشر|الناشر|الطبعة|رقم\s+الإيداع|ردمك|isbn|issn|doi|"
+    r"publisher|published\s+by|edition|printing|all\s+rights\s+reserved|"
+    r"جميع\s+الحقوق\s+محفوظة|حقوق\s+الطبع\s+والنشر|©|"
+    r"طُبع|طبع\s+في|printed\s+in)\b[^\n]{0,110}$", re.I)
+# TOC entry: title + dot leaders / dash + page number, or chapter/unit label
+# + page number. Definitions ("المصطلح: شرح طويل...") have no trailing page
+# number and are kept; ready questions end with ?/options and are kept.
+_TOC_LINE_RE = re.compile(
+    r"^(?:(?:الفصل|الباب|الوحدة|الدرس|المبحث|المطلب|chapter|unit|lesson|part|section)"
+    r"\s+(?:\d+|[٠-٩]+|الأول|الثاني|الثالث|الرابع|الخامس|السادس|السابع|الثامن|التاسع|العاشر|"
+    r"one|two|three|four|five|six|seven|eight|nine|ten)\b[^\n]{0,90}?"
+    r"(?:\.{2,}|…|\s{2,}|[-–—])?\s*(?:\d{1,4}|[٠-٩]{1,4})\s*$"
+    r"|[^\n؟?]{2,90}?(?:\.{2,}|…{1,}|·{2,}|_{3,})\s*(?:\d{1,4}|[٠-٩]{1,4})\s*)$", re.I)
+# Back-index entry: term + page numbers only ("الخلية، 12، 45" / "cell 12, 45").
+_INDEX_LINE_RE = re.compile(
+    r"^[^\n:：؟?]{1,45}?[،,]?\s+(?:\d{1,4}|[٠-٩]{1,4})"
+    r"(?:\s*[-–—,،]\s*(?:\d{1,4}|[٠-٩]{1,4}))*\s*$")
+# Bibliography entry: author-ish start + year / publisher cues.
+_REFERENCE_LINE_RE = re.compile(
+    r"^[^\n]{3,120}\((?:1[0-9]{3}|20[0-9]{2})\)[^\n]{0,120}$")
+_STUDY_LINE_RE = re.compile(
+    r"(?:[؟?]|^(?:تعريف|القاعدة|قاعدة|ملاحظة|تنبيه|مثال|سؤال|جواب|إجابة|"
+    r"definition|rule|note|example|question|answer)\b|"
+    r"[:：]\s*\S+(?:\s+\S+){4,})", re.I)
+
+def strip_non_study_material(text):
+    """Remove TOC/index/front-matter/author/bibliography lines and sections,
+    keeping definitions, rules, questions and body text. Idempotent. If the
+    whole input is only such material, returns '' so generation fails and
+    tokens are refunded instead of quizzing the index."""
+    lines = (text or "").splitlines()
+    out, skipping = [], False
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            if not skipping:
+                out.append(raw)
+            continue
+        if _SKIP_HEADING_RE.match(line):
+            skipping = True
+            continue
+        if skipping:
+            # A real content heading, a definition/rule/question line, or a
+            # long prose sentence ends the skipped section. Short TOC/index/
+            # reference lines keep it going.
+            if (_CONTENT_HEADING_RE.match(line) and not _TOC_LINE_RE.match(line)) \
+                    or _STUDY_LINE_RE.search(line) and len(line.split()) >= 6 \
+                    or len(line) > 160:
+                skipping = False
+            else:
+                continue
+        if _AUTHOR_LINE_RE.match(line) or _PUBLISH_LINE_RE.match(line):
+            continue
+        if _TOC_LINE_RE.match(line) and not _STUDY_LINE_RE.search(line):
+            continue
+        if _INDEX_LINE_RE.match(line) and len(line.split()) <= 6 \
+                and not re.search(r"[:：=<>+*/×÷-]", line):
+            continue
+        if _REFERENCE_LINE_RE.match(line) and re.search(
+                r"دار|نشر|مجلة|journal|press|publisher|university|جامعة", line, re.I):
+            continue
+        out.append(raw)
+    cleaned = "\n".join(out).strip()
+    # Only headings/short fragments left -> not study material.
+    kept = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    substantive = [ln for ln in kept
+                   if len(ln) >= 25 or _STUDY_LINE_RE.search(ln)
+                   or re.match(r"^[^:：]{1,40}[:：]\s*\S", ln)]
+    # A bare vocabulary/checklist is many short lines: that is content.
+    return cleaned if substantive or len(kept) >= 8 else ""
+
 # ---------- generation ----------
 def _parse_json(content):
     content = re.sub(r"^```(?:json)?|```$", "", (content or "").strip(), flags=re.M)
@@ -920,40 +1028,599 @@ def _lang_instruction(language):
             "en": "in English, translating the content if needed"}.get(
                 language, "in the same language as the text")
 
+# ---------- vocabulary lists (e.g. Oxford 3000) ----------
+# A word list is NOT prose: many entries have no meaning in the file at all
+# (just "abandon v. B2"), so the usual "only facts in the text" rule would
+# make meaning questions impossible. Detect the list shape first, then ask
+# the LLM for word-meaning questions using its lexical knowledge, with the
+# list deciding WHICH words are tested.
+_VOCAB_POS = (r"(?:n|v|adj|adv|prep|pron|det|conj|exclam|modal|aux|num|"
+              r"noun|verb|adjective|adverb|preposition|pronoun|determiner|"
+              r"conjunction|interjection)")
+_VOCAB_LEVEL = r"(?:A1|A2|B1|B2|C1|C2)"
+_VOCAB_EN_WORD = r"[A-Za-z][A-Za-z'’\-]*"
+_VOCAB_AR_WORD = r"[؀-ۿ][؀-ۿً-ٰٟ]*"
+_VOCAB_TITLE_WORDS = {
+    "the", "word", "words", "vocabulary", "list", "lists", "oxford", "page",
+    "contents", "content", "introduction", "appendix", "index", "level",
+    "levels", "english", "arabic", "meaning", "meanings", "definition",
+    "definitions", "part", "speech", "قائمة", "كلمات", "الكلمات", "مفردات",
+    "المفردات", "معاني", "المعاني", "صفحة", "المحتويات", "مقدمة"}
+
+def _clean_vocab_word(word):
+    return re.sub(r"\s+", " ", (word or "").strip(" \t.,:;()[]{}\"'«»-–—")).strip()
+
+def _parse_vocab_head(head):
+    """'abandon (v.) B2' / 'ability n.' / 'take off phr v' -> (word,pos,level)."""
+    head = re.sub(r"/[^/\n]{1,40}/", " ", head or "")  # phonetic transcription
+    head = _clean_vocab_word(head)
+    if not head:
+        return None
+    level = ""
+    m = re.search(rf"\b({_VOCAB_LEVEL})\b\s*$", head, re.I)
+    if m:
+        level = m.group(1).upper(); head = _clean_vocab_word(head[:m.start()])
+    pos = ""
+    m = re.search(rf"\(?\b(phr\s*v|{_VOCAB_POS})\.?\)?\s*$", head, re.I)
+    if m and len(head[:m.start()].strip()) >= 1:
+        pos = m.group(1).lower().replace(" ", ""); head = _clean_vocab_word(head[:m.start()])
+    # level may come before pos in some layouts: "abandon B2 v."
+    if not level:
+        m = re.search(rf"\b({_VOCAB_LEVEL})\b\s*$", head, re.I)
+        if m:
+            level = m.group(1).upper(); head = _clean_vocab_word(head[:m.start()])
+    if not head or len(head.split()) > 3:
+        return None
+    if not (re.fullmatch(rf"{_VOCAB_EN_WORD}(?:\s+{_VOCAB_EN_WORD}){{0,2}}", head)
+            or re.fullmatch(rf"{_VOCAB_AR_WORD}(?:\s+{_VOCAB_AR_WORD}){{0,2}}", head)):
+        return None
+    if all(w.lower() in _VOCAB_TITLE_WORDS for w in head.split()):
+        return None
+    return head, pos, level
+
+def _parse_vocab_line(line):
+    """One extracted line -> [(word, pos, level, meaning), ...] (maybe [])."""
+    raw = (line or "").strip()
+    if len(raw) < 2 or re.fullmatch(r"\d{1,4}", raw):
+        return []
+    raw = re.sub(r"^\s*(?:[-•*▪◦]\s*)?(?:\d{1,4}\s*[.)\-]\s*)?", "", raw).strip()
+    if not raw:
+        return []
+    # Several entries flattened into one line by PDF columns:
+    # "abandon v. B2 ability n. A2 able adj. A1 ..."
+    inline = re.findall(
+        rf"\b({_VOCAB_EN_WORD})\s+\(?({_VOCAB_POS})\.?\)?(?:\s+({_VOCAB_LEVEL}))?\b",
+        raw, re.I)
+    if len(inline) >= 3:
+        out = []
+        for word, pos, level in inline:
+            if word.lower() not in _VOCAB_TITLE_WORDS:
+                out.append((_clean_vocab_word(word), pos.lower(),
+                            (level or "").upper(), ""))
+        if len(out) >= 3:
+            return out
+    # Comma/semicolon separated word list on one line.
+    if raw.count(",") + raw.count("،") + raw.count(";") >= 4:
+        parts = [p.strip() for p in re.split(r"[,،;؛]", raw) if p.strip()]
+        heads = [_parse_vocab_head(p) for p in parts]
+        if len(parts) >= 5 and sum(1 for h in heads if h) >= max(5, len(parts) - 1):
+            return [(h[0], h[1], h[2], "") for h in heads if h]
+    # "word (pos) level - meaning" / "word: meaning" / tab-separated table.
+    m = re.split(r"\t+|\s+[-–—:=|]\s+|:\s+", raw, maxsplit=1)
+    if len(m) == 2 and m[1].strip():
+        head = _parse_vocab_head(m[0])
+        if head:
+            return [(head[0], head[1], head[2], m[1].strip(" ."))]
+    # "abandon v. يترك" (English head, Arabic meaning, no separator) and reverse.
+    m = re.match(rf"^({_VOCAB_EN_WORD}(?:\s+{_VOCAB_EN_WORD}){{0,2}}"
+                 rf"(?:\s+\(?{_VOCAB_POS}\.?\)?)?(?:\s+{_VOCAB_LEVEL})?)\s+"
+                 rf"([؀-ۿ].{{1,80}})$", raw, re.I)
+    if m:
+        head = _parse_vocab_head(m.group(1))
+        if head:
+            return [(head[0], head[1], head[2], m.group(2).strip(" ."))]
+    m = re.match(rf"^({_VOCAB_AR_WORD}(?:\s+{_VOCAB_AR_WORD}){{0,2}})\s+"
+                 rf"([A-Za-z].{{1,80}})$", raw)
+    if m and len(m.group(2).split()) <= 8:
+        head = _parse_vocab_head(m.group(1))
+        if head:
+            return [(head[0], head[1], head[2], m.group(2).strip(" ."))]
+    # Bare entry: "abandon v. B2", "ability n.", or just "abandon".
+    head = _parse_vocab_head(raw)
+    if head and (head[1] or head[2] or len(raw.split()) <= 3):
+        return [(head[0], head[1], head[2], "")]
+    return []
+
+def _vocab_info(text):
+    """(entries, matched_ratio). Entries deduped, order preserved."""
+    entries, seen = [], set()
+    substantive = matched = 0
+    for line in (text or "").splitlines():
+        if len(line.strip()) < 3 or re.fullmatch(r"\s*\d{1,4}\s*", line):
+            continue
+        substantive += 1
+        found = _parse_vocab_line(line)
+        if found:
+            matched += 1
+            for entry in found:
+                key = entry[0].lower()
+                if key not in seen:
+                    seen.add(key); entries.append(entry)
+    ratio = matched / substantive if substantive else 0.0
+    return entries, ratio
+
+def vocab_entries(text):
+    return _vocab_info(text)[0]
+
+def is_vocabulary_list(text, entries=None, ratio=None):
+    if entries is None or ratio is None:
+        entries, ratio = _vocab_info(text)
+    if len(entries) < 8:
+        return False
+    title_hint = bool(re.search(
+        r"oxford\s*3000|word\s*list|vocabulary|قائمة\s*(?:الكلمات|المفردات)|"
+        r"أهم\s*\d+\s*كلمة", text or "", re.I))
+    return (ratio >= 0.35 or (title_hint and ratio >= 0.2)
+            or (len(entries) >= 50 and ratio >= 0.25))
+
+def _vocab_meaning_language(language, entries):
+    """Language for meanings/options. Explicit setting wins; auto means the
+    learner's other language (English words -> Arabic meanings by default,
+    since this bot's audience is Arabic-speaking; begin_content passes the
+    UI language explicitly when it knows it)."""
+    if language in ("ar", "en"):
+        return language
+    english = sum(1 for e in entries if re.match(r"[A-Za-z]", e[0]))
+    return "ar" if english >= len(entries) / 2 else "en"
+
+def _vocab_sample(entries, n, difficulty='medium'):
+    """Random subset to test from (so repeat quizzes cover new words),
+    preferring CEFR levels that fit the difficulty when levels are present."""
+    preferred = {"easy": {"A1", "A2"}, "medium": {"A2", "B1", "B2"},
+                 "hard": {"B2", "C1", "C2"}}.get(difficulty, set())
+    rank = {"A1": 1, "A2": 2, "B1": 3, "B2": 4, "C1": 5, "C2": 6}
+    target = {"easy": 1.5, "medium": 3.0, "hard": 5.0}.get(difficulty, 3.0)
+    pool = [e for e in entries if e[2] in preferred]
+    size = min(len(entries), max(40, n * 6))
+    if len(pool) >= size:
+        chosen = random.sample(pool, size)
+    elif len(pool) >= max(n * 2, 6):
+        # Enough on-level words: test only from them, even if sample is small.
+        chosen = list(pool); random.shuffle(chosen)
+    else:
+        # Supplement with the nearest levels, never the far end first.
+        ordered = sorted(entries, key=lambda e: abs(rank.get(e[2], 3) - target))
+        chosen = ordered[:size]; random.shuffle(chosen)
+    lines = []
+    for word, pos, level, meaning in chosen:
+        tag = ", ".join(x for x in (pos, level) if x)
+        line = f"- {word}" + (f" ({tag})" if tag else "")
+        if meaning:
+            line += f" — {meaning}"
+        lines.append(line)
+    return "\n".join(lines)
+
+def _vocab_prompt(text, entries, n, difficulty, language, kind):
+    meaning_lang = _vocab_meaning_language(language, entries)
+    lang_name = "Arabic (Modern Standard Arabic)" if meaning_lang == "ar" else "English"
+    sample = _vocab_sample(entries, n, difficulty)
+    common = (
+        "IMPORTANT: the content is a VOCABULARY WORD LIST (like Oxford 3000), "
+        "not an article. The list decides WHICH words are tested; most entries "
+        "have no meaning in the source, so use your own lexical knowledge for "
+        "the correct meaning (this overrides any source-only rule). If an entry "
+        "does include a meaning, use that meaning (translate it if needed). "
+        "Test word MEANING only: never ask about spelling, part of speech, CEFR "
+        "level, alphabetical order, or whether a word is in the list. Each "
+        "question targets a DIFFERENT word from the list below. "
+        + _difficulty_guidance(difficulty)
+        + "Distractors must be meanings of OTHER words "
+        "in the list where possible, preferably the same part of speech, "
+        "plausible but clearly wrong for the target word; never use a synonym "
+        "or another sense of the target word as a distractor. Vary the position "
+        "of the correct option. Explanation: the correct meaning plus one short "
+        "example sentence using the target word. ")
+    if kind == "tf":
+        ask = (f"Create {n} true/false VOCABULARY statements {('in Arabic' if meaning_lang == 'ar' else 'in English')}. "
+               "Each statement has exactly this shape: "
+               + ('«كلمة "WORD" تعني: MEANING»' if meaning_lang == "ar"
+                  else '"WORD" means MEANING.')
+               + " About half are true (correct meaning) and half false (meaning "
+               "of a different word from the list, same part of speech if possible). "
+               "Options must be exactly the two true/false labels in the statement "
+               "language (صح/خطأ or True/False), correct=0 for true, 1 for false. ")
+    else:
+        ask = (f"Create {n} multiple-choice VOCABULARY MEANING questions. "
+               "Each question text is exactly: "
+               + ('«ما معنى كلمة "WORD"؟»' if meaning_lang == "ar"
+                  else '«What does "WORD" mean?»')
+               + f" with WORD replaced by the target word. The 4 options are short "
+               f"meanings in {lang_name} (a few words each, no full sentences), "
+               "exactly one correct. ")
+    return (ask + common
+            + "Reply ONLY with JSON: "
+            '{"questions":[{"text":str,"options":[str,str,str,str],'
+            '"correct":int,"explanation":str}]}\n\nWORD LIST (sample):\n' + sample)
+
+# ---------- greetings / too-short text ----------
+_GREETING_RE = re.compile(
+    r"^(?:السلام عليكم(?: ورحمة الله(?: وبركاته)?)?|وعليكم السلام(?: ورحمة الله(?: وبركاته)?)?|"
+    r"مرحبا|مرحبًا|اهلا(?: وسهلا)?|أهلا(?: وسهلا)?|هلا|هاي|صباح الخير|مساء الخير|"
+    r"كيف حالك|كيف الحال|شلونك|شخبارك|شكرا|شكرًا|جزاك الله خيرا|جزاك الله خيرًا|"
+    r"تمام|اوكي|أوكي|حسنا|حسنًا|مع السلامة|الى اللقاء|إلى اللقاء|تصبح على خير|"
+    r"جمعة مباركة|مبارك|hi|hello|hey|good morning|good evening|good afternoon|"
+    r"how are you|thanks|thank you|ok|okay|bye|goodbye|see you)"
+    r"(?:\s+(?:يا|بوت|bot|كيف حالك|كيف الحال|how are you|there|all|everyone|"
+    r"شكرا|شكرًا|thanks|thank you)){0,3}$", re.I)
+
+def social_or_short_kind(text):
+    """'greeting' / 'short' when text is chat, not quiz content; else None.
+    A short vocabulary list is content, not chat."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return "short"
+    if len(vocab_entries(stripped)) >= 4:
+        return None
+    # Link-only / emoji-only / heavily repeated gibberish is not material.
+    without_urls = re.sub(r"https?://\S+|www\.\S+", " ", stripped)
+    if len(without_urls.strip()) < 20 and len(without_urls.strip()) < len(stripped):
+        return "short"
+    tokens = stripped.split()
+    if len(tokens) >= 20 and len(set(t.lower() for t in tokens)) / len(tokens) < 0.15:
+        return "short"
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if len(lines) >= 6 and len(set(lines)) / len(lines) < 0.2:
+        return "short"
+    if len(stripped) > 80 and " " not in stripped and "\n" not in stripped:
+        return "short"
+    normalized = re.sub(r"[\U0001F000-\U0001FAFF☀-➿️]", " ", stripped)
+    normalized = re.sub(r"[ً-ٰٟ]", "", normalized)  # Arabic diacritics
+    normalized = re.sub(r"[.!؟?،,؛;:…~_=\-+*/\\|()\[\]{}<>\"'«»]+", " ", normalized)
+    normalized = re.sub(r"\s+", " ", normalized).strip().lower()
+    if normalized and _GREETING_RE.fullmatch(normalized):
+        return "greeting"
+    if len(stripped) < 60 and len(stripped.split()) <= 9:
+        return "short"
+    return None
+
+# ---------- content-type inference ----------
+def _content_signals(text):
+    """Cheap deterministic hints for the LLM prompt. Hints only: the model
+    must verify the real content type itself before choosing a style."""
+    t = text or ""
+    lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
+    signals = []
+    entries, ratio = _vocab_info(t)
+    if is_vocabulary_list(t, entries, ratio):
+        signals.append("vocabulary word list")
+    if len(re.findall(r"(?m)^\s*(?:[A-Da-d]|[أ-د])\s*[.)\-:]", t)) >= 4 \
+            or len(re.findall(r"[؟?]", t)) >= 3:
+        signals.append("may already contain questions/options")
+    code_hits = len(re.findall(
+        r"(?m)^\s*(?:def |class |import |from \w+ import|function\b|const |let |"
+        r"var |public |private |#include|SELECT\b|<\w+>|if\s*\(|for\s*\(|"
+        r"while\s*\(|return\b|print\s*\()", t))
+    if code_hits >= 2 or (code_hits >= 1 and (t.count("{") + t.count("}") >= 2
+                                               or t.count(";") >= 2
+                                               or "\n    " in t)):
+        signals.append("code/programming")
+    if len(re.findall(r"\d+\s*[-+*/×÷=<>]\s*\d+", t)) >= 3 \
+            or len(re.findall(r"[√π∑∫≤≥≠±²³]", t)) >= 2:
+        signals.append("math/formulas/numbers")
+    table_lines = sum(1 for ln in lines
+                      if ln.count("|") >= 2 or ln.count("\t") >= 2
+                      or len(re.findall(r"\d+(?:[.,]\d+)?%?", ln)) >= 3)
+    if table_lines >= 3:
+        signals.append("table/data")
+    if len(re.findall(r"\b(?:1[0-9]{3}|20[0-9]{2})\b", t)) >= 3:
+        signals.append("dates/timeline")
+    if len(re.findall(r"(?m)^\s*[^:\n]{1,25}:\s+\S", t)) >= 4:
+        signals.append("dialogue or labelled entries")
+    if len(re.findall(r"(?m)^\s*(?:step\s*)?\d{1,2}\s*[.)\-:]\s+\S", t, re.I)) >= 3:
+        signals.append("numbered steps/list")
+    if len(re.findall(r"(?i)\b(?:first|then|next|finally|أولًا|ثم|بعد ذلك|أخيرًا)\b", t)) >= 3:
+        signals.append("procedure/sequence")
+    if len(re.findall(r"(?im)^\s*(?:q|question|س|سؤال)\s*\d*\s*[:.)\-]", t)) >= 2 \
+            and len(re.findall(r"(?im)^\s*(?:a|answer|ج|جواب|إجابة)\s*\d*\s*[:.)\-]", t)) >= 2:
+        signals.append("ready Q&A")
+    if len(re.findall(r"(?m)^\s*(?:[-•*▪◦]\s+\S.{0,70})$", t)) >= 6:
+        signals.append("slides/bullet points")
+    if len(re.findall(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", t)) >= 3:
+        signals.append("lecture transcript/timestamps")
+    if re.search(r"(?i)مقارنة|الفرق بين|أوجه الشبه|comparison|versus|\bvs\.?\b|"
+                 r"advantages and disadvantages|المزايا والعيوب", t):
+        signals.append("comparison")
+    if re.search(r"(?i)مثال محلول|أمثلة محلولة|solved example|worked example|"
+                 r"خطوات الحل|الحل\s*[:：]", t):
+        signals.append("solved examples")
+    if re.search(r"قال تعالى|قال رسول الله|ﷺ|سورة|آية|حديث|فقه|شرع", t):
+        signals.append("religious text")
+    if re.search(r"(?i)مادة\s*\(?\d+|المادة\s+\S+\s+من|نظام|لائحة|قانون|"
+                 r"article\s+\d+|regulation|statute|liability|penalty", t):
+        signals.append("legal/regulatory text")
+    ar_chars = len(re.findall(r"[؀-ۿ]", t)); en_chars = len(re.findall(r"[A-Za-z]", t))
+    if ar_chars >= 40 and en_chars >= 40:
+        signals.append("mixed Arabic/English")
+    if len(re.findall(r"(?i)ريال|دولار|درهم|SAR|USD|\$|€|فاتورة|منيو|قائمة أسعار", t)) >= 2:
+        signals.append("menu/prices/invoice")
+    if len(re.findall(r"\b(?:[01]?\d|2[0-3]):[0-5]\d\b", t)) >= 3:
+        signals.append("schedule/timetable")
+    if re.search(r"(?i)جواز سفر|رقم الهوية|بطاقة ائتمان|passport|national id|"
+                 r"credit card|\b\d{4}[- ]\d{4}[- ]\d{4}[- ]\d{4}\b", t):
+        signals.append("sensitive personal/financial document (do not repeat values)")
+    return signals
+
+def _difficulty_guidance(difficulty):
+    """Difficulty must change the questions themselves, not just a label."""
+    return {
+        "easy": (
+            "DIFFICULTY = EASY, apply it strictly: direct recall/recognition of "
+            "the most important, explicit points; one step only; familiar, "
+            "concrete context; short question wording; distractors clearly "
+            "different from the answer (a learner who studied once can eliminate "
+            "them). Vocabulary: common/concrete words (CEFR A1-A2 when levels "
+            "are given), meanings from clearly different fields. Math/code: one "
+            "operation, small numbers, short trace. No exceptions, edge cases, "
+            "or fine nuance. "),
+        "hard": (
+            "DIFFICULTY = HARD, apply it strictly: analysis and transfer, not "
+            "recall; combine two facts or steps; exceptions, edge cases, and "
+            "fine distinctions the material supports; distractors very close to "
+            "the answer (common misconceptions, near-synonyms, off-by-one/"
+            "unit/order errors) yet exactly one defensible answer; less obvious "
+            "but still fair details. Vocabulary: less common/abstract words "
+            "(CEFR B2-C2 when levels are given), near meanings, register or "
+            "collocation nuance. Math/code: multi-step, unit conversion, "
+            "spotting the subtle error, longer trace. Never make it hard by "
+            "being ambiguous, obscure, or trick-worded. "),
+    }.get(difficulty, (
+        "DIFFICULTY = MEDIUM, apply it strictly: understanding and application, "
+        "not copying; one inference or two short steps; a new example/scenario "
+        "where the type allows; distractors from the same field/concept that a "
+        "partially-prepared learner might pick. Vocabulary: mid-frequency "
+        "words (CEFR A2-B2 when levels are given), distractors from the same "
+        "semantic field. Math/code: two steps or a short loop/condition trace. "))
+
+def _content_style_guidance(text):
+    signals = _content_signals(text)
+    hint = ("Detected signals (hints only, verify them yourself): "
+            + ", ".join(signals) + ". ") if signals else ""
+    return (
+        hint
+        + "Before writing anything, silently infer: (1) the content type, "
+        "(2) the learner's likely goal, (3) the best question style for THIS "
+        "material. Then match the style to the type: "
+        "vocabulary list -> word-meaning questions; "
+        "grammar/language lesson -> choose the correct form, spot the error, "
+        "or use the structure in a new sentence (not definitions only); "
+        "dialogue/conversation -> comprehension, speaker intent, appropriate "
+        "next response, phrase meaning in context; "
+        "story/narrative -> sequence, cause and effect, character motive, "
+        "inference (not trivial names only); "
+        "science/concepts -> apply the concept, predict an outcome, cause and "
+        "effect, distractors from common misconceptions; "
+        "math/formulas -> calculate, choose the next step, or find the error, "
+        "with numeric distractors from plausible mistakes and a worked "
+        "explanation; every problem must be solvable from the given numbers; "
+        "code -> predict the output, find the bug, or what a function does, "
+        "tracing the code exactly; "
+        "table/data -> read values accurately, compare, find trends, max/min, "
+        "differences or ratios; "
+        "procedure/manual/safety -> correct order, next step, or what to do in "
+        "a realistic scenario, safety-critical points first; "
+        "history/timeline -> chronology, cause and consequence, significance; "
+        "rules/law/policy -> apply the rule to a scenario, exceptions, what is "
+        "required or prohibited; "
+        "religious/classical text -> meaning in context and the main teaching, "
+        "attribution only when the text gives it, no invented doctrine; "
+        "argument/essay -> main claim, evidence, hidden assumption, "
+        "counterargument, conclusion; "
+        "FRONT MATTER IS NOT STUDY MATERIAL: silently skip the table of ""contents/index (الفهرس/المحتويات/الكشاف), title and copyright pages, ""dedications, acknowledgements, author/editor/translator bylines and ""about-the-author pages, publisher/edition/ISBN data, lists of ""tables/figures, and bibliography/reference lists. Never ask who ""wrote/edited/translated/published the material, on which page or in ""which chapter something appears, or what the contents order is. This ""does NOT remove real content: definitions (term: meaning), grammar/""other rules, ready questions with options, and body text are study ""material even when they are short labelled lines — quiz those. A ""person named inside the body as a subject (scientist, ruler, ""character) is content; only byline/author-of-this-document names are ""skipped. If the material is ONLY front matter/index/authors, produce ""no questions from it. "
+                "definitions/glossary -> match term and definition in both directions "
+        "and distinguish similar terms; "
+        "checklist/plain list -> grouping, category, missing item, application; "
+        "existing questions -> reuse them and fix OCR errors instead of "
+        "inventing new ones, preserving the correct answer; "
+        "ready Q&A -> build questions from the pairs (including reverse "
+        "questions: given the answer, choose the question/term), deduplicate, "
+        "and do not contradict the given answers; "
+        "lecture/transcript -> main points, the lecturer's examples and "
+        "emphasis, connections between ideas; ignore timestamps and filler; "
+        "slides/bullets -> infer the topic from titles and connect the "
+        "fragments into complete ideas; never ask about slide numbers or "
+        "bullet order; "
+        "comparison -> similarities, differences, which option fits a given "
+        "criterion, advantages/disadvantages in a scenario; "
+        "solved examples -> a similar new problem with different numbers/"
+        "details, the next step, or spotting the error; do not merely repeat "
+        "the same example with the same numbers; "
+        "religious text -> meaning in context, main teaching, and attribution "
+        "only when the text gives it; distinguish the text itself from "
+        "commentary/opinion and never issue a ruling beyond the material; "
+        "legal/regulatory text -> elements, conditions, exceptions, deadlines, "
+        "penalties, and applying the article to a scenario; distinguish "
+        "obligation, permission, and prohibition exactly as written; "
+        "poetry/literature -> meaning of images, theme, speaker's feeling, "
+        "effect of a word choice; "
+        "research/news/biography -> findings vs opinions, evidence strength, "
+        "who did what and why it matters; "
+        "recipes/instructions -> quantities, order, timing, substitutions, "
+        "what goes wrong if a step is skipped; "
+        "unusual material, adapt the same way: memes/jokes/songs/poems -> "
+        "meaning, theme, wordplay, what makes it funny/moving; "
+        "ads/marketing -> the claim, target audience, persuasion technique, "
+        "and what evidence is missing (treat claims as claims, not facts); "
+        "CVs/emails/chat logs -> roles, sequence, intent, key facts, without "
+        "exposing private details; menus/prices/invoices/receipts -> totals, "
+        "comparisons, best value, reading line items accurately; "
+        "schedules/timetables/itineraries/calendars -> times, durations, "
+        "order, conflicts, what happens next; maps/directions/diagram labels "
+        "-> locations, routes, parts and their functions as labelled; "
+        "game/sport rules -> legal moves, scoring, fouls, scenario decisions; "
+        "puzzles/crosswords -> clues and logic, never spoil by asking the "
+        "printed answer directly; forms/certificates/specs -> fields, "
+        "requirements, limits, compatibility; mind maps/outlines/flowcharts/"
+        "org charts/family trees -> hierarchy, relationships, paths, what "
+        "belongs where; notes/brainstorms/to-do/shopping lists -> grouping, "
+        "priorities, missing items, next actions; opinion/satire/entertainment "
+        "claims -> distinguish claim, evidence, and joke/exaggeration. "
+        "Sensitive personal or financial documents (IDs, passports, bank/card "
+        "numbers, passwords, private addresses/phones): never quiz or repeat "
+        "the sensitive values; only ask about general, non-sensitive structure "
+        "if possible. Gibberish, random characters, emoji-only, link-only, or "
+        "heavily repeated text is not quiz material: produce no invented "
+        "questions from it. "
+        "Mixed material -> mix styles in proportion to the material. "
+        "Quality rules for every type: each question is self-contained with "
+        "enough context; test understanding/application, not copying a phrase; "
+        "distractors are plausible misconceptions or close alternatives, never "
+        "silly or obviously unrelated; avoid negative wording unless essential, "
+        "'all of the above', ambiguous questions, and trivia about page "
+        "numbers, formatting, or where something was mentioned. Facts come from "
+        "the text; general knowledge may be used only for vocabulary meanings, "
+        "language/grammar usage, math/code reasoning, and realistic scenarios "
+        "that apply the text. Scanned/OCR material: silently repair obvious "
+        "OCR errors from context, but never build a question on a word, number, "
+        "or symbol that is genuinely illegible or uncertain. Mixed-language "
+        "material: keep target terms, proper names, code, and formulas in their "
+        "original language/script; put the question and meanings in the "
+        "requested question language, and do not translate a term when the "
+        "term itself is what is being tested. The explanation teaches why the "
+        "correct answer is right (and, when useful, why the tempting wrong "
+        "option is wrong). ")
+
+def _norm_for_dedup(s):
+    s = re.sub(r"[ً-ٰٟ]", "", str(s or "").lower())
+    s = re.sub(r"[^\w؀-ۿ]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+def _question_dedup_key(q):
+    # Vocabulary questions dedupe by target word even if wording differs.
+    m = re.search(r'"([^"]{1,40})"', q.text or "")
+    if m and re.search(r"معنى|means|mean\?", q.text or "", re.I):
+        return "vocab:" + _norm_for_dedup(m.group(1))
+    return _norm_for_dedup(q.text)
+
+def _review_questions(qs, n, kind='mcq'):
+    """Deterministic quality review: drop duplicates (same question or same
+    vocabulary target), invalid/duplicate options, 'all of the above', and
+    empty explanations. Returns (clean_questions, issue_count)."""
+    clean, seen, issues = [], set(), 0
+    want = 2 if kind == "tf" else 4
+    for q in qs or []:
+        opts = [str(o).strip() for o in (q.options or [])]
+        if kind == "tf" and len(opts) == 2:
+            # Normalize true/false labels (with or without emoji).
+            joined = " ".join(opts).lower()
+            opts = list(TF_OPTIONS["en" if "true" in joined else "ar"])
+        bad = (
+            not (q.text or "").strip()
+            or len(opts) != want
+            or any(not o or len(o) > 300 for o in opts)
+            or len({_norm_for_dedup(o) for o in opts}) != want
+            or not (0 <= q.correct < want)
+            or not (q.explanation or "").strip()
+            or any(re.search(r"all of the above|none of the above|كل ما سبق|جميع ما سبق",
+                             o, re.I) for o in opts)
+            or re.search(r"من\s+(?:هو\s+)?(?:مؤلف|كاتب|مترجم|محقق|معدّ|معد)\s+"
+                         r"(?:هذا\s+)?(?:الكتاب|المادة|النص|الملف)|"
+                         r"who\s+(?:wrote|authored|edited|translated|published)\s+"
+                         r"(?:this|the)\s+(?:book|material|text|document)|"
+                         r"(?:في\s+)?أي\s+(?:صفحة|فصل|باب)\s+(?:يوجد|يقع|ورد)|"
+                         r"on\s+which\s+page|in\s+which\s+chapter\s+does|"
+                         r"فهرس\s+المحتويات|table\s+of\s+contents",
+                         q.text or "", re.I))
+        key = _question_dedup_key(q)
+        if bad or not key or key in seen:
+            issues += 1
+            continue
+        seen.add(key)
+        clean.append(Question(q.text.strip(), opts, q.correct,
+                              q.explanation.strip(), kind=kind))
+        if len(clean) >= n:
+            break
+    return clean, issues
+
+def _review_cards(cards, n):
+    clean, seen, issues = [], set(), 0
+    for c in cards or []:
+        key = _norm_for_dedup(c.front)
+        if not key or key in seen or not (c.back or "").strip():
+            issues += 1
+            continue
+        seen.add(key); clean.append(Card(c.front.strip(), c.back.strip()))
+        if len(clean) >= n:
+            break
+    return clean, issues
+
+def _parse_llm_questions(content, n, kind):
+    qs = []
+    want = 2 if kind == "tf" else 4
+    for q in _parse_json(content)["questions"][:max(n, 1) + 5]:
+        opts = [str(o) for o in q["options"]][:want]
+        if len(opts) == want and 0 <= int(q["correct"]) < want:
+            qs.append(Question(str(q["text"]), opts, int(q["correct"]),
+                               str(q.get("explanation", "")), kind=kind))
+    return qs
+
 def llm_questions(text: str, n: int, difficulty='medium', language='auto', kind='mcq'):
-    ck = _cache_key('q:'+kind, text, n, difficulty, language)
+    text = strip_non_study_material(text)
+    entries, ratio = _vocab_info(text)
+    if is_vocabulary_list(text, entries, ratio):
+        prompt = _vocab_prompt(text, entries, n, difficulty, language, kind)
+        # Cache on the sampled words, not the whole list, so a repeat quiz
+        # from the same big list covers different words.
+        ck = _cache_key('vocab:'+kind, prompt, n, difficulty, language)
+    else:
+        prompt = (
+            f"From the material below, create {n} "
+            + ("true/false statements" if kind == "tf" else "multiple-choice quiz questions")
+            + f" {_lang_instruction(language)}. "
+            + _difficulty_guidance(difficulty)
+            + _content_style_guidance(text)
+            + ("Each statement is clearly true or clearly false; false statements "
+               "change one key relation, number, cause, or condition (not a trivial "
+               "word swap). Options must be exactly the two true/false labels in "
+               "the question language (صح/خطأ or True/False), correct=0 for true, "
+               "1 for false. About half true, half false. "
+               if kind == "tf" else "Each question: 4 options, exactly one correct. ")
+            + "Vary the position of the correct option. "
+            "Short explanation of WHY the correct answer is right (2-3 sentences, "
+            "teaching style). Reply ONLY with JSON: "
+            '{"questions":[{"text":str,"options":[str,str,str,str],'
+            '"correct":int,"explanation":str}]}\n\nMATERIAL:\n'
+            + _representative_text(text, n))
+        ck = _cache_key('q:'+kind, text, n, difficulty, language)
     hit = _cache_get(ck)
     if hit is not None: return hit
     try:
-        content = llm_chat([{"role": "user", "content":
-            f"From the text below, create {n} "
-            + ("true/false statements" if kind == "tf" else "multiple-choice quiz questions")
-            + f" {_lang_instruction(language)}. Difficulty: {difficulty} "
-            + "(easy=direct recall, medium=understanding/application, hard=analysis, "
-            "tricky distractors, multi-step). If the text already contains questions with "
-            "options, use them (fix OCR errors). "
-            + ("Each statement is clearly true or clearly false based on the text; "
-               "options must be exactly the two true/false labels in the question language "
-               "(صح/خطأ or True/False), correct=0 for true, 1 for false. "
-               if kind == "tf" else "Each: 4 options, exactly one correct, ")
-            + "Base every question ONLY on facts in the text (no outside knowledge, no invented "
-            "facts); distractors must be plausible but clearly wrong from the text; vary the "
-            "position of the correct option; never use 'all of the above'. "
-            "short explanation of WHY the correct answer is right (2-3 sentences, teaching style, "
-            "referencing the text). Reply ONLY with JSON: "
-            '{"questions":[{"text":str,"options":[str,str,str,str],'
-            '"correct":int,"explanation":str}]}\n\nTEXT:\n' + _representative_text(text, n)}],
+        content = llm_chat([{"role": "user", "content": prompt}],
             json_mode=True, max_output_tokens=max(1200, 420*n),
             thinking_budget=512 if difficulty == 'hard' else 0)
         if not content:
             return None
-        qs = []
-        want = 2 if kind == "tf" else 4
-        for q in _parse_json(content)["questions"][:n]:
-            opts = [str(o) for o in q["options"]][:want]
-            if len(opts) == want and 0 <= int(q["correct"]) < want:
-                qs.append(Question(str(q["text"]), opts, int(q["correct"]),
-                                   str(q.get("explanation", "")), kind=kind))
+        qs, issues = _review_questions(_parse_llm_questions(content, n, kind), n, kind)
+        if len(qs) < n:
+            # Quality review found duplicates/invalid/short output: one refill
+            # call for the missing count only, explicitly avoiding repeats.
+            missing = n - len(qs)
+            existing = "\n".join("- " + q.text for q in qs) or "(none)"
+            refill_prompt = (
+                prompt + f"\n\nQUALITY REVIEW: a previous attempt produced "
+                f"{len(qs)} valid unique questions ({issues} duplicate/invalid "
+                f"dropped). Create exactly {missing} NEW questions in the same "
+                "style and JSON format, different from these existing ones and "
+                "from each other, each with unique options and an explanation:\n"
+                + existing)
+            try:
+                refill = llm_chat([{"role": "user", "content": refill_prompt}],
+                    json_mode=True, max_output_tokens=max(900, 420*missing),
+                    thinking_budget=512 if difficulty == 'hard' else 0)
+                if refill:
+                    qs, _ = _review_questions(
+                        qs + _parse_llm_questions(refill, missing, kind), n, kind)
+            except Exception as e:
+                log.warning("LLM refill failed: %s", redact(e))
         if qs: _cache_put(ck, qs)
         return qs or None
     except Exception as e:
@@ -961,21 +1628,66 @@ def llm_questions(text: str, n: int, difficulty='medium', language='auto', kind=
         return None
 
 def llm_cards(text: str, n: int, difficulty='medium', language='auto'):
-    ck = _cache_key('cards', text, n, difficulty, language)
+    text = strip_non_study_material(text)
+    entries, ratio = _vocab_info(text)
+    if is_vocabulary_list(text, entries, ratio):
+        meaning_lang = _vocab_meaning_language(language, entries)
+        lang_name = "Arabic" if meaning_lang == "ar" else "English"
+        sample = _vocab_sample(entries, n, difficulty)
+        prompt = (
+            f"Create {n} vocabulary flashcards from the word list below "
+            ". Each card targets a DIFFERENT word. "
+            + _difficulty_guidance(difficulty)
+            + "Front: the word alone (plus its part of speech if given). Back: its "
+            f"meaning in {lang_name} plus one short example sentence using it. "
+            "Use the meaning in the list when present; otherwise use your lexical "
+            "knowledge — most entries have no meaning in the source. "
+            "Reply ONLY with JSON: "
+            '{"cards":[{"front":str,"back":str}]}\n\nWORD LIST (sample):\n' + sample)
+        ck = _cache_key('vocab:cards', prompt, n, difficulty, language)
+    else:
+        prompt = (
+            f"From the material below, create {n} study flashcards "
+            f"{_lang_instruction(language)}. "
+            + _difficulty_guidance(difficulty)
+            + _content_style_guidance(text)
+            + "Adapt the card shape to the content type: term->definition, "
+            "word->meaning+example, formula->when/how to use it, event->date and "
+            "significance, rule->what it requires, code concept->what it does, "
+            "step->what comes next. Front: a short prompt that makes the learner "
+            "recall, not copy. Back: concise answer with the key detail. "
+            "Reply ONLY with JSON: "
+            '{"cards":[{"front":str,"back":str}]}\n\nMATERIAL:\n'
+            + _representative_text(text, n))
+        ck = _cache_key('cards', text, n, difficulty, language)
     hit = _cache_get(ck)
     if hit is not None: return hit
     try:
-        content = llm_chat([{"role": "user", "content":
-            f"From the text below, create {n} study flashcards (difficulty: {difficulty}) "
-            f"{_lang_instruction(language)}. Front: a term or short question. Back: concise answer/"
-            "definition based only on the text. Reply ONLY with JSON: "
-            '{"cards":[{"front":str,"back":str}]}\n\nTEXT:\n' + _representative_text(text, n)}],
+        content = llm_chat([{"role": "user", "content": prompt}],
             json_mode=True, max_output_tokens=max(900, 260*n), thinking_budget=0)
         if not content:
             return None
-        cards = [Card(str(c["front"]), str(c["back"]))
-                 for c in _parse_json(content)["cards"][:n]
-                 if c.get("front") and c.get("back")]
+        raw_cards = [Card(str(c["front"]), str(c["back"]))
+                     for c in _parse_json(content)["cards"][:n + 5]
+                     if c.get("front") and c.get("back")]
+        cards, issues = _review_cards(raw_cards, n)
+        if len(cards) < n:
+            missing = n - len(cards)
+            existing = "\n".join("- " + c.front for c in cards) or "(none)"
+            try:
+                refill = llm_chat([{"role": "user", "content":
+                    prompt + f"\n\nQUALITY REVIEW: create exactly {missing} NEW "
+                    "cards in the same style and JSON format, different from "
+                    "these existing fronts:\n" + existing}],
+                    json_mode=True, max_output_tokens=max(700, 260*missing),
+                    thinking_budget=0)
+                if refill:
+                    extra = [Card(str(c["front"]), str(c["back"]))
+                             for c in _parse_json(refill)["cards"][:missing + 5]
+                             if c.get("front") and c.get("back")]
+                    cards, _ = _review_cards(cards + extra, n)
+            except Exception as e:
+                log.warning("LLM card refill failed: %s", redact(e))
         if cards: _cache_put(ck, cards)
         return cards or None
     except Exception as e:
@@ -997,7 +1709,65 @@ def _terms(s):
             out.append(t)
     return out
 
+def _vocab_extractive(text, n, language, kind='mcq', difficulty='medium'):
+    """No-LLM fallback for word lists. Only works when the list itself
+    carries meanings; a bare word list needs the LLM's lexical knowledge,
+    so return [] (refund) instead of nonsense fill-in-the-blank questions."""
+    entries, ratio = _vocab_info(text)
+    if not is_vocabulary_list(text, entries, ratio):
+        return None
+    with_meaning = [e for e in entries if e[3]]
+    if len(with_meaning) < 4:
+        return []
+    lang = _vocab_meaning_language(language, entries)
+    # Difficulty changes the words themselves: CEFR level when present,
+    # otherwise word length as a rough frequency proxy.
+    level_rank = {"A1":1,"A2":2,"B1":3,"B2":4,"C1":5,"C2":6}
+    def hardness(e): return (level_rank.get(e[2], 3), len(e[0]))
+    pool = sorted(with_meaning, key=hardness)
+    if difficulty == 'easy':
+        pool = pool[:max(n*3, 12)]
+    elif difficulty == 'hard':
+        pool = pool[-max(n*3, 12):]
+    random.shuffle(pool)
+    if kind == 'cards':
+        return [Card(e[0] + (f" ({e[1]})" if e[1] else ""), e[3])
+                for e in pool[:n]]
+    qs = []
+    for i, entry in enumerate(pool[:n]):
+        word, pos, _level, meaning = entry
+        others = [e for e in with_meaning if e[0] != word and e[3] != meaning]
+        same_pos = [e for e in others if pos and e[1] == pos]
+        # Easy: distractors from anywhere (clearly different). Medium/hard:
+        # same part of speech first (closer, harder to eliminate).
+        source = others if difficulty == 'easy' else (same_pos or others)
+        distractors = random.sample(source, min(3, len(source)))
+        if kind == 'tf':
+            make_false = (i % 2 == 1) and bool(distractors)
+            shown = distractors[0][3] if make_false else meaning
+            statement = (f'كلمة "{word}" تعني: {shown}' if lang == 'ar'
+                         else f'"{word}" means {shown}.')
+            expl = (f'💡 الشرح: معنى "{word}" هو: {meaning}' if lang == 'ar'
+                    else f'💡 Explanation: "{word}" means {meaning}.')
+            qs.append(Question(statement, list(TF_OPTIONS[lang]),
+                               1 if make_false else 0, expl, kind='tf'))
+        else:
+            if len(distractors) < 3:
+                continue
+            options = [d[3] for d in distractors] + [meaning]
+            random.shuffle(options)
+            qtext = (f'ما معنى كلمة "{word}"؟' if lang == 'ar'
+                     else f'What does "{word}" mean?')
+            expl = (f'💡 الشرح: معنى "{word}" هو: {meaning}' if lang == 'ar'
+                    else f'💡 Explanation: "{word}" means {meaning}.')
+            qs.append(Question(qtext, options, options.index(meaning), expl))
+    return qs
+
 def extractive_questions(text: str, n: int, difficulty='medium', language='auto'):
+    text = strip_non_study_material(text)
+    vocab_qs = _vocab_extractive(text, n, language, 'mcq', difficulty)
+    if vocab_qs is not None:
+        return vocab_qs
     sentences = _sentences(text)
     # easy: shorter sentences; hard: longer/denser sentences first
     sentences.sort(key=len, reverse=(difficulty == 'hard'))
@@ -1026,6 +1796,10 @@ def extractive_questions(text: str, n: int, difficulty='medium', language='auto'
     return qs
 
 def extractive_cards(text: str, n: int, difficulty='medium', language='auto'):
+    text = strip_non_study_material(text)
+    vocab_cards = _vocab_extractive(text, n, language, 'cards', difficulty)
+    if vocab_cards is not None:
+        return vocab_cards
     sentences = _sentences(text)
     random.shuffle(sentences)
     cards = []
@@ -1042,7 +1816,11 @@ def extractive_cards(text: str, n: int, difficulty='medium', language='auto'):
     return cards
 
 def extractive_truefalse(text: str, n: int, difficulty='medium', language='auto'):
+    text = strip_non_study_material(text)
     """True statement = original sentence; false = key term swapped with another."""
+    vocab_qs = _vocab_extractive(text, n, language, 'tf', difficulty)
+    if vocab_qs is not None:
+        return vocab_qs
     lang = resolve_language(language, text)
     sentences = _sentences(text)
     random.shuffle(sentences)
@@ -1093,8 +1871,14 @@ def make_exam_questions(text, n, difficulty='medium', language='auto'):
             qs = f_mcq.result() + f_tf.result()
     else:
         qs = make_questions(text, n, difficulty, language, cap=EXAM_MAX_QUESTIONS)
-    random.shuffle(qs)
-    return qs[:n]
+    # Dedup across MCQ + true/false (same question / same vocabulary target).
+    seen, unique = set(), []
+    for q in qs:
+        key = _question_dedup_key(q)
+        if key and key not in seen:
+            seen.add(key); unique.append(q)
+    random.shuffle(unique)
+    return unique[:n]
 
 def make_cards(text, n, difficulty='medium', language='auto'):
     n = max(1, min(n, MAX_QUESTIONS))
@@ -1102,15 +1886,42 @@ def make_cards(text, n, difficulty='medium', language='auto'):
             or extractive_cards(text, n, difficulty, language))
 
 def make_summary(text, language='auto'):
+    text = strip_non_study_material(text)
+    entries, ratio = _vocab_info(text)
     try:
-        content = llm_chat([{"role": "user", "content":
-            f"Summarize the text below {_lang_instruction(language)} for a student: main idea, "
-            "key points as bullets, important terms with brief definitions, and "
-            "3 likely exam questions with brief answers. Base it only on the text; "
-            "do not invent facts. Be concise.\n\nTEXT:\n" + _representative_text(text, 12)}],
+        if is_vocabulary_list(text, entries, ratio):
+            meaning_lang = _vocab_meaning_language(language, entries)
+            prompt = (
+                "The material is a VOCABULARY WORD LIST. Do not summarize it as "
+                "prose. Write a short study guide "
+                + ("in Arabic" if meaning_lang == "ar" else "in English")
+                + f": how many words it contains (about {len(entries)} detected), "
+                "the levels/themes they cover, 8 example words with their meanings, "
+                "and a practical plan to learn them in batches. Use your lexical "
+                "knowledge for meanings. Be concise.\n\nWORD LIST (sample):\n"
+                + _vocab_sample(entries, 12))
+        else:
+            prompt = (
+                f"Summarize the material below {_lang_instruction(language)} for a student. "
+                + _content_style_guidance(text)
+                + "Adapt the summary shape to the content type (main idea and key "
+                "points for prose; rules and exceptions for law/policy; steps for "
+                "procedures; key values/trends for tables; formulas and when to use "
+                "them for math; chronology for history). End with important terms "
+                "and 3 likely exam questions with brief answers. Base facts only on "
+                "the material; do not invent facts. Be concise.\n\nMATERIAL:\n"
+                + _representative_text(text, 12))
+        content = llm_chat([{"role": "user", "content": prompt}],
             max_output_tokens=1800, thinking_budget=0)
         if content: return content.strip()[:3900]
     except Exception as e: log.warning("LLM summary failed: %s", redact(e))
+    if is_vocabulary_list(text, entries, ratio):
+        sample = entries[:15]
+        return ("📝 قائمة كلمات\n\n"
+                f"عدد الكلمات المكتشفة: {len(entries)} تقريبًا.\n"
+                "أمثلة من القائمة:\n"
+                + "\n".join("• " + e[0] + (f" — {e[3]}" if e[3] else "")
+                            for e in sample))[:3900]
     sents = sorted(_sentences(text), key=len, reverse=True)[:8]
     terms = list(dict.fromkeys(t for s in sents for t in _terms(s)))[:15]
     return ("📝 ملخص المحتوى\n\nأهم النقاط:\n" + "\n".join("• " + s for s in sents)
@@ -1537,11 +2348,48 @@ async def begin_quiz_questions(update, ctx, qs, mode="quiz", per_q_seconds=0,
         SESSIONS[key].exam_task = asyncio.create_task(_exam_timeout(key, ctx))
     await send_question(key, ctx, intro=(notice + "\n" + label) if notice else label)
 
+async def _reply_social_or_short(update, text):
+    """Greetings/short chat are not quiz content: reply kindly, charge
+    nothing, consume no cooldown, and keep any pending menu choice.
+    Returns True when handled. Silent in groups (no spam there)."""
+    kind = social_or_short_kind(text)
+    if not kind:
+        return False
+    chat = update.effective_chat
+    if chat and chat.type != "private":
+        return True
+    user = update.effective_user
+    ensure_user(user.id, display_name(user))
+    ui = ui_lang(user.id)
+    if kind == "greeting":
+        if ui == "en":
+            msg = ("Hello! 👋\nSend me a PDF, image, text, or a word list "
+                   "(like Oxford 3000) and I will turn it into a quiz, "
+                   "or choose from the menu 👇")
+        elif "السلام عليكم" in (text or ""):
+            msg = ("وعليكم السلام ورحمة الله وبركاته 👋\n"
+                   "أرسل لي PDF أو صورة أو نصًا أو قائمة كلمات (مثل Oxford 3000) "
+                   "وأحوّلها لاختبار، أو اختر من القائمة 👇")
+        else:
+            msg = ("أهلًا بك 👋\n"
+                   "أرسل لي PDF أو صورة أو نصًا أو قائمة كلمات (مثل Oxford 3000) "
+                   "وأحوّلها لاختبار، أو اختر من القائمة 👇")
+    else:
+        msg = ("That text is too short to build a quiz from. Nothing was "
+               "charged. Send a longer text, a PDF, an image, or a word list 👇"
+               if ui == "en" else
+               "هذا النص قصير جدًا لعمل اختبار منه، وما خصمت منك شيء. "
+               "أرسل نصًا أطول أو PDF أو صورة أو قائمة كلمات 👇")
+    await update.message.reply_text(msg, reply_markup=main_menu_kb(user.id))
+    return True
+
 async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None,
                         is_image=False, language=None, exam_minutes=0,
                         source_meta=None, charge_processing=True):
     """Generate from content, charging base + size fee atomically before any
     LLM generation. Oversized content is rejected (never silently cut)."""
+    if await _reply_social_or_short(update, text):
+        return
     if not isinstance(update.message, _NavMessage):
         status = await update.message.reply_text("أجهز… ⏳")
         update = _NavUpdate(message=status, user=update.effective_user,
@@ -1564,6 +2412,10 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
     difficulty = difficulty or get_difficulty(user.id)
     pref_lang = language or get_language(user.id)
     eff_lang = resolve_language(pref_lang, text)
+    if pref_lang == "auto" and is_vocabulary_list(text):
+        # Word list: meanings in the learner's UI language (Arabic UI ->
+        # Arabic meanings for English words), unless explicitly set.
+        eff_lang = ui if ui in ("ar", "en") else eff_lang
     if mode == "exam" and not exam_minutes:
         exam_minutes = EXAM_DEFAULT_MINUTES
     breakdown = content_cost_breakdown(
@@ -1606,8 +2458,11 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
     if mode == "cards":
         if not cards:
             refund(user.id, cost, mode)
-            await update.message.reply_text("ما قدرت أطلع بطاقات من هذا المحتوى، ورجعنا لك التوكنز. جرّب نصًا أطول.",
-                                            reply_markup=main_menu_kb())
+            await update.message.reply_text(
+                "ما قدرت أطلع بطاقات من قائمة الكلمات، ورجعنا لك التوكنز. جرّب مرة ثانية."
+                if is_vocabulary_list(text) else
+                "ما قدرت أطلع بطاقات من هذا المحتوى، ورجعنا لك التوكنز. جرّب نصًا أطول.",
+                reply_markup=main_menu_kb())
             return
         key = (update.effective_chat.id, user.id)
         DECKS[key] = Deck(cards=cards)
@@ -1619,6 +2474,8 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
     if not qs:
         refund(user.id, cost, mode)
         await update.message.reply_text(
+            "ما قدرت أطلع أسئلة معاني من قائمة الكلمات، ورجعنا لك التوكنز. جرّب مرة ثانية."
+            if is_vocabulary_list(text) else
             "ما قدرت أطلع أسئلة من هذا المحتوى، ورجعنا لك التوكنز. جرّب نصًا أطول أو صورة أوضح.",
             reply_markup=main_menu_kb())
         return
@@ -1832,8 +2689,10 @@ async def leaderboard_cmd(update, ctx):
 
 # ---------- summary / wallet / plans / admin ----------
 async def summary_cmd(update, ctx):
-    if not await guard(update): return
     text = ctx.user_data.get("last_text")
+    if text and await _reply_social_or_short(update, text):
+        return
+    if not await guard(update): return
     if not text:
         await update.message.reply_text("أرسل PDF أو نص أو صورة أولًا، ثم اختر «ملخص المحتوى» من قائمة الاختبار.",
                                         reply_markup=_back_kb("tests", "↩️ أنواع الاختبار")); return
@@ -2974,7 +3833,7 @@ async def groupquiz_cmd(update, ctx):
                 [InlineKeyboardButton("↩️ المزيد والدعم", callback_data="menu:more"),
                  InlineKeyboardButton("🏠 القائمة", callback_data="menu:main")]])); return
     text = ctx.user_data.get("last_text")
-    if not text:
+    if not text or social_or_short_kind(text):
         await update.message.reply_text(
             "أرسل المحتوى (PDF/نص/صورة) هنا في القروب أولًا، ثم اكتب /groupquiz 👥"); return
     nums = [int(a) for a in ctx.args if a.isdigit()]
@@ -3878,14 +4737,14 @@ async def on_admin_cb(update, ctx):
 # ---------- content handlers ----------
 WELCOME = (
     "أهلًا بك في اختبرني 📝\n"
-    "أرسل PDF أو صورة أو نصًا، وأحوّله لاختبار بتصحيح وشرح فوري.\n"
+    "أرسل PDF أو صورة أو نصًا أو قائمة كلمات، وأفهم نوع المحتوى وأحوّله لاختبار مناسب بتصحيح وشرح فوري.\n"
     f"🎁 رصيدك الابتدائي {FREE_TOKENS} توكن مجانًا.\n"
     + limits_text("ar") + "\n\n"
     "اختر من القائمة، أو أرسل محتواك مباشرة 👇")
 
 HELP = (
     "أهلًا! أنا بوت الاختبارات 📝\n\n"
-    "أرسل لي PDF أو نصًا أو صورة 📷، أو اختر من القائمة تحت 👇\n"
+    "أرسل لي PDF أو نصًا أو صورة 📷 — قائمة كلمات، جدول، معادلات، كود، محاضرة، شرائح، أسئلة جاهزة، قانون… أفهم نوعه وأختار أسلوب الأسئلة المناسب.\n"
     "التنقل بالأزرار يعدّل نفس الرسالة، وكل شاشة فيها زر رجوع.\n\n"
     "• 📝 اختبار: اختيار من متعدد بتصحيح وشرح فوري\n"
     "• ✅❌ صح/خطأ • 🎓 امتحان مختلط بمؤقت كلي، النتيجة بالنهاية\n"
@@ -3902,7 +4761,7 @@ HELP = (
 
 WELCOME_EN = (
     "Welcome to Quiz Me 📝\n"
-    "Send a PDF, image or text and I will turn it into a quiz with instant "
+    "Send a PDF, image, text or word list; I infer the content type and turn it into a fitting quiz with instant "
     "marking and explanations.\n"
     f"🎁 Your starting balance is {FREE_TOKENS} free tokens.\n"
     + limits_text("en") + "\n\n"
@@ -3910,7 +4769,7 @@ WELCOME_EN = (
 
 HELP_EN = (
     "Hi! I am the quiz bot 📝\n\n"
-    "Send me a PDF, text or image 📷, or choose from the menu below 👇\n"
+    "Send me a PDF, text or image 📷 — word list, table, formulas, code, lecture, slides, ready Q&A, law… I infer the type and pick the right question style.\n"
     "Button navigation edits the same message, and every screen has a back button.\n\n"
     "• 📝 Quiz: multiple choice with instant marking and explanation\n"
     "• ✅❌ True/False • 🎓 mixed exam with an overall timer\n"
@@ -3994,13 +4853,19 @@ async def on_text(update, ctx):
     if blocked(update): return
     if await handle_pending_input(update, ctx):
         return
-    if not await guard(update):
-        return
     raw = update.message.text
     first, _, rest = raw.partition("\n")
     mode, count, seconds, leftover, diff, lang, exam_min = parse_directive(first)
     # directive only counts if first line is short and had a keyword/number
-    if len(first) <= 30 and (mode != "quiz" or leftover == ""):
+    directive_applies = len(first) <= 30 and (mode != "quiz" or leftover == "")
+    candidate = rest if directive_applies and rest.strip() else ("" if directive_applies else raw)
+    # Greetings/short chat: answer kindly BEFORE the cooldown guard, so they
+    # never consume the wait, tokens, or a pending menu choice.
+    if candidate and await _reply_social_or_short(update, candidate):
+        return
+    if not await guard(update):
+        return
+    if directive_applies:
         text = rest if rest.strip() else ""
         if not text:
             await update.message.reply_text("أرسل المحتوى بعد الأمر، أو أرسل PDF/صورة.",
@@ -4138,9 +5003,11 @@ async def on_image(update, ctx):
                         source_meta={"image_mb": len(data) / (1024 * 1024)})
 
 async def _from_last(update, ctx, mode, count, seconds, exam_minutes=0):
+    text = ctx.user_data.get("last_text")
+    if text and await _reply_social_or_short(update, text):
+        return
     if not await guard(update):
         return
-    text = ctx.user_data.get("last_text")
     if not text:
         await update.message.reply_text("أرسل PDF أو نص أو صورة أولًا.",
                                         reply_markup=_back_kb("tests", "↩️ أنواع الاختبار"))
