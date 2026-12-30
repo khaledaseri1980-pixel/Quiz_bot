@@ -209,6 +209,7 @@ BUTTON_TRANSLATIONS_EN = {
     "حالة النظام": "System status",
     "آخر الأخطاء": "Recent failures",
     "تحديث قائمة الأوامر": "Refresh command menu",
+    "تحديث الإحصائيات": "Refresh statistics",
     "تشغيل النشر المستحق": "Run due publishing",
     "فحص الصحة": "Health check",
     "تنبيه تجريبي": "Test alert",
@@ -1093,10 +1094,8 @@ def forced_join_markup(missing) -> InlineKeyboardMarkup:
                                       callback_data="join_check")])
     rows.append([InlineKeyboardButton(
         "الاشتراك المدفوع يعفيني", callback_data="plans")])
-    rows.append([
-        InlineKeyboardButton("المساعدة", callback_data="help"),
-        InlineKeyboardButton("الشروط والخصوصية", callback_data="legal"),
-        InlineKeyboardButton("تغيير اللغة", callback_data="language")])
+    # Help, terms/privacy and language keep their own "/" commands;
+    # they are not cross-linked from this gate.
     return InlineKeyboardMarkup(rows)
 
 
@@ -1235,14 +1234,6 @@ async def show_welcome(update, context):
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("ابدأ أول منشور",
                                   callback_data="welcome_start")],
-            [InlineKeyboardButton("شرح الاستخدام",
-                                  callback_data="help_guide"),
-             InlineKeyboardButton("المساعدة", callback_data="help")],
-            [InlineKeyboardButton("الإعدادات", callback_data="settings"),
-             InlineKeyboardButton("الشروط والخصوصية",
-                                  callback_data="legal"),
-             InlineKeyboardButton("تغيير اللغة",
-                                  callback_data="language")],
             [InlineKeyboardButton("القائمة الرئيسية",
                                   callback_data="home")]]),
         fresh=update.callback_query is None)
@@ -1281,18 +1272,13 @@ async def show_owner_dashboard(update, context):
         f"سجل النشر: ناجح {d['published_logs']}، "
         f"فاشل {d['failed_logs']}",
         "",
-        "النسخة الاحتياطية التلقائية ترسل لك يوميًا، "
-        "وتقدر تنزّل وحدة الآن أو تصدّر الإحصائيات.",
+        "تقدر تصدّر إحصائيات المالك من الزر تحت.",
     ]
     await render(update, context, "\n".join(lines),
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("تصدير الإحصائيات",
-                                  callback_data="owner_export"),
-             InlineKeyboardButton("نسخة احتياطية الآن",
-                                  callback_data="backup")],
-            [InlineKeyboardButton("الأدمن والصلاحيات",
-                                  callback_data="roles")],
-            [InlineKeyboardButton("الرجوع", callback_data="home")]]))
+                                  callback_data="owner_export")],
+            [InlineKeyboardButton("الرجوع", callback_data="settings")]]))
 
 
 async def export_owner_stats(update, context):
@@ -1325,12 +1311,6 @@ def devtools_menu(settings: dict | None = None) -> InlineKeyboardMarkup:
         [InlineKeyboardButton("تشغيل النشر المستحق",
                               callback_data="dev:publish_due"),
          InlineKeyboardButton("تنبيه تجريبي", callback_data="dev:test_alert")],
-        [InlineKeyboardButton("لوحة المالك", callback_data="owner_dash"),
-         InlineKeyboardButton("تصدير الإحصائيات",
-                              callback_data="owner_export")],
-        [InlineKeyboardButton("نسخة احتياطية",
-                              callback_data="settings:backup"),
-         InlineKeyboardButton("سجل النشر", callback_data="log")],
         [InlineKeyboardButton("الرجوع", callback_data="home")],
     ]
     return reflow_markup(InlineKeyboardMarkup(rows),
@@ -1470,8 +1450,8 @@ def main_menu(role: str | None, lang: str = "ar",
                               callback_data="pending")],
     ]
     # /start stays core-only. Help, terms, privacy, settings,
-    # language, log and statistics live in Telegram's "/" command
-    # menu (and inside Settings); owner/admin live in Settings.
+    # language, log and statistics live only in Telegram's "/"
+    # command menu; owner/admin settings live inside Settings.
     ads = ads_url()
     rows.append([
         InlineKeyboardButton(label("الاشتراك", "Subscription",
@@ -1567,9 +1547,6 @@ def help_menu(lang: str = "ar",
         InlineKeyboardButton("تواصل معنا", callback_data="contact"),
         InlineKeyboardButton("قناة التحديثات", url=updates) if updates else
         InlineKeyboardButton("قناة التحديثات", callback_data="updates")])
-    rows.append([
-        InlineKeyboardButton("الإعدادات", callback_data="settings"),
-        InlineKeyboardButton("تغيير اللغة", callback_data="language")])
     rows.append([InlineKeyboardButton("الرجوع", callback_data="home")])
     return reflow_markup(InlineKeyboardMarkup(rows),
                          settings.get("appearance_layout", "balanced"))
@@ -1646,8 +1623,6 @@ def legal_menu(lang: str = "ar",
                               callback_data="legal_terms"),
          InlineKeyboardButton("الخصوصية",
                               callback_data="legal_privacy")],
-        [InlineKeyboardButton("تغيير اللغة", callback_data="language"),
-         InlineKeyboardButton("المساعدة", callback_data="help")],
         [InlineKeyboardButton("الرجوع", callback_data="home")],
     ]
     return reflow_markup(InlineKeyboardMarkup(rows),
@@ -1672,26 +1647,15 @@ async def show_legal(update, context):
 
 def legal_detail_menu(current: str, lang: str = "ar",
                       settings: dict | None = None) -> InlineKeyboardMarkup:
-    """Branching menu under /terms and /privacy.
+    """Only a back button under /terms and /privacy.
 
-    Each legal command is its own Telegram menu entry (like /start and
-    /help); from its screen the user can branch to the other legal
-    page, Help, Settings, language, or back home.
+    Terms and privacy are separate "/" commands. Neither screen
+    cross-links to the other legal page, Help, Settings, or language.
     """
     settings = settings or dict(DEFAULT_USER_SETTINGS)
-    other = ("الخصوصية", "legal_privacy") if current == "terms" else \
-        ("الشروط والأحكام", "legal_terms")
-    rows = [
-        [InlineKeyboardButton(other[0], callback_data=other[1]),
-         InlineKeyboardButton("الشروط والخصوصية", callback_data="legal")],
-        [InlineKeyboardButton("المساعدة", callback_data="help"),
-         InlineKeyboardButton("الإعدادات", callback_data="settings")],
-        [InlineKeyboardButton("تغيير اللغة", callback_data="language")],
-        [InlineKeyboardButton("الرجوع", callback_data="home")],
-    ]
+    rows = [[InlineKeyboardButton("الرجوع", callback_data="home")]]
     return reflow_markup(InlineKeyboardMarkup(rows),
                          settings.get("appearance_layout", "balanced"))
-
 
 async def show_terms(update, context):
     uid = update.effective_user.id
@@ -1724,8 +1688,6 @@ def language_menu(current: str,
         InlineKeyboardButton(
             "English" + (" (current)" if current == "en" else ""),
             callback_data="lang:en")],
-        [InlineKeyboardButton("الإعدادات", callback_data="settings"),
-         InlineKeyboardButton("الشروط والخصوصية", callback_data="legal")],
         [InlineKeyboardButton("الرجوع", callback_data="home")]]
     return reflow_markup(InlineKeyboardMarkup(rows),
                          settings.get("appearance_layout", "balanced"))
@@ -1765,10 +1727,10 @@ async def show_help(update: Update, context):
     body = tr(lang,
               "اختر شرح الاستخدام لعرض خطوات البوت بالصور والنص، "
               "أو تواصل معنا للتواصل مع صاحب البوت، أو قناة "
-              "التحديثات لأخبار البوت، أو الإعدادات وتغيير اللغة.",
+              "التحديثات لأخبار البوت.",
               "Choose How to use for picture and text steps, Contact "
-              "us to reach the bot owner, Updates channel for bot "
-              "news, or Settings and language.")
+              "us to reach the bot owner, or Updates channel for bot "
+              "news.")
     await render(update, context,
                  styled_text(tr(lang, "المساعدة", "Help"), body, settings),
                  reply_markup=help_menu(lang, settings),
@@ -1921,8 +1883,6 @@ def settings_menu(uid: int, settings: dict) -> InlineKeyboardMarkup:
         [InlineKeyboardButton("القالب الافتراضي",
                               callback_data="settings:default_template"),
          InlineKeyboardButton("المظهر", callback_data="appearance")],
-        [InlineKeyboardButton("الشروط والخصوصية", callback_data="legal"),
-         InlineKeyboardButton("المساعدة", callback_data="help")],
         [InlineKeyboardButton("تصدير بياناتي",
                               callback_data="settings:export"),
          InlineKeyboardButton("حذف بياناتي",
@@ -1930,9 +1890,10 @@ def settings_menu(uid: int, settings: dict) -> InlineKeyboardMarkup:
         [InlineKeyboardButton("إعادة تعيين الإعدادات",
                               callback_data="settings:reset")],
     ]
-    rows.append([InlineKeyboardButton("سجل النشر", callback_data="log"),
-                 InlineKeyboardButton("الإحصائيات",
-                                      callback_data="stats")])
+    # Help, terms/privacy, log and statistics have their own "/"
+    # commands and are not cross-linked from Settings. Language,
+    # backup, owner dashboard and roles stay here because they are
+    # settings/admin branches with no separate command of their own.
     role = user_role(uid)
     if role == "owner":
         rows.append([InlineKeyboardButton("لوحة المالك",
@@ -1957,8 +1918,6 @@ def backup_settings_menu(settings: dict | None = None) -> InlineKeyboardMarkup:
                               callback_data="settings:backup_download")],
         [InlineKeyboardButton("استعادة نسخة احتياطية",
                               callback_data="settings:backup_restore")],
-        [InlineKeyboardButton("التنبيهات",
-                              callback_data="settings:notifications")],
         [InlineKeyboardButton("الرجوع", callback_data="settings")],
     ]
     return reflow_markup(InlineKeyboardMarkup(rows),
@@ -1974,11 +1933,10 @@ async def show_backup_settings(update, context):
     body = tr(lang,
               "نزّل نسخة JSON من القنوات والقوالب والمنشورات المجدولة "
               "والوسائط والصلاحيات، أو استعد نسخة سابقة. الأسرار لا "
-              "تدخل النسخة. النسخ التلقائي اليومي يضبط من التنبيهات.",
+              "تدخل النسخة.",
               "Download a JSON backup of channels, templates, "
               "scheduled posts, media, and roles, or restore an "
-              "earlier one. Secrets are never included. Daily "
-              "automatic backup is controlled in Notifications.")
+              "earlier one. Secrets are never included.")
     await render(update, context,
                  styled_text(tr(lang, "نسخة احتياطية", "Backup"),
                              body, settings),
@@ -3351,21 +3309,19 @@ def format_stats(stats: dict, channels: list[dict],
 
 
 def stats_menu(settings: dict | None = None) -> InlineKeyboardMarkup:
-    """Branching menu under /stats."""
+    """Statistics-only actions under /stats.
+
+    No subscription, help, settings, log, channels, or scheduled-post
+    buttons here; each of those lives in its own command/screen.
+    """
     settings = settings or dict(DEFAULT_USER_SETTINGS)
     rows = [
-        [InlineKeyboardButton("سجل النشر", callback_data="log"),
-         InlineKeyboardButton("المنشورات المجدولة",
-                              callback_data="pending")],
-        [InlineKeyboardButton("القنوات", callback_data="channels"),
-         InlineKeyboardButton("الاشتراك", callback_data="plans")],
-        [InlineKeyboardButton("الإعدادات", callback_data="settings"),
-         InlineKeyboardButton("المساعدة", callback_data="help")],
+        [InlineKeyboardButton("تحديث الإحصائيات",
+                              callback_data="stats")],
         [InlineKeyboardButton("الرجوع", callback_data="home")],
     ]
     return reflow_markup(InlineKeyboardMarkup(rows),
                          settings.get("appearance_layout", "balanced"))
-
 
 async def show_stats(update: Update, context):
     uid = update.effective_user.id
@@ -3498,10 +3454,6 @@ def log_markup(status_filter: str, page: int, pages: int) -> InlineKeyboardMarku
         nav.append(InlineKeyboardButton(
             "التالي", callback_data=f"log_page:{page + 1}"))
     rows.append(nav)
-    rows.append([
-        InlineKeyboardButton("الإحصائيات", callback_data="stats"),
-        InlineKeyboardButton("المنشورات المجدولة",
-                             callback_data="pending")])
     rows.append([InlineKeyboardButton("الرجوع", callback_data="home")])
     return InlineKeyboardMarkup(rows)
 
@@ -3552,7 +3504,7 @@ async def show_roles(update: Update, context):
             callback_data=f"role_del:{r['user_id']}")])
     rows.append([InlineKeyboardButton("إضافة بصلاحية",
                                       callback_data="role_add")])
-    rows.append([InlineKeyboardButton("الرجوع", callback_data="home")])
+    rows.append([InlineKeyboardButton("الرجوع", callback_data="settings")])
     await render(update, context,
         "الأدمن والصلاحيات\nowner > admin > editor > viewer\n"
         "اضغط اسم لحذفه.", reply_markup=InlineKeyboardMarkup(rows))
@@ -4552,7 +4504,7 @@ async def cmd_restore(update: Update, context):
 
 
 async def cmd_stats(update: Update, context):
-    """ /stats: full statistics screen with its branching menu."""
+    """ /stats: statistics screen with statistics-only actions."""
     track_user(update)
     if not allowed(update.effective_user.id, "view"):
         return await deny(update, context)
@@ -4574,9 +4526,9 @@ async def cmd_log(update: Update, context):
 # ------------------------------------------------------- command menu
 # Telegram's "/" menu (the button beside the message box, like /start
 # and /help in BotFather). Each entry is its own command and opens a
-# branching screen: /help, /terms, /privacy, /settings, /language,
-# /log and /stats
-# all branch into submenus instead of being buried inside another one.
+# own screen: /help, /terms, /privacy, /settings, /language, /log
+# and /stats contain only their own branches, with no cross-buttons
+# into one another.
 BOT_COMMANDS = {
     "ar": [
         ("start", "القائمة الرئيسية"),
