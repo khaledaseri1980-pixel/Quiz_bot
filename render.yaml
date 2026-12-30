@@ -19,10 +19,46 @@ services:
       - key: QUIZ_DAILY_LIMIT
         value: "20"
       - key: QUIZ_COOLDOWN_SECONDS
-        value: "20"
+        value: "60"
+      - key: QUIZ_FREE_DAILY_GENERATIONS
+        value: "5"
+      - key: QUIZ_PAID_DAILY_GENERATIONS
+        value: "50"
       - key: QUIZ_ADMIN_IDS
         sync: false
       - key: QUIZ_DB_PATH
         value: /app/data/quiz.db
       - key: QUIZ_FREE_TOKENS
         value: "50"
+      - key: QUIZ_MAX_PDF_MB
+        value: "20"
+      - key: QUIZ_MAX_PDF_PAGES
+        value: "200"
+      - key: QUIZ_MAX_TEXT_CHARS
+        value: "60000"
+      - key: QUIZ_MAX_IMAGE_MB
+        value: "10"
+      - key: QUIZ_INCLUDED_TEXT_CHARS
+        value: "5000"
+      - key: QUIZ_TEXT_BLOCK_CHARS
+        value: "5000"
+      - key: QUIZ_COST_TEXT_BLOCK
+        value: "2"
+      - key: QUIZ_INCLUDED_PDF_PAGES
+        value: "10"
+      - key: QUIZ_PDF_PAGE_BLOCK
+        value: "10"
+      - key: QUIZ_COST_PDF_PAGE_BLOCK
+        value: "1"
+      - key: QUIZ_INCLUDED_FILE_MB
+        value: "1"
+      - key: QUIZ_FILE_BLOCK_MB
+        value: "5"
+      - key: QUIZ_COST_FILE_BLOCK
+        value: "1"
+      - key: QUIZ_INCLUDED_IMAGE_MB
+        value: "1"
+      - key: QUIZ_IMAGE_BLOCK_MB
+        value: "1"
+      - key: QUIZ_COST_IMAGE_BLOCK
+        value: "1"

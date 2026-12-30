@@ -2,7 +2,8 @@
 """Telegram quiz bot: PDF/text/image -> quiz, true/false, flashcards, timed quiz.
 
 Features: multiple-choice + true/false with instant correction, question
-language Arabic/English/auto (/language), flashcards (flip/know/don't),
+question language Arabic/English/auto (/language) + separate bot UI
+language Arabic/English (/uilanguage), flashcards (flip/know/don't),
 image questions via optional vision LLM or Tesseract OCR (Arabic+English),
 per-question timer, persistent results + leaderboard + mistake review (SQLite).
 Token: TELEGRAM_BOT_TOKEN env var (never hardcode / never paste in chat).
@@ -11,7 +12,7 @@ Optional LLM: GEMINI_API_KEY (+ GEMINI_MODEL) preferred, OPENAI_API_KEY
 summary/flashcards and image vision use whichever key is set (Gemini first).
 Without any LLM key, falls back to extractive cloze generation + OCR.
 """
-import asyncio, base64, io, json, os, random, re, logging, secrets, sqlite3, threading, time
+import asyncio, base64, io, json, math, os, random, re, logging, secrets, sqlite3, threading, time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
@@ -23,57 +24,90 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("quiz-bot")
 
-MAX_QUESTIONS = int(os.getenv("QUIZ_MAX_QUESTIONS", "10"))
-DEFAULT_QUESTIONS = int(os.getenv("QUIZ_DEFAULT_QUESTIONS", "5"))
-MAX_PDF_MB = float(os.getenv("QUIZ_MAX_PDF_MB", "10"))
-MAX_PDF_PAGES = int(os.getenv("QUIZ_MAX_PDF_PAGES", "100"))
-MAX_IMAGE_MB = float(os.getenv("QUIZ_MAX_IMAGE_MB", "10"))
-MAX_TEXT_CHARS = int(os.getenv("QUIZ_MAX_TEXT_CHARS", "30000"))
-COOLDOWN_SECONDS = int(os.getenv("QUIZ_COOLDOWN_SECONDS", "20"))
-DAILY_LIMIT = int(os.getenv("QUIZ_DAILY_LIMIT", "20"))
-MAX_CONCURRENT = int(os.getenv("QUIZ_MAX_CONCURRENT", "3"))
-DEFAULT_TIMER = int(os.getenv("QUIZ_DEFAULT_TIMER_SECONDS", "30"))
+def _env_int(name, default, lo, hi):
+    """Env int clamped to [lo,hi]; bad values fall back to default (no crash,
+    no negative prices/limits from a typo in hosting variables)."""
+    try: return max(lo, min(hi, int(os.getenv(name, str(default)))))
+    except Exception: return default
+
+def _env_float(name, default, lo, hi):
+    try: return max(lo, min(hi, float(os.getenv(name, str(default)))))
+    except Exception: return default
+
+MAX_QUESTIONS = _env_int("QUIZ_MAX_QUESTIONS", 10, 1, 100)
+DEFAULT_QUESTIONS = _env_int("QUIZ_DEFAULT_QUESTIONS", 5, 1, 100)
+# Absolute safety caps (anti-abuse / hosting + LLM cost). Within these caps,
+# larger content is allowed and simply costs more tokens (see pricing below).
+MAX_PDF_MB = _env_float("QUIZ_MAX_PDF_MB", 20, 0.1, 50)
+MAX_PDF_PAGES = _env_int("QUIZ_MAX_PDF_PAGES", 200, 1, 1000)
+MAX_IMAGE_MB = _env_float("QUIZ_MAX_IMAGE_MB", 10, 0.1, 20)
+MAX_TEXT_CHARS = _env_int("QUIZ_MAX_TEXT_CHARS", 60000, 1000, 200000)
+LLM_MAX_INPUT_CHARS = max(1000, min(MAX_TEXT_CHARS,
+    _env_int("QUIZ_LLM_MAX_INPUT_CHARS", 60000, 1000, 200000)))
+COOLDOWN_SECONDS = _env_int("QUIZ_COOLDOWN_SECONDS", 60, 0, 3600)  # anti-spam wait between generations
+DAILY_LIMIT = _env_int("QUIZ_DAILY_LIMIT", 20, 1, 10000)
+MAX_CONCURRENT = _env_int("QUIZ_MAX_CONCURRENT", 3, 1, 20)
+DEFAULT_TIMER = _env_int("QUIZ_DEFAULT_TIMER_SECONDS", 30, 5, 300)
 DB_PATH = os.getenv("QUIZ_DB_PATH", "quiz.db")
 BLOCKED_USERS = {int(x) for x in os.getenv("QUIZ_BLOCKED_USERS", "").replace(",", " ").split() if x.isdigit()}
 ADMIN_IDS = {int(x) for x in os.getenv("QUIZ_ADMIN_IDS", "").replace(",", " ").split() if x.isdigit()}
-FREE_TOKENS = int(os.getenv("QUIZ_FREE_TOKENS", "50"))          # one-time welcome credit
-COST_PER_QUESTION = int(os.getenv("QUIZ_COST_PER_QUESTION", "1"))
-COST_PER_CARD = int(os.getenv("QUIZ_COST_PER_CARD", "1"))
-COST_IMAGE_EXTRA = int(os.getenv("QUIZ_COST_IMAGE_EXTRA", "5")) # OCR/vision surcharge
-COST_SUMMARY = int(os.getenv("QUIZ_COST_SUMMARY", "3"))
-FREE_DAILY_GENERATIONS = int(os.getenv("QUIZ_FREE_DAILY_GENERATIONS", "5"))
-PAID_DAILY_GENERATIONS = int(os.getenv("QUIZ_PAID_DAILY_GENERATIONS", "50"))
+FREE_TOKENS = _env_int("QUIZ_FREE_TOKENS", 50, 0, 100000)          # one-time welcome credit
+COST_PER_QUESTION = _env_int("QUIZ_COST_PER_QUESTION", 1, 0, 10000)
+COST_PER_CARD = _env_int("QUIZ_COST_PER_CARD", 1, 0, 10000)
+COST_IMAGE_EXTRA = _env_int("QUIZ_COST_IMAGE_EXTRA", 5, 0, 10000) # OCR/vision surcharge
+COST_SUMMARY = _env_int("QUIZ_COST_SUMMARY", 3, 0, 10000)
+# Size pricing: the included amount is free of size surcharge; every started
+# block beyond it adds tokens, so a bigger file/text costs more but is not
+# blocked until the absolute caps above. All values are env-tunable.
+INCLUDED_TEXT_CHARS = _env_int("QUIZ_INCLUDED_TEXT_CHARS", 5000, 0, 200000)
+TEXT_BLOCK_CHARS = _env_int("QUIZ_TEXT_BLOCK_CHARS", 5000, 1, 200000)
+COST_TEXT_BLOCK = _env_int("QUIZ_COST_TEXT_BLOCK", 2, 0, 10000)
+INCLUDED_PDF_PAGES = _env_int("QUIZ_INCLUDED_PDF_PAGES", 10, 0, 1000)
+PDF_PAGE_BLOCK = _env_int("QUIZ_PDF_PAGE_BLOCK", 10, 1, 1000)
+COST_PDF_PAGE_BLOCK = _env_int("QUIZ_COST_PDF_PAGE_BLOCK", 1, 0, 10000)
+INCLUDED_FILE_MB = _env_float("QUIZ_INCLUDED_FILE_MB", 1, 0, 50)
+FILE_BLOCK_MB = _env_float("QUIZ_FILE_BLOCK_MB", 5, 0.1, 50)
+COST_FILE_BLOCK = _env_int("QUIZ_COST_FILE_BLOCK", 1, 0, 10000)
+INCLUDED_IMAGE_MB = _env_float("QUIZ_INCLUDED_IMAGE_MB", 1, 0, 50)
+IMAGE_BLOCK_MB = _env_float("QUIZ_IMAGE_BLOCK_MB", 1, 0.1, 50)
+COST_IMAGE_BLOCK = _env_int("QUIZ_COST_IMAGE_BLOCK", 1, 0, 10000)
+FREE_DAILY_GENERATIONS = _env_int("QUIZ_FREE_DAILY_GENERATIONS", 5, 0, 10000)
+PAID_DAILY_GENERATIONS = _env_int("QUIZ_PAID_DAILY_GENERATIONS", 50, 0, 10000)
 # token packs: (id, tokens, price in Telegram Stars)
-PLANS = [("pack50", 50, int(os.getenv("QUIZ_PLAN50_STARS", "50"))),
-         ("pack150", 150, int(os.getenv("QUIZ_PLAN150_STARS", "120"))),
-         ("pack500", 500, int(os.getenv("QUIZ_PLAN500_STARS", "350")))]
-MONTHLY_TOKENS = int(os.getenv("QUIZ_MONTHLY_TOKENS", "300"))
-MONTHLY_STARS = int(os.getenv("QUIZ_MONTHLY_STARS", "200"))
+PLANS = [("pack50", 50, _env_int("QUIZ_PLAN50_STARS", 50, 1, 1000000)),
+         ("pack150", 150, _env_int("QUIZ_PLAN150_STARS", 120, 1, 1000000)),
+         ("pack500", 500, _env_int("QUIZ_PLAN500_STARS", 350, 1, 1000000))]
+MONTHLY_TOKENS = _env_int("QUIZ_MONTHLY_TOKENS", 300, 1, 1000000)
+MONTHLY_STARS = _env_int("QUIZ_MONTHLY_STARS", 200, 1, 1000000)
 DIFFICULTIES = {"easy": "سهل 🟢", "medium": "متوسط 🟡", "hard": "صعب 🔴"}
-LANGUAGES = {"auto": "تلقائي 🌐 (حسب النص)", "ar": "العربية 🇸🇦", "en": "English 🇬🇧"}
+LANGUAGES = {"auto": "🔄 تلقائي / Auto", "ar": "🇸🇦 العربية", "en": "🇬🇧 English"}
+UI_LANGUAGES = {"ar": "🇸🇦 العربية", "en": "🇬🇧 English"}  # bot interface language (separate from question language)
 TF_OPTIONS = {"ar": ["صح ✅", "خطأ ❌"], "en": ["True ✅", "False ❌"]}
-REFERRAL_REWARD = int(os.getenv("QUIZ_REFERRAL_REWARD", "5"))        # tokens to referrer
-REFERRAL_BONUS = int(os.getenv("QUIZ_REFERRAL_BONUS", "5"))          # extra tokens to new user
-REFERRAL_MAX = int(os.getenv("QUIZ_REFERRAL_MAX", "20"))             # lifetime rewarded referrals
-REFERRAL_DAILY_MAX = int(os.getenv("QUIZ_REFERRAL_DAILY_MAX", "5"))  # rewarded referrals/day
-EXAM_DEFAULT_QUESTIONS = int(os.getenv("QUIZ_EXAM_DEFAULT_QUESTIONS", "20"))
-EXAM_MAX_QUESTIONS = int(os.getenv("QUIZ_EXAM_MAX_QUESTIONS", "30"))
-EXAM_DEFAULT_MINUTES = int(os.getenv("QUIZ_EXAM_DEFAULT_MINUTES", "30"))
-EXAM_PASS_PCT = int(os.getenv("QUIZ_EXAM_PASS_PCT", "60"))
-REMINDER_TZ_OFFSET = float(os.getenv("QUIZ_REMINDER_TZ_OFFSET", "3"))  # Saudi default UTC+3
-REMINDER_WINDOW_MINUTES = int(os.getenv("QUIZ_REMINDER_WINDOW_MINUTES", "120"))
-REENGAGE_AFTER_DAYS = int(os.getenv("QUIZ_REENGAGE_AFTER_DAYS", "3"))
-REENGAGE_COOLDOWN_DAYS = int(os.getenv("QUIZ_REENGAGE_COOLDOWN_DAYS", "7"))
-CHALLENGE_EXPIRY_DAYS = int(os.getenv("QUIZ_CHALLENGE_EXPIRY_DAYS", "30"))
-TEACHER_TOKENS = int(os.getenv("QUIZ_TEACHER_TOKENS", "2000"))
-TEACHER_STARS = int(os.getenv("QUIZ_TEACHER_STARS", "1200"))
-GROUP_TOKENS = int(os.getenv("QUIZ_GROUP_TOKENS", "5000"))
-GROUP_STARS = int(os.getenv("QUIZ_GROUP_STARS", "2500"))
-BACKUP_INTERVAL_HOURS = float(os.getenv("QUIZ_BACKUP_INTERVAL_HOURS", "24"))
-BACKUP_KEEP = int(os.getenv("QUIZ_BACKUP_KEEP", "7"))
+REFERRAL_REWARD = _env_int("QUIZ_REFERRAL_REWARD", 5, 0, 10000)        # tokens to referrer
+REFERRAL_BONUS = _env_int("QUIZ_REFERRAL_BONUS", 5, 0, 10000)          # extra tokens to new user
+REFERRAL_MAX = _env_int("QUIZ_REFERRAL_MAX", 20, 0, 100000)             # lifetime rewarded referrals
+REFERRAL_DAILY_MAX = _env_int("QUIZ_REFERRAL_DAILY_MAX", 5, 0, 10000)  # rewarded referrals/day
+EXAM_DEFAULT_QUESTIONS = _env_int("QUIZ_EXAM_DEFAULT_QUESTIONS", 20, 1, 200)
+EXAM_MAX_QUESTIONS = _env_int("QUIZ_EXAM_MAX_QUESTIONS", 30, 1, 200)
+EXAM_DEFAULT_MINUTES = _env_int("QUIZ_EXAM_DEFAULT_MINUTES", 30, 1, 600)
+EXAM_PASS_PCT = _env_int("QUIZ_EXAM_PASS_PCT", 60, 0, 100)
+REMINDER_TZ_OFFSET = _env_float("QUIZ_REMINDER_TZ_OFFSET", 3, -12, 14)  # Saudi default UTC+3
+REMINDER_WINDOW_MINUTES = _env_int("QUIZ_REMINDER_WINDOW_MINUTES", 120, 1, 1440)
+REENGAGE_AFTER_DAYS = _env_int("QUIZ_REENGAGE_AFTER_DAYS", 3, 1, 365)
+REENGAGE_COOLDOWN_DAYS = _env_int("QUIZ_REENGAGE_COOLDOWN_DAYS", 7, 1, 365)
+CHALLENGE_EXPIRY_DAYS = _env_int("QUIZ_CHALLENGE_EXPIRY_DAYS", 30, 1, 365)
+TEACHER_TOKENS = _env_int("QUIZ_TEACHER_TOKENS", 2000, 1, 1000000)
+TEACHER_STARS = _env_int("QUIZ_TEACHER_STARS", 1200, 1, 1000000)
+GROUP_TOKENS = _env_int("QUIZ_GROUP_TOKENS", 5000, 1, 1000000)
+GROUP_STARS = _env_int("QUIZ_GROUP_STARS", 2500, 1, 1000000)
+BACKUP_INTERVAL_HOURS = _env_float("QUIZ_BACKUP_INTERVAL_HOURS", 24, 0, 8760)
+BACKUP_KEEP = _env_int("QUIZ_BACKUP_KEEP", 7, 1, 100)
 BACKUP_DIR = os.getenv("QUIZ_BACKUP_DIR", "")
-STATUS_PORT = int(os.getenv("QUIZ_STATUS_PORT", "8081"))
-ERROR_ALERT_COOLDOWN = int(os.getenv("QUIZ_ERROR_ALERT_COOLDOWN_SECONDS", "600"))
+STATUS_PORT = _env_int("QUIZ_STATUS_PORT", 8081, 0, 65535)
+ERROR_ALERT_COOLDOWN = _env_int("QUIZ_ERROR_ALERT_COOLDOWN_SECONDS", 600, 0, 86400)
+MAX_IMAGE_PIXELS = _env_int("QUIZ_MAX_IMAGE_PIXELS", 40000000, 1000000, 200000000)
+MAX_GRANT_TOKENS = _env_int("QUIZ_MAX_GRANT_TOKENS", 100000, 1, 10000000)
+STATUS_HOST = os.getenv("QUIZ_STATUS_HOST", "127.0.0.1").strip() or "127.0.0.1"
 START_TIME = time.time()
 ERROR_COUNT = 0
 _last_error_alert: dict[str, float] = {}
@@ -83,13 +117,49 @@ PLAN_LABELS = {"teacher": "👩‍🏫 باقة معلم", "group": "👥 باق
 _generation_sem = asyncio.Semaphore(MAX_CONCURRENT)
 _last_request: dict[int, float] = {}
 _daily: dict[int, deque] = defaultdict(deque)
+_rate_buckets: dict[tuple, deque] = {}
+_rate_lock = threading.Lock()
+
+_SECRET_ENV_NAMES = ("TELEGRAM_BOT_TOKEN", "GEMINI_API_KEY", "OPENAI_API_KEY",
+                     "WEBHOOK_SECRET", "QUIZ_STATUS_TOKEN")
+def redact(text) -> str:
+    """Strip secrets from anything headed to logs / admin alerts."""
+    out = str(text or "")
+    for name in _SECRET_ENV_NAMES:
+        val = os.getenv(name) or ""
+        if len(val) >= 8:
+            out = out.replace(val, "[redacted]")
+    out = re.sub(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b", "[redacted-token]", out)
+    out = re.sub(r"(?i)(bearer\s+|api[_-]?key[=:\s]+|x-goog-api-key[=:\s]+)[^\s,;]+",
+                 r"\1[redacted]", out)
+    return out[:1000]
+
+def rate_allowed(user_id, bucket, limit, window_seconds):
+    """Sliding-window per-user rate limit. Returns (ok, retry_after_seconds)."""
+    if limit <= 0:
+        return False, int(window_seconds)
+    now = time.time()
+    key = (int(user_id or 0), bucket)
+    with _rate_lock:
+        q = _rate_buckets.setdefault(key, deque())
+        while q and q[0] <= now - window_seconds:
+            q.popleft()
+        if len(q) >= limit:
+            return False, max(1, int(q[0] + window_seconds - now) + 1)
+        q.append(now)
+        if len(_rate_buckets) > 20000:  # bound memory under user-id churn
+            for k in [k for k, v in _rate_buckets.items() if not v][:5000]:
+                _rate_buckets.pop(k, None)
+        return True, 0
 
 # ---------- storage (results / leaderboard / mistakes) ----------
 _db_lock = threading.Lock()
 
 def db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
 def init_db():
@@ -137,8 +207,18 @@ def init_db():
               id INTEGER PRIMARY KEY, user_id INTEGER, name TEXT, username TEXT,
               text TEXT, status TEXT DEFAULT 'open', created TEXT);
             """)
+            c.executescript("""
+            CREATE INDEX IF NOT EXISTS idx_usage_user_created ON usage(user_id, created);
+            CREATE INDEX IF NOT EXISTS idx_ledger_user ON ledger(user_id, id);
+            CREATE INDEX IF NOT EXISTS idx_mistakes_user ON mistakes(user_id, id);
+            CREATE INDEX IF NOT EXISTS idx_results_user ON results(user_id, id);
+            CREATE INDEX IF NOT EXISTS idx_classes_owner ON classes(owner_id);
+            CREATE INDEX IF NOT EXISTS idx_members_user ON class_members(user_id);
+            CREATE INDEX IF NOT EXISTS idx_support_status ON support_tickets(status, id);
+            """)
             for col, ddl in [("difficulty", "ALTER TABLE results ADD COLUMN difficulty TEXT DEFAULT 'medium'"),
                              ("language", "ALTER TABLE users ADD COLUMN language TEXT DEFAULT 'auto'"),
+                             ("ui_language", "ALTER TABLE users ADD COLUMN ui_language TEXT DEFAULT 'ar'"),
                              ("referred_by", "ALTER TABLE users ADD COLUMN referred_by INTEGER"),
                              ("last_chat_id", "ALTER TABLE users ADD COLUMN last_chat_id INTEGER"),
                              ("last_seen", "ALTER TABLE users ADD COLUMN last_seen TEXT"),
@@ -149,6 +229,8 @@ def init_db():
                              ("last_reengaged", "ALTER TABLE users ADD COLUMN last_reengaged TEXT")]:
                 try: c.execute(ddl)
                 except Exception: pass
+        try: os.chmod(DB_PATH, 0o600)
+        except Exception: pass
     except Exception:
         log.exception("DB init failed; results/leaderboard/mistakes disabled")
 
@@ -185,10 +267,13 @@ def get_mistakes(user_id, limit=10):
     except Exception:
         log.exception("get_mistakes failed"); return []
 
-def delete_mistake(mid):
+def delete_mistake(mid, user_id=None):
     try:
         with _db_lock, db() as c:
-            c.execute("DELETE FROM mistakes WHERE id=?", (mid,))
+            if user_id is None:
+                c.execute("DELETE FROM mistakes WHERE id=?", (mid,))
+            else:  # ownership check: never delete another user's mistake
+                c.execute("DELETE FROM mistakes WHERE id=? AND user_id=?", (mid, user_id))
     except Exception:
         log.exception("delete_mistake failed")
 
@@ -256,6 +341,9 @@ def refund(user_id, cost, kind):
     except Exception: log.exception("refund failed")
 
 def grant_tokens(user_id, amount, reason="admin_grant"):
+    amount = int(amount)
+    if not (1 <= amount <= MAX_GRANT_TOKENS):
+        raise ValueError("grant amount out of range")
     ensure_user(user_id)
     with _db_lock, db() as c:
         c.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (amount, user_id))
@@ -424,6 +512,98 @@ def set_language(user_id, lang):
     with _db_lock, db() as c:
         c.execute("UPDATE users SET language=? WHERE user_id=?", (lang, user_id))
 
+def get_ui_language(user_id):
+    """Stored bot-interface language: ar | en (separate from question language)."""
+    if not user_id:
+        return "ar"
+    ensure_user(user_id)
+    try:
+        with _db_lock, db() as c:
+            r = c.execute("SELECT ui_language FROM users WHERE user_id=?", (user_id,)).fetchone()
+            return r["ui_language"] if r and r["ui_language"] in UI_LANGUAGES else "ar"
+    except Exception:
+        return "ar"
+
+def set_ui_language(user_id, lang):
+    ensure_user(user_id)
+    with _db_lock, db() as c:
+        c.execute("UPDATE users SET ui_language=? WHERE user_id=?", (lang, user_id))
+
+def ui_lang(user_id):
+    return get_ui_language(user_id)
+
+def pricing_text(ui="ar"):
+    """Clear size-based token pricing shown before upload / in balance."""
+    if ui == "en":
+        return (f"🪙 Pricing: question/card {COST_PER_QUESTION} token • summary {COST_SUMMARY} • "
+                f"image +{COST_IMAGE_EXTRA}. First {INCLUDED_TEXT_CHARS:,} characters, "
+                f"{INCLUDED_PDF_PAGES} PDF pages and {INCLUDED_FILE_MB:g} MB file size have no size fee; "
+                f"after that +{COST_TEXT_BLOCK} per started {TEXT_BLOCK_CHARS:,} characters, "
+                f"+{COST_PDF_PAGE_BLOCK} per started {PDF_PAGE_BLOCK} pages, "
+                f"+{COST_FILE_BLOCK} per started {FILE_BLOCK_MB:g} MB, and image "
+                f"+{COST_IMAGE_BLOCK} per started {IMAGE_BLOCK_MB:g} MB over {INCLUDED_IMAGE_MB:g} MB. "
+                "Exam size fee is doubled (content is processed twice).")
+    return (f"🪙 التسعير: سؤال/بطاقة {COST_PER_QUESTION} توكن • ملخص {COST_SUMMARY} • صورة +{COST_IMAGE_EXTRA}. "
+            f"أول {INCLUDED_TEXT_CHARS:,} حرف و{INCLUDED_PDF_PAGES} صفحات PDF و{INCLUDED_FILE_MB:g} ميجا بدون رسم حجم؛ "
+            f"بعدها +{COST_TEXT_BLOCK} لكل {TEXT_BLOCK_CHARS:,} حرف تبدأ، "
+            f"+{COST_PDF_PAGE_BLOCK} لكل {PDF_PAGE_BLOCK} صفحات تبدأ، "
+            f"+{COST_FILE_BLOCK} لكل {FILE_BLOCK_MB:g} ميجا تبدأ، والصورة +{COST_IMAGE_BLOCK} "
+            f"لكل {IMAGE_BLOCK_MB:g} ميجا فوق {INCLUDED_IMAGE_MB:g} ميجا. رسم حجم الامتحان مضاعف (يُعالج المحتوى مرتين).")
+
+def cooldown_text(ui="ar"):
+    """Per-user wait between generation requests, shown in help (anti-spam)."""
+    if not COOLDOWN_SECONDS:
+        return ""
+    if ui == "en":
+        return (f"⏳ Please wait {COOLDOWN_SECONDS} seconds between generation "
+                "requests (anti-spam). If you send sooner, the bot will tell "
+                "you exactly how many seconds are left. Daily cap: "
+                f"{FREE_DAILY_GENERATIONS} generations/day free, "
+                f"{PAID_DAILY_GENERATIONS}/day after buying tokens.")
+    return (f"⏳ انتظر {COOLDOWN_SECONDS} ثانية بين كل طلب توليد وآخر (لمنع السبام). "
+            "إذا أرسلت قبلها، بيقول لك البوت كم ثانية باقية بالضبط. "
+            f"والحد اليومي: {FREE_DAILY_GENERATIONS} عمليات توليد/يوم مجانًا، "
+            f"و{PAID_DAILY_GENERATIONS}/يوم بعد شراء توكنز.")
+
+def limits_text(ui="ar"):
+    """Absolute caps + size pricing, shown before upload (env-configurable)."""
+    if ui == "en":
+        return (f"📏 Max: PDF {MAX_PDF_MB:g} MB / {MAX_PDF_PAGES} pages • "
+                f"text {MAX_TEXT_CHARS:,} characters • image {MAX_IMAGE_MB:g} MB. "
+                "Bigger content costs more tokens, up to these caps.\n" + pricing_text(ui))
+    return (f"📏 الحد الأقصى: PDF {MAX_PDF_MB:g} ميجا / {MAX_PDF_PAGES} صفحة • "
+            f"نص {MAX_TEXT_CHARS:,} حرف • صورة {MAX_IMAGE_MB:g} ميجا. "
+            "المحتوى الأكبر يكلف توكنز أكثر حتى هذه الحدود.\n" + pricing_text(ui))
+
+def _blocks_over(amount, included, block):
+    """Started blocks beyond the included amount (0 when within it)."""
+    return math.ceil(max(0.0, float(amount or 0) - float(included)) / float(block)) if amount else 0
+
+def content_cost_breakdown(text_chars=0, pdf_pages=0, file_mb=0, image_mb=0,
+                           include_processing=True):
+    """Size surcharge breakdown. Processing fees (pages/file/image size) are
+    charged only for fresh uploads, not when reusing already-read content."""
+    text_fee = _blocks_over(text_chars, INCLUDED_TEXT_CHARS, TEXT_BLOCK_CHARS) * COST_TEXT_BLOCK
+    pages_fee = file_fee = image_fee = 0
+    if include_processing:
+        pages_fee = _blocks_over(pdf_pages, INCLUDED_PDF_PAGES, PDF_PAGE_BLOCK) * COST_PDF_PAGE_BLOCK
+        file_fee = _blocks_over(file_mb, INCLUDED_FILE_MB, FILE_BLOCK_MB) * COST_FILE_BLOCK
+        image_fee = _blocks_over(image_mb, INCLUDED_IMAGE_MB, IMAGE_BLOCK_MB) * COST_IMAGE_BLOCK
+    return {"text_fee": text_fee, "pages_fee": pages_fee, "file_fee": file_fee,
+            "image_fee": image_fee,
+            "total": text_fee + pages_fee + file_fee + image_fee}
+
+def generation_limit(user_id):
+    """Daily generation cap: paying users get the higher limit."""
+    bought = 0
+    try:
+        with _db_lock, db() as c:
+            row = c.execute("SELECT total_bought FROM users WHERE user_id=?", (user_id,)).fetchone()
+            bought = row[0] if row else 0
+    except Exception:
+        pass
+    return PAID_DAILY_GENERATIONS if bought > 0 else FREE_DAILY_GENERATIONS
+
 def detect_language(text):
     """'ar' if Arabic letters dominate, else 'en'."""
     ar = len(re.findall(r"[؀-ۿ]", text or ""))
@@ -434,9 +614,24 @@ def resolve_language(pref, text):
     """Effective question language: explicit pref wins, auto follows the text."""
     return pref if pref in ("ar", "en") else detect_language(text)
 
-def cost_for(mode, count, is_image=False):
+def cost_for(mode, count, is_image=False, content_fee=0):
     base = count * (COST_PER_CARD if mode == "cards" else COST_PER_QUESTION)
-    return base + (COST_IMAGE_EXTRA if is_image else 0)
+    # Exam runs generation twice (MCQ + true/false), so its size fee doubles.
+    size_fee = content_fee * (2 if mode == "exam" else 1)
+    return base + (COST_IMAGE_EXTRA if is_image else 0) + size_fee
+
+def cost_breakdown_text(mode, count, is_image, breakdown, ui="ar"):
+    base = count * (COST_PER_CARD if mode == "cards" else COST_PER_QUESTION)
+    size_fee = breakdown["total"] * (2 if mode == "exam" else 1)
+    if ui == "en":
+        parts = [f"base {base}"]
+        if is_image: parts.append(f"image +{COST_IMAGE_EXTRA}")
+        if size_fee: parts.append(f"size +{size_fee}")
+        return " + ".join(parts)
+    parts = [f"الأساسي {base}"]
+    if is_image: parts.append(f"الصورة +{COST_IMAGE_EXTRA}")
+    if size_fee: parts.append(f"الحجم +{size_fee}")
+    return " + ".join(parts)
 
 # ---------- models / sessions ----------
 @dataclass
@@ -490,19 +685,41 @@ SESSIONS: dict[tuple[int,int], Session] = {}
 DECKS: dict[tuple[int,int], Deck] = {}
 
 # ---------- extraction: PDF / image OCR / vision ----------
-def extract_pdf(data: bytes) -> str:
+def extract_pdf_meta(data: bytes):
+    """Return (text, page_count); page count feeds size pricing."""
+    if not data[:1024].lstrip().startswith(b"%PDF-"):
+        raise ValueError("⚠️ هذا الملف مو PDF سليم. أرسل ملف PDF صحيح.")
     from PyPDF2 import PdfReader
     reader = PdfReader(io.BytesIO(data))
     if len(reader.pages) > MAX_PDF_PAGES:
-        raise ValueError(f"الملف أكثر من {MAX_PDF_PAGES} صفحة")
-    return "\n".join((p.extract_text() or "") for p in reader.pages[:MAX_PDF_PAGES])[:MAX_TEXT_CHARS]
+        raise ValueError(
+            f"⚠️ ملف الـPDF فيه {len(reader.pages)} صفحة، والحد الأقصى {MAX_PDF_PAGES} صفحة.\n"
+            f"قسّم الملف أو أرسل الجزء المطلوب بس (حتى {MAX_PDF_PAGES} صفحة و{MAX_PDF_MB:g} ميجا).")
+    parts, total = [], 0
+    for page in reader.pages:
+        chunk = page.extract_text() or ""
+        total += len(chunk) + 1
+        if total > MAX_TEXT_CHARS:
+            raise ValueError(
+                f"⚠️ نص الـPDF أكبر من الحد الأقصى ({MAX_TEXT_CHARS:,} حرف). "
+                "ما خصمنا شيئًا. قسّم الملف لأجزاء أصغر.")
+        parts.append(chunk)
+    return "\n".join(parts), len(reader.pages)
+
+def extract_pdf(data: bytes) -> str:
+    return extract_pdf_meta(data)[0]
 
 def ocr_image(data: bytes) -> str:
     """Tesseract OCR (Arabic+English). Needs tesseract binary (in Dockerfile)."""
     try:
         import pytesseract
         from PIL import Image, ImageOps
-        img = Image.open(io.BytesIO(data)).convert("L")
+        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+        img = Image.open(io.BytesIO(data))
+        if img.width * img.height > MAX_IMAGE_PIXELS:
+            log.warning("image rejected: too many pixels")
+            return ""
+        img = img.convert("L")
         if max(img.size) < 1600:  # upscale small images for OCR accuracy
             scale = 1600 / max(img.size)
             img = img.resize((int(img.width*scale), int(img.height*scale)))
@@ -513,7 +730,7 @@ def ocr_image(data: bytes) -> str:
             text = pytesseract.image_to_string(img)  # ara data missing -> default
         return (text or "").strip()[:MAX_TEXT_CHARS]
     except Exception as e:
-        log.warning("OCR failed: %s", e)
+        log.warning("OCR failed: %s", redact(e))
         return ""
 
 def _gemini_parts(content):
@@ -568,13 +785,15 @@ def _gemini_chat(messages, timeout=60, json_mode=False):
             if part.get("text"):
                 texts.append(part["text"])
     if not texts:
-        raise RuntimeError(f"Gemini empty/blocked response: {str(data)[:300]}")
+        raise RuntimeError("Gemini empty/blocked response")
     return "".join(texts)
 
 def _openai_chat(messages, timeout=60):
     import urllib.request
     key = os.getenv("OPENAI_API_KEY")
     base = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+    if not base.startswith("https://"):
+        raise RuntimeError("OPENAI_BASE_URL must start with https://")
     model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
     req = urllib.request.Request(
         base + "/chat/completions",
@@ -592,7 +811,7 @@ def llm_chat(messages, timeout=60, json_mode=False):
         except Exception as e:
             if not os.getenv("OPENAI_API_KEY"):
                 raise
-            log.warning("Gemini failed, falling back to OpenAI: %s", e)
+            log.warning("Gemini failed, falling back to OpenAI: %s", redact(e))
     if os.getenv("OPENAI_API_KEY"):
         return _openai_chat(messages, timeout=timeout)
     return None
@@ -617,10 +836,17 @@ def vision_image_text(data: bytes, mime: str = "image/jpeg") -> str:
             timeout=90)
         return (content or "").strip()[:MAX_TEXT_CHARS]
     except Exception as e:
-        log.warning("Vision failed, falling back to OCR: %s", e)
+        log.warning("Vision failed, falling back to OCR: %s", redact(e))
         return ""
 
+def valid_image_signature(data: bytes) -> bool:
+    return (data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n"
+            or data[:6] in (b"GIF87a", b"GIF89a")
+            or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"))
+
 def extract_image_text(data: bytes, mime: str = "image/jpeg") -> str:
+    if not valid_image_signature(data):
+        return ""
     return vision_image_text(data, mime) or ocr_image(data)
 
 # ---------- generation ----------
@@ -652,7 +878,7 @@ def llm_questions(text: str, n: int, difficulty='medium', language='auto', kind=
             "short explanation of WHY the correct answer is right (2-3 sentences, teaching style, "
             "referencing the text). Reply ONLY with JSON: "
             '{"questions":[{"text":str,"options":[str,str,str,str],'
-            '"correct":int,"explanation":str}]}\n\nTEXT:\n' + text[:12000]}], json_mode=True)
+            '"correct":int,"explanation":str}]}\n\nTEXT:\n' + text[:LLM_MAX_INPUT_CHARS]}], json_mode=True)
         if not content:
             return None
         qs = []
@@ -664,7 +890,7 @@ def llm_questions(text: str, n: int, difficulty='medium', language='auto', kind=
                                    str(q.get("explanation", "")), kind=kind))
         return qs or None
     except Exception as e:
-        log.warning("LLM questions failed, using fallback: %s", e)
+        log.warning("LLM questions failed, using fallback: %s", redact(e))
         return None
 
 def llm_cards(text: str, n: int, difficulty='medium', language='auto'):
@@ -673,7 +899,7 @@ def llm_cards(text: str, n: int, difficulty='medium', language='auto'):
             f"From the text below, create {n} study flashcards (difficulty: {difficulty}) "
             f"{_lang_instruction(language)}. Front: a term or short question. Back: concise answer/"
             "definition based only on the text. Reply ONLY with JSON: "
-            '{"cards":[{"front":str,"back":str}]}\n\nTEXT:\n' + text[:12000]}], json_mode=True)
+            '{"cards":[{"front":str,"back":str}]}\n\nTEXT:\n' + text[:LLM_MAX_INPUT_CHARS]}], json_mode=True)
         if not content:
             return None
         cards = [Card(str(c["front"]), str(c["back"]))
@@ -681,7 +907,7 @@ def llm_cards(text: str, n: int, difficulty='medium', language='auto'):
                  if c.get("front") and c.get("back")]
         return cards or None
     except Exception as e:
-        log.warning("LLM cards failed, using fallback: %s", e)
+        log.warning("LLM cards failed, using fallback: %s", redact(e))
         return None
 
 STOP = set("the a an and or of to in is are was were be been for on with as at by from "
@@ -801,9 +1027,9 @@ def make_summary(text, language='auto'):
             f"Summarize the text below {_lang_instruction(language)} for a student: main idea, "
             "key points as bullets, important terms with brief definitions, and "
             "3 likely exam questions with brief answers. Base it only on the text; "
-            "do not invent facts. Be concise.\n\nTEXT:\n" + text[:12000]}])
+            "do not invent facts. Be concise.\n\nTEXT:\n" + text[:LLM_MAX_INPUT_CHARS]}])
         if content: return content.strip()[:3900]
-    except Exception: log.warning("LLM summary failed", exc_info=True)
+    except Exception as e: log.warning("LLM summary failed: %s", redact(e))
     sents = sorted(_sentences(text), key=len, reverse=True)[:8]
     terms = list(dict.fromkeys(t for s in sents for t in _terms(s)))[:15]
     return ("📝 ملخص المحتوى\n\nأهم النقاط:\n" + "\n".join("• " + s for s in sents)
@@ -815,10 +1041,19 @@ async def guard(update: Update) -> bool:
     if not user or user.id in BLOCKED_USERS:
         return False
     now = time.time()
-    if now - _last_request.get(user.id, 0) < COOLDOWN_SECONDS:
+    elapsed = now - _last_request.get(user.id, 0)
+    if elapsed < COOLDOWN_SECONDS:
+        remaining = max(1, math.ceil(COOLDOWN_SECONDS - elapsed))
         kb = main_menu_kb() if update.effective_chat and update.effective_chat.type == "private" else None
-        await update.message.reply_text(f"انتظر {COOLDOWN_SECONDS} ثانية بين كل طلب 🙏",
-                                        reply_markup=kb)
+        if ui_lang(user.id) == "en":
+            msg = (f"⏳ Please wait: {remaining} second(s) left before a new "
+                   f"generation request (wait is {COOLDOWN_SECONDS} seconds between "
+                   "requests, anti-spam). Nothing was charged.")
+        else:
+            msg = (f"⏳ انتظر شوي: باقي {remaining} ثانية قبل طلب توليد جديد "
+                   f"(الانتظار بين كل طلب وآخر {COOLDOWN_SECONDS} ثانية لمنع السبام). "
+                   "ما انخصم منك شيء.")
+        await update.message.reply_text(msg, reply_markup=kb)
         return False
     _last_request[user.id] = now
     touch_user(user.id, display_name(user),
@@ -828,6 +1063,24 @@ async def guard(update: Update) -> bool:
 def blocked(update) -> bool:
     u = update.effective_user
     return not u or u.id in BLOCKED_USERS
+
+def is_admin(user_id) -> bool:
+    return bool(user_id) and int(user_id) in ADMIN_IDS
+
+async def require_admin(update, private_only=True) -> bool:
+    """Admin-only gate; sensitive admin screens only in private chat so
+    user/payment data never leaks into a group."""
+    user = update.effective_user
+    if not user or user.id in BLOCKED_USERS or not is_admin(user.id):
+        try: await update.message.reply_text("هذا الأمر للإدارة فقط.")
+        except Exception: pass
+        return False
+    chat = update.effective_chat
+    if private_only and chat and chat.type != "private":
+        try: await update.message.reply_text("أوامر الإدارة تشتغل في محادثة خاصة مع البوت فقط 🔒")
+        except Exception: pass
+        return False
+    return True
 
 def display_name(user) -> str:
     return (user.first_name or user.username or "مستخدم")[:30]
@@ -1009,7 +1262,7 @@ async def _resolve(key, ctx, chosen, cq=None):
         s.score += 1
         verdict = "✅ صحيح!"
         if q.mistake_id:
-            await asyncio.to_thread(delete_mistake, q.mistake_id)
+            await asyncio.to_thread(delete_mistake, q.mistake_id, user_id)
     else:
         head = "⏰ انتهى الوقت!" if chosen < 0 else "❌ خطأ."
         verdict = f"{head} الصحيحة: {chr(65+q.correct)}. {q.options[q.correct]}"
@@ -1167,33 +1420,54 @@ async def begin_quiz_questions(update, ctx, qs, mode="quiz", per_q_seconds=0,
         SESSIONS[key].exam_task = asyncio.create_task(_exam_timeout(key, ctx))
     await send_question(key, ctx)
 
-async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None, is_image=False, language=None, exam_minutes=0):
-    text = text[:MAX_TEXT_CHARS]
-    ctx.user_data["last_text"] = text
+async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None,
+                        is_image=False, language=None, exam_minutes=0,
+                        source_meta=None, charge_processing=True):
+    """Generate from content, charging base + size fee atomically before any
+    LLM generation. Oversized content is rejected (never silently cut)."""
     user = update.effective_user
+    ui = ui_lang(user.id)
+    if len(text) > MAX_TEXT_CHARS:
+        await update.message.reply_text(
+            f"⚠️ المحتوى {len(text):,} حرف، والحد الأقصى {MAX_TEXT_CHARS:,} حرف. "
+            "ما خصمنا شيئًا. قسّم المحتوى لأجزاء أصغر وأرسل كل جزء لوحده."
+            if ui != "en" else
+            f"⚠️ This content is {len(text):,} characters; the maximum is {MAX_TEXT_CHARS:,}. "
+            "Nothing was charged. Split it into smaller parts and send each part separately.",
+            reply_markup=main_menu_kb(user.id))
+        return
+    meta = dict(source_meta or {})
+    meta["text_chars"] = len(text)
+    ctx.user_data["last_text"] = text
+    ctx.user_data["last_content_meta"] = meta
     difficulty = difficulty or get_difficulty(user.id)
     pref_lang = language or get_language(user.id)
     eff_lang = resolve_language(pref_lang, text)
     if mode == "exam" and not exam_minutes:
         exam_minutes = EXAM_DEFAULT_MINUTES
-    cost = cost_for(mode, count, is_image)
+    breakdown = content_cost_breakdown(
+        text_chars=len(text), pdf_pages=meta.get("pdf_pages", 0),
+        file_mb=meta.get("file_mb", 0), image_mb=meta.get("image_mb", 0),
+        include_processing=charge_processing)
+    cost = cost_for(mode, count, is_image and charge_processing, breakdown["total"])
+    breakdown_label = cost_breakdown_text(mode, count, is_image and charge_processing, breakdown, ui)
     # per-user daily generation limit (free vs paying balance holders)
     bal = get_balance(user.id, display_name(user))
-    bought = 0
-    try:
-        with _db_lock, db() as c:
-            bought = c.execute("SELECT total_bought FROM users WHERE user_id=?", (user.id,)).fetchone()[0]
-    except Exception: pass
-    limit = PAID_DAILY_GENERATIONS if bought > 0 else FREE_DAILY_GENERATIONS
+    limit = generation_limit(user.id)
     if generations_today(user.id) >= limit:
         await update.message.reply_text(
             f"وصلت حد اليوم ({limit} عملية توليد). جرّب بكرة، أو اشحن توكنز لرفع الحد 🙏",
             reply_markup=main_menu_kb())
         return
-    ok, bal = charge(user.id, display_name(user), cost, f"{mode}:{difficulty}:{eff_lang}")
+    ok, bal = charge(user.id, display_name(user), cost,
+                     f"{mode}:{difficulty}:{eff_lang}:chars{len(text)}")
     if not ok:
         await update.message.reply_text(
-            f"رصيدك {bal} توكن، وهذه العملية تحتاج {cost} توكن 🪙",
+            (f"🪙 رصيدك {bal} توكن، وهذه العملية تحتاج {cost} توكن ({breakdown_label}) — "
+             f"ينقصك {cost-bal}. قلّل عدد الأسئلة أو حجم المحتوى، أو اشحن توكنز."
+             if ui != "en" else
+             f"🪙 Your balance is {bal} tokens; this needs {cost} ({breakdown_label}) — "
+             f"you are short {cost-bal}. Reduce the questions/content size or buy tokens."),
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("⭐ شراء توكنز", callback_data="menu:buy"),
                  InlineKeyboardButton("🪙 رصيدي", callback_data="menu:balance")],
@@ -1218,7 +1492,7 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
         DECKS[key] = Deck(cards=cards)
         await update.message.reply_text(
             f"جهزت {len(cards)} بطاقة 🃏 • المستوى: {DIFFICULTIES[difficulty]} • اللغة: {LANGUAGES[eff_lang]} • "
-            f"خصمنا {cost} توكن، باقي {bal} 🪙")
+            f"خصمنا {cost} توكن ({breakdown_label})، باقي {bal} 🪙")
         await send_card(key, ctx)
         return
     if not qs:
@@ -1227,7 +1501,7 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
             "ما قدرت أطلع أسئلة من هذا المحتوى، ورجعنا لك التوكنز. جرّب نصًا أطول أو صورة أوضح.",
             reply_markup=main_menu_kb())
         return
-    await update.message.reply_text(f"🪙 خصمنا {cost} توكن، باقي {bal}")
+    await update.message.reply_text(f"🪙 خصمنا {cost} توكن ({breakdown_label})، باقي {bal}")
     await begin_quiz_questions(update, ctx, qs, mode=mode, per_q_seconds=seconds,
                                difficulty=difficulty, language=eff_lang, exam_minutes=exam_minutes)
 
@@ -1443,9 +1717,17 @@ async def summary_cmd(update, ctx):
         await update.message.reply_text("أرسل PDF أو نص أو صورة أولًا، ثم اختر «ملخص المحتوى» من قائمة الاختبار.",
                                         reply_markup=_back_kb("tests", "↩️ أنواع الاختبار")); return
     user = update.effective_user
-    ok, bal = charge(user.id, display_name(user), COST_SUMMARY, "summary")
+    if len(text) > MAX_TEXT_CHARS:
+        await update.message.reply_text(
+            f"⚠️ المحتوى أكبر من الحد الأقصى ({MAX_TEXT_CHARS:,} حرف). قسّمه وأرسله من جديد.",
+            reply_markup=_back_kb("tests", "↩️ أنواع الاختبار")); return
+    size_fee = content_cost_breakdown(text_chars=len(text), include_processing=False)["total"]
+    total_cost = COST_SUMMARY + size_fee
+    ok, bal = charge(user.id, display_name(user), total_cost, f"summary:chars{len(text)}")
     if not ok:
-        await update.message.reply_text(f"رصيدك {bal} توكن، والملخص يحتاج {COST_SUMMARY} 🪙",
+        await update.message.reply_text(
+            f"🪙 رصيدك {bal} توكن، والملخص يحتاج {total_cost} "
+            f"(الأساسي {COST_SUMMARY} + الحجم {size_fee}) — ينقصك {total_cost-bal}.",
                                         reply_markup=InlineKeyboardMarkup([
                                             [InlineKeyboardButton("⭐ شراء توكنز", callback_data="menu:buy")],
                                             [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]])); return
@@ -1453,7 +1735,8 @@ async def summary_cmd(update, ctx):
     async with _generation_sem:
         summary = await asyncio.to_thread(make_summary, text, get_language(user.id))
     ctx.user_data["last_summary"] = summary
-    await update.message.reply_text(summary + f"\n\n🪙 خصمنا {COST_SUMMARY} توكن، باقي {bal}",
+    await update.message.reply_text(
+        summary + f"\n\n🪙 خصمنا {total_cost} توكن (الأساسي {COST_SUMMARY} + الحجم {size_fee})، باقي {bal}",
         reply_markup=_back_kb("tests", "↩️ أنواع الاختبار"))
 
 async def balance_cmd(update, ctx):
@@ -1461,9 +1744,8 @@ async def balance_cmd(update, ctx):
     user = update.effective_user
     bal = get_balance(user.id, display_name(user))
     await update.message.reply_text(
-        f"🪙 رصيدك: {bal} توكن\n"
-        f"التكلفة: سؤال/بطاقة = {COST_PER_QUESTION} توكن • صورة +{COST_IMAGE_EXTRA} • ملخص {COST_SUMMARY}\n"
-        f"عمليات اليوم: {generations_today(user.id)}",
+        f"🪙 رصيدك: {bal} توكن\n" + pricing_text(ui_lang(user.id)) +
+        f"\nعمليات اليوم: {generations_today(user.id)}",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("⭐ شراء توكنز", callback_data="menu:buy")],
             [InlineKeyboardButton("↩️ التوكنز", callback_data="menu:tokens"),
@@ -1488,11 +1770,17 @@ async def buy_cmd(update, ctx):
     touch_user(user.id, display_name(user), update.effective_chat.id)
     bal = get_balance(user.id, display_name(user))
     await update.message.reply_text(
-        f"⭐ شراء توكنز\n🪙 رصيدك الحالي: {bal} توكن\nاختر باقة (الدفع بنجوم تلجرام ⭐):",
+        f"⭐ شراء توكنز\n🪙 رصيدك الحالي: {bal} توكن\n" + pricing_text(ui_lang(user.id)) +
+        "\nاختر باقة (الدفع بنجوم تلجرام ⭐):",
         reply_markup=plans_kb())
 
 async def on_buy_cb(update, ctx):
     cq = update.callback_query
+    if cq.from_user.id in BLOCKED_USERS:
+        await cq.answer("محظور.", show_alert=True); return
+    ok_rate, retry = rate_allowed(cq.from_user.id, "invoice", 5, 600)
+    if not ok_rate:
+        await cq.answer(f"طلبات دفع كثيرة. انتظر {retry} ثانية.", show_alert=True); return
     await cq.answer()
     ctx.user_data.pop("pending_input", None)
     plan = cq.data.split(":")[1]
@@ -1519,10 +1807,37 @@ async def on_buy_cb(update, ctx):
                 [InlineKeyboardButton("⭐ رجوع للباقات", callback_data="menu:buy")],
                 [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]]))
 
+def plan_catalog():
+    """plan_id -> (tokens, stars). Payment amounts are validated against
+    this catalog, never trusted from the invoice payload alone."""
+    cat = {pid: (tokens, stars) for pid, tokens, stars in ALL_PLANS}
+    cat["monthly"] = (MONTHLY_TOKENS, MONTHLY_STARS)
+    return cat
+
+def parse_payment_payload(payload):
+    parts = (payload or "").split(":")
+    if len(parts) != 3 or parts[0] != "tokens":
+        return None
+    plan = parts[1]
+    cat = plan_catalog()
+    if plan not in cat:
+        return None
+    try: tokens = int(parts[2])
+    except Exception: return None
+    expected_tokens, expected_stars = cat[plan]
+    if tokens != expected_tokens:
+        return None
+    return plan, expected_tokens, expected_stars
+
 async def pre_checkout(update, ctx):
     q = update.pre_checkout_query
-    ok = q.currency == "XTR" and q.invoice_payload.startswith("tokens:")
-    await q.answer(ok=ok, error_message=None if ok else "باقة غير صالحة.")
+    parsed = parse_payment_payload(q.invoice_payload)
+    ok = (q.currency == "XTR" and parsed is not None
+          and q.total_amount == parsed[2]
+          and q.from_user.id not in BLOCKED_USERS)
+    if not ok:
+        log.warning("pre_checkout rejected user=%s", getattr(q.from_user, "id", "?"))
+    await q.answer(ok=ok, error_message=None if ok else "باقة غير صالحة أو تغيّر سعرها. اختر الباقة من جديد.")
 
 async def notify_admins(ctx, text, exclude_id=None):
     for aid in ADMIN_IDS:
@@ -1533,30 +1848,59 @@ async def notify_admins(ctx, text, exclude_id=None):
 async def on_paid(update, ctx):
     sp = update.message.successful_payment
     user = update.effective_user
-    try:
-        parts = sp.invoice_payload.split(":")
-        plan, tokens = parts[1], int(parts[2])
-    except Exception:
-        log.warning("bad payment payload"); return
+    parsed = parse_payment_payload(sp.invoice_payload)
+    charge_id = (sp.telegram_payment_charge_id or "").strip()
+    if (parsed is None or sp.currency != "XTR" or not charge_id
+            or sp.total_amount != parsed[2]):
+        # Never credit from payload alone; alert admins (redacted, no secrets).
+        log.warning("payment rejected user=%s plan_payload=%s amount=%s",
+                    user.id, redact(sp.invoice_payload), sp.total_amount)
+        await notify_admins(ctx, "⚠️ دفعة مرفوضة للتحقق: payload/مبلغ لا يطابق الباقات. "
+                                 f"المستخدم {user.id}، المدفوع {sp.total_amount} ⭐")
+        await update.message.reply_text(
+            "وصل الدفع لكن ما قدرنا نتحقق من الباقة تلقائيًا. تواصل مع الدعم واذكر وقت الدفع 🙏",
+            reply_markup=main_menu_kb(user.id))
+        return
+    plan, tokens, _stars = parsed
+    ensure_user(user.id, display_name(user))
     touch_user(user.id, display_name(user), update.effective_chat.id)
+    duplicate = False
     try:
         with _db_lock, db() as c:
-            cur = c.execute("INSERT OR IGNORE INTO payments(user_id,charge_id,plan,tokens,stars,created)"
-                            " VALUES(?,?,?,?,?,?)",
-                            (user.id, sp.telegram_payment_charge_id, plan, tokens,
-                             sp.total_amount, _now()))
-            if cur.rowcount == 0:
-                return
-            c.execute("UPDATE users SET balance=balance+?, total_bought=total_bought+? WHERE user_id=?",
-                      (tokens, tokens, user.id))
-            c.execute("INSERT INTO ledger(user_id,delta,reason,created) VALUES(?,?,?,?)",
-                      (user.id, tokens, f"stars:{plan}", _now()))
+            existing = c.execute(
+                "SELECT user_id,plan,tokens,stars FROM payments WHERE charge_id=?",
+                (charge_id,)).fetchone()
+            if existing:
+                duplicate = True
+                if (existing["user_id"] != user.id or existing["plan"] != plan
+                        or existing["tokens"] != tokens or existing["stars"] != sp.total_amount):
+                    log.warning("payment charge_id mismatch user=%s", user.id)
+                    await notify_admins(ctx, "⚠️ تنبيه دفع: charge_id مكرر ببيانات مختلفة. "
+                                             f"المستخدم {user.id}")
+            else:
+                c.execute("INSERT INTO payments(user_id,charge_id,plan,tokens,stars,created)"
+                          " VALUES(?,?,?,?,?,?)",
+                          (user.id, charge_id, plan, tokens, sp.total_amount, _now()))
+                c.execute("UPDATE users SET balance=balance+?, total_bought=total_bought+? WHERE user_id=?",
+                          (tokens, tokens, user.id))
+                c.execute("INSERT INTO ledger(user_id,delta,reason,created) VALUES(?,?,?,?)",
+                          (user.id, tokens, f"stars:{plan}", _now()))
     except Exception:
-        log.exception("credit payment failed"); return
+        log.exception("credit payment failed")
+        await notify_admins(ctx, f"⚠️ فشل إضافة توكنز بعد دفع ناجح. المستخدم {user.id}، الباقة {plan}")
+        await update.message.reply_text(
+            "وصل الدفع، لكن إضافة التوكنز تعثرت. تواصل مع الدعم واذكر وقت الدفع 🙏",
+            reply_markup=main_menu_kb(user.id))
+        return
     bal = get_balance(user.id)
+    if duplicate:
+        await update.message.reply_text(
+            f"هذه الدفعة مسجلة من قبل، ما أضفناها مرتين ✅ رصيدك الآن {bal} 🪙",
+            reply_markup=main_menu_kb(user.id))
+        return
     await update.message.reply_text(
         f"تم الدفع بنجاح ⭐ أضفنا {tokens} توكن. رصيدك الآن {bal} 🪙 بالتوفيق!",
-        reply_markup=main_menu_kb())
+        reply_markup=main_menu_kb(user.id))
     uname = f"@{user.username}" if user.username else "بدون معرف"
     await notify_admins(ctx,
         f"💰 شراء جديد!\nالمستخدم: {display_name(user)} ({uname}) — id {user.id}\n"
@@ -1578,48 +1922,119 @@ async def difficulty_cmd(update, ctx):
                               + [[InlineKeyboardButton("↩️ الإعدادات", callback_data="menu:settings"),
                                   InlineKeyboardButton("🏠 القائمة", callback_data="menu:main")]])
     cur = get_difficulty(update.effective_user.id)
-    await update.message.reply_text(f"مستواك الحالي: {DIFFICULTIES[cur]}\nاختر مستوى الأسئلة:",
+    await update.message.reply_text(f"🎚 مستوى الصعوبة\n\nالحالي: {DIFFICULTIES[cur]}\nاختر مستوى الأسئلة:",
                                     reply_markup=kb)
 
 async def on_diff_cb(update, ctx):
     cq = update.callback_query
+    if cq.from_user.id in BLOCKED_USERS:
+        await cq.answer("محظور.", show_alert=True); return
     await cq.answer()
     ctx.user_data.pop("pending_input", None)
-    diff = cq.data.split(":")[1]
+    diff = cq.data.split(":")[1] if ":" in cq.data else ""
     if diff in DIFFICULTIES:
         set_difficulty(cq.from_user.id, diff)
         await cq.edit_message_text(f"مستواك الآن: {DIFFICULTIES[diff]}",
                                    reply_markup=_back_kb("settings", "↩️ الإعدادات"))
 
 async def language_cmd(update, ctx):
+    """🌐 لغة الأسئلة — question language: auto | ar | en."""
     if blocked(update): return
+    uid = update.effective_user.id
+    ui = ui_lang(uid)
     arg = (ctx.args[0].lower() if ctx.args else "")
     mapping = {"ar": "ar", "arabic": "ar", "عربي": "ar", "en": "en", "english": "en",
                "انجليزي": "en", "إنجليزي": "en", "auto": "auto", "تلقائي": "auto"}
     if arg in mapping:
-        set_language(update.effective_user.id, mapping[arg])
-        await update.message.reply_text(f"لغة الأسئلة الآن: {LANGUAGES[mapping[arg]]}",
-                                        reply_markup=_back_kb("settings", "↩️ الإعدادات"))
+        set_language(uid, mapping[arg])
+        msg = (f"Question language: {LANGUAGES[mapping[arg]]}" if ui == "en"
+               else f"لغة الأسئلة الآن: {LANGUAGES[mapping[arg]]}")
+        await update.message.reply_text(msg, reply_markup=_back_kb("settings", user_id=uid))
         return
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton(v, callback_data=f"lang:{k}")]
-                               for k, v in LANGUAGES.items()]
-                              + [[InlineKeyboardButton("↩️ الإعدادات", callback_data="menu:settings"),
-                                  InlineKeyboardButton("🏠 القائمة", callback_data="menu:main")]])
-    cur = get_language(update.effective_user.id)
-    await update.message.reply_text(
-        f"لغة الأسئلة الحالية: {LANGUAGES[cur]}\n"
-        "تلقائي = حسب لغة النص. العربية/English تترجم الأسئلة (الترجمة الكاملة تحتاج مفتاح LLM).\nاختر:",
-        reply_markup=kb)
+    cur = get_language(uid)
+    kb = InlineKeyboardMarkup(
+        [[InlineKeyboardButton(("✓ " if k == cur else "") + v, callback_data=f"lang:{k}")]
+         for k, v in LANGUAGES.items()]
+        + [[InlineKeyboardButton("↩️ Settings" if ui == "en" else "↩️ الإعدادات",
+                                 callback_data="menu:settings"),
+            InlineKeyboardButton("🏠 Menu" if ui == "en" else "🏠 القائمة",
+                                 callback_data="menu:main")]])
+    if ui == "en":
+        text = (f"🌐 Question language\n\nCurrent: {LANGUAGES[cur]}\n\n"
+                "🔄 Auto — follows your content\n"
+                "🇸🇦 العربية — questions in Arabic\n"
+                "🇬🇧 English — questions in English\n\n"
+                "Translation needs an AI key.")
+    else:
+        text = (f"🌐 لغة الأسئلة\n\nالحالية: {LANGUAGES[cur]}\n\n"
+                "🔄 تلقائي — حسب محتواك\n"
+                "🇸🇦 العربية — الأسئلة بالعربي\n"
+                "🇬🇧 English — الأسئلة بالإنجليزي\n\n"
+                "الترجمة تحتاج مفتاح ذكاء.")
+    await update.message.reply_text(text, reply_markup=kb)
 
 async def on_lang_cb(update, ctx):
     cq = update.callback_query
+    if cq.from_user.id in BLOCKED_USERS:
+        await cq.answer("محظور.", show_alert=True); return
     await cq.answer()
     ctx.user_data.pop("pending_input", None)
-    lang = cq.data.split(":")[1]
+    lang = cq.data.split(":")[1] if ":" in cq.data else ""
     if lang in LANGUAGES:
         set_language(cq.from_user.id, lang)
-        await cq.edit_message_text(f"لغة الأسئلة الآن: {LANGUAGES[lang]}",
-                                   reply_markup=_back_kb("settings", "↩️ الإعدادات"))
+        ui = ui_lang(cq.from_user.id)
+        msg = (f"🌐 Question language: {LANGUAGES[lang]}\n"
+               "It applies to new quizzes, flashcards and summaries." if ui == "en" else
+               f"🌐 لغة الأسئلة الآن: {LANGUAGES[lang]}\n"
+               "تنطبق على الاختبارات والبطاقات والملخصات الجديدة.")
+        await cq.edit_message_text(msg, reply_markup=_back_kb("settings", user_id=cq.from_user.id))
+
+async def ui_language_cmd(update, ctx):
+    """🗣 لغة البوت — bot interface language: ar | en (separate setting)."""
+    if blocked(update): return
+    uid = update.effective_user.id
+    arg = (ctx.args[0].lower() if ctx.args else "")
+    mapping = {"ar": "ar", "arabic": "ar", "عربي": "ar", "en": "en", "english": "en",
+               "انجليزي": "en", "إنجليزي": "en"}
+    if arg in mapping:
+        set_ui_language(uid, mapping[arg])
+        ui = mapping[arg]
+        msg = (f"Bot language: {UI_LANGUAGES[ui]}" if ui == "en"
+               else f"لغة البوت الآن: {UI_LANGUAGES[ui]}")
+        await update.message.reply_text(msg, reply_markup=_back_kb("settings", user_id=uid))
+        return
+    ui = ui_lang(uid)
+    kb = InlineKeyboardMarkup(
+        [[InlineKeyboardButton(("✓ " if k == ui else "") + v, callback_data=f"uilang:{k}")]
+         for k, v in UI_LANGUAGES.items()]
+        + [[InlineKeyboardButton("↩️ Settings" if ui == "en" else "↩️ الإعدادات",
+                                 callback_data="menu:settings"),
+            InlineKeyboardButton("🏠 Menu" if ui == "en" else "🏠 القائمة",
+                                 callback_data="menu:main")]])
+    if ui == "en":
+        text = (f"🗣 Bot language\n\nCurrent: {UI_LANGUAGES[ui]}\n\n"
+                "Menus and buttons only.\n"
+                "Separate from question language.")
+    else:
+        text = (f"🗣 لغة البوت\n\nالحالية: {UI_LANGUAGES[ui]}\n\n"
+                "للقوائم والأزرار فقط.\n"
+                "منفصلة عن لغة الأسئلة.")
+    await update.message.reply_text(text, reply_markup=kb)
+
+async def on_ui_lang_cb(update, ctx):
+    cq = update.callback_query
+    if cq.from_user.id in BLOCKED_USERS:
+        await cq.answer("محظور.", show_alert=True); return
+    await cq.answer()
+    ctx.user_data.pop("pending_input", None)
+    lang = cq.data.split(":")[1] if ":" in cq.data else ""
+    if lang in UI_LANGUAGES:
+        set_ui_language(cq.from_user.id, lang)
+        msg = (f"🗣 Bot language: {UI_LANGUAGES[lang]}\nMenus are now in English."
+               if lang == "en" else
+               f"🗣 لغة البوت الآن: {UI_LANGUAGES[lang]}\nالقوائم صارت بالعربي.")
+        await cq.edit_message_text(msg + "\n\n" + menu_text("main", cq.from_user.id),
+                                   reply_markup=main_menu_kb(cq.from_user.id))
 
 async def referral_cmd(update, ctx):
     if blocked(update): return
@@ -1683,7 +2098,7 @@ async def remind_cmd(update, ctx):
     r = get_reminder(user.id)
     cur = f"تذكيرك الحالي: {r['time_hhmm']} يوميًا ✅" if r and r["enabled"] else "ما عندك تذكير مفعّل."
     await update.message.reply_text(
-        f"⏰ تذكير المذاكرة اليومي\n{cur}\nاختر وقتًا من الأزرار:",
+        f"⏰ تذكير مذاكرة\n\n{cur}\nاختر الوقت:",
         reply_markup=reminder_kb())
 
 async def on_remind_cb(update, ctx):
@@ -1741,8 +2156,9 @@ async def notify_cmd(update, ctx):
     on = bool(r and r["notify_optin"])
     B = InlineKeyboardButton
     await update.message.reply_text(
-        f"🔔 إشعارات العودة: {'مفعّلة ✅' if on else 'موقوفة'}\n"
-        f"إذا فعّلتها وغبت {REENGAGE_AFTER_DAYS} أيام، نرسل لك تذكيرًا لطيفًا (بحد أقصى مرة كل {REENGAGE_COOLDOWN_DAYS} أيام).",
+        f"🔔 إشعارات العودة\n\nالحالة: {'مفعّلة ✅' if on else 'موقوفة'}\n"
+        f"نذكّرك إذا غبت {REENGAGE_AFTER_DAYS} أيام.\n"
+        f"بحد أقصى مرة كل {REENGAGE_COOLDOWN_DAYS} أيام.",
         reply_markup=InlineKeyboardMarkup([
             [B("🔔 تفعيل", callback_data="notify:on"), B("🔕 إيقاف", callback_data="notify:off")],
             [B("↩️ الإعدادات", callback_data="menu:settings"), B("🏠 القائمة", callback_data="menu:main")]]))
@@ -1818,7 +2234,10 @@ async def _background_loop(app):
                 if backup_due():
                     path = await asyncio.to_thread(make_backup)
                     log.info("auto backup done: %s", path)
-                    await notify_admins_for_app(app, f"💾 نسخة احتياطية تلقائية جاهزة: {os.path.basename(path)}")
+                    await notify_admins_for_app(app,
+                        f"💾 نسخة احتياطية تلقائية جاهزة: {os.path.basename(path)}\n"
+                        "⚠️ النسخة على نفس قرص الاستضافة؛ نزّل /backup دوريًا واحفظها خارجه، "
+                        "خصوصًا قبل البيع/إعادة النشر.")
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1884,6 +2303,10 @@ async def challenge_cmd(update, ctx):
         await update.message.reply_text(
             "⚔️ تحدي صديق: كمّل اختبارًا أولًا، ثم اضغط «تحدَّ صديقًا» في النتيجة — "
             "أو أرسل محتوى الحين وأجهز اختبارك.", reply_markup=_back_kb("more", "↩️ المزيد والدعم")); return
+    ok_rate, retry = rate_allowed(user.id, "challenge_create", 10, 3600)
+    if not ok_rate:
+        await update.message.reply_text(f"تحديات كثيرة في وقت قصير. انتظر {retry//60 + 1} دقيقة 🙏",
+                                        reply_markup=_back_kb("more", "↩️ المزيد والدعم")); return
     score = int(ctx.user_data.get("last_score", 0))
     code = await asyncio.to_thread(create_challenge, user.id, display_name(user), qs, score)
     link = await _challenge_link(ctx, code)
@@ -1939,7 +2362,7 @@ async def start_challenge(update, ctx, code):
 
 # ---------- teacher classes / groups of students ----------
 def create_class(owner_id, name):
-    code = secrets.token_hex(3).upper()
+    code = secrets.token_hex(4).upper()  # 8 hex chars
     with _db_lock, db() as c:
         c.execute("INSERT INTO classes(code,owner_id,name,created) VALUES(?,?,?,?)",
                   (code, owner_id, name[:60], _now()))
@@ -1958,8 +2381,10 @@ def join_class(code, user_id, name):
 
 def transfer_tokens(from_id, to_ids, amount_each, reason):
     """Deduct amount_each*len(to_ids) from sender, grant each. Returns (ok, balance)."""
+    to_ids = list(dict.fromkeys(int(u) for u in to_ids if int(u) > 0 and int(u) != int(from_id)))
+    if not (1 <= int(amount_each) <= 1000) or not to_ids or len(to_ids) > 1000:
+        return False, get_balance(from_id)
     total = amount_each * len(to_ids)
-    if total <= 0: return True, get_balance(from_id)
     ensure_user(from_id)
     with _db_lock, db() as c:
         cur = c.execute("UPDATE users SET balance=balance-? WHERE user_id=? AND balance>=?",
@@ -1998,13 +2423,13 @@ def _class_home_screen(user_id, prefix=""):
     B = InlineKeyboardButton
     lines = []
     if prefix: lines.append(prefix)
-    lines += ["👩‍🏫 فصولي/مجموعاتي",
-              "➕ إنشاء فصل: للمعلم، وشارك الرمز/الرابط مع طلابك",
-              "🔑 انضمام برمز: للطالب، ادخل رمز معلمك"]
+    lines += ["👩‍🏫 فصولي", "",
+              "➕ إنشاء فصل جديد — للمعلم",
+              "🔑 انضمام لفصل برمز — للطالب"]
     rows = [[B("➕ إنشاء فصل جديد", callback_data="class:create")],
             [B("🔑 انضمام لفصل برمز", callback_data="class:join")]]
     if mine:
-        lines.append("\nفصولك (اضغط للإدارة):")
+        lines.append("\nفصولك:")
         for cl in mine[:8]:
             lines.append(f"• «{cl['name']}» — {cl['code']}")
             rows.append([B(f"👩‍🏫 {cl['name'][:30]} ({cl['code']})",
@@ -2131,6 +2556,10 @@ async def handle_class_pending(update, ctx, pending, text=None):
     kind, code = pending.get("kind"), pending.get("code")
     touch_user(user.id, display_name(user), update.effective_chat.id)
     if kind == "class_create":
+        ok_rate, retry = rate_allowed(user.id, "class_create", 5, 3600)
+        if not ok_rate:
+            await _retry_pending(update, ctx, pending,
+                                 f"⚠️ إنشاء فصول كثير. انتظر {retry//60 + 1} دقيقة."); return
         name = " ".join(text.split())
         if not name or len(name) > 60:
             await _retry_pending(update, ctx, pending,
@@ -2141,6 +2570,10 @@ async def handle_class_pending(update, ctx, pending, text=None):
                                             f"✅ أنشأنا فصل «{name}» 🎉")
         await _edit_prompt(ctx, pending, update, screen[0], screen[1]); return
     if kind == "class_join":
+        ok_rate, retry = rate_allowed(user.id, "class_join", 10, 600)
+        if not ok_rate:
+            await _retry_pending(update, ctx, pending,
+                                 f"⚠️ محاولات انضمام كثيرة. انتظر {retry} ثانية."); return
         joined_code = _extract_class_code(text)
         joined = await asyncio.to_thread(join_class, joined_code, user.id,
                                          display_name(user)) if joined_code else None
@@ -2188,6 +2621,10 @@ async def handle_class_pending(update, ctx, pending, text=None):
             f"✅ وزعنا {amount} توكن على {len(students)} طالب. باقي رصيدك {bal} 🪙")
         await _edit_prompt(ctx, pending, update, screen[0], screen[1]); return
     if kind == "class_announce":
+        ok_rate, retry = rate_allowed(user.id, "class_announce", 5, 3600)
+        if not ok_rate:
+            await _retry_pending(update, ctx, pending,
+                                 f"⚠️ إعلانات كثيرة. انتظر {retry//60 + 1} دقيقة."); return
         if not text or len(text) > 2000:
             await _retry_pending(update, ctx, pending,
                                  "⚠️ اكتب إعلانًا من 1 إلى 2000 حرف."); return
@@ -2403,8 +2840,10 @@ async def groupquiz_cmd(update, ctx):
     user = update.effective_user
     if chat.type == "private":
         await update.message.reply_text(
-            "👥 وضع المجموعة يشتغل داخل قروب تلجرام: أضف البوت للقروب، أرسل المحتوى هناك، "
-            "ثم اختر وضع المجموعة — كل الأعضاء يجاوبون ونشوف الترتيب بنهاية كل سؤال.",
+            "👥 وضع المجموعة\n\n"
+            "يشتغل داخل قروب تلجرام.\n"
+            "أضف البوت للقروب وأرسل المحتوى هناك،\n"
+            "ثم اختر وضع المجموعة.",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("👩‍🏫 فصولي/مجموعاتي", callback_data="menu:class")],
                 [InlineKeyboardButton("↩️ المزيد والدعم", callback_data="menu:more"),
@@ -2416,10 +2855,16 @@ async def groupquiz_cmd(update, ctx):
     nums = [int(a) for a in ctx.args if a.isdigit()]
     count = max(1, min(nums[0] if nums else DEFAULT_QUESTIONS, MAX_QUESTIONS))
     seconds = max(10, min(nums[1] if len(nums) > 1 else DEFAULT_TIMER, 120))
-    cost = cost_for("quiz", count)
-    ok, bal = charge(user.id, display_name(user), cost, "groupquiz")
+    if len(text) > MAX_TEXT_CHARS:
+        await update.message.reply_text(
+            f"⚠️ المحتوى أكبر من الحد الأقصى ({MAX_TEXT_CHARS:,} حرف). قسّمه وأرسله من جديد."); return
+    size_fee = content_cost_breakdown(text_chars=len(text), include_processing=False)["total"]
+    cost = cost_for("quiz", count, content_fee=size_fee)
+    ok, bal = charge(user.id, display_name(user), cost, f"groupquiz:chars{len(text)}")
     if not ok:
-        await update.message.reply_text(f"رصيدك {bal} توكن، واختبار المجموعة يحتاج {cost} ⭐"); return
+        await update.message.reply_text(
+            f"🪙 رصيدك {bal} توكن، واختبار المجموعة يحتاج {cost} "
+            f"(الأساسي {count*COST_PER_QUESTION} + الحجم {size_fee}) — ينقصك {cost-bal}."); return
     async with _generation_sem:
         qs = await asyncio.to_thread(make_questions, text, count,
                                      get_difficulty(user.id), get_language(user.id))
@@ -2430,7 +2875,7 @@ async def groupquiz_cmd(update, ctx):
     if old and old.task and not old.task.done(): old.task.cancel()
     GROUP_SESSIONS[chat.id] = GroupSession(starter_id=user.id, questions=qs, per_q_seconds=seconds)
     await update.message.reply_text(
-        f"👥 اختبار مجموعة: {len(qs)} أسئلة، {seconds} ثانية لكل سؤال. "
+        f"👥 اختبار مجموعة: {len(qs)} أسئلة، {seconds} ثانية لكل سؤال. خصمنا {cost} توكن (باقي {bal}). "
         "كل عضو يجاوب مرة وحدة لكل سؤال، والصحيحة بنقطة. جاهزين؟ 🎯")
     await send_group_question(chat.id, ctx)
 
@@ -2522,7 +2967,9 @@ async def on_group_answer(update, ctx):
     if not g or g.finished:
         await cq.answer("ما فيه اختبار مجموعة شغال.", show_alert=True); return
     parts = cq.data.split(":")
-    if len(parts) != 3 or int(parts[1]) != g.idx:
+    if (len(parts) != 3 or not parts[1].isdigit() or not parts[2].isdigit()
+            or int(parts[1]) != g.idx or g.idx >= len(g.questions)
+            or int(parts[2]) >= len(g.questions[g.idx].options)):
         await cq.answer("هذا سؤال قديم.", show_alert=True); return
     uid = cq.from_user.id
     if uid in BLOCKED_USERS:
@@ -2548,6 +2995,11 @@ async def send_support(update, ctx, text, pending=None):
             reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton("↩️ الرجوع", callback_data="menu:main")]]))
         return
+    ok_rate, retry = rate_allowed(user.id, "support", 3, 3600)
+    if not ok_rate:
+        await update.message.reply_text(
+            f"وصلتنا بلاغات كثيرة منك. انتظر {retry//60 + 1} دقيقة ثم أرسل من جديد 🙏",
+            reply_markup=main_menu_kb(user.id)); return
     touch_user(user.id, display_name(user), update.effective_chat.id)
     with _db_lock, db() as c:
         cur = c.execute("INSERT INTO support_tickets(user_id,name,username,text,created) VALUES(?,?,?,?,?)",
@@ -2596,11 +3048,12 @@ async def handle_pending_input(update, ctx):
     return False
 
 async def reply_cmd(update, ctx):
-    if update.effective_user.id not in ADMIN_IDS:
-        await update.message.reply_text("هذا الأمر للإدارة فقط."); return
-    if len(ctx.args) < 2 or not ctx.args[0].lstrip("-").isdigit():
+    if not await require_admin(update): return
+    if len(ctx.args) < 2 or not ctx.args[0].isdigit():
         await update.message.reply_text("الاستخدام: /reply <user_id> نص الرد"); return
-    uid = int(ctx.args[0]); text = " ".join(ctx.args[1:])
+    uid = int(ctx.args[0]); text = " ".join(ctx.args[1:]).strip()[:3500]
+    if uid <= 0 or not text:
+        await update.message.reply_text("الاستخدام: /reply <user_id> نص الرد"); return
     try:
         await ctx.bot.send_message(uid, f"💬 رد من إدارة بوت الاختبارات:\n{text}")
     except Exception:
@@ -2610,8 +3063,7 @@ async def reply_cmd(update, ctx):
     await update.message.reply_text(f"✅ وصل ردك للمستخدم {uid}.")
 
 async def tickets_cmd(update, ctx):
-    if update.effective_user.id not in ADMIN_IDS:
-        await update.message.reply_text("هذا الأمر للإدارة فقط."); return
+    if not await require_admin(update): return
     with _db_lock, db() as c:
         rows = c.execute("SELECT * FROM support_tickets ORDER BY id DESC LIMIT 15").fetchall()
     if not rows:
@@ -2638,16 +3090,26 @@ def list_backups():
         return []
 
 def make_backup():
-    """Consistent SQLite backup via the backup API + rotation. Returns path."""
+    """Consistent SQLite backup via the backup API + rotation. Returns path.
+    Backup contains balances/user data: private perms, unique name, atomic
+    rename, integrity check before it counts as a backup."""
     d = backup_dir(); os.makedirs(d, exist_ok=True)
+    try: os.chmod(d, 0o700)
+    except Exception: pass
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    dest_path = os.path.join(d, f"quiz-{stamp}.db")
+    dest_path = os.path.join(d, f"quiz-{stamp}-{secrets.token_hex(3)}.db")
+    tmp_path = dest_path + ".tmp"
     with _db_lock:
-        src = sqlite3.connect(DB_PATH); dst = sqlite3.connect(dest_path)
+        src = sqlite3.connect(DB_PATH); dst = sqlite3.connect(tmp_path)
         try:
             src.backup(dst)
+            ok = dst.execute("PRAGMA integrity_check").fetchone()[0]
+            if ok != "ok":
+                raise RuntimeError("backup integrity check failed")
         finally:
             dst.close(); src.close()
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, dest_path)
     for old in list_backups()[max(BACKUP_KEEP, 1):]:
         try: os.remove(old)
         except Exception: pass
@@ -2660,8 +3122,10 @@ def backup_due():
     return time.time() - os.path.getmtime(files[0]) >= BACKUP_INTERVAL_HOURS * 3600
 
 async def backup_cmd(update, ctx):
-    if update.effective_user.id not in ADMIN_IDS:
-        await update.message.reply_text("هذا الأمر للإدارة فقط."); return
+    if not await require_admin(update): return
+    ok_rate, retry = rate_allowed(update.effective_user.id, "backup", 3, 3600)
+    if not ok_rate:
+        await update.message.reply_text(f"نسخ احتياطية كثيرة. انتظر {retry//60 + 1} دقيقة."); return
     await update.message.reply_text("أجهز نسخة احتياطية من قاعدة البيانات… 💾")
     try:
         path = await asyncio.to_thread(make_backup)
@@ -2673,7 +3137,8 @@ async def backup_cmd(update, ctx):
     with open(path, "rb") as f:
         await update.message.reply_document(
             InputFile(f, filename=os.path.basename(path)),
-            caption=f"💾 نسخة احتياطية ({size_kb} KB). احفظها في مكان آمن — فيها بيانات المستخدمين والأرصدة.",
+            caption=(f"💾 نسخة احتياطية ({size_kb} KB). ⚠️ سرية: فيها بيانات المستخدمين والأرصدة والمدفوعات. "
+                     "احفظها خارج الاستضافة في مكان آمن، لا تشاركها ولا ترفعها لأي مكان عام."),
             reply_markup=admin_kb())
     await notify_admins(ctx, f"💾 سوّى الأدمن نسخة احتياطية يدوية: {os.path.basename(path)} ({size_kb} KB)",
                         exclude_id=update.effective_user.id)
@@ -2719,23 +3184,36 @@ def start_status_server():
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             path = self.path.split("?")[0]
-            if path in ("/", "/status"):
-                body, ctype = status_html().encode(), "text/html; charset=utf-8"
-            elif path in ("/health", "/healthz", "/api/status"):
-                body, ctype = json.dumps(status_data()).encode(), "application/json"
+            if path in ("/health", "/healthz"):
+                # Public liveness only: no counts, errors, backup or LLM detail.
+                body = json.dumps({"ok": status_data()["db_ok"]}).encode()
+                ctype = "application/json"
+            elif path in ("/", "/status", "/api/status"):
+                token = os.getenv("QUIZ_STATUS_TOKEN", "")
+                provided = self.headers.get("X-Status-Token", "")
+                if not token or not secrets.compare_digest(provided, token):
+                    self.send_response(401); self.end_headers()
+                    self.wfile.write(b"unauthorized"); return
+                if path == "/api/status":
+                    body, ctype = json.dumps(status_data()).encode(), "application/json"
+                else:
+                    body, ctype = status_html().encode(), "text/html; charset=utf-8"
             else:
                 self.send_response(404); self.end_headers(); return
             self.send_response(200)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers(); self.wfile.write(body)
         def log_message(self, *args): pass
     try:
-        server = ThreadingHTTPServer(("0.0.0.0", STATUS_PORT), Handler)
+        server = ThreadingHTTPServer((STATUS_HOST, STATUS_PORT), Handler)
     except Exception:
         log.exception("status server failed to start on %s", STATUS_PORT); return None
     threading.Thread(target=server.serve_forever, daemon=True, name="status-server").start()
-    log.info("Status page on port %s (/status, /health)", STATUS_PORT)
+    log.info("Status page on %s:%s (/health public; /status needs X-Status-Token)",
+             STATUS_HOST, STATUS_PORT)
     return server
 
 async def status_cmd(update, ctx):
@@ -2757,7 +3235,8 @@ async def error_handler(update, ctx):
     global ERROR_COUNT
     ERROR_COUNT += 1
     err = ctx.error
-    log.exception("Unhandled error", exc_info=err)
+    log.error("Unhandled error: %s: %s", type(err).__name__ if err else "unknown",
+              redact(err))
     key = type(err).__name__ if err else "unknown"
     now = time.time()
     if now - _last_error_alert.get(key, 0) < ERROR_ALERT_COOLDOWN:
@@ -2769,65 +3248,163 @@ async def error_handler(update, ctx):
             who = f"\nالمستخدم: {update.effective_user.id}"
     except Exception: pass
     await notify_admins(ctx,
-        f"🚨 خطأ في البوت ({key})\n{str(err)[:500]}{who}\n"
+        f"🚨 خطأ في البوت ({key})\n{redact(err)[:500]}{who}\n"
         f"إجمالي الأخطاء منذ التشغيل: {ERROR_COUNT}. التفاصيل في سجلات الاستضافة.")
 
 # ---------- main menu UX ----------
-# Compact one-line description per button, shown in the menu message text
-# above the buttons. Navigation edits the same message in place.
-MAIN_MENU_TEXT = (
-    "🏠 القائمة الرئيسية — اختر:\n"
-    "📝 اختبار: من ملف أو صورة أو نص\n"
-    "🪙 التوكنز: رصيدك وشراء باقات\n"
-    "👤 حسابي وتقدمي: نتائجك وأخطاؤك وشاراتك\n"
-    "⚙️ الإعدادات: المستوى واللغة والتذكير\n"
-    "🎁 المزيد والدعم: تحديات وفصول ومساعدة")
-TESTS_MENU_TEXT = (
-    "📝 اختبار — اختر النوع:\n"
-    "اختيار من متعدد: تصحيح وشرح فوري\n"
-    "صح/خطأ: عبارات سريعة\n"
-    "امتحان: مختلط بمؤقت كلي، النتيجة بالنهاية\n"
-    "مؤقت: وقت محدد لكل سؤال\n"
-    "بطاقات حفظ: احفظ وقيّم نفسك\n"
-    "ملخص المحتوى: أهم نقاط آخر محتوى")
-TOKENS_MENU_TEXT = (
-    "🪙 التوكنز:\n"
-    "رصيدي: كم باقي وتكلفة العمليات\n"
-    "شراء توكنز: باقات بنجوم تلجرام\n"
-    "دعوة صديق: اكسب توكنز مجانية")
-STUDY_MENU_TEXT = (
-    "👤 حسابي وتقدمي:\n"
-    "أخطائي: راجعها وأعد اختبارها\n"
-    "نتائجي: آخر اختباراتك ومتوسطك\n"
-    "الترتيب: أفضل اللاعبين بالنقاط\n"
-    "نقاط ضعفي: وين تحتاج تركيز\n"
-    "سلسلتي وشاراتي: أيام مذاكرتك وإنجازاتك")
-SETTINGS_MENU_TEXT = (
-    "⚙️ الإعدادات:\n"
-    "مستوى الصعوبة: سهل/متوسط/صعب\n"
-    "لغة الأسئلة: عربي/English/تلقائي\n"
-    "تذكير مذاكرة: تنبيه يومي بوقتك\n"
-    "إشعارات العودة: تذكير إذا غبت")
-MORE_MENU_TEXT = (
-    "🎁 المزيد والدعم:\n"
-    "تحدي صديق: نفس أسئلتك لصديقك\n"
-    "فصولي/مجموعاتي: أنشئ فصلًا أو انضم برمز\n"
-    "وضع المجموعة: اختبار داخل قروب\n"
-    "دعم / بلاغ: رسالة للإدارة\n"
-    "مساعدة: شرح كل الميزات")
+# Menu text above the buttons: a title, a blank line, then one short line
+# per button (same emoji + name as the button, em dash, few-word hint).
+# Short lines keep Arabic RTL rendering tidy and avoid wrapping/crowding;
+# no slash lists or parentheticals. Navigation edits the same message.
+MENU_TEXTS = {
+ "ar": {
+  "main": ("🏠 القائمة الرئيسية\n"
+    "\n"
+    "📝 اختبار — من ملف أو صورة أو نص\n"
+    "🪙 التوكنز — رصيدك والشراء\n"
+    "👤 حسابي وتقدمي — نتائجك وأخطاؤك\n"
+    "⚙️ الإعدادات — المستوى واللغة والتذكير\n"
+    "🎁 المزيد والدعم — تحديات وفصول ومساعدة"),
+  "tests": ("📝 اختبار\n"
+    "\n"
+    "📝 اختيار من متعدد — تصحيح وشرح فوري\n"
+    "✅❌ صح / خطأ — عبارات سريعة\n"
+    "🎓 امتحان — النتيجة في النهاية\n"
+    "⏱ اختبار مؤقت — وقت لكل سؤال\n"
+    "🃏 بطاقات حفظ — حفظ ومراجعة\n"
+    "🗒 ملخص المحتوى — أهم النقاط"),
+  "tokens": ("🪙 التوكنز\n"
+    "\n"
+    "🪙 رصيدي — كم باقي عندك\n"
+    "⭐ شراء توكنز — باقات بالنجوم\n"
+    "🎁 دعوة صديق — توكنز مجانية"),
+  "study": ("👤 حسابي وتقدمي\n"
+    "\n"
+    "🔍 أخطائي — راجعها وأعدها\n"
+    "📊 نتائجي — آخر اختباراتك\n"
+    "🏆 الترتيب — الأفضل بالنقاط\n"
+    "🎯 نقاط ضعفي — وين تركز\n"
+    "🔥 سلسلتي وشاراتي — أيامك وإنجازاتك"),
+  "more": ("🎁 المزيد والدعم\n"
+    "\n"
+    "⚔️ تحدي صديق — نفس أسئلتك له\n"
+    "👩‍🏫 فصولي — إنشاء أو انضمام برمز\n"
+    "👥 وضع المجموعة — اختبار في قروب\n"
+    "🆘 دعم / بلاغ — رسالة للإدارة\n"
+    "❓ مساعدة — شرح الميزات"),
+ },
+ "en": {
+  "main": ("🏠 Main menu\n"
+    "\n"
+    "📝 Quiz — from a file, image or text\n"
+    "🪙 Tokens — balance and buying\n"
+    "👤 My account — results and mistakes\n"
+    "⚙️ Settings — level, language, reminders\n"
+    "🎁 More & support — challenges, classes, help"),
+  "tests": ("📝 Quiz\n"
+    "\n"
+    "📝 Multiple choice — instant marking\n"
+    "✅❌ True / False — quick statements\n"
+    "🎓 Exam — result at the end\n"
+    "⏱ Timed quiz — time per question\n"
+    "🃏 Flashcards — memorise and review\n"
+    "🗒 Summary — the key points"),
+  "tokens": ("🪙 Tokens\n"
+    "\n"
+    "🪙 My balance — what is left\n"
+    "⭐ Buy tokens — packs with Stars\n"
+    "🎁 Invite a friend — free tokens"),
+  "study": ("👤 My account & progress\n"
+    "\n"
+    "🔍 My mistakes — review and retry\n"
+    "📊 My results — recent quizzes\n"
+    "🏆 Leaderboard — top by points\n"
+    "🎯 My weak points — where to focus\n"
+    "🔥 Streak & badges — days and wins"),
+  "more": ("🎁 More & support\n"
+    "\n"
+    "⚔️ Challenge a friend — your questions\n"
+    "👩‍🏫 My classes — create or join by code\n"
+    "👥 Group mode — quiz in a group\n"
+    "🆘 Support / report — message admins\n"
+    "❓ Help — every feature explained"),
+ },
+}
 
-def _back_row():
-    return [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]
+def limits_short_text(ui="ar"):
+    """One tidy caps line for the tests menu (full pricing stays on the
+    send-content prompt, balance and buy screens)."""
+    if ui == "en":
+        return (f"📏 Max: PDF {MAX_PDF_MB:g} MB, {MAX_PDF_PAGES} pages\n"
+                f"text {MAX_TEXT_CHARS:,} chars · image {MAX_IMAGE_MB:g} MB")
+    return (f"📏 الحد الأقصى: ملف {MAX_PDF_MB:g} ميجا، {MAX_PDF_PAGES} صفحة\n"
+            f"نص {MAX_TEXT_CHARS:,} حرف · صورة {MAX_IMAGE_MB:g} ميجا")
 
-def _back_kb(action="main", label="🏠 القائمة الرئيسية"):
+def menu_text(name, user_id=None):
+    """Menu message in the user's bot (UI) language; settings shows current choices."""
+    ui = ui_lang(user_id) if user_id else "ar"
+    if name == "settings":
+        qlang = LANGUAGES[get_language(user_id)] if user_id else LANGUAGES["auto"]
+        blang = UI_LANGUAGES[ui]
+        if ui == "en":
+            return ("⚙️ Settings\n"
+                    "\n"
+                    "🎚 Difficulty — easy, medium, hard\n"
+                    f"🌐 Question language — {qlang}\n"
+                    f"🗣 Bot language — {blang}\n"
+                    "⏰ Study reminder — daily nudge\n"
+                    "🔔 Come-back alerts — if you are away")
+        return ("⚙️ الإعدادات\n"
+                "\n"
+                "🎚 مستوى الصعوبة — سهل، متوسط، صعب\n"
+                f"🌐 لغة الأسئلة — {qlang}\n"
+                f"🗣 لغة البوت — {blang}\n"
+                "⏰ تذكير مذاكرة — تنبيه يومي\n"
+                "🔔 إشعارات العودة — إذا غبت")
+    if name == "tests":
+        return MENU_TEXTS[ui][name] + "\n\n" + limits_short_text(ui)
+    return MENU_TEXTS[ui][name]
+
+# Back-compat constants (Arabic defaults)
+MAIN_MENU_TEXT = MENU_TEXTS["ar"]["main"]
+TESTS_MENU_TEXT = MENU_TEXTS["ar"]["tests"]
+TOKENS_MENU_TEXT = MENU_TEXTS["ar"]["tokens"]
+STUDY_MENU_TEXT = MENU_TEXTS["ar"]["study"]
+SETTINGS_MENU_TEXT = menu_text("settings")
+MORE_MENU_TEXT = MENU_TEXTS["ar"]["more"]
+
+_BACK_LABELS = {
+ "ar": {"main": "🏠 القائمة الرئيسية", "settings": "↩️ الإعدادات", "tokens": "↩️ التوكنز",
+        "study": "↩️ حسابي وتقدمي", "tests": "↩️ أنواع الاختبار", "more": "↩️ المزيد والدعم"},
+ "en": {"main": "🏠 Main menu", "settings": "↩️ Settings", "tokens": "↩️ Tokens",
+        "study": "↩️ My account & progress", "tests": "↩️ Quiz types", "more": "↩️ More & support"},
+}
+
+def _back_row(user_id=None):
+    ui = ui_lang(user_id) if user_id else "ar"
+    return [InlineKeyboardButton(_BACK_LABELS[ui]["main"], callback_data="menu:main")]
+
+def _back_kb(action="main", label=None, user_id=None):
+    ui = ui_lang(user_id) if user_id else "ar"
+    if label is None or ui == "en":
+        label = _BACK_LABELS[ui].get(action, _BACK_LABELS[ui]["main"])
     row = [InlineKeyboardButton(label, callback_data=f"menu:{action}")]
     if action != "main":
-        row.append(InlineKeyboardButton("🏠 القائمة", callback_data="menu:main"))
+        row.append(InlineKeyboardButton("🏠 Menu" if ui == "en" else "🏠 القائمة",
+                                        callback_data="menu:main"))
     return InlineKeyboardMarkup([row])
 
-def main_menu_kb():
+def main_menu_kb(user_id=None):
     """Hierarchical menu: only five main groups; details live in submenus."""
     B = InlineKeyboardButton
+    if user_id and ui_lang(user_id) == "en":
+        return InlineKeyboardMarkup([
+            [B("📝 Quiz", callback_data="menu:tests")],
+            [B("🪙 Tokens", callback_data="menu:tokens"),
+             B("👤 My account & progress", callback_data="menu:study")],
+            [B("⚙️ Settings", callback_data="menu:settings"),
+             B("🎁 More & support", callback_data="menu:more")],
+        ])
     return InlineKeyboardMarkup([
         [B("📝 اختبار", callback_data="menu:tests")],
         [B("🪙 التوكنز", callback_data="menu:tokens"),
@@ -2836,8 +3413,19 @@ def main_menu_kb():
          B("🎁 المزيد والدعم", callback_data="menu:more")],
     ])
 
-def tests_menu_kb():
+def tests_menu_kb(user_id=None):
     B = InlineKeyboardButton
+    if user_id and ui_lang(user_id) == "en":
+        return InlineKeyboardMarkup([
+            [B("📝 Multiple choice", callback_data="menu:quiz"),
+             B("✅❌ True/False", callback_data="menu:truefalse")],
+            [B("🎓 Exam", callback_data="menu:exam"),
+             B("⏱ Timed quiz", callback_data="menu:timed")],
+            [B("🃏 Flashcards", callback_data="menu:cards"),
+             B("🗒 Content summary", callback_data="menu:summary")],
+            [B("↩️ Back", callback_data="menu:cancel")],
+            _back_row(user_id),
+        ])
     return InlineKeyboardMarkup([
         [B("📝 اختيار من متعدد", callback_data="menu:quiz"),
          B("✅❌ صح/خطأ", callback_data="menu:truefalse")],
@@ -2846,52 +3434,87 @@ def tests_menu_kb():
         [B("🃏 بطاقات حفظ", callback_data="menu:cards"),
          B("🗒 ملخص المحتوى", callback_data="menu:summary")],
         [B("↩️ الرجوع", callback_data="menu:cancel")],
-        _back_row(),
+        _back_row(user_id),
     ])
 
-def tokens_menu_kb():
+def tokens_menu_kb(user_id=None):
     B = InlineKeyboardButton
+    if user_id and ui_lang(user_id) == "en":
+        return InlineKeyboardMarkup([
+            [B("🪙 My balance", callback_data="menu:balance"),
+             B("⭐ Buy tokens", callback_data="menu:buy")],
+            [B("🎁 Invite a friend", callback_data="menu:referral")],
+            _back_row(user_id),
+        ])
     return InlineKeyboardMarkup([
         [B("🪙 رصيدي", callback_data="menu:balance"),
          B("⭐ شراء توكنز", callback_data="menu:buy")],
         [B("🎁 دعوة صديق", callback_data="menu:referral")],
-        _back_row(),
+        _back_row(user_id),
     ])
 
-def study_menu_kb():
+def study_menu_kb(user_id=None):
     B = InlineKeyboardButton
+    if user_id and ui_lang(user_id) == "en":
+        return InlineKeyboardMarkup([
+            [B("🔍 My mistakes", callback_data="menu:mistakes"),
+             B("📊 My results", callback_data="menu:results")],
+            [B("🏆 Leaderboard", callback_data="menu:leaderboard"),
+             B("🎯 My weak points", callback_data="menu:weakness")],
+            [B("🔥 Streak & badges", callback_data="menu:badges")],
+            _back_row(user_id),
+        ])
     return InlineKeyboardMarkup([
         [B("🔍 أخطائي", callback_data="menu:mistakes"),
          B("📊 نتائجي", callback_data="menu:results")],
         [B("🏆 الترتيب", callback_data="menu:leaderboard"),
          B("🎯 نقاط ضعفي", callback_data="menu:weakness")],
         [B("🔥 سلسلتي وشاراتي", callback_data="menu:badges")],
-        _back_row(),
+        _back_row(user_id),
     ])
 
-def settings_menu_kb():
+def settings_menu_kb(user_id=None):
     B = InlineKeyboardButton
+    if user_id and ui_lang(user_id) == "en":
+        return InlineKeyboardMarkup([
+            [B("🎚 Difficulty", callback_data="menu:difficulty")],
+            [B("🌐 Question language", callback_data="menu:language"),
+             B("🗣 Bot language", callback_data="menu:uilanguage")],
+            [B("⏰ Study reminder", callback_data="menu:remind"),
+             B("🔔 Come-back notifications", callback_data="menu:notify")],
+            _back_row(user_id),
+        ])
     return InlineKeyboardMarkup([
-        [B("🎚 مستوى الصعوبة", callback_data="menu:difficulty"),
-         B("🌐 لغة الأسئلة", callback_data="menu:language")],
+        [B("🎚 مستوى الصعوبة", callback_data="menu:difficulty")],
+        [B("🌐 لغة الأسئلة", callback_data="menu:language"),
+         B("🗣 لغة البوت", callback_data="menu:uilanguage")],
         [B("⏰ تذكير مذاكرة", callback_data="menu:remind"),
          B("🔔 إشعارات العودة", callback_data="menu:notify")],
-        _back_row(),
+        _back_row(user_id),
     ])
 
-def more_menu_kb():
+def more_menu_kb(user_id=None):
     B = InlineKeyboardButton
+    if user_id and ui_lang(user_id) == "en":
+        return InlineKeyboardMarkup([
+            [B("⚔️ Challenge a friend", callback_data="menu:challenge"),
+             B("👩‍🏫 My classes/groups", callback_data="menu:class")],
+            [B("👥 Group mode", callback_data="menu:group"),
+             B("🆘 Support / report", callback_data="menu:support")],
+            [B("❓ Help", callback_data="menu:help")],
+            _back_row(user_id),
+        ])
     return InlineKeyboardMarkup([
         [B("⚔️ تحدي صديق", callback_data="menu:challenge"),
          B("👩‍🏫 فصولي/مجموعاتي", callback_data="menu:class")],
         [B("👥 وضع المجموعة", callback_data="menu:group"),
          B("🆘 دعم / بلاغ", callback_data="menu:support")],
         [B("❓ مساعدة", callback_data="menu:help")],
-        _back_row(),
+        _back_row(user_id),
     ])
 
-def back_menu_kb():
-    return InlineKeyboardMarkup([_back_row()])
+def back_menu_kb(user_id=None):
+    return InlineKeyboardMarkup([_back_row(user_id)])
 
 MENU_MODES = {"quiz": ("quiz", DEFAULT_QUESTIONS, 0, 0),
               "truefalse": ("truefalse", DEFAULT_QUESTIONS, 0, 0),
@@ -2906,7 +3529,8 @@ async def menu_cmd(update, ctx):
     ctx.user_data.pop("pending_input", None)
     touch_user(update.effective_user.id, display_name(update.effective_user),
                update.effective_chat.id)
-    await update.message.reply_text(MAIN_MENU_TEXT, reply_markup=main_menu_kb())
+    uid = update.effective_user.id
+    await update.message.reply_text(menu_text("main", uid), reply_markup=main_menu_kb(uid))
 
 async def on_menu_cb(update, ctx):
     cq = update.callback_query
@@ -2918,17 +3542,19 @@ async def on_menu_cb(update, ctx):
     # Handlers replying via update.message edit this same message in place.
     shim = _NavUpdate(cq)
     if action == "tests":
-        await cq.edit_message_text(TESTS_MENU_TEXT, reply_markup=tests_menu_kb())
+        await cq.edit_message_text(menu_text("tests", cq.from_user.id), reply_markup=tests_menu_kb(cq.from_user.id))
     elif action == "tokens":
-        await cq.edit_message_text(TOKENS_MENU_TEXT, reply_markup=tokens_menu_kb())
+        await cq.edit_message_text(menu_text("tokens", cq.from_user.id), reply_markup=tokens_menu_kb(cq.from_user.id))
     elif action == "study":
-        await cq.edit_message_text(STUDY_MENU_TEXT, reply_markup=study_menu_kb())
+        await cq.edit_message_text(menu_text("study", cq.from_user.id), reply_markup=study_menu_kb(cq.from_user.id))
     elif action == "settings":
-        await cq.edit_message_text(SETTINGS_MENU_TEXT, reply_markup=settings_menu_kb())
+        await cq.edit_message_text(menu_text("settings", cq.from_user.id), reply_markup=settings_menu_kb(cq.from_user.id))
     elif action == "more":
-        await cq.edit_message_text(MORE_MENU_TEXT, reply_markup=more_menu_kb())
+        await cq.edit_message_text(menu_text("more", cq.from_user.id), reply_markup=more_menu_kb(cq.from_user.id))
     elif action == "help":
-        await cq.edit_message_text(HELP, reply_markup=_back_kb("more", "↩️ المزيد والدعم"))
+        uid = cq.from_user.id
+        await cq.edit_message_text(HELP_EN if ui_lang(uid) == "en" else HELP,
+                                   reply_markup=_back_kb("more", user_id=uid))
     elif action == "cancel":
         key = (cq.message.chat_id, cq.from_user.id)
         sess = SESSIONS.pop(key, None)
@@ -2937,16 +3563,24 @@ async def on_menu_cb(update, ctx):
                 if t and not t.done(): t.cancel()
         DECKS.pop(key, None)
         ctx.user_data.pop("pending", None)
-        await cq.edit_message_text("أُلغي الحالي.\n" + MAIN_MENU_TEXT,
-                                   reply_markup=main_menu_kb())
+        uid = cq.from_user.id
+        await cq.edit_message_text(("Cancelled.\n" if ui_lang(uid) == "en" else "أُلغي الحالي.\n")
+                                   + menu_text("main", uid),
+                                   reply_markup=main_menu_kb(uid))
     elif action in MENU_MODES:
         mode, count, seconds, exam_minutes = MENU_MODES[action]
         if ctx.user_data.get("last_text"):
             await _from_last(shim, ctx, mode, count, seconds, exam_minutes=exam_minutes)
         else:
             ctx.user_data["pending"] = (mode, count, seconds, exam_minutes)
+            uid = cq.from_user.id
+            prompt = (f"You chose: {MODE_LABEL[mode]}\n\nSend a PDF, image or text now "
+                      f"and I will prepare it right away 👇\n" + limits_text("en")
+                      if ui_lang(uid) == "en" else
+                      f"اخترت: {MODE_LABEL[mode]}\n\nأرسل الحين PDF أو صورة أو نص، "
+                      f"وأجهزه لك مباشرة 👇\n" + limits_text("ar"))
             await cq.edit_message_text(
-                f"اخترت: {MODE_LABEL[mode]}\n\nأرسل الحين PDF أو صورة أو نص، وأجهزه لك مباشرة 👇",
+                prompt,
                 reply_markup=InlineKeyboardMarkup(
                     [[InlineKeyboardButton("↩️ رجوع لأنواع الاختبار", callback_data="menu:tests")],
                      [InlineKeyboardButton("↩️ الرجوع", callback_data="menu:cancel"),
@@ -2960,6 +3594,8 @@ async def on_menu_cb(update, ctx):
         ctx.args = []; await difficulty_cmd(shim, ctx)
     elif action == "language":
         ctx.args = []; await language_cmd(shim, ctx)
+    elif action == "uilanguage":
+        ctx.args = []; await ui_language_cmd(shim, ctx)
     elif action == "balance": await balance_cmd(shim, ctx)
     elif action == "buy": await buy_cmd(shim, ctx)
     elif action == "badges": await badges_cmd(shim, ctx)
@@ -2971,17 +3607,22 @@ async def on_menu_cb(update, ctx):
     elif action == "notify": ctx.args = []; await notify_cmd(shim, ctx)
     elif action == "support": ctx.args = []; await support_cmd(shim, ctx)
     else:  # main + any stale button from an older version
-        await cq.edit_message_text(MAIN_MENU_TEXT, reply_markup=main_menu_kb())
+        await cq.edit_message_text(menu_text("main", cq.from_user.id),
+                                   reply_markup=main_menu_kb(cq.from_user.id))
 
 async def myid_cmd(update, ctx):
     await update.message.reply_text(f"معرّفك: {update.effective_user.id}")
 
 async def grant_cmd(update, ctx):
-    if update.effective_user.id not in ADMIN_IDS:
-        await update.message.reply_text("هذا الأمر للإدارة فقط."); return
-    if len(ctx.args) < 2 or not ctx.args[0].lstrip("-").isdigit() or not ctx.args[1].lstrip("-").isdigit():
+    if not await require_admin(update): return
+    ok_rate, retry = rate_allowed(update.effective_user.id, "grant", 30, 3600)
+    if not ok_rate:
+        await update.message.reply_text(f"منح كثير في وقت قصير. انتظر {retry} ثانية."); return
+    if len(ctx.args) != 2 or not ctx.args[0].isdigit() or not ctx.args[1].isdigit():
         await update.message.reply_text("الاستخدام: /grant <user_id> <amount>"); return
     uid, amount = int(ctx.args[0]), int(ctx.args[1])
+    if uid <= 0 or not (1 <= amount <= MAX_GRANT_TOKENS):
+        await update.message.reply_text(f"الكمية لازم من 1 إلى {MAX_GRANT_TOKENS:,} توكن."); return
     bal = grant_tokens(uid, amount)
     await update.message.reply_text(f"أضفنا {amount} توكن للمستخدم {uid}. رصيده الآن {bal} 🪙")
     try: await ctx.bot.send_message(uid, f"أضافت الإدارة {amount} توكن لرصيدك 🎁 رصيدك الآن {bal} 🪙")
@@ -3013,14 +3654,12 @@ def admin_stats_text():
             "أوامر: /grant <id> <amount> • /broadcast نص")
 
 async def admin_cmd(update, ctx):
-    if update.effective_user.id not in ADMIN_IDS:
-        await update.message.reply_text("هذا الأمر للإدارة فقط."); return
+    if not await require_admin(update): return
     text = await asyncio.to_thread(admin_stats_text)
     await update.message.reply_text(text, reply_markup=admin_kb())
 
 async def users_cmd(update, ctx):
-    if update.effective_user.id not in ADMIN_IDS:
-        await update.message.reply_text("هذا الأمر للإدارة فقط."); return
+    if not await require_admin(update): return
     with _db_lock, db() as c:
         rows = c.execute("SELECT user_id,name,balance,total_bought,total_spent,last_seen"
                          " FROM users ORDER BY last_seen DESC LIMIT 15").fetchall()
@@ -3031,8 +3670,7 @@ async def users_cmd(update, ctx):
     await update.message.reply_text("\n".join(lines)[:4000], reply_markup=admin_kb())
 
 async def payments_cmd(update, ctx):
-    if update.effective_user.id not in ADMIN_IDS:
-        await update.message.reply_text("هذا الأمر للإدارة فقط."); return
+    if not await require_admin(update): return
     with _db_lock, db() as c:
         rows = c.execute("SELECT p.*, u.name FROM payments p LEFT JOIN users u ON u.user_id=p.user_id"
                          " ORDER BY p.id DESC LIMIT 15").fetchall()
@@ -3045,9 +3683,11 @@ async def payments_cmd(update, ctx):
     await update.message.reply_text("\n".join(lines)[:4000], reply_markup=admin_kb())
 
 async def broadcast_cmd(update, ctx):
-    if update.effective_user.id not in ADMIN_IDS:
-        await update.message.reply_text("هذا الأمر للإدارة فقط."); return
-    text = " ".join(ctx.args or []).strip()
+    if not await require_admin(update): return
+    ok_rate, retry = rate_allowed(update.effective_user.id, "broadcast", 2, 3600)
+    if not ok_rate:
+        await update.message.reply_text(f"بث كثير في وقت قصير. انتظر {retry} ثانية."); return
+    text = " ".join(ctx.args or []).strip()[:3500]
     if not text:
         await update.message.reply_text("الاستخدام: /broadcast نص الرسالة لكل المستخدمين"); return
     with _db_lock, db() as c:
@@ -3067,8 +3707,11 @@ async def broadcast_cmd(update, ctx):
 async def on_admin_cb(update, ctx):
     cq = update.callback_query; await cq.answer()
     ctx.user_data.pop("pending_input", None)
-    if cq.from_user.id not in ADMIN_IDS:
+    if not is_admin(cq.from_user.id) or cq.from_user.id in BLOCKED_USERS:
         await cq.edit_message_text("هذا للإدارة فقط.", reply_markup=main_menu_kb()); return
+    if cq.message.chat.type != "private":
+        await cq.edit_message_text("لوحة الإدارة في محادثة خاصة مع البوت فقط 🔒",
+                                   reply_markup=main_menu_kb()); return
     action = cq.data.split(":")[1] if ":" in cq.data else "stats"
     shim = _NavUpdate(cq)
     if action == "users": await users_cmd(shim, ctx)
@@ -3084,7 +3727,8 @@ async def on_admin_cb(update, ctx):
 WELCOME = (
     "أهلًا بك في اختبرني 📝\n"
     "أرسل PDF أو صورة أو نصًا، وأحوّله لاختبار بتصحيح وشرح فوري.\n"
-    f"🎁 رصيدك الابتدائي {FREE_TOKENS} توكن مجانًا.\n\n"
+    f"🎁 رصيدك الابتدائي {FREE_TOKENS} توكن مجانًا.\n"
+    + limits_text("ar") + "\n\n"
     "اختر من القائمة، أو أرسل محتواك مباشرة 👇")
 
 HELP = (
@@ -3096,12 +3740,40 @@ HELP = (
     "• ⏱ مؤقت لكل سؤال • 🃏 بطاقات حفظ • 🗒 ملخص آخر محتوى\n"
     "• 👤 حسابي وتقدمي: أخطائي ونتائجي والترتيب ونقاط ضعفي وشاراتي\n"
     "• 🪙 التوكنز: رصيدي وشراء باقات بنجوم تلجرام ودعوة صديق\n"
-    "• ⚙️ الإعدادات: المستوى ولغة الأسئلة وتذكير المذاكرة وإشعارات العودة\n"
+    "• ⚙️ الإعدادات: المستوى و🌐 لغة الأسئلة (تلقائي/عربي/English) و🗣 لغة البوت (عربي/English) وتذكير المذاكرة وإشعارات العودة\n"
     "• ⚔️ تحدي صديق بنفس أسئلتك\n"
     "• 👩‍🏫 فصولي: أنشئ فصلًا بزر واكتب اسمه، أو انضم بزر واكتب الرمز — بدون أوامر\n"
     "• 👥 وضع المجموعة: اختبار داخل قروب تلجرام\n"
     "• 🆘 دعم/بلاغ: اكتب رسالتك وتوصل للإدارة\n\n"
+    + limits_text("ar") + "\n" + cooldown_text("ar") + "\n\n"
     "حيلة: اكتب في تعليق الملف/الصورة: «صح وخطأ 10» أو «امتحان 20 30» أو «بطاقات 8» أو «10 صعب انجليزي».")
+
+WELCOME_EN = (
+    "Welcome to Quiz Me 📝\n"
+    "Send a PDF, image or text and I will turn it into a quiz with instant "
+    "marking and explanations.\n"
+    f"🎁 Your starting balance is {FREE_TOKENS} free tokens.\n"
+    + limits_text("en") + "\n\n"
+    "Choose from the menu, or send your content directly 👇")
+
+HELP_EN = (
+    "Hi! I am the quiz bot 📝\n\n"
+    "Send me a PDF, text or image 📷, or choose from the menu below 👇\n"
+    "Button navigation edits the same message, and every screen has a back button.\n\n"
+    "• 📝 Quiz: multiple choice with instant marking and explanation\n"
+    "• ✅❌ True/False • 🎓 mixed exam with an overall timer\n"
+    "• ⏱ Timed per question • 🃏 Flashcards • 🗒 Summary of your last content\n"
+    "• 👤 My account & progress: mistakes, results, leaderboard, weak points, badges\n"
+    "• 🪙 Tokens: balance, buy packs with Telegram Stars, invite a friend\n"
+    "• ⚙️ Settings: difficulty, 🌐 Question language (auto/Arabic/English), "
+    "🗣 Bot language (Arabic/English), study reminder, come-back notifications\n"
+    "• ⚔️ Challenge a friend with your questions\n"
+    "• 👩‍🏫 My classes: create with a button and type a name, or join with a code\n"
+    "• 👥 Group mode: a quiz inside a Telegram group\n"
+    "• 🆘 Support/report: write a message and it reaches the admins\n\n"
+    + limits_text("en") + "\n" + cooldown_text("en") + "\n\n"
+    "Tip: write in a file/image caption: \"truefalse 10\", \"exam 20 30\", "
+    "\"cards 8\" or \"10 hard english\".")
 
 async def start(update, ctx):
     if blocked(update): return
@@ -3139,18 +3811,25 @@ async def start(update, ctx):
                     [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]]))
             return
     if is_new:
-        await update.message.reply_text(WELCOME + note, reply_markup=main_menu_kb())
+        await update.message.reply_text(
+            (WELCOME_EN if ui_lang(user.id) == "en" else WELCOME) + note,
+            reply_markup=main_menu_kb(user.id))
     else:
         bal = get_balance(user.id)
-        await update.message.reply_text(
-            f"أهلًا بعودتك 👋 رصيدك {bal} توكن 🪙\n"
-            "أرسل محتوى جديد (PDF/صورة/نص) أو اختر من القائمة 👇" + note,
-            reply_markup=main_menu_kb())
+        if ui_lang(user.id) == "en":
+            msg = (f"Welcome back 👋 Your balance is {bal} tokens 🪙\n"
+                   "Send new content (PDF/image/text) or choose from the menu 👇")
+        else:
+            msg = (f"أهلًا بعودتك 👋 رصيدك {bal} توكن 🪙\n"
+                   "أرسل محتوى جديد (PDF/صورة/نص) أو اختر من القائمة 👇")
+        await update.message.reply_text(msg + note, reply_markup=main_menu_kb(user.id))
 
 async def help_cmd(update, ctx):
     if blocked(update): return
     ensure_user(update.effective_user.id, display_name(update.effective_user))
-    await update.message.reply_text(HELP, reply_markup=_back_kb("more", "↩️ المزيد والدعم"))
+    uid = update.effective_user.id
+    await update.message.reply_text(HELP_EN if ui_lang(uid) == "en" else HELP,
+                                    reply_markup=_back_kb("more", user_id=uid))
 
 def _apply_pending(ctx, mode, count, seconds, exam_minutes):
     """Menu-chosen mode waiting for content; caption directive wins if explicit."""
@@ -3186,15 +3865,50 @@ async def on_pdf(update, ctx):
         return
     doc = update.message.document
     if doc.file_size and doc.file_size > MAX_PDF_MB * 1024 * 1024:
-        await update.message.reply_text(f"الملف أكبر من {MAX_PDF_MB:g} ميجا. صغّره وحاول مرة ثانية.")
+        ui = ui_lang(update.effective_user.id)
+        actual = doc.file_size / (1024 * 1024)
+        await update.message.reply_text(
+            f"⚠️ ملف الـPDF حجمه {actual:.1f} ميجا، والحد الأقصى {MAX_PDF_MB:g} ميجا "
+            f"و{MAX_PDF_PAGES} صفحة. صغّر الملف أو قسّمه وحاول مرة ثانية."
+            if ui != "en" else
+            f"⚠️ This PDF is {actual:.1f} MB; the limit is {MAX_PDF_MB:g} MB "
+            f"and {MAX_PDF_PAGES} pages. Compress or split it and try again.")
         return
     mode, count, seconds, _, diff, lang, exam_min = parse_directive(update.message.caption or "")
     mode, count, seconds, exam_min = _apply_pending(ctx, mode, count, seconds, exam_min)
+    user = update.effective_user
+    file_mb = (doc.file_size or 0) / (1024 * 1024)
+    # Minimum possible cost (pages/text unknown yet): don't download for a
+    # user who cannot afford even the base + file-size fee.
+    min_fee = content_cost_breakdown(file_mb=file_mb)["total"]
+    min_cost = cost_for(mode, count, content_fee=min_fee)
+    bal = get_balance(user.id, display_name(user))
+    if generations_today(user.id) >= generation_limit(user.id):
+        await update.message.reply_text(
+            f"وصلت حد اليوم ({generation_limit(user.id)} عملية توليد). جرّب بكرة 🙏",
+            reply_markup=main_menu_kb(user.id)); return
+    if bal < min_cost:
+        await update.message.reply_text(
+            f"🪙 رصيدك {bal} توكن، وهذه العملية تحتاج على الأقل {min_cost} توكن "
+            "(قد تزيد حسب عدد الصفحات وطول النص). قلّل الأسئلة/الحجم أو اشحن توكنز.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⭐ شراء توكنز", callback_data="menu:buy")],
+                [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]])); return
     await update.message.reply_text("أقرأ الملف وأجهز… ⏳")
     f = await doc.get_file()
     data = bytes(await f.download_as_bytearray())
+    if len(data) > MAX_PDF_MB * 1024 * 1024:  # file_size was missing/unreliable
+        ui = ui_lang(update.effective_user.id)
+        actual = len(data) / (1024 * 1024)
+        await update.message.reply_text(
+            f"⚠️ ملف الـPDF حجمه {actual:.1f} ميجا، والحد الأقصى {MAX_PDF_MB:g} ميجا "
+            f"و{MAX_PDF_PAGES} صفحة. صغّر الملف أو قسّمه وحاول مرة ثانية."
+            if ui != "en" else
+            f"⚠️ This PDF is {actual:.1f} MB; the limit is {MAX_PDF_MB:g} MB "
+            f"and {MAX_PDF_PAGES} pages. Compress or split it and try again.")
+        return
     try:
-        text = await asyncio.to_thread(extract_pdf, data)
+        text, pdf_pages = await asyncio.to_thread(extract_pdf_meta, data)
     except ValueError as e:
         await update.message.reply_text(str(e)); return
     except Exception:
@@ -3205,7 +3919,9 @@ async def on_pdf(update, ctx):
             "الملف ما فيه نص كافٍ (يمكن صفحاته صور). جرّب ترسل الصفحات كصور 📷")
         return
     await begin_content(update, ctx, text, mode, count, seconds, difficulty=diff,
-                        language=lang, exam_minutes=exam_min)
+                        language=lang, exam_minutes=exam_min,
+                        source_meta={"pdf_pages": pdf_pages,
+                                     "file_mb": len(data) / (1024 * 1024)})
 
 async def on_image(update, ctx):
     if not await guard(update):
@@ -3218,13 +3934,44 @@ async def on_image(update, ctx):
         doc = msg.document
         size, mime, file_id = doc.file_size, doc.mime_type or "image/jpeg", doc.file_id
     if size and size > MAX_IMAGE_MB * 1024 * 1024:
-        await msg.reply_text(f"الصورة أكبر من {MAX_IMAGE_MB:g} ميجا. صغّرها وحاول مرة ثانية.")
+        ui = ui_lang(update.effective_user.id)
+        actual = size / (1024 * 1024)
+        await msg.reply_text(
+            f"⚠️ الصورة حجمها {actual:.1f} ميجا، والحد الأقصى {MAX_IMAGE_MB:g} ميجا. صغّرها وحاول مرة ثانية."
+            if ui != "en" else
+            f"⚠️ This image is {actual:.1f} MB; the limit is {MAX_IMAGE_MB:g} MB. "
+            "Compress it and try again.")
         return
     mode, count, seconds, _, diff, lang, exam_min = parse_directive(msg.caption or "")
     mode, count, seconds, exam_min = _apply_pending(ctx, mode, count, seconds, exam_min)
+    user = update.effective_user
+    image_mb = (size or 0) / (1024 * 1024)
+    # Vision/OCR is the expensive step: verify daily limit + minimum balance
+    # BEFORE downloading or calling the LLM, so it cannot be farmed for free.
+    min_fee = content_cost_breakdown(image_mb=image_mb)["total"]
+    min_cost = cost_for(mode, count, is_image=True, content_fee=min_fee)
+    bal = get_balance(user.id, display_name(user))
+    if generations_today(user.id) >= generation_limit(user.id):
+        await msg.reply_text(
+            f"وصلت حد اليوم ({generation_limit(user.id)} عملية توليد). جرّب بكرة 🙏",
+            reply_markup=main_menu_kb(user.id)); return
+    if bal < min_cost:
+        await msg.reply_text(
+            f"🪙 رصيدك {bal} توكن، والصورة تحتاج على الأقل {min_cost} توكن "
+            "(قد تزيد حسب طول النص المستخرج). قلّل الأسئلة أو اشحن توكنز.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("⭐ شراء توكنز", callback_data="menu:buy")],
+                [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]])); return
     await msg.reply_text("أقرأ الصورة وأستخرج الأسئلة… 📷⏳")
     f = await ctx.bot.get_file(file_id)
     data = bytes(await f.download_as_bytearray())
+    if len(data) > MAX_IMAGE_MB * 1024 * 1024:
+        await msg.reply_text(
+            f"⚠️ الصورة أكبر من الحد الأقصى ({MAX_IMAGE_MB:g} ميجا). صغّرها وحاول مرة ثانية.")
+        return
+    if not valid_image_signature(data):
+        await msg.reply_text("⚠️ هذا الملف مو صورة سليمة (JPG/PNG/WebP). أرسل صورة صحيحة.")
+        return
     async with _generation_sem:
         text = await asyncio.to_thread(extract_image_text, data, mime)
     if len(text.strip()) < 40:
@@ -3233,7 +3980,8 @@ async def on_image(update, ctx):
             "جرّب صورة أوضح وأقرب للنص وإضاءة زينة، أو أرسل النص مكتوبًا.")
         return
     await begin_content(update, ctx, text, mode, count, seconds, difficulty=diff,
-                        is_image=True, language=lang, exam_minutes=exam_min)
+                        is_image=True, language=lang, exam_minutes=exam_min,
+                        source_meta={"image_mb": len(data) / (1024 * 1024)})
 
 async def _from_last(update, ctx, mode, count, seconds, exam_minutes=0):
     if not await guard(update):
@@ -3243,7 +3991,9 @@ async def _from_last(update, ctx, mode, count, seconds, exam_minutes=0):
         await update.message.reply_text("أرسل PDF أو نص أو صورة أولًا.",
                                         reply_markup=_back_kb("tests", "↩️ أنواع الاختبار"))
         return
-    await begin_content(update, ctx, text, mode, count, seconds, exam_minutes=exam_minutes)
+    await begin_content(update, ctx, text, mode, count, seconds, exam_minutes=exam_minutes,
+                        source_meta=ctx.user_data.get("last_content_meta"),
+                        charge_processing=False)
 
 async def quiz_cmd(update, ctx):
     nums = [int(a) for a in ctx.args if a.isdigit()]
@@ -3278,9 +4028,14 @@ async def on_answer(update, ctx):
     await cq.answer()
     key = (cq.message.chat_id, cq.from_user.id)
     s = SESSIONS.get(key)
+    if cq.from_user.id in BLOCKED_USERS:
+        return
     parts = cq.data.split(":")
-    if not s or s.answered or len(parts) != 3 or int(parts[1]) != s.idx:
-        return  # stale button from an old question
+    if (not s or s.answered or len(parts) != 3 or not parts[1].isdigit()
+            or not parts[2].isdigit() or int(parts[1]) != s.idx
+            or s.idx >= len(s.questions)
+            or int(parts[2]) >= len(s.questions[s.idx].options)):
+        return  # stale/tampered button
     await _resolve(key, ctx, chosen=int(parts[2]), cq=cq)
 
 async def cancel(update, ctx):
@@ -3292,13 +4047,18 @@ async def cancel(update, ctx):
     DECKS.pop(key, None)
     ctx.user_data.pop("pending", None)
     ctx.user_data.pop("pending_input", None)
-    await update.message.reply_text("أُلغي الحالي.\n" + MAIN_MENU_TEXT,
-                                    reply_markup=main_menu_kb())
+    uid = update.effective_user.id
+    await update.message.reply_text(
+        ("Cancelled.\n" if ui_lang(uid) == "en" else "أُلغي الحالي.\n") + menu_text("main", uid),
+        reply_markup=main_menu_kb(uid))
 
 def main():
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     if not token:
         raise SystemExit("TELEGRAM_BOT_TOKEN env var is required (see README).")
+    if not ADMIN_IDS:
+        log.warning("QUIZ_ADMIN_IDS is empty: admin panel/backup/support replies are disabled "
+                    "until the owner id is set.")
     init_db()
     app = Application.builder().token(token).post_init(_post_init).build()
     app.add_handler(CommandHandler("start", start))
@@ -3308,6 +4068,7 @@ def main():
     app.add_handler(CommandHandler(["truefalse", "tf"], truefalse_cmd))
     app.add_handler(CommandHandler(["exam", "final"], exam_cmd))
     app.add_handler(CommandHandler(["language", "lang"], language_cmd))
+    app.add_handler(CommandHandler(["uilanguage", "botlanguage", "botlang"], ui_language_cmd))
     app.add_handler(CommandHandler(["referral", "invite", "refer"], referral_cmd))
     app.add_handler(CommandHandler(["menu", "main"], menu_cmd))
     app.add_handler(CommandHandler(["cards", "flashcards"], cards_cmd))
@@ -3346,6 +4107,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_buy_cb, pattern=r"^buy:"))
     app.add_handler(CallbackQueryHandler(on_diff_cb, pattern=r"^diff:"))
     app.add_handler(CallbackQueryHandler(on_lang_cb, pattern=r"^lang:"))
+    app.add_handler(CallbackQueryHandler(on_ui_lang_cb, pattern=r"^uilang:"))
     app.add_handler(CallbackQueryHandler(on_menu_cb, pattern=r"^menu:"))
     app.add_handler(CallbackQueryHandler(on_class_cb, pattern=r"^class:"))
     app.add_handler(MessageHandler(filters.Document.PDF, on_pdf))
@@ -3361,8 +4123,13 @@ def main():
     app.add_handler(CallbackQueryHandler(on_group_answer, pattern=r"^(gans:|group:skip|group:cancel)"))
     webhook_url = os.getenv("WEBHOOK_URL", "").rstrip("/")
     if webhook_url:
-        port = int(os.getenv("PORT", "10000"))
-        secret = os.getenv("WEBHOOK_SECRET", "quiz-webhook")
+        if not webhook_url.startswith("https://"):
+            raise SystemExit("WEBHOOK_URL must start with https://")
+        port = _env_int("PORT", 10000, 1, 65535)
+        secret = os.getenv("WEBHOOK_SECRET", "")
+        if len(secret) < 16:
+            raise SystemExit("WEBHOOK_SECRET must be set to a random value of 16+ characters "
+                             "when WEBHOOK_URL is used (see README).")
         log.info("Quiz bot running (webhook) on port %s", port)
         app.run_webhook(listen="0.0.0.0", port=port, url_path=secret,
                         webhook_url=f"{webhook_url}/{secret}",
