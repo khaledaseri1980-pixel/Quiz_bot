@@ -46,7 +46,6 @@ MAX_TEXT_CHARS = _env_int("QUIZ_MAX_TEXT_CHARS", 60000, 1000, 200000)
 LLM_MAX_INPUT_CHARS = max(1000, min(MAX_TEXT_CHARS,
     _env_int("QUIZ_LLM_MAX_INPUT_CHARS", 60000, 1000, 200000)))
 COOLDOWN_SECONDS = _env_int("QUIZ_COOLDOWN_SECONDS", 60, 0, 3600)  # anti-spam wait between generations
-DAILY_LIMIT = _env_int("QUIZ_DAILY_LIMIT", 20, 1, 10000)
 MAX_CONCURRENT = _env_int("QUIZ_MAX_CONCURRENT", 3, 1, 20)
 DEFAULT_TIMER = _env_int("QUIZ_DEFAULT_TIMER_SECONDS", 30, 5, 300)
 DB_PATH = os.getenv("QUIZ_DB_PATH", "quiz.db")
@@ -120,6 +119,15 @@ _last_request: dict[int, float] = {}
 _daily: dict[int, deque] = defaultdict(deque)
 _rate_buckets: dict[tuple, deque] = {}
 _rate_lock = threading.Lock()
+
+def _cancel_task(task):
+    """Cancel a timer task unless it is the current task (timeout handlers
+    cancelling themselves would abort the verdict/result they are sending)."""
+    try:
+        if task and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+    except Exception:
+        pass
 
 _SECRET_ENV_NAMES = ("TELEGRAM_BOT_TOKEN", "GEMINI_API_KEY", "OPENAI_API_KEY",
                      "WEBHOOK_SECRET", "QUIZ_STATUS_TOKEN")
@@ -353,7 +361,7 @@ def charge(user_id, name, cost, kind):
     except Exception:
         log.exception("charge failed"); return False, get_balance(user_id)
 
-def refund(user_id, cost, kind):
+def refund(user_id, cost, kind, delete_usage=True):
     if cost <= 0: return
     try:
         with _db_lock, db() as c:
@@ -361,6 +369,12 @@ def refund(user_id, cost, kind):
                       (cost, cost, user_id))
             c.execute("INSERT INTO ledger(user_id,delta,reason,created) VALUES(?,?,?,?)",
                       (user_id, cost, "refund:"+kind, _now()))
+            if delete_usage:
+                # Failed generation must not consume the daily cap. Partial
+                # refunds keep the usage row (a generation did happen).
+                c.execute("DELETE FROM usage WHERE id=(SELECT MAX(id) FROM usage"
+                          " WHERE user_id=? AND cost=? AND created>=date('now'))",
+                          (user_id, cost))
     except Exception: log.exception("refund failed")
 
 def grant_tokens(user_id, amount, reason="admin_grant"):
@@ -432,7 +446,9 @@ def touch_user(user_id, name="", chat_id=None):
     ensure_user(user_id, name)
     try:
         with _db_lock, db() as c:
-            if chat_id:
+            if chat_id and int(chat_id) == int(user_id):
+                # Private chat only: a group id must never receive personal
+                # broadcast/re-engagement messages.
                 c.execute("UPDATE users SET last_chat_id=?, last_seen=? WHERE user_id=?",
                           (chat_id, _now(), user_id))
             else:
@@ -556,22 +572,22 @@ def ui_lang(user_id):
     return get_ui_language(user_id)
 
 def pricing_text(ui="ar"):
-    """Clear size-based token pricing shown before upload / in balance."""
+    """Ordered, short pricing lines shown above buttons / in balance."""
     if ui == "en":
-        return (f"🪙 Pricing: question/card {COST_PER_QUESTION} token • summary {COST_SUMMARY} • "
-                f"image +{COST_IMAGE_EXTRA}. First {INCLUDED_TEXT_CHARS:,} characters, "
-                f"{INCLUDED_PDF_PAGES} PDF pages and {INCLUDED_FILE_MB:g} MB file size have no size fee; "
-                f"after that +{COST_TEXT_BLOCK} per started {TEXT_BLOCK_CHARS:,} characters, "
-                f"+{COST_PDF_PAGE_BLOCK} per started {PDF_PAGE_BLOCK} pages, "
-                f"+{COST_FILE_BLOCK} per started {FILE_BLOCK_MB:g} MB, and image "
-                f"+{COST_IMAGE_BLOCK} per started {IMAGE_BLOCK_MB:g} MB over {INCLUDED_IMAGE_MB:g} MB. "
-                "Exam size fee is doubled (content is processed twice).")
-    return (f"🪙 التسعير: سؤال/بطاقة {COST_PER_QUESTION} توكن • ملخص {COST_SUMMARY} • صورة +{COST_IMAGE_EXTRA}. "
-            f"أول {INCLUDED_TEXT_CHARS:,} حرف و{INCLUDED_PDF_PAGES} صفحات PDF و{INCLUDED_FILE_MB:g} ميجا بدون رسم حجم؛ "
-            f"بعدها +{COST_TEXT_BLOCK} لكل {TEXT_BLOCK_CHARS:,} حرف تبدأ، "
-            f"+{COST_PDF_PAGE_BLOCK} لكل {PDF_PAGE_BLOCK} صفحات تبدأ، "
-            f"+{COST_FILE_BLOCK} لكل {FILE_BLOCK_MB:g} ميجا تبدأ، والصورة +{COST_IMAGE_BLOCK} "
-            f"لكل {IMAGE_BLOCK_MB:g} ميجا فوق {INCLUDED_IMAGE_MB:g} ميجا. رسم حجم الامتحان مضاعف (يُعالج المحتوى مرتين).")
+        return ("🪙 Cost\n"
+                f"• Question/card: {COST_PER_QUESTION} token\n"
+                f"• Summary: {COST_SUMMARY} · image: +{COST_IMAGE_EXTRA}\n"
+                f"• Size: first {INCLUDED_TEXT_CHARS:,} chars, {INCLUDED_PDF_PAGES} pages, {INCLUDED_FILE_MB:g} MB — no extra\n"
+                f"• After that: +{COST_TEXT_BLOCK} per {TEXT_BLOCK_CHARS:,} chars · +{COST_PDF_PAGE_BLOCK} per {PDF_PAGE_BLOCK} pages · +{COST_FILE_BLOCK} per {FILE_BLOCK_MB:g} MB\n"
+                f"• Image: +{COST_IMAGE_BLOCK} per {IMAGE_BLOCK_MB:g} MB over {INCLUDED_IMAGE_MB:g} MB\n"
+                "• Exam: size extra ×2")
+    return ("🪙 التكلفة\n"
+            f"• سؤال/بطاقة: {COST_PER_QUESTION} توكن\n"
+            f"• ملخص: {COST_SUMMARY} · صورة: +{COST_IMAGE_EXTRA}\n"
+            f"• الحجم: أول {INCLUDED_TEXT_CHARS:,} حرف و{INCLUDED_PDF_PAGES} صفحات و{INCLUDED_FILE_MB:g} ميجا بدون زيادة\n"
+            f"• بعدها: +{COST_TEXT_BLOCK} لكل {TEXT_BLOCK_CHARS:,} حرف · +{COST_PDF_PAGE_BLOCK} لكل {PDF_PAGE_BLOCK} صفحات · +{COST_FILE_BLOCK} لكل {FILE_BLOCK_MB:g} ميجا\n"
+            f"• الصورة: +{COST_IMAGE_BLOCK} لكل {IMAGE_BLOCK_MB:g} ميجا فوق {INCLUDED_IMAGE_MB:g} ميجا\n"
+            "• الامتحان: زيادة الحجم ×2")
 
 def cooldown_text(ui="ar"):
     """Per-user wait between generation requests, shown in help (anti-spam)."""
@@ -589,14 +605,14 @@ def cooldown_text(ui="ar"):
             f"و{PAID_DAILY_GENERATIONS}/يوم بعد شراء توكنز.")
 
 def limits_text(ui="ar"):
-    """Absolute caps + size pricing, shown before upload (env-configurable)."""
+    """Ordered short caps + pricing, shown before upload."""
     if ui == "en":
-        return (f"📏 Max: PDF {MAX_PDF_MB:g} MB / {MAX_PDF_PAGES} pages • "
-                f"text {MAX_TEXT_CHARS:,} characters • image {MAX_IMAGE_MB:g} MB. "
-                "Bigger content costs more tokens, up to these caps.\n" + pricing_text(ui))
-    return (f"📏 الحد الأقصى: PDF {MAX_PDF_MB:g} ميجا / {MAX_PDF_PAGES} صفحة • "
-            f"نص {MAX_TEXT_CHARS:,} حرف • صورة {MAX_IMAGE_MB:g} ميجا. "
-            "المحتوى الأكبر يكلف توكنز أكثر حتى هذه الحدود.\n" + pricing_text(ui))
+        return (f"📏 Maximum\n• PDF: {MAX_PDF_MB:g} MB / {MAX_PDF_PAGES} pages\n"
+                f"• Text: {MAX_TEXT_CHARS:,} chars\n• Image: {MAX_IMAGE_MB:g} MB\n\n"
+                + pricing_text(ui))
+    return (f"📏 الحدود القصوى\n• PDF: {MAX_PDF_MB:g} ميجا / {MAX_PDF_PAGES} صفحة\n"
+            f"• نص: {MAX_TEXT_CHARS:,} حرف\n• صورة: {MAX_IMAGE_MB:g} ميجا\n\n"
+            + pricing_text(ui))
 
 def _blocks_over(amount, included, block):
     """Started blocks beyond the included amount (0 when within it)."""
@@ -714,13 +730,24 @@ def extract_pdf_meta(data: bytes):
         raise ValueError("⚠️ هذا الملف مو PDF سليم. أرسل ملف PDF صحيح.")
     from PyPDF2 import PdfReader
     reader = PdfReader(io.BytesIO(data))
+    if getattr(reader, "is_encrypted", False):
+        try:
+            if not reader.decrypt(""):
+                raise ValueError("⚠️ هذا الـPDF محمي بكلمة مرور. أرسل نسخة بدون حماية.")
+        except ValueError:
+            raise
+        except Exception:
+            raise ValueError("⚠️ هذا الـPDF محمي بكلمة مرور. أرسل نسخة بدون حماية.")
     if len(reader.pages) > MAX_PDF_PAGES:
         raise ValueError(
             f"⚠️ ملف الـPDF فيه {len(reader.pages)} صفحة، والحد الأقصى {MAX_PDF_PAGES} صفحة.\n"
             f"قسّم الملف أو أرسل الجزء المطلوب بس (حتى {MAX_PDF_PAGES} صفحة و{MAX_PDF_MB:g} ميجا).")
     parts, total = [], 0
     for page in reader.pages:
-        chunk = page.extract_text() or ""
+        try:
+            chunk = page.extract_text() or ""
+        except Exception:
+            chunk = ""  # one corrupt page must not kill the whole file
         total += len(chunk) + 1
         if total > MAX_TEXT_CHARS:
             raise ValueError(
@@ -809,12 +836,12 @@ def _representative_text(text, n):
     starts = [round(i * (len(text) - size) / (chunks - 1)) for i in range(chunks)]
     return "\n\n[...]\n\n".join(text[st:st+size] for st in starts)
 
-def _gemini_chat(messages, timeout=60, json_mode=False, max_output_tokens=8192, thinking_budget=None):
+def _gemini_chat(messages, timeout=60, json_mode=False, max_output_tokens=8192, thinking_budget=None, model_override=None):
     """Google Gemini generateContent REST (no SDK needed). Key in header,
     never in the URL. Model: GEMINI_MODEL (default gemini-2.5-flash)."""
     import urllib.request, urllib.parse
     key = os.getenv("GEMINI_API_KEY")
-    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip().removeprefix("models/")
+    model = (model_override or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")).strip().removeprefix("models/")
     contents, system = [], []
     for msg in messages:
         role = msg.get("role", "user")
@@ -872,9 +899,18 @@ def llm_chat(messages, timeout=60, json_mode=False, max_output_tokens=8192, thin
                                 max_output_tokens=max_output_tokens,
                                 thinking_budget=thinking_budget)
         except Exception as e:
+            log.warning("Gemini primary failed (%s): %s", type(e).__name__, redact(e))
+            primary = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip().removeprefix("models/")
+            if primary != "gemini-2.5-flash-lite":
+                try:
+                    return _gemini_chat(messages, timeout=timeout, json_mode=json_mode,
+                                        max_output_tokens=max_output_tokens,
+                                        thinking_budget=0,
+                                        model_override="gemini-2.5-flash-lite")
+                except Exception as e2:
+                    log.warning("Gemini lite fallback failed (%s): %s", type(e2).__name__, redact(e2))
             if not os.getenv("OPENAI_API_KEY"):
                 raise
-            log.warning("Gemini failed, falling back to OpenAI: %s", redact(e))
     if os.getenv("OPENAI_API_KEY"):
         return _openai_chat(messages, timeout=timeout)
     return None
@@ -932,10 +968,19 @@ def valid_image_signature(data: bytes) -> bool:
             or data[:6] in (b"GIF87a", b"GIF89a")
             or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"))
 
+def sniff_image_mime(data: bytes) -> str:
+    if data[:3] == b"\xff\xd8\xff": return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n": return "image/png"
+    if data[:6] in (b"GIF87a", b"GIF89a"): return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP": return "image/webp"
+    return ""
+
 def extract_image_text(data: bytes, mime: str = "image/jpeg") -> str:
-    if not valid_image_signature(data):
+    real_mime = sniff_image_mime(data)
+    if not real_mime:
         return ""
-    return vision_image_text(data, mime) or ocr_image(data)
+    # Trust the bytes, not the declared mime (mismatch makes vision reject).
+    return vision_image_text(data, real_mime) or ocr_image(data)
 
 
 # ---------- front matter / index / authors vs study content ----------
@@ -1042,8 +1087,16 @@ def strip_non_study_material(text):
 
 # ---------- generation ----------
 def _parse_json(content):
-    content = re.sub(r"^```(?:json)?|```$", "", (content or "").strip(), flags=re.M)
-    return json.loads(content)
+    content = re.sub(r"^```(?:json)?|```$", "", (content or "").strip(), flags=re.M).strip()
+    try:
+        return json.loads(content)
+    except Exception:
+        # Models sometimes wrap JSON in a sentence despite instructions.
+        starts = [i for i in (content.find("{"), content.find("[")) if i >= 0]
+        if not starts:
+            raise
+        start = min(starts); end = max(content.rfind("}"), content.rfind("]"))
+        return json.loads(content[start:end + 1])
 
 def _lang_instruction(language):
     return {"ar": "in Arabic (Modern Standard Arabic), translating the content if needed",
@@ -1086,6 +1139,14 @@ def _parse_vocab_head(head):
     m = re.search(rf"\(?\b(phr\s*v|{_VOCAB_POS})\.?\)?\s*$", head, re.I)
     if m and len(head[:m.start()].strip()) >= 1:
         pos = m.group(1).lower().replace(" ", ""); head = _clean_vocab_word(head[:m.start()])
+    # Repeated POS: "about prep., adv." -> word "about", pos "prep/adv".
+    while True:
+        m2 = re.search(rf"(?:[,/]\s*|\s+)\(?\b(phr\s*v|{_VOCAB_POS})\.?[)]?\s*$", head, re.I)
+        if not m2:
+            break
+        extra = m2.group(1).lower().replace(" ", "")
+        pos = "/".join(x for x in (extra, pos) if x)
+        head = _clean_vocab_word(head[:m2.start()])
     # level may come before pos in some layouts: "abandon B2 v."
     if not level:
         m = re.search(rf"\b({_VOCAB_LEVEL})\b\s*$", head, re.I)
@@ -1157,11 +1218,18 @@ def _vocab_info(text):
     """(entries, matched_ratio). Entries deduped, order preserved."""
     entries, seen = [], set()
     substantive = matched = 0
+    current_level = ""
     for line in (text or "").splitlines():
-        if len(line.strip()) < 3 or re.fullmatch(r"\s*\d{1,4}\s*", line):
+        stripped = line.strip()
+        # "by CEFR level" layout: A1/A2/B1/B2 headings, entries have no level.
+        hm = re.fullmatch(rf"(?:level\s*)?({_VOCAB_LEVEL})\s*:?", stripped, re.I)
+        if hm:
+            current_level = hm.group(1).upper(); continue
+        if len(stripped) < 3 or re.fullmatch(r"\s*\d{1,4}\s*", line):
             continue
         substantive += 1
-        found = _parse_vocab_line(line)
+        found = [(w, pos, level or current_level, meaning)
+                 for (w, pos, level, meaning) in _parse_vocab_line(line)]
         if found:
             matched += 1
             for entry in found:
@@ -1541,7 +1609,6 @@ def _review_questions(qs, n, kind='mcq'):
             or any(not o or len(o) > 300 for o in opts)
             or len({_norm_for_dedup(o) for o in opts}) != want
             or not (0 <= q.correct < want)
-            or not (q.explanation or "").strip()
             or any(re.search(r"all of the above|none of the above|كل ما سبق|جميع ما سبق",
                              o, re.I) for o in opts)
             or re.search(r"من\s+(?:هو\s+)?(?:مؤلف|كاتب|مترجم|محقق|معدّ|معد)\s+"
@@ -1557,8 +1624,9 @@ def _review_questions(qs, n, kind='mcq'):
             issues += 1
             continue
         seen.add(key)
+        explanation = (q.explanation or "").strip() or f"الإجابة الصحيحة: {opts[q.correct]}"
         clean.append(Question(q.text.strip(), opts, q.correct,
-                              q.explanation.strip(), kind=kind))
+                              explanation, kind=kind))
         if len(clean) >= n:
             break
     return clean, issues
@@ -1576,13 +1644,61 @@ def _review_cards(cards, n):
     return clean, issues
 
 def _parse_llm_questions(content, n, kind):
+    """Tolerant parsing: models vary key names / correct format despite the
+    prompt (letter, answer text, 1-based index, choices/question keys).
+    Strict parsing used to discard a whole Oxford quiz on one variant."""
+    data = _parse_json(content)
+    if isinstance(data, dict):
+        raw = data.get("questions") or data.get("items") or data.get("quiz") or []
+    elif isinstance(data, list):
+        raw = data
+    else:
+        raw = []
     qs = []
     want = 2 if kind == "tf" else 4
-    for q in _parse_json(content)["questions"][:max(n, 1) + 5]:
-        opts = [str(o) for o in q["options"]][:want]
-        if len(opts) == want and 0 <= int(q["correct"]) < want:
-            qs.append(Question(str(q["text"]), opts, int(q["correct"]),
-                               str(q.get("explanation", "")), kind=kind))
+    for q in raw[:max(n, 1) + 8]:
+        if not isinstance(q, dict):
+            continue
+        text = str(q.get("text") or q.get("question") or q.get("statement") or "").strip()
+        opts_raw = q.get("options") or q.get("choices") or q.get("answers") or []
+        if isinstance(opts_raw, dict):
+            opts_raw = [opts_raw[k] for k in sorted(opts_raw)]
+        opts = [str(o).strip() for o in opts_raw if str(o).strip()][:want]
+        if not text or len(opts) != want:
+            continue
+        correct_raw = None
+        for key in ("correct", "correct_index", "correctIndex", "answer_index",
+                    "answer", "correct_answer", "correctAnswer"):
+            if key in q:
+                correct_raw = q[key]; break
+        correct = None
+        if isinstance(correct_raw, bool):
+            correct = 0 if correct_raw else 1
+        elif isinstance(correct_raw, (int, float)):
+            correct = int(correct_raw)
+            if correct == want:  # 1-based last option
+                correct = want - 1
+            elif correct > 0 and q.get("correct_index") is None and "correct" not in q:
+                correct -= 1  # answer_index style is often 1-based
+        elif isinstance(correct_raw, str):
+            v = correct_raw.strip()
+            if v.isdigit():
+                correct = int(v)
+                if correct == want:
+                    correct = want - 1
+            elif len(v) == 1 and v.upper() in "ABCD":
+                correct = "ABCD".index(v.upper())
+            else:
+                for i, o in enumerate(opts):
+                    if _norm_for_dedup(o) == _norm_for_dedup(v):
+                        correct = i; break
+                if correct is None and kind == "tf":
+                    correct = 0 if re.search(r"صح|true", v, re.I) else 1
+        if correct is None or not (0 <= correct < want):
+            continue
+        qs.append(Question(text, opts, correct,
+                           str(q.get("explanation") or q.get("reason") or ""),
+                           kind=kind))
     return qs
 
 def llm_questions(text: str, n: int, difficulty='medium', language='auto', kind='mcq'):
@@ -1689,9 +1805,16 @@ def llm_cards(text: str, n: int, difficulty='medium', language='auto'):
             json_mode=True, max_output_tokens=max(900, 260*n), thinking_budget=0)
         if not content:
             return None
-        raw_cards = [Card(str(c["front"]), str(c["back"]))
-                     for c in _parse_json(content)["cards"][:n + 5]
-                     if c.get("front") and c.get("back")]
+        parsed = _parse_json(content)
+        raw_list = parsed.get("cards") if isinstance(parsed, dict) else parsed
+        raw_cards = []
+        for c in (raw_list or [])[:n + 5]:
+            if not isinstance(c, dict):
+                continue
+            front = c.get("front") or c.get("question") or c.get("prompt") or c.get("term") or c.get("word")
+            back = c.get("back") or c.get("answer") or c.get("meaning") or c.get("definition")
+            if front and back:
+                raw_cards.append(Card(str(front), str(back)))
         cards, issues = _review_cards(raw_cards, n)
         if len(cards) < n:
             missing = n - len(cards)
@@ -1731,6 +1854,661 @@ def _terms(s):
             out.append(t)
     return out
 
+
+# Small built-in EN->AR dictionary: last-resort fallback for bare word
+# lists (Oxford 3000) when the LLM is down/quota-exhausted, so the user
+# still gets meaning questions instead of a refund. LLM remains primary.
+_BASIC_EN_AR = {
+    'abandon': 'يهجر/يترك نهائيًا', 'ability': 'قدرة', 'able': 'قادر', 'about': 'عن/حول',
+    'above': 'فوق', 'abroad': 'في الخارج', 'accept': 'يقبل', 'accident': 'حادث',
+    'achieve': 'يحقق', 'active': 'نشيط', 'actor': 'ممثل', 'actress': 'ممثلة',
+    'add': 'يضيف', 'address': 'عنوان', 'adult': 'بالغ', 'advice': 'نصيحة',
+    'afraid': 'خائف', 'after': 'بعد', 'afternoon': 'بعد الظهر', 'again': 'مرة أخرى',
+    'age': 'عمر', 'ago': 'منذ', 'agree': 'يوافق', 'air': 'هواء',
+    'airport': 'مطار', 'also': 'أيضًا', 'always': 'دائمًا', 'amazing': 'مذهل',
+    'angry': 'غاضب', 'animal': 'حيوان', 'answer': 'إجابة/يجيب', 'anyone': 'أي شخص',
+    'anything': 'أي شيء', 'apartment': 'شقة', 'apple': 'تفاحة', 'April': 'أبريل',
+    'area': 'منطقة', 'arm': 'ذراع', 'around': 'حول', 'arrive': 'يصل',
+    'art': 'فن', 'article': 'مقال/أداة', 'artist': 'فنان', 'ask': 'يسأل',
+    'August': 'أغسطس', 'aunt': 'عمة/خالة', 'autumn': 'خريف', 'away': 'بعيدًا',
+    'baby': 'طفل رضيع', 'back': 'ظهر/عودة', 'bad': 'سيئ', 'bag': 'حقيبة',
+    'ball': 'كرة', 'banana': 'موز', 'bank': 'بنك/ضفة', 'bath': 'حمّام',
+    'bathroom': 'دورة مياه', 'beach': 'شاطئ', 'beautiful': 'جميل', 'because': 'لأن',
+    'become': 'يصبح', 'bed': 'سرير', 'bedroom': 'غرفة نوم', 'beer': 'بيرة',
+    'before': 'قبل', 'begin': 'يبدأ', 'behind': 'خلف', 'believe': 'يعتقد/يؤمن',
+    'below': 'أسفل', 'beside': 'بجانب', 'best': 'الأفضل', 'better': 'أفضل',
+    'between': 'بين', 'bicycle': 'دراجة', 'big': 'كبير', 'bill': 'فاتورة',
+    'bird': 'طائر', 'birthday': 'عيد ميلاد', 'black': 'أسود', 'blog': 'مدونة',
+    'blue': 'أزرق', 'boat': 'قارب', 'body': 'جسم', 'book': 'كتاب',
+    'boot': 'حذاء طويل', 'bored': 'ضجر', 'boring': 'ممل', 'born': 'وُلد',
+    'borrow': 'يستعير', 'boss': 'مدير', 'both': 'كلاهما', 'bottle': 'زجاجة',
+    'box': 'صندوق', 'boy': 'ولد', 'boyfriend': 'صديق عاطفي', 'bread': 'خبز',
+    'break': 'يكسر/استراحة', 'breakfast': 'فطور', 'bring': 'يجلب', 'brother': 'أخ',
+    'brown': 'بني', 'build': 'يبني', 'building': 'مبنى', 'bus': 'حافلة',
+    'business': 'عمل/تجارة', 'busy': 'مشغول', 'butter': 'زبدة', 'buy': 'يشتري',
+    'by': 'بواسطة/بجانب', 'cake': 'كعكة', 'call': 'يتصل/ينادي', 'camera': 'كاميرا',
+    'camp': 'مخيم', 'can': 'يستطيع/علبة', 'cancel': 'يلغي', 'capital': 'عاصمة/رأس مال',
+    'car': 'سيارة', 'card': 'بطاقة', 'career': 'مهنة', 'carry': 'يحمل',
+    'cat': 'قطة', 'catch': 'يمسك', 'cause': 'سبب/يسبب', 'celebrate': 'يحتفل',
+    'centre': 'مركز', 'century': 'قرن', 'chair': 'كرسي', 'challenge': 'تحدٍّ',
+    'chance': 'فرصة', 'change': 'يغيّر/تغيير', 'cheap': 'رخيص', 'check': 'يفحص',
+    'cheese': 'جبن', 'chicken': 'دجاج', 'child': 'طفل', 'choose': 'يختار',
+    'circle': 'دائرة', 'city': 'مدينة', 'class': 'فصل/طبقة', 'clean': 'نظيف/ينظف',
+    'clear': 'واضح', 'climb': 'يتسلق', 'clock': 'ساعة حائط', 'close': 'يغلق/قريب',
+    'clothes': 'ملابس', 'cloud': 'سحابة', 'club': 'نادٍ', 'coffee': 'قهوة',
+    'cold': 'بارد', 'collect': 'يجمع', 'college': 'كلية', 'colour': 'لون',
+    'come': 'يأتي', 'common': 'شائع', 'company': 'شركة', 'compare': 'يقارن',
+    'competition': 'مسابقة', 'complete': 'كامل/يكمل', 'computer': 'حاسوب', 'concert': 'حفلة موسيقية',
+    'condition': 'حالة/شرط', 'cook': 'يطبخ', 'cooking': 'طبخ', 'cool': 'بارد/رائع',
+    'correct': 'صحيح', 'cost': 'تكلفة/يكلف', 'country': 'بلد/ريف', 'course': 'دورة/مسار',
+    'cousin': 'ابن عم/خال', 'cow': 'بقرة', 'cream': 'كريمة', 'create': 'ينشئ',
+    'culture': 'ثقافة', 'cup': 'كوب', 'customer': 'عميل', 'cut': 'يقطع',
+    'dad': 'أب', 'dance': 'يرقص', 'dangerous': 'خطير', 'dark': 'مظلم',
+    'date': 'تاريخ/موعد', 'daughter': 'ابنة', 'day': 'يوم', 'dead': 'ميت',
+    'decide': 'يقرر', 'degree': 'درجة/شهادة', 'delicious': 'لذيذ', 'describe': 'يصف',
+    'desert': 'صحراء', 'design': 'تصميم', 'desk': 'مكتب', 'detail': 'تفصيل',
+    'dictionary': 'قاموس', 'die': 'يموت', 'diet': 'حمية', 'different': 'مختلف',
+    'difficult': 'صعب', 'dinner': 'عشاء', 'direction': 'اتجاه', 'director': 'مدير/مخرج',
+    'dirty': 'قذر', 'discover': 'يكتشف', 'discuss': 'يناقش', 'dish': 'طبق',
+    'doctor': 'طبيب', 'dog': 'كلب', 'dollar': 'دولار', 'door': 'باب',
+    'down': 'أسفل', 'draw': 'يرسم', 'dress': 'فستان/يلبس', 'drink': 'يشرب',
+    'drive': 'يقود', 'driver': 'سائق', 'during': 'خلال', 'each': 'كل واحد',
+    'ear': 'أذن', 'early': 'مبكرًا', 'earth': 'أرض', 'east': 'شرق',
+    'easy': 'سهل', 'eat': 'يأكل', 'education': 'تعليم', 'egg': 'بيضة',
+    'eight': 'ثمانية', 'either': 'أيٌّ منهما', 'elephant': 'فيل', 'eleven': 'أحد عشر',
+    'else': 'آخر/غير ذلك', 'email': 'بريد إلكتروني', 'empty': 'فارغ', 'end': 'نهاية',
+    'enemy': 'عدو', 'energy': 'طاقة', 'engine': 'محرك', 'engineer': 'مهندس',
+    'enjoy': 'يستمتع', 'enough': 'كافٍ', 'enter': 'يدخل', 'environment': 'بيئة',
+    'evening': 'مساء', 'event': 'حدث', 'ever': 'أبدًا/من قبل', 'every': 'كل',
+    'everyone': 'الجميع', 'everything': 'كل شيء', 'example': 'مثال', 'excellent': 'ممتاز',
+    'except': 'باستثناء', 'excited': 'متحمس', 'exercise': 'تمرين', 'expensive': 'غالٍ',
+    'explain': 'يشرح', 'extra': 'إضافي', 'eye': 'عين', 'face': 'وجه',
+    'fact': 'حقيقة', 'factory': 'مصنع', 'fail': 'يفشل', 'fall': 'يسقط/خريف',
+    'false': 'خاطئ', 'family': 'عائلة', 'famous': 'مشهور', 'fantastic': 'رائع',
+    'far': 'بعيد', 'farm': 'مزرعة', 'farmer': 'مزارع', 'fast': 'سريع',
+    'fat': 'دهون/سمين', 'father': 'أب', 'favourite': 'مفضل', 'feel': 'يشعر',
+    'feeling': 'شعور', 'festival': 'مهرجان', 'few': 'قليل', 'field': 'حقل/مجال',
+    'fight': 'يقاتل/قتال', 'film': 'فيلم', 'final': 'أخير', 'finally': 'أخيرًا',
+    'find': 'يجد', 'fine': 'جيد/غرامة', 'finger': 'إصبع', 'finish': 'ينهي',
+    'fire': 'نار', 'first': 'أول', 'fish': 'سمكة', 'fit': 'مناسب/لائق',
+    'five': 'خمسة', 'flat': 'شقة/مسطح', 'flight': 'رحلة جوية', 'floor': 'أرضية/طابق',
+    'flower': 'زهرة', 'fly': 'يطير/ذبابة', 'follow': 'يتبع', 'food': 'طعام',
+    'foot': 'قدم', 'football': 'كرة قدم', 'for': 'لأجل', 'foreign': 'أجنبي',
+    'forget': 'ينسى', 'form': 'شكل/نموذج', 'four': 'أربعة', 'free': 'حر/مجاني',
+    'fresh': 'طازج', 'friend': 'صديق', 'friendly': 'ودود', 'from': 'من',
+    'front': 'أمام', 'fruit': 'فاكهة', 'fun': 'مرح', 'funny': 'مضحك',
+    'future': 'مستقبل', 'game': 'لعبة', 'garden': 'حديقة', 'gas': 'غاز',
+    'general': 'عام', 'get': 'يحصل على', 'gift': 'هدية', 'girl': 'بنت',
+    'girlfriend': 'صديقة عاطفية', 'give': 'يعطي', 'glass': 'زجاج/كوب', 'go': 'يذهب',
+    'goal': 'هدف', 'god': 'إله', 'gold': 'ذهب', 'golf': 'غولف',
+    'good': 'جيد', 'goodbye': 'وداعًا', 'government': 'حكومة', 'grandfather': 'جد',
+    'grandmother': 'جدة', 'grandparent': 'جد/جدة', 'grass': 'عشب', 'great': 'عظيم',
+    'green': 'أخضر', 'grey': 'رمادي', 'group': 'مجموعة', 'grow': 'ينمو',
+    'guess': 'يخمن', 'guest': 'ضيف', 'guide': 'دليل/يرشد', 'guitar': 'غيتار',
+    'guy': 'شخص/رجل', 'hair': 'شعر', 'half': 'نصف', 'hand': 'يد',
+    'happen': 'يحدث', 'happy': 'سعيد', 'hard': 'صعب/قاسٍ', 'hat': 'قبعة',
+    'hate': 'يكره', 'have': 'يملك/لديه', 'he': 'هو', 'head': 'رأس',
+    'health': 'صحة', 'healthy': 'صحي', 'hear': 'يسمع', 'heart': 'قلب',
+    'heavy': 'ثقيل', 'hello': 'مرحبًا', 'help': 'يساعد', 'her': 'لها/هي',
+    'here': 'هنا', 'hero': 'بطل', 'hers': 'لها', 'hi': 'مرحبًا',
+    'high': 'عالٍ', 'hill': 'تل', 'him': 'له/إياه', 'his': 'له/خاصته',
+    'history': 'تاريخ', 'hit': 'يضرب', 'hobby': 'هواية', 'hockey': 'هوكي',
+    'hold': 'يمسك', 'holiday': 'عطلة', 'home': 'منزل', 'homework': 'واجب منزلي',
+    'hope': 'أمل/يأمل', 'horse': 'حصان', 'hospital': 'مستشفى', 'hot': 'حار',
+    'hotel': 'فندق', 'hour': 'ساعة', 'house': 'منزل', 'how': 'كيف',
+    'however': 'مع ذلك', 'huge': 'ضخم', 'human': 'إنسان', 'hungry': 'جائع',
+    'husband': 'زوج', 'ice': 'ثلج', 'idea': 'فكرة', 'identify': 'يحدد/يتعرف',
+    'if': 'إذا', 'ill': 'مريض', 'imagine': 'يتخيل', 'important': 'مهم',
+    'improve': 'يحسّن', 'in': 'في', 'include': 'يشمل', 'increase': 'يزيد',
+    'information': 'معلومات', 'inside': 'داخل', 'instead': 'بدلًا من', 'instruction': 'تعليمات',
+    'instrument': 'أداة/آلة موسيقية', 'interest': 'اهتمام/فائدة', 'interested': 'مهتم', 'interesting': 'مثير للاهتمام',
+    'international': 'دولي', 'internet': 'إنترنت', 'interview': 'مقابلة', 'into': 'إلى داخل',
+    'introduce': 'يعرّف/يقدم', 'invent': 'يخترع', 'invite': 'يدعو', 'island': 'جزيرة',
+    'issue': 'قضية/مشكلة', 'it': 'هو/هي لغير العاقل', 'its': 'خاصته', 'jacket': 'سترة',
+    'January': 'يناير', 'jeans': 'جينز', 'job': 'وظيفة', 'join': 'ينضم',
+    'joke': 'نكتة', 'journey': 'رحلة', 'juice': 'عصير', 'July': 'يوليو',
+    'June': 'يونيو', 'just': 'فقط/للتو', 'keep': 'يحتفظ/يستمر', 'key': 'مفتاح',
+    'kick': 'يركل', 'kid': 'طفل', 'kill': 'يقتل', 'kilometre': 'كيلومتر',
+    'kind': 'نوع/لطيف', 'king': 'ملك', 'kitchen': 'مطبخ', 'knee': 'ركبة',
+    'knife': 'سكين', 'know': 'يعرف', 'knowledge': 'معرفة', 'lab': 'مختبر',
+    'lady': 'سيدة', 'lake': 'بحيرة', 'lamp': 'مصباح', 'land': 'أرض/يهبط',
+    'language': 'لغة', 'large': 'كبير', 'last': 'أخير/يدوم', 'late': 'متأخر',
+    'later': 'لاحقًا', 'laugh': 'يضحك', 'law': 'قانون', 'lawyer': 'محامٍ',
+    'lazy': 'كسول', 'lead': 'يقود', 'leader': 'قائد', 'learn': 'يتعلم',
+    'leave': 'يغادر/يترك', 'left': 'يسار/غادر', 'leg': 'ساق', 'lend': 'يُقرض',
+    'lesson': 'درس', 'let': 'يدع/يسمح', 'letter': 'رسالة/حرف', 'level': 'مستوى',
+    'library': 'مكتبة', 'lie': 'يكذب/يستلقي', 'life': 'حياة', 'lift': 'يرفع/مصعد',
+    'light': 'ضوء/خفيف', 'like': 'يحب/مثل', 'line': 'خط', 'lion': 'أسد',
+    'list': 'قائمة', 'listen': 'يستمع', 'little': 'قليل/صغير', 'live': 'يعيش/مباشر',
+    'local': 'محلي', 'long': 'طويل', 'look': 'ينظر', 'lose': 'يخسر/يفقد',
+    'lot': 'كثير', 'love': 'يحب/حب', 'low': 'منخفض', 'luck': 'حظ',
+    'lucky': 'محظوظ', 'lunch': 'غداء', 'machine': 'آلة', 'magazine': 'مجلة',
+    'main': 'رئيسي', 'make': 'يصنع', 'man': 'رجل', 'many': 'كثير',
+    'map': 'خريطة', 'March': 'مارس', 'market': 'سوق', 'married': 'متزوج',
+    'match': 'مباراة/يطابق', 'material': 'مادة', 'maths': 'رياضيات', 'matter': 'أمر/يهم',
+    'may': 'قد/يُسمح', 'maybe': 'ربما', 'me': 'أنا/لي', 'meal': 'وجبة',
+    'mean': 'يعني/لئيم', 'meaning': 'معنى', 'meat': 'لحم', 'meet': 'يقابل',
+    'meeting': 'اجتماع', 'member': 'عضو', 'memory': 'ذاكرة', 'menu': 'قائمة طعام',
+    'message': 'رسالة', 'metal': 'معدن', 'method': 'طريقة', 'metre': 'متر',
+    'midnight': 'منتصف الليل', 'might': 'قد', 'mile': 'ميل', 'milk': 'حليب',
+    'million': 'مليون', 'mind': 'عقل/يمانع', 'mine': 'لي/منجم', 'minute': 'دقيقة',
+    'mirror': 'مرآة', 'miss': 'يفتقد/يخطئ', 'mistake': 'خطأ', 'mix': 'يخلط',
+    'model': 'نموذج', 'modern': 'حديث', 'moment': 'لحظة', 'money': 'مال',
+    'month': 'شهر', 'moon': 'قمر', 'more': 'أكثر', 'morning': 'صباح',
+    'most': 'الأكثر', 'mother': 'أم', 'mountain': 'جبل', 'mouse': 'فأر',
+    'mouth': 'فم', 'move': 'يتحرك/ينقل', 'movie': 'فيلم', 'much': 'كثير',
+    'mum': 'أم', 'museum': 'متحف', 'music': 'موسيقى', 'must': 'يجب',
+    'my': 'لي/خاصتي', 'name': 'اسم', 'natural': 'طبيعي', 'near': 'قريب',
+    'nearly': 'تقريبًا', 'necessary': 'ضروري', 'neck': 'رقبة', 'need': 'يحتاج',
+    'neighbour': 'جار', 'never': 'أبدًا', 'new': 'جديد', 'news': 'أخبار',
+    'newspaper': 'صحيفة', 'next': 'التالي', 'nice': 'لطيف', 'night': 'ليل',
+    'nine': 'تسعة', 'no': 'لا', 'nobody': 'لا أحد', 'noise': 'ضوضاء',
+    'noisy': 'صاخب', 'none': 'لا شيء', 'normal': 'طبيعي', 'north': 'شمال',
+    'nose': 'أنف', 'note': 'ملاحظة', 'nothing': 'لا شيء', 'notice': 'يلاحظ/إشعار',
+    'now': 'الآن', 'number': 'رقم', 'nurse': 'ممرضة', 'object': 'شيء/هدف',
+    'ocean': 'محيط', 'October': 'أكتوبر', 'of': 'من/لـ', 'off': 'مطفأ/بعيد',
+    'offer': 'عرض/يعرض', 'office': 'مكتب', 'often': 'غالبًا', 'oil': 'زيت/نفط',
+    'okay': 'حسنًا', 'old': 'قديم/كبير السن', 'on': 'على', 'once': 'مرة واحدة',
+    'one': 'واحد', 'onion': 'بصل', 'online': 'عبر الإنترنت', 'only': 'فقط',
+    'open': 'يفتح/مفتوح', 'opinion': 'رأي', 'opposite': 'عكس/مقابل', 'option': 'خيار',
+    'or': 'أو', 'orange': 'برتقال/برتقالي', 'order': 'طلب/ترتيب', 'other': 'آخر',
+    'our': 'لنا', 'out': 'خارج', 'outside': 'في الخارج', 'over': 'فوق/انتهى',
+    'own': 'يمتلك/خاص', 'page': 'صفحة', 'pain': 'ألم', 'paint': 'يرسم/دهان',
+    'painting': 'لوحة', 'pair': 'زوج', 'paper': 'ورق', 'parent': 'والد/والدة',
+    'park': 'حديقة/يركن', 'part': 'جزء', 'partner': 'شريك', 'party': 'حفلة/حزب',
+    'pass': 'يمر/ينجح', 'passport': 'جواز سفر', 'past': 'ماضٍ', 'pay': 'يدفع',
+    'pen': 'قلم', 'pencil': 'قلم رصاص', 'people': 'ناس', 'pepper': 'فلفل',
+    'perfect': 'مثالي', 'perhaps': 'ربما', 'period': 'فترة', 'person': 'شخص',
+    'pet': 'حيوان أليف', 'phone': 'هاتف', 'photo': 'صورة', 'photograph': 'صورة فوتوغرافية',
+    'phrase': 'عبارة', 'piano': 'بيانو', 'pick': 'يختار/يلتقط', 'picnic': 'نزهة',
+    'picture': 'صورة', 'piece': 'قطعة', 'pig': 'خنزير', 'pink': 'وردي',
+    'place': 'مكان', 'plan': 'خطة/يخطط', 'plane': 'طائرة', 'planet': 'كوكب',
+    'plant': 'نبات/يزرع', 'plastic': 'بلاستيك', 'plate': 'طبق', 'play': 'يلعب',
+    'player': 'لاعب', 'please': 'من فضلك', 'pleased': 'مسرور', 'point': 'نقطة',
+    'police': 'شرطة', 'policeman': 'شرطي', 'pool': 'مسبح', 'poor': 'فقير',
+    'popular': 'شائع/محبوب', 'possible': 'ممكن', 'post': 'بريد/منشور', 'potato': 'بطاطس',
+    'pound': 'جنيه', 'practice': 'تدريب/يمارس', 'prefer': 'يفضل', 'prepare': 'يحضّر',
+    'present': 'حاضر/هدية', 'president': 'رئيس', 'pretty': 'جميل/إلى حد ما', 'price': 'سعر',
+    'print': 'يطبع', 'probably': 'على الأرجح', 'problem': 'مشكلة', 'product': 'منتج',
+    'programme': 'برنامج', 'project': 'مشروع', 'promise': 'وعد/يعد', 'protect': 'يحمي',
+    'provide': 'يوفر', 'public': 'عام/جمهور', 'pull': 'يسحب', 'purple': 'بنفسجي',
+    'push': 'يدفع', 'put': 'يضع', 'quality': 'جودة', 'quarter': 'ربع',
+    'queen': 'ملكة', 'question': 'سؤال', 'quick': 'سريع', 'quickly': 'بسرعة',
+    'quiet': 'هادئ', 'quite': 'إلى حد ما', 'radio': 'راديو', 'rain': 'مطر',
+    'raise': 'يرفع', 'read': 'يقرأ', 'ready': 'جاهز', 'real': 'حقيقي',
+    'really': 'حقًا', 'reason': 'سبب', 'receive': 'يستلم', 'recent': 'حديث',
+    'recently': 'مؤخرًا', 'recipe': 'وصفة', 'record': 'سجل/يسجل', 'red': 'أحمر',
+    'reduce': 'يقلل', 'refrigerator': 'ثلاجة', 'relax': 'يسترخي', 'remember': 'يتذكر',
+    'remove': 'يزيل', 'rent': 'إيجار/يستأجر', 'repair': 'يصلح', 'repeat': 'يكرر',
+    'replace': 'يستبدل', 'reply': 'يرد', 'report': 'تقرير', 'restaurant': 'مطعم',
+    'result': 'نتيجة', 'return': 'يعود/يعيد', 'rice': 'أرز', 'rich': 'غني',
+    'ride': 'يركب', 'right': 'يمين/صحيح', 'ring': 'خاتم/يرن', 'rise': 'يرتفع',
+    'rival': 'منافس', 'river': 'نهر', 'road': 'طريق', 'rock': 'صخرة/موسيقى روك',
+    'role': 'دور', 'roof': 'سقف', 'room': 'غرفة', 'round': 'دائري/جولة',
+    'route': 'طريق/مسار', 'rule': 'قاعدة', 'run': 'يجري', 'sad': 'حزين',
+    'safe': 'آمن', 'salad': 'سلطة', 'sale': 'بيع/تخفيض', 'salt': 'ملح',
+    'same': 'نفسه', 'sand': 'رمل', 'save': 'ينقذ/يوفر', 'say': 'يقول',
+    'school': 'مدرسة', 'science': 'علم', 'scientist': 'عالِم', 'score': 'نتيجة/يسجل',
+    'sea': 'بحر', 'search': 'يبحث', 'season': 'موسم', 'seat': 'مقعد',
+    'second': 'ثانٍ/ثانية', 'secret': 'سر', 'secretary': 'سكرتير', 'section': 'قسم',
+    'see': 'يرى', 'seem': 'يبدو', 'sell': 'يبيع', 'send': 'يرسل',
+    'sentence': 'جملة', 'September': 'سبتمبر', 'serious': 'جاد/خطير', 'serve': 'يخدم/يقدم',
+    'service': 'خدمة', 'seven': 'سبعة', 'several': 'عدة', 'sex': 'جنس',
+    'shall': 'سوف/هل', 'shape': 'شكل', 'share': 'يشارك', 'she': 'هي',
+    'sheep': 'خروف', 'sheet': 'ورقة/ملاءة', 'shelf': 'رف', 'shine': 'يلمع',
+    'ship': 'سفينة', 'shirt': 'قميص', 'shoe': 'حذاء', 'shop': 'متجر',
+    'shopping': 'تسوق', 'short': 'قصير', 'should': 'ينبغي', 'shoulder': 'كتف',
+    'shout': 'يصرخ', 'show': 'يعرض', 'shower': 'دش/مطر خفيف', 'shut': 'يغلق',
+    'sick': 'مريض', 'side': 'جانب', 'sign': 'علامة/يوقع', 'similar': 'مشابه',
+    'simple': 'بسيط', 'since': 'منذ', 'sing': 'يغني', 'singer': 'مغني',
+    'single': 'واحد/أعزب', 'sister': 'أخت', 'sit': 'يجلس', 'site': 'موقع',
+    'six': 'ستة', 'size': 'حجم', 'skill': 'مهارة', 'skin': 'جلد',
+    'skirt': 'تنورة', 'sky': 'سماء', 'sleep': 'ينام', 'slow': 'بطيء',
+    'slowly': 'ببطء', 'small': 'صغير', 'smell': 'رائحة/يشم', 'smile': 'يبتسم',
+    'smoke': 'دخان/يدخن', 'snake': 'ثعبان', 'snow': 'ثلج', 'so': 'لذلك/جدًا',
+    'soap': 'صابون', 'soccer': 'كرة قدم', 'social': 'اجتماعي', 'sock': 'جورب',
+    'sofa': 'أريكة', 'soft': 'ناعم', 'software': 'برمجيات', 'some': 'بعض',
+    'someone': 'شخص ما', 'something': 'شيء ما', 'sometimes': 'أحيانًا', 'son': 'ابن',
+    'song': 'أغنية', 'soon': 'قريبًا', 'sorry': 'آسف', 'sort': 'نوع/يفرز',
+    'sound': 'صوت', 'soup': 'حساء', 'south': 'جنوب', 'space': 'فضاء/مساحة',
+    'speak': 'يتحدث', 'speaker': 'متحدث/مكبر صوت', 'special': 'خاص', 'speech': 'خطاب',
+    'speed': 'سرعة', 'spell': 'يتهجى', 'spend': 'ينفق/يقضي', 'sport': 'رياضة',
+    'spring': 'ربيع/زنبرك', 'square': 'مربع/ميدان', 'stairs': 'درج', 'stamp': 'طابع',
+    'stand': 'يقف', 'star': 'نجمة', 'start': 'يبدأ', 'station': 'محطة',
+    'stay': 'يبقى', 'steal': 'يسرق', 'step': 'خطوة', 'still': 'ما يزال',
+    'stop': 'يتوقف', 'store': 'متجر', 'storm': 'عاصفة', 'story': 'قصة',
+    'straight': 'مستقيم', 'strange': 'غريب', 'street': 'شارع', 'strong': 'قوي',
+    'student': 'طالب', 'study': 'يدرس', 'style': 'أسلوب', 'subject': 'موضوع/مادة',
+    'success': 'نجاح', 'successful': 'ناجح', 'such': 'مثل هذا', 'suddenly': 'فجأة',
+    'sugar': 'سكر', 'suggest': 'يقترح', 'suit': 'بدلة/يناسب', 'summer': 'صيف',
+    'sun': 'شمس', 'supermarket': 'سوبرماركت', 'support': 'دعم/يدعم', 'suppose': 'يفترض',
+    'sure': 'متأكد', 'surprise': 'مفاجأة', 'surprised': 'متفاجئ', 'survey': 'استبيان',
+    'swim': 'يسبح', 'swimming': 'سباحة', 'table': 'طاولة/جدول', 'take': 'يأخذ',
+    'talk': 'يتحدث', 'tall': 'طويل', 'tape': 'شريط', 'target': 'هدف',
+    'task': 'مهمة', 'taste': 'طعم/يتذوق', 'taxi': 'سيارة أجرة', 'tea': 'شاي',
+    'teach': 'يعلّم', 'teacher': 'معلم', 'team': 'فريق', 'technology': 'تقنية',
+    'teenager': 'مراهق', 'telephone': 'هاتف', 'television': 'تلفاز', 'tell': 'يخبر',
+    'ten': 'عشرة', 'tennis': 'تنس', 'terrible': 'فظيع', 'test': 'اختبار',
+    'text': 'نص', 'than': 'من للمقارنة', 'thank': 'يشكر', 'that': 'ذلك',
+    'theatre': 'مسرح', 'their': 'لهم', 'them': 'لهم/إياهم', 'then': 'ثم',
+    'there': 'هناك', 'these': 'هؤلاء', 'they': 'هم', 'thick': 'سميك',
+    'thin': 'نحيف/رقيق', 'thing': 'شيء', 'think': 'يفكر/يعتقد', 'third': 'ثالث',
+    'thirsty': 'عطشان', 'this': 'هذا', 'those': 'أولئك', 'though': 'مع أن',
+    'thought': 'فكرة/فكر', 'thousand': 'ألف', 'three': 'ثلاثة', 'through': 'عبر',
+    'throw': 'يرمي', 'Thursday': 'الخميس', 'ticket': 'تذكرة', 'tidy': 'مرتب',
+    'tie': 'ربطة عنق/يربط', 'tiger': 'نمر', 'tight': 'ضيق', 'time': 'وقت',
+    'tired': 'متعب', 'title': 'عنوان', 'to': 'إلى', 'today': 'اليوم',
+    'together': 'معًا', 'toilet': 'مرحاض', 'tomato': 'طماطم', 'tomorrow': 'غدًا',
+    'tonight': 'الليلة', 'too': 'أيضًا/جدًا', 'tooth': 'سن', 'top': 'قمة/أعلى',
+    'total': 'مجموع', 'touch': 'يلمس', 'tour': 'جولة', 'tourist': 'سائح',
+    'towards': 'نحو', 'towel': 'منشفة', 'tower': 'برج', 'town': 'بلدة',
+    'toy': 'لعبة', 'traffic': 'حركة مرور', 'train': 'قطار', 'travel': 'يسافر',
+    'tree': 'شجرة', 'trip': 'رحلة', 'trousers': 'بنطلون', 'truck': 'شاحنة',
+    'true': 'صحيح', 'try': 'يحاول', 'Tuesday': 'الثلاثاء', 'turn': 'يدور/منعطف',
+    'twice': 'مرتين', 'two': 'اثنان', 'type': 'نوع/يكتب', 'ugly': 'قبيح',
+    'umbrella': 'مظلة', 'uncle': 'عم/خال', 'under': 'تحت', 'understand': 'يفهم',
+    'unfortunately': 'لسوء الحظ', 'uniform': 'زي موحد', 'unit': 'وحدة', 'university': 'جامعة',
+    'until': 'حتى', 'up': 'أعلى', 'upstairs': 'في الطابق العلوي', 'us': 'لنا/إيانا',
+    'use': 'يستخدم', 'useful': 'مفيد', 'user': 'مستخدم', 'usual': 'معتاد',
+    'usually': 'عادةً', 'vacation': 'عطلة', 'vegetable': 'خضار', 'very': 'جدًا',
+    'video': 'فيديو', 'village': 'قرية', 'visit': 'يزور', 'visitor': 'زائر',
+    'voice': 'صوت', 'wait': 'ينتظر', 'waiter': 'نادل', 'wake': 'يستيقظ',
+    'walk': 'يمشي', 'wall': 'جدار', 'want': 'يريد', 'war': 'حرب',
+    'warm': 'دافئ', 'wash': 'يغسل', 'watch': 'يشاهد/ساعة يد', 'water': 'ماء',
+    'wave': 'موجة/يلوح', 'way': 'طريقة/طريق', 'we': 'نحن', 'weak': 'ضعيف',
+    'wear': 'يلبس', 'weather': 'طقس', 'website': 'موقع إلكتروني', 'Wednesday': 'الأربعاء',
+    'week': 'أسبوع', 'weekend': 'عطلة نهاية الأسبوع', 'welcome': 'مرحبًا/يرحب', 'well': 'جيدًا/بئر',
+    'west': 'غرب', 'wet': 'مبتل', 'what': 'ماذا', 'wheel': 'عجلة',
+    'when': 'متى', 'where': 'أين', 'which': 'أي', 'while': 'بينما',
+    'white': 'أبيض', 'who': 'من', 'whole': 'كامل', 'why': 'لماذا',
+    'wide': 'واسع', 'wife': 'زوجة', 'wild': 'بري', 'will': 'سوف',
+    'win': 'يفوز', 'window': 'نافذة', 'wine': 'نبيذ', 'wing': 'جناح',
+    'winner': 'فائز', 'winter': 'شتاء', 'wish': 'يتمنى', 'with': 'مع',
+    'without': 'بدون', 'woman': 'امرأة', 'wonderful': 'رائع', 'wood': 'خشب',
+    'word': 'كلمة', 'work': 'عمل/يعمل', 'worker': 'عامل', 'world': 'عالم',
+    'worried': 'قلق', 'worry': 'يقلق', 'worse': 'أسوأ', 'worst': 'الأسوأ',
+    'would': 'سوف/كان سي', 'write': 'يكتب', 'writer': 'كاتب', 'wrong': 'خاطئ',
+    'year': 'سنة', 'yellow': 'أصفر', 'yes': 'نعم', 'yesterday': 'أمس',
+    'yet': 'بعد/مع ذلك', 'you': 'أنت', 'young': 'شاب/صغير', 'your': 'لك/خاصتك',
+    'yours': 'لك', 'zero': 'صفر', 'zoo': 'حديقة حيوان', 'absolute': 'مطلق',
+    'academic': 'أكاديمي', 'access': 'وصول/يصل', 'accompany': 'يرافق', 'account': 'حساب',
+    'accurate': 'دقيق', 'accuse': 'يتهم', 'acknowledge': 'يعترف/يقر', 'acquire': 'يكتسب',
+    'actual': 'فعلي', 'adapt': 'يتكيف/يكيّف', 'additional': 'إضافي', 'administration': 'إدارة',
+    'adopt': 'يتبنى/يعتمد', 'advance': 'يتقدم', 'advantage': 'ميزة', 'advertise': 'يعلن',
+    'affect': 'يؤثر', 'agency': 'وكالة', 'agenda': 'جدول أعمال', 'agent': 'وكيل',
+    'aggressive': 'عدواني', 'ahead': 'إلى الأمام', 'aid': 'مساعدة', 'alarm': 'إنذار/منبه',
+    'album': 'ألبوم', 'alcohol': 'كحول', 'alive': 'حي', 'allow': 'يسمح',
+    'almost': 'تقريبًا', 'alone': 'وحيد', 'along': 'على طول', 'already': 'بالفعل',
+    'alter': 'يغيّر', 'although': 'رغم أن', 'altogether': 'إجمالًا', 'among': 'بين',
+    'amount': 'كمية', 'analyse': 'يحلل', 'analysis': 'تحليل', 'ancient': 'قديم',
+    'anger': 'غضب', 'announce': 'يعلن', 'annual': 'سنوي', 'another': 'آخر',
+    'anxiety': 'قلق', 'apart': 'منفصل', 'apologize': 'يعتذر', 'apparent': 'ظاهر',
+    'appeal': 'استئناف/جاذبية', 'appearance': 'مظهر', 'apply': 'يطبق/يتقدم', 'appointment': 'موعد',
+    'appreciate': 'يقدّر', 'approach': 'يقترب/منهج', 'appropriate': 'مناسب', 'approval': 'موافقة',
+    'approve': 'يوافق', 'approximately': 'تقريبًا', 'architect': 'مهندس معماري', 'argue': 'يجادل',
+    'argument': 'حجة/جدال', 'arrange': 'يرتب', 'arrest': 'يعتقل', 'arrival': 'وصول',
+    'ashamed': 'خجلان', 'aspect': 'جانب', 'assess': 'يقيّم', 'assessment': 'تقييم',
+    'asset': 'أصل/ميزة', 'assign': 'يُسند', 'assist': 'يساعد', 'associate': 'يرتبط/شريك',
+    'assume': 'يفترض', 'atmosphere': 'أجواء/غلاف جوي', 'attach': 'يرفق/يثبت', 'attack': 'يهاجم',
+    'attempt': 'يحاول/محاولة', 'attend': 'يحضر', 'attitude': 'موقف/اتجاه', 'attract': 'يجذب',
+    'attraction': 'جذب/معلم سياحي', 'attractive': 'جذاب', 'audience': 'جمهور', 'author': 'مؤلف',
+    'authority': 'سلطة', 'automatic': 'تلقائي', 'available': 'متاح', 'average': 'متوسط',
+    'avoid': 'يتجنب', 'award': 'جائزة', 'aware': 'مدرك', 'awful': 'فظيع',
+    'background': 'خلفية', 'balance': 'توازن/رصيد', 'ban': 'يحظر', 'barrier': 'حاجز',
+    'base': 'قاعدة/أساس', 'basic': 'أساسي', 'basis': 'أساس', 'battle': 'معركة',
+    'beauty': 'جمال', 'behave': 'يتصرف', 'behaviour': 'سلوك', 'belief': 'اعتقاد',
+    'bell': 'جرس', 'belong': 'ينتمي', 'belt': 'حزام', 'benefit': 'فائدة',
+    'besides': 'إضافة إلى', 'bet': 'يراهن', 'beyond': 'ما وراء', 'biology': 'أحياء',
+    'bit': 'قليل/قطعة', 'blame': 'يلوم', 'blank': 'فارغ', 'blind': 'أعمى',
+    'block': 'كتلة/يحجب', 'blood': 'دم', 'blow': 'ينفخ/ضربة', 'board': 'لوح/مجلس',
+    'bomb': 'قنبلة', 'bond': 'رابطة', 'bone': 'عظم', 'bother': 'يزعج',
+    'brain': 'دماغ', 'branch': 'فرع', 'brand': 'علامة تجارية', 'brave': 'شجاع',
+    'breath': 'نَفَس', 'breathe': 'يتنفس', 'bridge': 'جسر', 'brief': 'موجز',
+    'bright': 'ساطع/ذكي', 'brilliant': 'رائع/لامع', 'broad': 'واسع', 'broadcast': 'بث',
+    'broken': 'مكسور', 'budget': 'ميزانية', 'bullet': 'رصاصة', 'burn': 'يحترق/يحرق',
+    'bury': 'يدفن', 'button': 'زر', 'calculate': 'يحسب', 'campaign': 'حملة',
+    'candidate': 'مرشح', 'capable': 'قادر', 'capacity': 'سعة/قدرة', 'capture': 'يأسر/يلتقط',
+    'care': 'رعاية/يهتم', 'careful': 'حذر', 'careless': 'مهمل', 'carpet': 'سجادة',
+    'case': 'حالة/قضية', 'cash': 'نقد', 'cast': 'يلقي/طاقم تمثيل', 'category': 'فئة',
+    'ceiling': 'سقف', 'celebration': 'احتفال', 'central': 'مركزي', 'ceremony': 'حفل/مراسم',
+    'certain': 'مؤكد/معين', 'chain': 'سلسلة', 'chairman': 'رئيس مجلس', 'championship': 'بطولة',
+    'channel': 'قناة', 'chapter': 'فصل', 'character': 'شخصية/حرف', 'charge': 'رسوم/يشحن/يتهم',
+    'charity': 'جمعية خيرية', 'chart': 'رسم بياني', 'chat': 'دردشة', 'chemical': 'كيميائي',
+    'chest': 'صدر/صندوق', 'chief': 'رئيسي/زعيم', 'choice': 'اختيار', 'civil': 'مدني',
+    'claim': 'يدعي/مطالبة', 'classic': 'كلاسيكي', 'clause': 'بند', 'client': 'عميل',
+    'climate': 'مناخ', 'clinic': 'عيادة', 'cloth': 'قماش', 'clue': 'دليل/تلميح',
+    'coach': 'مدرب/حافلة', 'coast': 'ساحل', 'code': 'رمز/كود', 'collapse': 'ينهار',
+    'colleague': 'زميل', 'collection': 'مجموعة', 'combine': 'يجمع', 'comedy': 'كوميديا',
+    'comfort': 'راحة', 'comfortable': 'مريح', 'command': 'أمر/يقود', 'comment': 'تعليق',
+    'commercial': 'تجاري', 'commit': 'يرتكب/يلتزم', 'committee': 'لجنة', 'communicate': 'يتواصل',
+    'community': 'مجتمع', 'compete': 'ينافس', 'complain': 'يشتكي', 'complaint': 'شكوى',
+    'complex': 'معقد', 'component': 'مكوّن', 'compose': 'يؤلف/يكوّن', 'concentrate': 'يركز',
+    'concept': 'مفهوم', 'concern': 'قلق/يخص', 'conclude': 'يستنتج/يختتم', 'conclusion': 'استنتاج',
+    'conduct': 'يجري/سلوك', 'conference': 'مؤتمر', 'confidence': 'ثقة', 'confident': 'واثق',
+    'confirm': 'يؤكد', 'conflict': 'صراع', 'confuse': 'يربك', 'connect': 'يربط',
+    'conscious': 'واعٍ', 'consequence': 'عاقبة', 'conservative': 'محافظ', 'consider': 'يعتبر/يفكر',
+    'consist': 'يتكون', 'constant': 'ثابت', 'construct': 'يبني', 'consult': 'يستشير',
+    'contact': 'اتصال', 'contain': 'يحتوي', 'content': 'محتوى/راضٍ', 'contest': 'مسابقة',
+    'context': 'سياق', 'contract': 'عقد', 'contrast': 'تباين', 'contribute': 'يساهم',
+    'control': 'سيطرة/يتحكم', 'convenient': 'مناسب/مريح', 'conversation': 'محادثة', 'convert': 'يحوّل',
+    'convince': 'يقنع', 'cope': 'يتعامل', 'copy': 'نسخة/ينسخ', 'core': 'جوهر',
+    'corner': 'زاوية', 'corporate': 'مؤسسي', 'cotton': 'قطن', 'council': 'مجلس',
+    'count': 'يعدّ', 'county': 'مقاطعة', 'couple': 'زوجان/قليل', 'courage': 'شجاعة',
+    'court': 'محكمة/ملعب', 'cover': 'يغطي', 'crash': 'تحطم', 'creative': 'مبدع',
+    'creature': 'مخلوق', 'credit': 'ائتمان/فضل', 'crew': 'طاقم', 'crime': 'جريمة',
+    'criminal': 'مجرم/جنائي', 'crisis': 'أزمة', 'criterion': 'معيار', 'critic': 'ناقد',
+    'critical': 'حرج/نقدي', 'crop': 'محصول', 'crowd': 'حشد', 'crucial': 'حاسم',
+    'cruel': 'قاسٍ', 'curious': 'فضولي', 'current': 'حالي/تيار', 'curve': 'منحنى',
+    'custom': 'عادة/مخصص', 'cycle': 'دورة/دراجة', 'daily': 'يومي', 'damage': 'ضرر',
+    'dare': 'يجرؤ', 'data': 'بيانات', 'deadline': 'موعد نهائي', 'deal': 'صفقة/يتعامل',
+    'debate': 'مناظرة', 'debt': 'دين', 'decade': 'عقد', 'declare': 'يعلن',
+    'decline': 'يرفض/ينخفض', 'decorate': 'يزين', 'decrease': 'ينقص', 'deep': 'عميق',
+    'defeat': 'يهزم', 'defence': 'دفاع', 'defend': 'يدافع', 'define': 'يعرّف',
+    'definite': 'مؤكد', 'definitely': 'بالتأكيد', 'delay': 'تأخير', 'deliver': 'يسلّم',
+    'delivery': 'تسليم', 'demand': 'طلب/يطالب', 'democracy': 'ديمقراطية', 'demonstrate': 'يُظهر/يتظاهر',
+    'deny': 'ينكر', 'department': 'قسم', 'depend': 'يعتمد', 'deposit': 'وديعة',
+    'depression': 'اكتئاب/ركود', 'derive': 'يشتق', 'deserve': 'يستحق', 'desire': 'رغبة',
+    'despite': 'رغم', 'destroy': 'يدمر', 'detect': 'يكتشف', 'determine': 'يحدد',
+    'develop': 'يطوّر', 'device': 'جهاز', 'diagram': 'رسم توضيحي', 'dialogue': 'حوار',
+    'diamond': 'ألماس', 'differ': 'يختلف', 'difficulty': 'صعوبة', 'digital': 'رقمي',
+    'direct': 'مباشر/يوجّه', 'disability': 'إعاقة', 'disadvantage': 'عيب', 'disappear': 'يختفي',
+    'disaster': 'كارثة', 'discipline': 'انضباط', 'discount': 'خصم', 'disease': 'مرض',
+    'dishonest': 'غير أمين', 'dismiss': 'يرفض/يفصل', 'display': 'عرض', 'distance': 'مسافة',
+    'distinct': 'مميز', 'distribute': 'يوزع', 'district': 'حي/منطقة', 'divide': 'يقسم',
+    'document': 'وثيقة', 'domestic': 'محلي/منزلي', 'dominate': 'يسيطر', 'donate': 'يتبرع',
+    'dose': 'جرعة', 'double': 'مزدوج/ضعف', 'doubt': 'شك', 'download': 'ينزّل',
+    'dozen': 'دستة', 'draft': 'مسودة', 'drama': 'دراما', 'dramatic': 'درامي',
+    'dream': 'حلم', 'drop': 'يسقط/قطرة', 'drug': 'دواء/مخدر', 'due': 'مستحق/بسبب',
+    'dull': 'ممل/باهت', 'duty': 'واجب', 'earn': 'يكسب', 'ease': 'سهولة',
+    'easily': 'بسهولة', 'economic': 'اقتصادي', 'economy': 'اقتصاد', 'edition': 'طبعة',
+    'editor': 'محرر', 'educate': 'يعلّم', 'educated': 'متعلم', 'effective': 'فعال',
+    'efficient': 'كفء', 'effort': 'جهد', 'elderly': 'مسن', 'elect': 'ينتخب',
+    'election': 'انتخاب', 'electric': 'كهربائي', 'electrical': 'كهربائي', 'electricity': 'كهرباء',
+    'electronic': 'إلكتروني', 'element': 'عنصر', 'elsewhere': 'في مكان آخر', 'embarrassed': 'محرج',
+    'emergency': 'طوارئ', 'emotion': 'عاطفة', 'emphasis': 'تركيز', 'emphasize': 'يؤكد',
+    'employ': 'يوظف', 'employee': 'موظف', 'employer': 'صاحب عمل', 'employment': 'توظيف',
+    'enable': 'يمكّن', 'encounter': 'يواجه/لقاء', 'encourage': 'يشجع', 'engage': 'ينخرط/يخطب',
+    'enhance': 'يعزز', 'enormous': 'ضخم', 'ensure': 'يضمن', 'entertainment': 'ترفيه',
+    'enthusiasm': 'حماس', 'entire': 'كامل', 'entry': 'دخول/إدخال', 'equal': 'مساوٍ',
+    'equipment': 'معدات', 'error': 'خطأ', 'escape': 'يهرب', 'especially': 'خصوصًا',
+    'essay': 'مقال', 'essential': 'أساسي', 'establish': 'يؤسس', 'estate': 'عقار/تركة',
+    'estimate': 'يقدّر', 'ethnic': 'عرقي', 'evaluate': 'يقيّم', 'eventually': 'في النهاية',
+    'evidence': 'دليل', 'evil': 'شر', 'exact': 'دقيق', 'exactly': 'بالضبط',
+    'examine': 'يفحص', 'exceed': 'يتجاوز', 'exchange': 'تبادل', 'excite': 'يثير',
+    'excitement': 'إثارة', 'excuse': 'عذر', 'executive': 'تنفيذي', 'exhibit': 'يعرض',
+    'exhibition': 'معرض', 'exist': 'يوجد', 'expand': 'يتوسع', 'expect': 'يتوقع',
+    'expense': 'مصروف', 'experience': 'خبرة', 'experiment': 'تجربة', 'expert': 'خبير',
+    'explode': 'ينفجر', 'explore': 'يستكشف', 'explosion': 'انفجار', 'export': 'يصدر',
+    'expose': 'يكشف', 'express': 'يعبّر', 'expression': 'تعبير', 'extend': 'يمتد',
+    'extent': 'مدى', 'external': 'خارجي', 'extreme': 'شديد/أقصى', 'facility': 'منشأة',
+    'factor': 'عامل', 'fade': 'يتلاشى', 'failure': 'فشل', 'fair': 'عادل/معرض',
+    'faith': 'إيمان', 'familiar': 'مألوف', 'fancy': 'فاخر/يرغب', 'fashion': 'موضة',
+    'fashionable': 'عصري', 'fault': 'خطأ/عيب', 'favour': 'معروف/يفضل', 'fear': 'خوف',
+    'feature': 'ميزة', 'federal': 'اتحادي', 'fee': 'رسوم', 'feed': 'يطعم',
+    'fellow': 'زميل', 'female': 'أنثى', 'fence': 'سياج', 'fever': 'حمى',
+    'fiction': 'خيال', 'figure': 'شكل/رقم/شخصية', 'file': 'ملف', 'finance': 'تمويل',
+    'financial': 'مالي', 'firm': 'شركة/ثابت', 'fitness': 'لياقة', 'fix': 'يصلح',
+    'flame': 'لهب', 'flash': 'وميض', 'flexible': 'مرن', 'float': 'يطفو',
+    'flood': 'فيضان', 'flour': 'دقيق', 'flow': 'تدفق', 'flu': 'إنفلونزا',
+    'focus': 'تركيز', 'fold': 'يطوي', 'folk': 'شعبي', 'following': 'التالي',
+    'fond': 'مولع', 'fool': 'أحمق', 'forbid': 'يمنع', 'force': 'قوة/يجبر',
+    'forecast': 'توقع', 'forgive': 'يسامح', 'formal': 'رسمي', 'former': 'سابق',
+    'formula': 'صيغة', 'fortune': 'ثروة/حظ', 'forward': 'إلى الأمام', 'found': 'يؤسس/وجد',
+    'foundation': 'أساس/مؤسسة', 'frame': 'إطار', 'freeze': 'يتجمد', 'frequency': 'تكرار',
+    'frequent': 'متكرر', 'frequently': 'كثيرًا', 'friendship': 'صداقة', 'frighten': 'يخيف',
+    'frightened': 'خائف', 'frozen': 'مجمد', 'fuel': 'وقود', 'function': 'وظيفة/يعمل',
+    'fund': 'صندوق/يمول', 'fundamental': 'أساسي', 'funeral': 'جنازة', 'fur': 'فراء',
+    'furious': 'غاضب جدًا', 'further': 'أبعد/إضافي', 'gain': 'يكسب', 'gallery': 'معرض',
+    'gap': 'فجوة', 'garage': 'مرآب', 'gate': 'بوابة', 'gather': 'يجمع',
+    'generate': 'يولّد', 'generation': 'جيل', 'generous': 'كريم', 'gentle': 'لطيف',
+    'genuine': 'حقيقي', 'gesture': 'إيماءة', 'ghost': 'شبح', 'giant': 'عملاق',
+    'glad': 'مسرور', 'glance': 'نظرة سريعة', 'global': 'عالمي', 'glove': 'قفاز',
+    'golden': 'ذهبي', 'goods': 'بضائع', 'govern': 'يحكم', 'grab': 'يمسك',
+    'grade': 'درجة/صف', 'gradual': 'تدريجي', 'graduate': 'خريج/يتخرج', 'grain': 'حبة/حبوب',
+    'grant': 'منحة/يمنح', 'grateful': 'ممتن', 'grave': 'قبر/خطير', 'greet': 'يحيي',
+    'grief': 'حزن', 'grip': 'قبضة', 'grocery': 'بقالة', 'ground': 'أرض',
+    'guarantee': 'ضمان', 'guard': 'حارس', 'guilty': 'مذنب', 'habit': 'عادة',
+    'handle': 'يتعامل/مقبض', 'hang': 'يعلق', 'hardly': 'بالكاد', 'harm': 'ضرر',
+    'harmful': 'ضار', 'headache': 'صداع', 'headline': 'عنوان رئيسي', 'heal': 'يشفي',
+    'hearing': 'سمع/جلسة', 'heaven': 'سماء/جنة', 'heel': 'كعب', 'height': 'ارتفاع',
+    'helicopter': 'مروحية', 'hell': 'جحيم', 'helmet': 'خوذة', 'helpful': 'مفيد',
+    'hesitate': 'يتردد', 'hide': 'يختبئ/يخفي', 'highlight': 'يبرز', 'highly': 'جدًا',
+    'highway': 'طريق سريع', 'hire': 'يوظف/يستأجر', 'historic': 'تاريخي', 'historical': 'تاريخي',
+    'hole': 'ثقب', 'hollow': 'مجوف', 'holy': 'مقدس', 'honest': 'أمين',
+    'honour': 'شرف', 'hook': 'خطاف', 'hopefully': 'على أمل', 'horrible': 'فظيع',
+    'horror': 'رعب', 'host': 'مضيف', 'household': 'أسرة/منزلي', 'housing': 'سكن',
+    'humour': 'فكاهة', 'hunt': 'يصطاد', 'hurry': 'يستعجل', 'hurt': 'يؤلم/يجرح',
+    'ideal': 'مثالي', 'identity': 'هوية', 'ignore': 'يتجاهل', 'illegal': 'غير قانوني',
+    'illustrate': 'يوضح', 'image': 'صورة', 'imagination': 'خيال', 'immediate': 'فوري',
+    'immigrant': 'مهاجر', 'immune': 'مناعي', 'impact': 'تأثير', 'implement': 'ينفذ',
+    'imply': 'يعني ضمنًا', 'import': 'يستورد', 'impose': 'يفرض', 'impress': 'يثير الإعجاب',
+    'impression': 'انطباع', 'impressive': 'مبهر', 'incident': 'حادثة', 'income': 'دخل',
+    'indeed': 'حقًا', 'independent': 'مستقل', 'indicate': 'يشير', 'individual': 'فرد/فردي',
+    'industrial': 'صناعي', 'industry': 'صناعة', 'infection': 'عدوى', 'influence': 'تأثير',
+    'ingredient': 'مكوّن', 'initial': 'أولي', 'initially': 'في البداية', 'injure': 'يجرح',
+    'injury': 'إصابة', 'inner': 'داخلي', 'innocent': 'بريء', 'inquiry': 'استفسار',
+    'insert': 'يدخل', 'insight': 'بصيرة', 'insist': 'يصر', 'inspire': 'يلهم',
+    'install': 'يثبت', 'instance': 'مثال/حالة', 'instant': 'فوري', 'institution': 'مؤسسة',
+    'insurance': 'تأمين', 'intelligence': 'ذكاء', 'intelligent': 'ذكي', 'intend': 'ينوي',
+    'intense': 'شديد', 'intention': 'نية', 'interact': 'يتفاعل', 'internal': 'داخلي',
+    'interpret': 'يفسر', 'interrupt': 'يقاطع', 'interval': 'فاصل', 'invention': 'اختراع',
+    'invest': 'يستثمر', 'investigate': 'يحقق', 'investment': 'استثمار', 'involve': 'يشمل/يتضمن',
+    'iron': 'حديد/يكوي', 'item': 'عنصر', 'jail': 'سجن', 'joint': 'مشترك/مفصل',
+    'journal': 'مجلة/يوميات', 'joy': 'فرح', 'judge': 'قاضٍ/يحكم', 'judgment': 'حكم',
+    'junior': 'أصغر/مبتدئ', 'jury': 'هيئة محلفين', 'justice': 'عدالة', 'justify': 'يبرر',
+    'keen': 'متحمس', 'kidney': 'كلية', 'kingdom': 'مملكة', 'kiss': 'قبلة',
+    'knock': 'يطرق', 'label': 'ملصق', 'labour': 'عمل/عمال', 'lack': 'نقص',
+    'ladder': 'سلم', 'landscape': 'منظر طبيعي', 'lane': 'ممر', 'largely': 'إلى حد كبير',
+    'laser': 'ليزر', 'latest': 'الأحدث', 'latter': 'الأخير من اثنين', 'launch': 'يطلق',
+    'layer': 'طبقة', 'leadership': 'قيادة', 'leaf': 'ورقة شجر', 'league': 'دوري',
+    'lean': 'يميل/نحيف', 'leather': 'جلد', 'lecture': 'محاضرة', 'legal': 'قانوني',
+    'leisure': 'ترفيه', 'length': 'طول', 'lens': 'عدسة', 'less': 'أقل',
+    'liberty': 'حرية', 'licence': 'رخصة', 'lid': 'غطاء', 'lifestyle': 'نمط حياة',
+    'lifetime': 'عمر', 'limit': 'حد', 'limited': 'محدود', 'link': 'رابط',
+    'liquid': 'سائل', 'literature': 'أدب', 'load': 'حمل/يحمّل', 'loan': 'قرض',
+    'locate': 'يحدد موقع', 'location': 'موقع', 'lock': 'قفل', 'log': 'سجل/جذع',
+    'lonely': 'وحيد', 'loose': 'فضفاض', 'lord': 'سيد', 'loss': 'خسارة',
+    'loud': 'عالي الصوت', 'lovely': 'جميل', 'lover': 'عاشق', 'lower': 'أدنى/يخفض',
+    'loyal': 'وفي', 'lung': 'رئة', 'luxury': 'رفاهية', 'mad': 'غاضب/مجنون',
+    'magic': 'سحر', 'mail': 'بريد', 'maintain': 'يحافظ', 'major': 'رئيسي',
+    'majority': 'أغلبية', 'manage': 'يدير', 'management': 'إدارة', 'manner': 'طريقة/أسلوب',
+    'manufacture': 'يصنع', 'margin': 'هامش', 'mark': 'علامة', 'marriage': 'زواج',
+    'marry': 'يتزوج', 'mask': 'قناع', 'mass': 'كتلة', 'master': 'سيد/يتقن',
+    'mate': 'رفيق', 'maximum': 'الحد الأقصى', 'mayor': 'عمدة', 'measure': 'يقيس/إجراء',
+    'mechanic': 'ميكانيكي', 'media': 'إعلام', 'medical': 'طبي', 'medicine': 'دواء/طب',
+    'medium': 'متوسط/وسيط', 'melt': 'يذوب', 'membership': 'عضوية', 'mental': 'عقلي',
+    'mention': 'يذكر', 'mere': 'مجرد', 'mess': 'فوضى', 'mild': 'معتدل',
+    'military': 'عسكري', 'mill': 'مطحنة/مصنع', 'minimum': 'الحد الأدنى', 'minister': 'وزير',
+    'minor': 'ثانوي/قاصر', 'miracle': 'معجزة', 'missile': 'صاروخ', 'mission': 'مهمة',
+    'mixed': 'مختلط', 'mixture': 'خليط', 'mode': 'وضع', 'modest': 'متواضع',
+    'monitor': 'يراقب/شاشة', 'mood': 'مزاج', 'moral': 'أخلاقي', 'moreover': 'علاوة على ذلك',
+    'mortgage': 'رهن عقاري', 'mostly': 'غالبًا', 'motion': 'حركة', 'motivate': 'يحفز',
+    'motor': 'محرك', 'mount': 'يصعد/يركب', 'multiple': 'متعدد', 'muscle': 'عضلة',
+    'musical': 'موسيقي', 'mystery': 'غموض', 'myth': 'أسطورة', 'naked': 'عارٍ',
+    'narrow': 'ضيق', 'nation': 'أمة', 'national': 'وطني', 'native': 'أصلي',
+    'naturally': 'طبيعيًا', 'nearby': 'قريب', 'neat': 'مرتب', 'necessarily': 'بالضرورة',
+    'negative': 'سلبي', 'negotiate': 'يتفاوض', 'neither': 'لا هذا ولا ذاك', 'nerve': 'عصب',
+    'nervous': 'متوتر', 'net': 'شبكة/صافي', 'network': 'شبكة', 'nevertheless': 'مع ذلك',
+    'nightmare': 'كابوس', 'noble': 'نبيل', 'nod': 'يومئ', 'nonetheless': 'مع ذلك',
+    'nor': 'ولا', 'normally': 'عادةً', 'northern': 'شمالي', 'notion': 'فكرة',
+    'novel': 'رواية/جديد', 'nuclear': 'نووي', 'numerous': 'عديد', 'obey': 'يطيع',
+    'objective': 'هدف/موضوعي', 'obligation': 'التزام', 'observation': 'ملاحظة', 'observe': 'يلاحظ',
+    'obtain': 'يحصل على', 'obvious': 'واضح', 'obviously': 'بوضوح', 'occasion': 'مناسبة',
+    'occasionally': 'أحيانًا', 'occupation': 'مهنة', 'occupy': 'يحتل/يشغل', 'occur': 'يحدث',
+    'odd': 'غريب/فردي', 'offence': 'مخالفة/إساءة', 'offend': 'يسيء', 'offensive': 'مسيء/هجومي',
+    'official': 'رسمي/مسؤول', 'onto': 'إلى على', 'operate': 'يشغّل', 'operation': 'عملية',
+    'opponent': 'خصم', 'opportunity': 'فرصة', 'oppose': 'يعارض', 'opposition': 'معارضة',
+    'optimistic': 'متفائل', 'ordinary': 'عادي', 'organ': 'عضو', 'organic': 'عضوي',
+    'organization': 'منظمة', 'organize': 'ينظم', 'origin': 'أصل', 'original': 'أصلي',
+    'originally': 'أصلًا', 'otherwise': 'وإلا', 'ought': 'ينبغي', 'outcome': 'نتيجة',
+    'outer': 'خارجي', 'outline': 'مخطط', 'output': 'مخرجات', 'outstanding': 'بارز/متميز',
+    'oven': 'فرن', 'overall': 'إجمالي', 'overcome': 'يتغلب', 'owe': 'يدين',
+    'owner': 'مالك', 'pace': 'وتيرة/خطوة', 'pack': 'حزمة/يحزم', 'package': 'طرد',
+    'painful': 'مؤلم', 'pale': 'شاحب', 'panel': 'لوحة/لجنة', 'panic': 'ذعر',
+    'parade': 'عرض', 'parallel': 'موازٍ', 'parcel': 'طرد', 'parking': 'موقف سيارات',
+    'partially': 'جزئيًا', 'participate': 'يشارك', 'particular': 'معين', 'particularly': 'خصوصًا',
+    'partly': 'جزئيًا', 'passage': 'ممر/فقرة', 'passenger': 'راكب', 'passion': 'شغف',
+    'path': 'مسار', 'patient': 'مريض/صبور', 'pattern': 'نمط', 'pause': 'توقف مؤقت',
+    'payment': 'دفع', 'peace': 'سلام', 'peak': 'قمة', 'peer': 'زميل/نظير',
+    'penalty': 'عقوبة', 'pension': 'معاش', 'per': 'لكل', 'percentage': 'نسبة مئوية',
+    'perception': 'إدراك', 'perform': 'يؤدي', 'performance': 'أداء', 'permanent': 'دائم',
+    'permit': 'تصريح/يسمح', 'personality': 'شخصية', 'personally': 'شخصيًا', 'perspective': 'منظور',
+    'persuade': 'يقنع', 'phase': 'مرحلة', 'philosophy': 'فلسفة', 'photographer': 'مصور',
+    'photography': 'تصوير', 'physical': 'جسدي/فيزيائي', 'physician': 'طبيب', 'pile': 'كومة',
+    'pill': 'حبة دواء', 'pilot': 'طيار', 'pipe': 'أنبوب', 'pitch': 'ملعب/نبرة',
+    'plain': 'واضح/سهل', 'platform': 'منصة', 'pleasant': 'لطيف', 'pleasure': 'متعة',
+    'plenty': 'وفرة', 'plot': 'حبكة/مؤامرة', 'plus': 'زائد', 'poem': 'قصيدة',
+    'poet': 'شاعر', 'poetry': 'شعر', 'poison': 'سم', 'policy': 'سياسة',
+    'polish': 'يلمع/بولندي', 'political': 'سياسي', 'politician': 'سياسي', 'politics': 'سياسة',
+    'pollution': 'تلوث', 'pop': 'موسيقى شعبية', 'popularity': 'شعبية', 'population': 'سكان',
+    'port': 'ميناء', 'pose': 'يطرح/وضعية', 'position': 'موقف/منصب', 'positive': 'إيجابي',
+    'possess': 'يمتلك', 'possibility': 'إمكانية', 'possibly': 'ربما', 'pot': 'وعاء',
+    'potential': 'محتمل/إمكانات', 'pour': 'يصب', 'poverty': 'فقر', 'powder': 'مسحوق',
+    'powerful': 'قوي', 'practical': 'عملي', 'praise': 'مدح', 'pray': 'يصلي',
+    'prayer': 'صلاة', 'precise': 'دقيق', 'predict': 'يتنبأ', 'pregnant': 'حامل',
+    'premise': 'فرضية/مبنى', 'premium': 'قسط/مميز', 'preparation': 'تحضير', 'presence': 'حضور',
+    'preserve': 'يحفظ', 'press': 'يضغط/صحافة', 'pressure': 'ضغط', 'pretend': 'يتظاهر',
+    'prevent': 'يمنع', 'previous': 'سابق', 'previously': 'سابقًا', 'priest': 'كاهن',
+    'primarily': 'أساسًا', 'primary': 'أساسي', 'prime': 'رئيسي', 'principal': 'رئيسي/مدير',
+    'principle': 'مبدأ', 'prior': 'سابق', 'priority': 'أولوية', 'prison': 'سجن',
+    'prisoner': 'سجين', 'privacy': 'خصوصية', 'private': 'خاص', 'prize': 'جائزة',
+    'procedure': 'إجراء', 'process': 'عملية', 'produce': 'ينتج', 'producer': 'منتج',
+    'profession': 'مهنة', 'professional': 'مهني', 'professor': 'أستاذ', 'profit': 'ربح',
+    'progress': 'تقدم', 'promote': 'يروج/يرقي', 'prompt': 'سريع/يحث', 'proof': 'دليل',
+    'proper': 'مناسب', 'properly': 'بشكل صحيح', 'property': 'ملكية/عقار', 'proposal': 'اقتراح',
+    'propose': 'يقترح', 'prospect': 'احتمال/منظر', 'protection': 'حماية', 'protest': 'احتجاج',
+    'proud': 'فخور', 'prove': 'يثبت', 'psychology': 'علم نفس', 'publication': 'نشر',
+    'publish': 'ينشر', 'punish': 'يعاقب', 'punishment': 'عقوبة', 'purchase': 'يشتري',
+    'pure': 'نقي', 'purpose': 'غرض', 'pursue': 'يسعى/يطارد', 'qualify': 'يتأهل',
+    'quantity': 'كمية', 'questionnaire': 'استبيان', 'queue': 'طابور', 'quit': 'يترك',
+    'quote': 'اقتباس', 'racial': 'عرقي', 'radical': 'جذري', 'range': 'نطاق',
+    'rapid': 'سريع', 'rapidly': 'بسرعة', 'rare': 'نادر', 'rarely': 'نادرًا',
+    'rate': 'معدل', 'rather': 'بدلًا/إلى حد ما', 'raw': 'خام', 'reach': 'يصل',
+    'react': 'يتفاعل', 'reaction': 'رد فعل', 'realistic': 'واقعي', 'reality': 'واقع',
+    'realize': 'يدرك', 'reasonable': 'معقول', 'recall': 'يتذكر/يستدعي', 'reception': 'استقبال',
+    'recognition': 'اعتراف/تمييز', 'recognize': 'يتعرف', 'recommend': 'يوصي', 'recommendation': 'توصية',
+    'recovery': 'تعافٍ', 'recruit': 'يوظف/مجند', 'reference': 'مرجع', 'reflect': 'يعكس',
+    'reform': 'إصلاح', 'refugee': 'لاجئ', 'refuse': 'يرفض', 'regard': 'يعتبر/اعتبار',
+    'region': 'منطقة', 'regional': 'إقليمي', 'register': 'يسجل', 'regular': 'منتظم',
+    'regularly': 'بانتظام', 'regulate': 'ينظم', 'regulation': 'لائحة', 'reinforce': 'يعزز',
+    'reject': 'يرفض', 'relate': 'يرتبط', 'relation': 'علاقة', 'relationship': 'علاقة',
+    'relative': 'قريب/نسبي', 'release': 'يطلق/إصدار', 'relevant': 'ذو صلة', 'relief': 'ارتياح/إغاثة',
+    'religion': 'دين', 'religious': 'ديني', 'rely': 'يعتمد', 'remain': 'يبقى',
+    'remark': 'ملاحظة', 'remarkable': 'لافت', 'remind': 'يذكّر', 'remote': 'بعيد/عن بُعد',
+    'repeatedly': 'مرارًا', 'represent': 'يمثل', 'representative': 'ممثل', 'reputation': 'سمعة',
+    'request': 'طلب', 'require': 'يتطلب', 'requirement': 'متطلب', 'rescue': 'ينقذ',
+    'research': 'بحث', 'resemble': 'يشبه', 'reservation': 'حجز', 'resident': 'مقيم',
+    'resist': 'يقاوم', 'resolution': 'قرار/دقة', 'resolve': 'يحل/يعزم', 'resort': 'منتجع/يلجأ',
+    'resource': 'مورد', 'respect': 'احترام', 'respond': 'يرد', 'response': 'رد',
+    'responsibility': 'مسؤولية', 'responsible': 'مسؤول', 'restore': 'يستعيد', 'restrict': 'يقيد',
+    'restriction': 'قيد', 'retain': 'يحتفظ', 'retire': 'يتقاعد', 'retirement': 'تقاعد',
+    'reveal': 'يكشف', 'revenue': 'إيراد', 'review': 'مراجعة', 'revise': 'يراجع',
+    'revolution': 'ثورة', 'reward': 'مكافأة', 'rhythm': 'إيقاع', 'rid': 'يتخلص',
+    'ridiculous': 'سخيف', 'risk': 'مخاطرة', 'ritual': 'طقس', 'robot': 'روبوت',
+    'rocket': 'صاروخ', 'romance': 'رومانسية', 'romantic': 'رومانسي', 'root': 'جذر',
+    'rope': 'حبل', 'rough': 'خشن/تقريبي', 'roughly': 'تقريبًا', 'routine': 'روتين',
+    'row': 'صف', 'royal': 'ملكي', 'rub': 'يفرك', 'rude': 'وقح',
+    'rugby': 'رغبي', 'ruin': 'يدمر', 'rural': 'ريفي', 'rush': 'يندفع',
+    'salary': 'راتب', 'sample': 'عينة', 'sanction': 'عقوبة/موافقة', 'satellite': 'قمر صناعي',
+    'satisfaction': 'رضا', 'satisfied': 'راضٍ', 'satisfy': 'يرضي', 'scale': 'مقياس',
+    'scan': 'يمسح', 'scared': 'خائف', 'scenario': 'سيناريو', 'schedule': 'جدول',
+    'scheme': 'مخطط', 'scholar': 'عالِم/طالب منحة', 'scholarship': 'منحة', 'scientific': 'علمي',
+    'scope': 'نطاق', 'scratch': 'يخدش', 'scream': 'يصرخ', 'screen': 'شاشة',
+    'script': 'نص', 'sector': 'قطاع', 'secure': 'آمن', 'security': 'أمن',
+    'seed': 'بذرة', 'seek': 'يسعى', 'select': 'يختار', 'selection': 'اختيار',
+    'self': 'ذات', 'senior': 'كبير/أقدم', 'sense': 'حس/معنى', 'sensitive': 'حساس',
+    'separate': 'منفصل/يفصل', 'sequence': 'تسلسل', 'series': 'سلسلة', 'servant': 'خادم',
+    'session': 'جلسة', 'settle': 'يستقر/يسوي', 'severe': 'شديد', 'sexual': 'جنسي',
+    'shade': 'ظل', 'shadow': 'ظل', 'shallow': 'ضحل', 'sharp': 'حاد',
+    'shell': 'صدفة/قذيفة', 'shelter': 'مأوى', 'shift': 'تحول/نوبة', 'shiny': 'لامع',
+    'shock': 'صدمة', 'shocked': 'مصدوم', 'shoot': 'يطلق النار', 'shore': 'شاطئ',
+    'shortage': 'نقص', 'shortly': 'قريبًا', 'shot': 'طلقة/لقطة', 'shy': 'خجول',
+    'signal': 'إشارة', 'significance': 'أهمية', 'significant': 'مهم', 'significantly': 'بشكل كبير',
+    'silence': 'صمت', 'silent': 'صامت', 'silk': 'حرير', 'silly': 'سخيف',
+    'similarly': 'بالمثل', 'simply': 'ببساطة', 'sincere': 'صادق', 'sink': 'يغرق/حوض',
+    'situation': 'وضع', 'skilled': 'ماهر', 'slave': 'عبد', 'slice': 'شريحة',
+    'slide': 'ينزلق/شريحة', 'slight': 'طفيف', 'slightly': 'قليلًا', 'slip': 'ينزلق',
+    'slope': 'منحدر', 'smart': 'ذكي', 'smooth': 'ناعم/سلس', 'snap': 'يلتقط/ينكسر',
+    'society': 'مجتمع', 'solar': 'شمسي', 'soldier': 'جندي', 'solid': 'صلب',
+    'solution': 'حل', 'solve': 'يحل', 'somehow': 'بطريقة ما', 'sometime': 'في وقت ما',
+    'somewhat': 'إلى حد ما', 'somewhere': 'في مكان ما', 'sophisticated': 'متطور', 'soul': 'روح',
+    'source': 'مصدر', 'southern': 'جنوبي', 'spare': 'احتياطي', 'specialist': 'أخصائي',
+    'specialize': 'يتخصص', 'species': 'نوع/فصيلة', 'specific': 'محدد', 'specifically': 'تحديدًا',
+    'spice': 'بهار', 'spicy': 'حار', 'spin': 'يدور', 'spirit': 'روح',
+    'spiritual': 'روحي', 'split': 'ينقسم', 'spokesman': 'متحدث', 'spot': 'بقعة/مكان',
+    'spread': 'ينتشر', 'stable': 'مستقر', 'staff': 'موظفون', 'stage': 'مرحلة/مسرح',
+    'stair': 'درجة', 'stake': 'حصة/رهان', 'standard': 'معيار', 'stare': 'يحدق',
+    'state': 'دولة/حالة', 'statement': 'بيان', 'statistic': 'إحصائية', 'status': 'حالة',
+    'steady': 'ثابت', 'steam': 'بخار', 'steel': 'فولاذ', 'steep': 'شديد الانحدار',
+    'stem': 'ساق/ينبع', 'stick': 'عصا/يلتصق', 'stir': 'يقلب', 'stock': 'مخزون/أسهم',
+    'stomach': 'معدة', 'stone': 'حجر', 'storage': 'تخزين', 'strain': 'إجهاد',
+    'stranger': 'غريب', 'strategic': 'استراتيجي', 'strategy': 'استراتيجية', 'stream': 'تيار/جدول',
+    'strength': 'قوة', 'strengthen': 'يقوي', 'stress': 'ضغط', 'stretch': 'يمتد',
+    'strict': 'صارم', 'strike': 'إضراب/يضرب', 'string': 'خيط', 'strip': 'شريط/يجرد',
+    'stroke': 'ضربة/سكتة', 'structure': 'بنية', 'struggle': 'كفاح', 'studio': 'استوديو',
+    'stuff': 'أشياء', 'stupid': 'غبي', 'submit': 'يقدم', 'substance': 'مادة',
+    'substantial': 'كبير', 'succeed': 'ينجح', 'successfully': 'بنجاح', 'sudden': 'مفاجئ',
+    'suffer': 'يعاني', 'suggestion': 'اقتراح', 'suitable': 'مناسب', 'suitcase': 'حقيبة سفر',
+    'sum': 'مجموع', 'summary': 'ملخص', 'super': 'رائع', 'supply': 'إمداد',
+    'supporter': 'مؤيد', 'supreme': 'أعلى', 'surface': 'سطح', 'surgery': 'جراحة',
+    'surprising': 'مفاجئ', 'surround': 'يحيط', 'survive': 'ينجو', 'survivor': 'ناجٍ',
+    'suspect': 'يشتبه', 'swear': 'يقسم', 'sweat': 'عرق', 'sweep': 'يكنس',
+    'sweet': 'حلو', 'switch': 'مفتاح/يبدل', 'symbol': 'رمز', 'sympathy': 'تعاطف',
+    'symptom': 'عرض', 'system': 'نظام', 'tackle': 'يعالج/يتصدى', 'tactic': 'تكتيك',
+    'tail': 'ذيل', 'tale': 'حكاية', 'talent': 'موهبة', 'talented': 'موهوب',
+    'tank': 'خزان/دبابة', 'tap': 'صنبور/ينقر', 'tax': 'ضريبة', 'tear': 'دمعة/يمزق',
+    'technical': 'تقني', 'technique': 'تقنية', 'teenage': 'مراهق', 'telescope': 'تلسكوب',
+    'temporary': 'مؤقت', 'tend': 'يميل', 'tendency': 'ميل', 'tension': 'توتر',
+    'term': 'مصطلح/فصل', 'territory': 'إقليم', 'terror': 'رعب', 'terrorist': 'إرهابي',
+    'theme': 'موضوع', 'theory': 'نظرية', 'therapy': 'علاج', 'therefore': 'لذلك',
+    'thief': 'لص', 'thinking': 'تفكير', 'thorough': 'شامل', 'threat': 'تهديد',
+    'threaten': 'يهدد', 'throat': 'حلق', 'throughout': 'طوال', 'thus': 'وهكذا',
+    'till': 'حتى', 'tiny': 'صغير جدًا', 'tip': 'نصيحة/بقشيش', 'tire': 'إطار/يتعب',
+    'tissue': 'نسيج', 'tobacco': 'تبغ', 'toe': 'إصبع قدم', 'tone': 'نبرة',
+    'tongue': 'لسان', 'tool': 'أداة', 'topic': 'موضوع', 'toss': 'يرمي',
+    'totally': 'تمامًا', 'tough': 'صعب/قاسٍ', 'tourism': 'سياحة', 'toward': 'نحو',
+    'toxic': 'سام', 'trace': 'أثر/يتتبع', 'track': 'مسار', 'trade': 'تجارة',
+    'tradition': 'تقليد', 'traditional': 'تقليدي', 'tragedy': 'مأساة', 'trail': 'مسار',
+    'training': 'تدريب', 'transfer': 'ينقل', 'transform': 'يحوّل', 'translate': 'يترجم',
+    'translation': 'ترجمة', 'transmit': 'ينقل/يبث', 'transport': 'نقل', 'trap': 'فخ',
+    'tray': 'صينية', 'treasure': 'كنز', 'treat': 'يعالج/يعامل', 'treatment': 'علاج/معاملة',
+    'treaty': 'معاهدة', 'trend': 'اتجاه', 'trial': 'محاكمة/تجربة', 'tribe': 'قبيلة',
+    'trick': 'حيلة', 'trigger': 'يطلق/زناد', 'tropical': 'استوائي', 'trouble': 'مشكلة',
+    'truly': 'حقًا', 'trust': 'ثقة', 'truth': 'حقيقة', 'tube': 'أنبوب',
+    'tune': 'لحن', 'tunnel': 'نفق', 'twin': 'توأم', 'twist': 'يلوي',
+    'typical': 'نموذجي', 'typically': 'عادةً', 'ultimate': 'نهائي', 'ultimately': 'في النهاية',
+    'unable': 'غير قادر', 'unaware': 'غير مدرك', 'unbelievable': 'لا يصدق', 'uncertain': 'غير مؤكد',
+    'undergo': 'يخضع', 'undertake': 'يتعهد/يقوم', 'undo': 'يتراجع', 'unemployed': 'عاطل',
+    'unemployment': 'بطالة', 'unexpected': 'غير متوقع', 'unfair': 'غير عادل', 'unfortunate': 'مؤسف',
+    'union': 'اتحاد', 'unique': 'فريد', 'united': 'متحد', 'universe': 'كون',
+    'unknown': 'مجهول', 'unless': 'ما لم', 'unlike': 'على عكس', 'unlikely': 'غير مرجح',
+    'unusual': 'غير عادي', 'upcoming': 'قادم', 'update': 'تحديث', 'upgrade': 'ترقية',
+    'upon': 'على', 'upper': 'علوي', 'upset': 'منزعج', 'urban': 'حضري',
+    'urge': 'يحث', 'urgent': 'عاجل', 'used': 'مستعمل/اعتاد', 'valid': 'صالح',
+    'valley': 'وادٍ', 'valuable': 'قيم', 'value': 'قيمة', 'van': 'شاحنة صغيرة',
+    'variety': 'تنوع', 'various': 'متنوع', 'vary': 'يختلف', 'vast': 'واسع',
+    'vehicle': 'مركبة', 'venture': 'مشروع/مغامرة', 'version': 'نسخة', 'versus': 'ضد',
+    'vertical': 'عمودي', 'vessel': 'سفينة/وعاء', 'veteran': 'محارب قديم', 'via': 'عبر',
+    'victim': 'ضحية', 'victory': 'نصر', 'view': 'منظر/رأي', 'violate': 'ينتهك',
+    'violence': 'عنف', 'violent': 'عنيف', 'virtual': 'افتراضي', 'virus': 'فيروس',
+    'visible': 'مرئي', 'vision': 'رؤية', 'visual': 'بصري', 'vital': 'حيوي',
+    'vitamin': 'فيتامين', 'volume': 'حجم/مجلد', 'volunteer': 'متطوع', 'vote': 'يصوت',
+    'voter': 'ناخب', 'voting': 'تصويت', 'wage': 'أجر', 'waist': 'خصر',
+    'wander': 'يتجول', 'warn': 'يحذر', 'warning': 'تحذير', 'waste': 'هدر/نفايات',
+    'weakness': 'ضعف', 'wealth': 'ثروة', 'wealthy': 'ثري', 'weapon': 'سلاح',
+    'web': 'شبكة', 'wedding': 'زفاف', 'weekly': 'أسبوعي', 'weigh': 'يزن',
+    'weight': 'وزن', 'welfare': 'رفاهية', 'western': 'غربي', 'whatever': 'مهما',
+    'whenever': 'كلما', 'whereas': 'بينما', 'wherever': 'أينما', 'whether': 'ما إذا',
+    'whisper': 'يهمس', 'whom': 'من', 'whose': 'لمن', 'widely': 'على نطاق واسع',
+    'widespread': 'منتشر', 'wildlife': 'حياة برية', 'willing': 'راغب', 'wind': 'رياح',
+    'wipe': 'يمسح', 'wire': 'سلك', 'wisdom': 'حكمة', 'wise': 'حكيم',
+    'withdraw': 'يسحب', 'within': 'داخل', 'witness': 'شاهد', 'wonder': 'يتساءل',
+    'wooden': 'خشبي', 'working': 'عامل/عمل', 'workshop': 'ورشة', 'worth': 'قيمة/يستحق',
+    'wound': 'جرح', 'wrap': 'يلف', 'wrist': 'معصم', 'writing': 'كتابة',
+    'yard': 'فناء/ياردة', 'yeah': 'نعم', 'yell': 'يصرخ', 'yield': 'ينتج/يخضع',
+    'youth': 'شباب', 'zone': 'منطقة',
+}
+
 def _vocab_extractive(text, n, language, kind='mcq', difficulty='medium'):
     """No-LLM fallback for word lists. Only works when the list itself
     carries meanings; a bare word list needs the LLM's lexical knowledge,
@@ -1738,10 +2516,15 @@ def _vocab_extractive(text, n, language, kind='mcq', difficulty='medium'):
     entries, ratio = _vocab_info(text)
     if not is_vocabulary_list(text, entries, ratio):
         return None
+    lang = _vocab_meaning_language(language, entries)
     with_meaning = [e for e in entries if e[3]]
+    if len(with_meaning) < 4 and lang == "ar":
+        # Bare list (Oxford 3000): fill meanings from the built-in dictionary.
+        with_meaning = [(w, pos, level, _BASIC_EN_AR[w.lower()])
+                        for (w, pos, level, _m) in entries
+                        if w.lower() in _BASIC_EN_AR]
     if len(with_meaning) < 4:
         return []
-    lang = _vocab_meaning_language(language, entries)
     # Difficulty changes the words themselves: CEFR level when present,
     # otherwise word length as a rough frequency proxy.
     level_rank = {"A1":1,"A2":2,"B1":3,"B2":4,"C1":5,"C2":6}
@@ -1758,12 +2541,23 @@ def _vocab_extractive(text, n, language, kind='mcq', difficulty='medium'):
     qs = []
     for i, entry in enumerate(pool[:n]):
         word, pos, _level, meaning = entry
-        others = [e for e in with_meaning if e[0] != word and e[3] != meaning]
+        others, _seen_m = [], set()
+        for e in with_meaning:
+            if e[0] != word and e[3] != meaning and e[3] not in _seen_m:
+                _seen_m.add(e[3]); others.append(e)
         same_pos = [e for e in others if pos and e[1] == pos]
         # Easy: distractors from anywhere (clearly different). Medium/hard:
         # same part of speech first (closer, harder to eliminate).
-        source = others if difficulty == 'easy' else (same_pos or others)
-        distractors = random.sample(source, min(3, len(source)))
+        if difficulty == 'easy':
+            source = others
+        else:
+            # Prefer same part of speech, but fill from others so a small
+            # same-POS pool never drops the question entirely.
+            rest = [e for e in others if e not in same_pos]
+            random.shuffle(rest)
+            same_pos = list(same_pos); random.shuffle(same_pos)
+            source = same_pos + rest
+        distractors = source[:3] if difficulty != 'easy' and len(same_pos) >= 3 else random.sample(source, min(3, len(source)))
         if kind == 'tf':
             make_false = (i % 2 == 1) and bool(distractors)
             shown = distractors[0][3] if make_false else meaning
@@ -1796,7 +2590,7 @@ def extractive_questions(text: str, n: int, difficulty='medium', language='auto'
     if difficulty == 'medium': random.shuffle(sentences)
     vocab = list({t for s in sentences for t in _terms(s)})
     random.shuffle(sentences)
-    qs = []
+    qs, seen_q = [], set()
     pool = (sentences * ((n // max(len(sentences), 1)) + 1)) if sentences else []
     for i, s in enumerate(pool):
         if len(qs) >= n:
@@ -1813,8 +2607,11 @@ def extractive_questions(text: str, n: int, difficulty='medium', language='auto'
         expl = (f"💡 Explanation: the correct word is '{answer}' — original sentence: {s}"
                 if lang == "en" else
                 f"💡 الشرح: الكلمة الصحيحة «{answer}» لأنها تكمل الجملة الأصلية: {s}")
-        qs.append(Question(f"{head}\n{s.replace(answer, '_____', 1)}",
-                           options, options.index(answer), expl))
+        qtext = f"{head}\n{s.replace(answer, '_____', 1)}"
+        if qtext in seen_q:
+            continue
+        seen_q.add(qtext)
+        qs.append(Question(qtext, options, options.index(answer), expl))
     return qs
 
 def extractive_cards(text: str, n: int, difficulty='medium', language='auto'):
@@ -1942,7 +2739,8 @@ def make_summary(text, language='auto'):
         return ("📝 قائمة كلمات\n\n"
                 f"عدد الكلمات المكتشفة: {len(entries)} تقريبًا.\n"
                 "أمثلة من القائمة:\n"
-                + "\n".join("• " + e[0] + (f" — {e[3]}" if e[3] else "")
+                + "\n".join("• " + e[0] + (f" — {e[3] or EN_AR_DICT.get(e[0].lower(), '')}".rstrip(" —")
+                            if (e[3] or EN_AR_DICT.get(e[0].lower())) else "")
                             for e in sample))[:3900]
     sents = sorted(_sentences(text), key=len, reverse=True)[:8]
     terms = list(dict.fromkeys(t for s in sents for t in _terms(s)))[:15]
@@ -2127,7 +2925,8 @@ def parse_directive(raw: str):
             exam_minutes = int(nums[1])
             text = re.sub(r"\b\d{1,3}\b", "", text, count=1)
     cap = EXAM_MAX_QUESTIONS if mode == "exam" else MAX_QUESTIONS
-    return (mode, max(1, min(count, cap)), max(0, min(seconds, 300)),
+    return (mode, max(1, min(count, cap)),
+            max(5, min(seconds, 300)) if seconds else 0,
             text.strip(" \n:-"), difficulty, language,
             max(1, min(exam_minutes, 180)) if exam_minutes else 0)
 
@@ -2181,8 +2980,7 @@ async def _resolve(key, ctx, chosen, cq=None):
     if not s or s.answered or s.idx >= len(s.questions):
         return
     s.answered = True
-    if s.timer_task and not s.timer_task.done():
-        s.timer_task.cancel()
+    _cancel_task(s.timer_task)
     q = s.questions[s.idx]
     if s.exam:
         # record silently, no verdict until the end
@@ -2282,8 +3080,7 @@ async def finish_exam(key, ctx, cq=None):
     s = SESSIONS.get(key)
     if not s or s.finished: return
     s.finished = True
-    if s.exam_task and not s.exam_task.done(): s.exam_task.cancel()
-    if s.timer_task and not s.timer_task.done(): s.timer_task.cancel()
+    _cancel_task(s.exam_task); _cancel_task(s.timer_task)
     while len(s.answers) < len(s.questions): s.answers.append(-1)
     s.score = sum(1 for q, a in zip(s.questions, s.answers) if a == q.correct)
     mcq = [(q, a) for q, a in zip(s.questions, s.answers) if q.kind != "tf"]
@@ -2468,15 +3265,20 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
                  InlineKeyboardButton("🪙 رصيدي", callback_data="menu:balance")],
                 [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]]))
         return
-    async with _generation_sem:
-        if mode == "cards":
-            cards = await asyncio.to_thread(make_cards, text, count, difficulty, eff_lang)
-        elif mode == "exam":
-            qs = await asyncio.to_thread(make_exam_questions, text, count, difficulty, eff_lang)
-        elif mode == "truefalse":
-            qs = await asyncio.to_thread(make_questions, text, count, difficulty, eff_lang, "tf")
-        else:
-            qs = await asyncio.to_thread(make_questions, text, count, difficulty, eff_lang)
+    cards, qs = [], []
+    try:
+        async with _generation_sem:
+            if mode == "cards":
+                cards = await asyncio.to_thread(make_cards, text, count, difficulty, eff_lang)
+            elif mode == "exam":
+                qs = await asyncio.to_thread(make_exam_questions, text, count, difficulty, eff_lang)
+            elif mode == "truefalse":
+                qs = await asyncio.to_thread(make_questions, text, count, difficulty, eff_lang, "tf")
+            else:
+                qs = await asyncio.to_thread(make_questions, text, count, difficulty, eff_lang)
+    except Exception:
+        log.exception("generation failed mode=%s", mode)
+        cards, qs = [], []
     if mode == "cards":
         if not cards:
             refund(user.id, cost, mode)
@@ -2486,6 +3288,11 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
                 "ما قدرت أطلع بطاقات من هذا المحتوى، ورجعنا لك التوكنز. جرّب نصًا أطول.",
                 reply_markup=main_menu_kb())
             return
+        if len(cards) < count:
+            missing_cost = (count - len(cards)) * COST_PER_CARD
+            if missing_cost:
+                refund(user.id, missing_cost, mode + ":partial", delete_usage=False)
+                cost -= missing_cost; bal += missing_cost
         key = (update.effective_chat.id, user.id)
         DECKS[key] = Deck(cards=cards)
         await send_card(key, ctx, edit_msg=update.message._msg,
@@ -2501,6 +3308,11 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
             "ما قدرت أطلع أسئلة من هذا المحتوى، ورجعنا لك التوكنز. جرّب نصًا أطول أو صورة أوضح.",
             reply_markup=main_menu_kb())
         return
+    if len(qs) < count:
+        missing_cost = (count - len(qs)) * COST_PER_QUESTION
+        if missing_cost:
+            refund(user.id, missing_cost, mode + ":partial", delete_usage=False)
+            cost -= missing_cost; bal += missing_cost
     await begin_quiz_questions(update, ctx, qs, mode=mode, per_q_seconds=seconds,
                                difficulty=difficulty, language=eff_lang, exam_minutes=exam_minutes,
                                notice=f"🪙 خصمنا {cost} توكن ({breakdown_label})، باقي {bal}")
@@ -2723,6 +3535,10 @@ async def summary_cmd(update, ctx):
         await update.message.reply_text(
             f"⚠️ المحتوى أكبر من الحد الأقصى ({MAX_TEXT_CHARS:,} حرف). قسّمه وأرسله من جديد.",
             reply_markup=_back_kb("tests", "↩️ أنواع الاختبار")); return
+    if generations_today(user.id) >= generation_limit(user.id):
+        await update.message.reply_text(
+            f"وصلت حد اليوم ({generation_limit(user.id)} عملية توليد). جرّب بكرة 🙏",
+            reply_markup=main_menu_kb(user.id)); return
     size_fee = content_cost_breakdown(text_chars=len(text), include_processing=False)["total"]
     total_cost = COST_SUMMARY + size_fee
     ok, bal = charge(user.id, display_name(user), total_cost, f"summary:chars{len(text)}")
@@ -2738,8 +3554,14 @@ async def summary_cmd(update, ctx):
         update = _NavUpdate(message=_status, user=user, chat=update.effective_chat)
     else:
         await update.message.reply_text("أجهز الملخص… 📝")
-    async with _generation_sem:
-        summary = await asyncio.to_thread(make_summary, text, get_language(user.id))
+    try:
+        async with _generation_sem:
+            summary = await asyncio.to_thread(make_summary, text, get_language(user.id))
+    except Exception:
+        log.exception("summary generation failed")
+        refund(user.id, total_cost, "summary")
+        await update.message.reply_text("ما قدرت أجهز الملخص، ورجعنا لك التوكنز. جرّب مرة ثانية.",
+                                        reply_markup=main_menu_kb(user.id)); return
     ctx.user_data["last_summary"] = summary
     await update.message.reply_text(
         summary + f"\n\n🪙 خصمنا {total_cost} توكن (الأساسي {COST_SUMMARY} + الحجم {size_fee})، باقي {bal}",
@@ -3123,13 +3945,13 @@ async def on_remind_cb(update, ctx):
                                    reply_markup=_back_kb("settings", "↩️ الإعدادات"))
 
 def due_reminders(now_local=None):
+    """[(row, occurrence_date_iso)] — yesterday's late reminder still fires
+    if the bot wakes just after midnight, without suppressing today's."""
     now_local = now_local or local_now()
-    today = now_local.date().isoformat()
     start = now_local - timedelta(minutes=REMINDER_WINDOW_MINUTES)
     try:
         with _db_lock, db() as c:
-            rows = c.execute("SELECT * FROM reminders WHERE enabled=1"
-                             " AND (last_sent IS NULL OR last_sent<>?)", (today,)).fetchall()
+            rows = c.execute("SELECT * FROM reminders WHERE enabled=1").fetchall()
     except Exception:
         log.exception("due_reminders failed"); return []
     due = []
@@ -3137,9 +3959,13 @@ def due_reminders(now_local=None):
         hhmm = parse_hhmm(r["time_hhmm"] or "")
         if not hhmm: continue
         h, mi = map(int, hhmm.split(":"))
-        when = now_local.replace(hour=h, minute=mi, second=0, microsecond=0)
-        if start <= when <= now_local:
-            due.append(r)
+        for day_offset in (0, 1):
+            when = (now_local - timedelta(days=day_offset)).replace(
+                hour=h, minute=mi, second=0, microsecond=0)
+            occ = when.date().isoformat()
+            if start <= when <= now_local and r["last_sent"] != occ:
+                due.append((r, occ))
+                break
     return due
 
 async def notify_cmd(update, ctx):
@@ -3181,8 +4007,7 @@ async def on_notify_cb(update, ctx):
                                reply_markup=_back_kb("settings", "↩️ الإعدادات"))
 
 async def _send_reminders(bot):
-    today = local_now().date().isoformat()
-    for r in due_reminders():
+    for r, occ_date in due_reminders():
         info = streak_info(r["user_id"])
         streak_line = f"\n🔥 سلسلتك الحالية {info['streak']} يوم — لا تكسرها!" if info["streak"] else ""
         try:
@@ -3191,11 +4016,11 @@ async def _send_reminders(bot):
                 f"{streak_line}",
                 reply_markup=main_menu_kb())
             with _db_lock, db() as c:
-                c.execute("UPDATE reminders SET last_sent=? WHERE user_id=?", (today, r["user_id"]))
+                c.execute("UPDATE reminders SET last_sent=? WHERE user_id=?", (occ_date, r["user_id"]))
         except Exception:
             log.warning("reminder send failed user=%s", r["user_id"], exc_info=True)
             with _db_lock, db() as c:
-                c.execute("UPDATE reminders SET last_sent=? WHERE user_id=?", (today, r["user_id"]))
+                c.execute("UPDATE reminders SET last_sent=? WHERE user_id=?", (occ_date, r["user_id"]))
 
 async def _send_reengagement(bot):
     cutoff = (datetime.now(timezone.utc) - timedelta(days=REENGAGE_AFTER_DAYS)).isoformat()
@@ -3204,7 +4029,7 @@ async def _send_reengagement(bot):
         with _db_lock, db() as c:
             rows = c.execute(
                 "SELECT user_id,name,last_chat_id,streak FROM users WHERE notify_optin=1"
-                " AND last_chat_id IS NOT NULL AND last_seen IS NOT NULL AND last_seen<?"
+                " AND last_chat_id IS NOT NULL AND last_chat_id=user_id AND last_seen IS NOT NULL AND last_seen<?"
                 " AND (last_reengaged IS NULL OR last_reengaged<?) LIMIT 50",
                 (cutoff, cooldown)).fetchall()
     except Exception:
@@ -3255,14 +4080,19 @@ async def _post_init(app):
 
 # ---------- friend challenges ----------
 def create_challenge(creator_id, creator_name, questions_data, creator_score):
-    code = secrets.token_hex(4)
     expires = (datetime.now(timezone.utc) + timedelta(days=CHALLENGE_EXPIRY_DAYS)).isoformat()
     with _db_lock, db() as c:
-        c.execute("INSERT INTO challenges(code,creator_id,creator_name,creator_score,total,questions,created,expires)"
-                  " VALUES(?,?,?,?,?,?,?,?)",
-                  (code, creator_id, creator_name, creator_score, len(questions_data),
-                   json.dumps(questions_data, ensure_ascii=False), _now(), expires))
-    return code
+        for _ in range(10):
+            code = secrets.token_hex(4)
+            try:
+                c.execute("INSERT INTO challenges(code,creator_id,creator_name,creator_score,total,questions,created,expires)"
+                          " VALUES(?,?,?,?,?,?,?,?)",
+                          (code, creator_id, creator_name, creator_score, len(questions_data),
+                           json.dumps(questions_data, ensure_ascii=False), _now(), expires))
+                return code
+            except sqlite3.IntegrityError:
+                continue
+    raise RuntimeError("could not allocate challenge code")
 
 def get_challenge(code):
     try:
@@ -3368,10 +4198,17 @@ async def start_challenge(update, ctx, code):
 
 # ---------- teacher classes / groups of students ----------
 def create_class(owner_id, name):
-    code = secrets.token_hex(4).upper()  # 8 hex chars
     with _db_lock, db() as c:
-        c.execute("INSERT INTO classes(code,owner_id,name,created) VALUES(?,?,?,?)",
-                  (code, owner_id, name[:60], _now()))
+        for _ in range(10):
+            code = secrets.token_hex(4).upper()  # 8 hex chars
+            try:
+                c.execute("INSERT INTO classes(code,owner_id,name,created) VALUES(?,?,?,?)",
+                          (code, owner_id, name[:60], _now()))
+                break
+            except sqlite3.IntegrityError:
+                continue
+        else:
+            raise RuntimeError("could not allocate class code")
         c.execute("INSERT OR IGNORE INTO class_members(code,user_id,name,joined) VALUES(?,?,?,?)",
                   (code, owner_id, "", _now()))
     return code
@@ -3858,6 +4695,11 @@ async def groupquiz_cmd(update, ctx):
     if not text or social_or_short_kind(text):
         await update.message.reply_text(
             "أرسل المحتوى (PDF/نص/صورة) هنا في القروب أولًا، ثم اكتب /groupquiz 👥"); return
+    if not await guard(update):
+        return
+    if generations_today(user.id) >= generation_limit(user.id):
+        await update.message.reply_text(
+            f"وصلت حد اليوم ({generation_limit(user.id)} عملية توليد). جرّب بكرة 🙏"); return
     nums = [int(a) for a in ctx.args if a.isdigit()]
     count = max(1, min(nums[0] if nums else DEFAULT_QUESTIONS, MAX_QUESTIONS))
     seconds = max(10, min(nums[1] if len(nums) > 1 else DEFAULT_TIMER, 120))
@@ -3871,12 +4713,20 @@ async def groupquiz_cmd(update, ctx):
         await update.message.reply_text(
             f"🪙 رصيدك {bal} توكن، واختبار المجموعة يحتاج {cost} "
             f"(الأساسي {count*COST_PER_QUESTION} + الحجم {size_fee}) — ينقصك {cost-bal}."); return
-    async with _generation_sem:
-        qs = await asyncio.to_thread(make_questions, text, count,
-                                     get_difficulty(user.id), get_language(user.id))
+    try:
+        async with _generation_sem:
+            qs = await asyncio.to_thread(make_questions, text, count,
+                                         get_difficulty(user.id), get_language(user.id))
+    except Exception:
+        log.exception("group generation failed"); qs = []
     if not qs:
         refund(user.id, cost, "groupquiz")
         await update.message.reply_text("ما قدرت أطلع أسئلة من المحتوى، ورجعنا التوكنز."); return
+    if len(qs) < count:
+        missing_cost = (count - len(qs)) * COST_PER_QUESTION
+        if missing_cost:
+            refund(user.id, missing_cost, "groupquiz:partial", delete_usage=False)
+            cost -= missing_cost; bal += missing_cost
     old = GROUP_SESSIONS.pop(chat.id, None)
     if old and old.task and not old.task.done(): old.task.cancel()
     GROUP_SESSIONS[chat.id] = GroupSession(starter_id=user.id, questions=qs, per_q_seconds=seconds)
@@ -3921,7 +4771,7 @@ async def _group_timeout(chat_id, ctx, idx):
 async def reveal_group_question(chat_id, ctx):
     g = GROUP_SESSIONS.get(chat_id)
     if not g or g.finished: return
-    if g.task and not g.task.done(): g.task.cancel()
+    _cancel_task(g.task)
     q = g.questions[g.idx]
     board = sorted(g.scores.items(), key=lambda kv: -kv[1])
     board_text = "\n".join(f"{i+1}. {g.names.get(uid, uid)} — {pts} نقطة"
@@ -3973,7 +4823,7 @@ async def on_group_answer(update, ctx):
     if cq.data == "group:cancel":
         if g and cq.from_user.id == g.starter_id:
             await cq.answer("أُلغي اختبار المجموعة.")
-            if g.task and not g.task.done(): g.task.cancel()
+            _cancel_task(g.task)
             GROUP_SESSIONS.pop(chat_id, None)
             await _cq_edit(cq, "✖️ أُلغي اختبار المجموعة.")
         else:
@@ -4219,9 +5069,12 @@ def start_status_server(host=None, port=None):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             path = self.path.split("?")[0]
+            status_code = 200
             if path in ("/", "/health", "/healthz"):
                 # Public liveness only: no counts, errors, backup or LLM detail.
-                body = json.dumps({"ok": status_data()["db_ok"]}).encode()
+                ok = status_data()["db_ok"]
+                status_code = 200 if ok else 503
+                body = json.dumps({"ok": ok}).encode()
                 ctype = "application/json"
             elif path in ("/status", "/api/status"):
                 token = os.getenv("QUIZ_STATUS_TOKEN", "")
@@ -4235,7 +5088,7 @@ def start_status_server(host=None, port=None):
                     body, ctype = status_html().encode(), "text/html; charset=utf-8"
             else:
                 self.send_response(404); self.end_headers(); return
-            self.send_response(200)
+            self.send_response(status_code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
@@ -4727,7 +5580,7 @@ async def broadcast_cmd(update, ctx):
         await update.message.reply_text("الاستخدام: /broadcast نص الرسالة لكل المستخدمين"); return
     with _db_lock, db() as c:
         rows = c.execute("SELECT DISTINCT last_chat_id FROM users"
-                         " WHERE last_chat_id IS NOT NULL").fetchall()
+                         " WHERE last_chat_id IS NOT NULL AND last_chat_id=user_id").fetchall()
     sent = failed = 0
     for r in rows:
         try:
@@ -4937,8 +5790,13 @@ async def on_pdf(update, ctx):
                 [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]])); return
     _status = await update.message.reply_text("أقرأ الملف وأجهز… ⏳")
     update = _NavUpdate(message=_status, user=user, chat=update.effective_chat)
-    f = await doc.get_file()
-    data = bytes(await f.download_as_bytearray())
+    try:
+        f = await doc.get_file()
+        data = bytes(await f.download_as_bytearray())
+    except Exception:
+        log.exception("PDF download failed")
+        await update.message.reply_text("ما قدرت أنزّل الملف من تلجرام. جرّب مرة ثانية.",
+                                        reply_markup=main_menu_kb(user.id)); return
     if len(data) > MAX_PDF_MB * 1024 * 1024:  # file_size was missing/unreliable
         ui = ui_lang(update.effective_user.id)
         actual = len(data) / (1024 * 1024)
@@ -5006,8 +5864,13 @@ async def on_image(update, ctx):
                 [InlineKeyboardButton("🏠 القائمة الرئيسية", callback_data="menu:main")]])); return
     _status = await update.message.reply_text("أقرأ الصورة وأستخرج الأسئلة… 📷⏳")
     update = _NavUpdate(message=_status, user=user, chat=update.effective_chat)
-    f = await ctx.bot.get_file(file_id)
-    data = bytes(await f.download_as_bytearray())
+    try:
+        f = await ctx.bot.get_file(file_id)
+        data = bytes(await f.download_as_bytearray())
+    except Exception:
+        log.exception("image download failed")
+        await update.message.reply_text("ما قدرت أنزّل الصورة من تلجرام. جرّب مرة ثانية.",
+                                        reply_markup=main_menu_kb(user.id)); return
     if len(data) > MAX_IMAGE_MB * 1024 * 1024:
         await update.message.reply_text(
             f"⚠️ الصورة أكبر من الحد الأقصى ({MAX_IMAGE_MB:g} ميجا). صغّرها وحاول مرة ثانية.")

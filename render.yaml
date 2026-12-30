@@ -3,7 +3,7 @@ services:
     name: quiz-yourself-bot
     runtime: docker
     plan: free
-    healthCheckPath: /health
+    # No healthCheckPath: polling serves /health, webhook mode serves only the secret path; port-open check works for both.
     envVars:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
@@ -17,8 +17,6 @@ services:
         sync: false
       - key: WEBHOOK_SECRET
         generateValue: true
-      - key: QUIZ_DAILY_LIMIT
-        value: "20"
       - key: QUIZ_COOLDOWN_SECONDS
         value: "60"
       - key: QUIZ_FREE_DAILY_GENERATIONS
