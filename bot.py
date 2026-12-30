@@ -472,8 +472,15 @@ def back_markup(target: str = "home", label: str = "الرجوع"):
         [[InlineKeyboardButton(label, callback_data=target)]])
 
 
+def _cancel_panel_task(context):
+    task = context.user_data.pop("_panel_task", None)
+    if task is not None and not task.done():
+        task.cancel()
+
+
 def clear_state(context):
     """Clear flow state but keep the panel message identity."""
+    _cancel_panel_task(context)
     panel = {k: context.user_data.get(k)
              for k in ("_panel_chat_id", "_panel_message_id", "_language")}
     context.user_data.clear()
@@ -486,13 +493,42 @@ def _remember_panel(context, message):
         context.user_data["_panel_message_id"] = message.message_id
 
 
+async def _replace_panel(update, context, text, reply_markup):
+    """Send the panel at the bottom, then remove the old one.
+
+    Sending first means a failed send never leaves the user with no
+    panel at all, and the new panel always sits under the latest
+    message (user content, a document, an invoice, ...).
+    """
+    old_id = context.user_data.get("_panel_message_id")
+    old_chat = context.user_data.get("_panel_chat_id")
+    if not old_id and update.callback_query is not None:
+        old_id = update.callback_query.message.message_id
+        old_chat = update.callback_query.message.chat_id
+    chat_id = update.effective_chat.id if update.effective_chat else old_chat
+    msg = await context.bot.send_message(
+        chat_id, text, reply_markup=reply_markup)
+    _remember_panel(context, msg)
+    if old_id and old_chat is not None and old_id != msg.message_id:
+        try:
+            await context.bot.delete_message(
+                chat_id=old_chat, message_id=old_id)
+        except TelegramError:
+            pass
+    return msg
+
+
 async def render(update: Update, context, text: str,
-                 reply_markup=None, fresh: bool = False):
+                 reply_markup=None, fresh: bool = False,
+                 _delayed: bool = False):
     """Show a screen by editing the existing panel message when possible.
 
-    Callback screens edit the pressed message. Screens reached after the
-    user types/sends content move the panel under their latest message:
-    the old panel is deleted and a fresh panel is sent at the bottom.
+    Callback screens edit the pressed message in place. Screens reached
+    after the user types/sends content move the panel under their
+    latest message. Album (media-group) items are coalesced: one panel
+    is sent under the finished album instead of deleting/re-sending a
+    panel for every photo. A transient edit failure never deletes the
+    panel or piles up a new message.
     """
     user = getattr(update, "effective_user", None)
     lang = context.user_data.get("_language")
@@ -503,9 +539,37 @@ async def render(update: Update, context, text: str,
             lang = user_language(user.id)
         context.user_data["_language"] = lang
     text = localize_text(text, lang or "ar")
+    if len(text) > 4096:  # Telegram text limit: edit must not fail
+        text = text[:4093].rstrip() + "..."
     reply_markup = localize_markup(reply_markup, lang or "ar")
     query = update.callback_query
     if query is not None and not fresh:
+        _cancel_panel_task(context)
+        panel_id = context.user_data.get("_panel_message_id")
+        panel_chat = context.user_data.get("_panel_chat_id")
+        # Tap on an old panel above the current one: update the current
+        # panel at the bottom and strip the old buttons, so screens do
+        # not jump back up the chat or multiply.
+        if panel_id and panel_chat is not None \
+                and query.message.message_id != panel_id:
+            try:
+                msg = await context.bot.edit_message_text(
+                    text, chat_id=panel_chat, message_id=panel_id,
+                    reply_markup=reply_markup)
+                try:
+                    await query.edit_message_reply_markup(reply_markup=None)
+                except TelegramError:
+                    pass
+                _remember_panel(
+                    context, msg if hasattr(msg, "message_id") else
+                    type("M", (), {"chat_id": panel_chat,
+                                   "message_id": panel_id})())
+                return msg
+            except TelegramError as exc:
+                if "not modified" in str(exc).lower():
+                    return query.message
+                # Current panel is gone/photo: fall through to editing
+                # the pressed message itself.
         try:
             msg = await query.edit_message_text(
                 text, reply_markup=reply_markup)
@@ -513,33 +577,40 @@ async def render(update: Update, context, text: str,
                             else query.message)
             return msg
         except TelegramError as exc:
-            if "not modified" in str(exc).lower():
+            low = str(exc).lower()
+            if "not modified" in low:
                 _remember_panel(context, query.message)
                 return query.message
-            # Photo/document panel cannot turn into text: replace it.
-            try:
-                await query.message.delete()
-            except TelegramError:
-                pass
-            msg = await context.bot.send_message(
-                query.message.chat_id, text, reply_markup=reply_markup)
-            _remember_panel(context, msg)
-            return msg
-    # User just sent a message: move the panel under that latest
-    # message (delete the old panel, send a fresh one at the bottom)
-    # so the buttons never get lost above the user's media/text.
-    panel_id = context.user_data.get("_panel_message_id")
-    panel_chat = context.user_data.get("_panel_chat_id")
-    if panel_id and panel_chat is not None:
-        try:
-            await context.bot.delete_message(
-                chat_id=panel_chat, message_id=panel_id)
-        except TelegramError:
-            pass
-    msg = await update.effective_message.reply_text(
-        text, reply_markup=reply_markup)
-    _remember_panel(context, msg)
-    return msg
+            if "no text" in low or "message can't be edited" in low \
+                    or "message can not be edited" in low:
+                # Photo/document panel cannot turn into text: replace
+                # it once, at the bottom.
+                return await _replace_panel(update, context, text,
+                                            reply_markup)
+            # Transient failure (flood/network): keep the same panel
+            # instead of deleting it and piling up a new message.
+            print(f"[bot] panel edit failed, keeping panel: {exc}")
+            _remember_panel(context, query.message)
+            return query.message
+    # Album items arrive one by one; coalesce them into a single panel
+    # under the finished album.
+    message = update.effective_message
+    if not _delayed and query is None and message is not None \
+            and getattr(message, "media_group_id", None):
+        _cancel_panel_task(context)
+
+        async def _later():
+            await asyncio.sleep(1.2)
+            context.user_data.pop("_panel_task", None)
+            await render(update, context, text,
+                         reply_markup=reply_markup, _delayed=True)
+
+        context.user_data["_panel_task"] = asyncio.create_task(_later())
+        return None
+    _cancel_panel_task(context)
+    # User just sent a message (or a document/invoice was just sent):
+    # move the panel under that latest message.
+    return await _replace_panel(update, context, text, reply_markup)
 
 
 
@@ -960,6 +1031,11 @@ async def buy_plan(update: Update, context, plan_key: str):
                                 f"{plan_name} subscription"),
                              info["stars"])],
         start_parameter=f"sub-{plan_key}")
+    await render(update, context,
+                 tr(lang, "الفاتورة فوق. بعد الدفع يتفعل اشتراكك مباشرة.",
+                    "The invoice is above. Your plan activates right "
+                    "after payment."),
+                 reply_markup=back_markup("plans"), fresh=True)
 
 
 async def on_pre_checkout(update: Update, context):
@@ -1293,7 +1369,7 @@ async def export_owner_stats(update, context):
         caption="إحصائيات المالك: ملخص المستخدمين والاشتراكات "
                 "والإيرادات وكل عمليات الدفع.")
     await render(update, context, "صدّرت الإحصائيات في الملف اللي فوق.",
-                 reply_markup=back_markup("owner_dash"))
+                 reply_markup=back_markup("owner_dash"), fresh=True)
 
 
 # ---------------------------------------------------------- devtools
@@ -1362,7 +1438,8 @@ def dev_failures_text(limit: int = 10) -> str:
     return "\n".join(lines)[:3500]
 
 
-async def show_devtools(update, context, notice: str = ""):
+async def show_devtools(update, context, notice: str = "",
+                        fresh: bool = False):
     if user_role(update.effective_user.id) != "owner":
         return await deny(update, context)
     settings = get_user_settings(update.effective_user.id)
@@ -1371,7 +1448,7 @@ async def show_devtools(update, context, notice: str = ""):
         text = notice + "\n\n" + text
     await render(update, context, text,
                  reply_markup=devtools_menu(settings),
-                 fresh=update.callback_query is None)
+                 fresh=fresh or update.callback_query is None)
 
 
 async def cmd_devtools(update: Update, context):
@@ -1412,7 +1489,8 @@ async def on_devtools_action(update, context, action: str):
             update.effective_user.id,
             "تنبيه تجريبي من أدوات المطور: التنبيهات تعمل.")
         await show_devtools(update, context,
-                            notice="أرسلت تنبيهًا تجريبيًا لحسابك.")
+                            notice="أرسلت تنبيهًا تجريبيًا لحسابك.",
+                            fresh=True)
     else:
         await show_devtools(update, context)
 
@@ -1944,7 +2022,8 @@ async def show_backup_settings(update, context):
                  fresh=update.callback_query is None)
 
 
-async def show_settings(update, context, notice: str = ""):
+async def show_settings(update, context, notice: str = "",
+                        fresh: bool = False):
     uid = update.effective_user.id
     settings = get_user_settings(uid)
     lang = settings["language"]
@@ -1993,7 +2072,7 @@ async def show_settings(update, context, notice: str = ""):
                  styled_text(tr(lang, "الإعدادات", "Settings"),
                              body, settings),
                  reply_markup=settings_menu(uid, settings),
-                 fresh=update.callback_query is None)
+                 fresh=fresh or update.callback_query is None)
 
 
 def _choice_markup(choices, current, settings, back="settings"):
@@ -2240,7 +2319,7 @@ async def export_my_data(update, context):
                    "Your data in the Channel Automation Bot."))
     await show_settings(update, context, notice=tr(
         lang, "صدّرت بياناتك في الملف اللي فوق.",
-        "Your data was exported in the file above."))
+        "Your data was exported in the file above."), fresh=True)
 
 
 async def show_delete_data(update, context):
@@ -3527,7 +3606,7 @@ async def send_backup(update: Update, context,
                 "للاستعادة: من الإعدادات ثم نسخة احتياطية، أو /restore.")
     await render(update, context,
                  "أرسلت النسخة الاحتياطية في الملف اللي فوق.",
-                 reply_markup=back_markup(back_target))
+                 reply_markup=back_markup(back_target), fresh=True)
 
 
 async def restore_backup(update: Update, context):
