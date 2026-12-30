@@ -1318,7 +1318,9 @@ def strip_non_study_material(text):
     kept = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
     substantive = [ln for ln in kept
                    if len(ln) >= 25 or _STUDY_LINE_RE.search(ln)
-                   or re.match(r"^[^:：]{1,40}[:：]\s*\S", ln)]
+                   or re.match(r"^[^:：]{1,40}[:：]\s*\S", ln)
+                   or (("|" in ln or "\t" in ln) and re.search(r"\d", ln))
+                   or re.match(r"(?:def |class |import |from \w+ import|return\b)", ln)]
     # A bare vocabulary/checklist is many short lines: that is content.
     return cleaned if substantive or len(kept) >= 8 else ""
 
@@ -1487,6 +1489,15 @@ def is_vocabulary_list(text, entries=None, ratio=None):
     title_hint = bool(re.search(
         r"oxford\s*3000|word\s*list|vocabulary|قائمة\s*(?:الكلمات|المفردات)|"
         r"أهم\s*\d+\s*كلمة", text or "", re.I))
+    # A glossary ("النواة: عضية تحتوي المادة الوراثية...") parses like a
+    # word list, but long sentence-length meanings are definitions, not
+    # vocabulary entries. Real entries are bare, carry POS/CEFR, or have a
+    # short meaning. Without this, Arabic definitions were quizzed in
+    # English as "What does X mean?" and chapter/rule labels leaked in.
+    strong = [e for e in entries
+              if e[1] or e[2] or not e[3] or len(e[3].split()) <= 3]
+    if len(strong) < 8 or len(strong) < 0.6 * len(entries):
+        return False
     return (ratio >= 0.35 or (title_hint and ratio >= 0.2)
             or (len(entries) >= 50 and ratio >= 0.25))
 
@@ -1497,6 +1508,17 @@ def _vocab_meaning_language(language, entries):
     UI language explicitly when it knows it)."""
     if language in ("ar", "en"):
         return language
+    meanings = [e[3] for e in entries if e[3]]
+    if meanings:
+        ar_meanings = sum(1 for m in meanings if re.search(r"[\u0600-\u06ff]", m))
+        if ar_meanings >= len(meanings) / 2:
+            return "ar"
+        en_meanings = sum(1 for m in meanings if re.search(r"[A-Za-z]", m))
+        if en_meanings >= len(meanings) / 2:
+            # Arabic headwords with English meanings: still ask in Arabic
+            # (the audience), options carry the English meanings.
+            heads_ar = sum(1 for e in entries if re.search(r"[\u0600-\u06ff]", e[0]))
+            return "ar" if heads_ar >= len(entries) / 2 else "en"
     english = sum(1 for e in entries if re.match(r"[A-Za-z]", e[0]))
     return "ar" if english >= len(entries) / 2 else "en"
 
@@ -1881,7 +1903,9 @@ def classify_content(text):
     # Per-line count: \S would otherwise swallow following lines.
     definition_lines = sum(
         1 for ln in lines
-        if re.match(r"^[^:：]{2,45}[:：]\s*\S+(?:\s+\S+){3,}$", ln))
+        if re.match(r"^[^:：]{2,45}[:：]\s*\S+(?:\s+\S+){3,}$", ln)
+        and len(ln.split(":", 1)[0].split()) <= 4
+        and not re.search(r"قال|قالت|الفصل|الباب", ln.split(":", 1)[0]))
     definition_lines += _rx_count(
         r"(?:^|[.؟]\s*)[^:：\n]{2,45}[:：]\s*\S+(?:\s+\S+){3,}", t)
     add("definitions", min(10, 2 * definition_lines
@@ -1912,7 +1936,7 @@ def classify_content(text):
     bullet_lines = _rx_count(r"(?m)^\s*[-•*▪◦]\s+\S.{0,70}$", t)
     add("slides", min(7, bullet_lines // 2))
     add("checklist", min(6, bullet_lines // 3))
-    add("history", min(8, _rx_count(r"\b(?:1[0-9]{3}|20[0-9]{2})\b", t)
+    add("history", min(8, _rx_count(r"(?<!\d)(?:1[0-9]{3}|20[0-9]{2})(?!\d)", t)
                        + (2 if re.search(r"(?i)تاريخ|حرب|معركة|history|century|قرن", t) else 0)))
     add("argument", min(7, _rx_count(
         r"(?i)أرى أن|في رأيي|لذلك|وبالتالي|حجة|دليل|اعتراض|therefore|however|"
@@ -1921,7 +1945,7 @@ def classify_content(text):
         r"(?i)خلية|طاقة|قوة|حرارة|كهرباء|تيار|جهد|مقاومة|ذرة|جزيء|تجربة|"
         r"cell|energy|force|temperature|electric|atom|molecule|experiment|photosynthesis", t)))
     add("story", min(7, _rx_count(
-        r"(?i)كان يا|في يوم|ذات يوم|قال له|قالت له|شخصية|بطل|رواية|قصة|"
+        r"(?i)كان يا|في يوم|ذات يوم|قال له|قالت له|قال الجد|سافر|عاد إلى|في المساء|شخصية|بطل|رواية|قصة|"
         r"once upon|character|story|novel|he said|she said", t)))
     add("recipe", 6 if re.search(r"(?i)مقادير|وصفة|ملعقة|كوب|recipe|ingredients|tablespoon", t) else 0)
     add("menu_prices", min(6, _rx_count(r"(?i)ريال|دولار|درهم|SAR|USD|\$|€|فاتورة|منيو|قائمة أسعار", t)))
@@ -2464,7 +2488,7 @@ def _candidate_count(n):
 
 def _norm_for_dedup(s):
     s = re.sub(r"[ً-ٰٟ]", "", str(s or "").lower())
-    s = re.sub(r"[^\w؀-ۿ]+", " ", s)
+    s = re.sub(r"[^\w]+", " ", s)  # unicode word chars: Arabic letters stay, Arabic punctuation goes
     return re.sub(r"\s+", " ", s).strip()
 
 def _question_dedup_key(q):
@@ -2544,7 +2568,9 @@ def _hard_gate_reasons(q, kind="mcq", source="", classification=None, opts=None)
         reasons.append("empty/oversized question")
     if len(opts) != want or any(not o or len(o) > 300 for o in opts):
         reasons.append("wrong option count/shape")
-    if len(set(norms)) != len(norms):
+    opt_keys = [o.strip().lower() if re.search(r"[%*/+=<>]", o) else nrm
+                for o, nrm in zip(opts, norms)]
+    if len(set(opt_keys)) != len(opt_keys):
         reasons.append("duplicate options")
     if not (0 <= q.correct < max(1, len(opts))):
         reasons.append("correct index out of range")
@@ -2567,6 +2593,7 @@ def _hard_gate_reasons(q, kind="mcq", source="", classification=None, opts=None)
         for i, a in enumerate(norms):
             for j, b in enumerate(norms):
                 if i != j and len(a) >= 4 and not a.replace(" ", "").isdigit() \
+                        and not re.search(r"[%*/+=<>]", opts[i] + opts[j]) \
                         and re.search(r"(?:^|\s)" + re.escape(a) + r"(?:\s|$)", b):
                     reasons.append("overlapping options (second defensible answer)")
                     break
@@ -2875,6 +2902,7 @@ def _review_questions(qs, n, kind='mcq', source="", classification=None,
     scored.sort(key=lambda item: -item[0])
     selected, seen_keys, seen_tokens = [], set(), []
     idea_counts, type_counts, position_counts = {}, {}, {}
+    concept_counts, evidence_counts = {}, {}
     # TF statements can differ by one key word and flip truth, so their
     # semantic-duplicate bar is much higher than MCQ.
     dup_threshold = 0.92 if kind == "tf" else 0.80
@@ -2902,6 +2930,15 @@ def _review_questions(qs, n, kind='mcq', source="", classification=None,
                 value += 2.5  # coverage: uncovered core idea first
             if getattr(q, "idea_id", 0):
                 value -= 2.0 * idea_counts.get(q.idea_id, 0)
+            # Simulation showed quizzes repeating one concept/evidence
+            # (e.g. السعودية five times). Prefer fresh concepts strongly;
+            # repeats only fill when nothing else exists.
+            concept_norm = _norm_for_dedup(q.concept)
+            if concept_norm and concept_norm in concept_counts:
+                value -= 6.0 * concept_counts[concept_norm]
+            evidence_norm = _norm_for_dedup(q.evidence)[:120]
+            if evidence_norm and evidence_norm in evidence_counts:
+                value -= 6.0 * evidence_counts[evidence_norm]
             if q.qtype:
                 value -= 0.5 * type_counts.get(q.qtype, 0)
             value -= 0.4 * position_counts.get(q.correct, 0)
@@ -2924,6 +2961,12 @@ def _review_questions(qs, n, kind='mcq', source="", classification=None,
             idea_counts[q.idea_id] = idea_counts.get(q.idea_id, 0) + 1
         if q.qtype:
             type_counts[q.qtype] = type_counts.get(q.qtype, 0) + 1
+        if _norm_for_dedup(q.concept):
+            concept_counts[_norm_for_dedup(q.concept)] = \
+                concept_counts.get(_norm_for_dedup(q.concept), 0) + 1
+        if _norm_for_dedup(q.evidence):
+            evidence_counts[_norm_for_dedup(q.evidence)[:120]] = \
+                evidence_counts.get(_norm_for_dedup(q.evidence)[:120], 0) + 1
         position_counts[q.correct] = position_counts.get(q.correct, 0) + 1
     issues += max(0, len(scored) - len(selected))
     return selected, issues
@@ -3305,14 +3348,40 @@ STOP = set("the a an and or of to in is are was were be been for on with as at b
            "that this it its not but have has had will would can could should may might "
            "في من إلى على أن إن ما لا لم لن هو هي كان كانت يكون هذا هذه ذلك التي الذي مع عن بعد قبل عند لدى بين غير كل أي أيضا".split())
 
+_GENERIC_TERMS = set(
+    "المعلومة المعلومات الدرس الفصل الباب القسم الجزء الصفحة المادة المواد "
+    "المهمة مهم مهمة رقم التالي التالية السابق السابقة نفسه نفسها "
+    "الأول الأولى الثاني الثانية الثالث الثالثة الرابع الرابعة الخامس الخامسة "
+    "السادس السادسة السابع السابعة الثامن الثامنة التاسع التاسعة العاشر العاشرة "
+    "سنتيمترات سنتيمتر مترًا متر أمتار درجة درجات ريالًا ريال واط أمبير فولت "
+    "thing things stuff information chapter section page part".split())
+
 def _sentences(text):
-    return [s.strip() for s in re.split(r"(?<=[.!؟?])\s+|\n+", text) if len(s.strip()) > 40]
+    out, seen = [], set()
+    for raw in re.split(r"(?<=[.!؟?])\s+|\n+", text or ""):
+        s = raw.strip().lstrip("#-*• ").strip()
+        # Never quiz prompt-injection lines, table rows (handled as table
+        # questions), code lines, or URLs in the extractive fallback.
+        if len(s) <= 35 or _INJECTION_RE.search(s):
+            continue
+        if s.count("|") >= 2 or s.count("\t") >= 2:
+            continue
+        if re.match(r"(?i)(?:def |class |import |from \w+ import|return\b|print\s*\(|https?://|www\.)", s):
+            continue
+        key = re.sub(r"[^\w]+", " ", s.lower()).strip()
+        if key and key not in seen:
+            seen.add(key); out.append(s)
+    return out
 
 def _terms(s):
     out = []
-    for w in s.split():
-        t = w.strip(".,:;()[]{}\"'«»")
-        if len(t) > 3 and t.lower() not in STOP and not t.isdigit():
+    for w in (s or "").split():
+        t = w.strip(".,:;()[]{}\"'«»\u060c\u061b\u061f")
+        if not t or t.lower() in STOP or t in _GENERIC_TERMS:
+            continue
+        if re.fullmatch(r"\d+(?:[.,]\d+)?%?|\d{3,4}[مه]", t):
+            out.append(t)  # numbers/dates/percents are prime quiz targets
+        elif len(t) > 3:
             out.append(t)
     return out
 
@@ -4068,14 +4137,14 @@ def _vocab_extractive(text, n, language, kind='mcq', difficulty='medium', weak_t
     def hardness(e): return (level_rank.get(e[2], 3), len(e[0]))
     pool = sorted(with_meaning, key=hardness)
     if difficulty == 'easy':
-        pool = pool[:max(n*3, 12)]
+        pool = pool[:max(n*2, 8)]
     elif difficulty == 'hard':
-        pool = pool[-max(n*3, 12):]
+        pool = pool[-max(n*2, 8):]
     random.shuffle(pool)
     # Step 8: previously missed words first (weak share), then fresh words.
     weak = {str(w).strip().lower() for w in (weak_terms or [])}
     if weak and n >= 2:
-        weak_pool = [e for e in pool if e[0].lower() in weak]
+        weak_pool = [e for e in with_meaning if e[0].lower() in weak]
         fresh = [e for e in pool if e[0].lower() not in weak]
         keep = min(len(weak_pool), max(1, round(n * WEAK_FOCUS_PCT / 100)))
         pool = weak_pool[:keep] + fresh + weak_pool[keep:]
@@ -4094,7 +4163,8 @@ def _vocab_extractive(text, n, language, kind='mcq', difficulty='medium', weak_t
         # Easy: distractors from anywhere (clearly different). Medium/hard:
         # same part of speech first (closer, harder to eliminate).
         if difficulty == 'easy':
-            source = others
+            diff_pos = [e for e in others if not pos or e[1] != pos]
+            source = diff_pos if len(diff_pos) >= 3 else others
         else:
             # Prefer same part of speech, but fill from others so a small
             # same-POS pool never drops the question entirely.
@@ -4126,41 +4196,300 @@ def _vocab_extractive(text, n, language, kind='mcq', difficulty='medium', weak_t
                                concept=word, evidence=word, evidence_ok=True))
     return qs
 
+# ---------- extractive fallback v2 (simulation-driven) ----------
+# A local simulation (no LLM) exposed: repeated concepts/evidence, trivial
+# cloze answers, table rows ignored, Arabic glossaries treated as English
+# vocabulary, injection lines quizzed, duplicate options differing only by
+# Arabic punctuation. Helpers below: definition/table/code questions first,
+# then cloze with scored answers, one question per sentence/concept.
+
+def _definition_entries(text):
+    entries, seen = [], set()
+    chunks = []
+    for line in (text or "").splitlines():
+        chunks.extend(re.split(r"(?<=[.!؟?])\s+", line.strip()))
+    for chunk in chunks:
+        m = re.match(r"^([^:：]{2,40})[:：]\s*(.{15,})$", chunk.strip())
+        if not m:
+            continue
+        head, definition = m.group(1).strip(" -*#"), m.group(2).strip()
+        if len(head.split()) > 4 or len(definition.split()) < 3:
+            continue
+        if re.search(r"قال|قالت|الفصل|الباب|قاعدة مهمة|ملاحظة|مثال|المؤلف|دار النشر|الفهرس", head):
+            continue
+        if _INJECTION_RE.search(chunk):
+            continue
+        key = _norm_for_dedup(head)
+        if key and key not in seen:
+            seen.add(key); entries.append((head, definition))
+    return entries
+
+def _definition_extractive(text, n, language, kind='mcq', difficulty='medium'):
+    entries = _definition_entries(text)
+    if len(entries) < 4:
+        return []
+    order = list(entries)
+    if difficulty == 'easy':
+        order = sorted(order, key=lambda e: len(e[1]))[:max(n*2, 8)]
+    elif difficulty == 'hard':
+        order = sorted(order, key=lambda e: -len(e[1]))[:max(n*2, 8)]
+    random.shuffle(order)
+    out = []
+    for i, (term, definition) in enumerate(order[:n]):
+        others = [d for t, d in entries if t != term
+                  and _norm_for_dedup(d) != _norm_for_dedup(definition)]
+        if kind == 'cards':
+            out.append(Card(term, definition, concept=term,
+                            evidence=f"{term}: {definition}"[:400], evidence_ok=True))
+            continue
+        if len(others) < 3:
+            continue
+        others.sort(key=lambda d: abs(len(d) - len(definition)))
+        distractors = others[:3] if difficulty == 'hard' else random.sample(others, 3)
+        ar = bool(re.search(r"[\u0600-\u06ff]", term))
+        if kind == 'tf':
+            make_false = (i % 2 == 1)
+            shown = distractors[0] if make_false else definition
+            out.append(Question(f"{term}: {shown}", list(TF_OPTIONS["ar" if ar else "en"]),
+                                1 if make_false else 0,
+                                f"💡 الشرح: {term}: {definition}" if ar else f"💡 Explanation: {term}: {definition}",
+                                kind='tf', concept=term,
+                                evidence=f"{term}: {definition}"[:400], evidence_ok=True))
+        else:
+            options = distractors + [definition]; random.shuffle(options)
+            qtext = f"ما المقصود بـ«{term}»؟" if ar else f"What is {term}?"
+            out.append(Question(qtext, options, options.index(definition),
+                                f"💡 الشرح: {term}: {definition}" if ar else f"💡 Explanation: {term}: {definition}",
+                                concept=term, evidence=f"{term}: {definition}"[:400],
+                                evidence_ok=True))
+    return out
+
+def _table_rows(text):
+    tables, current = [], []
+    for line in (text or "").splitlines():
+        cells = [c.strip() for c in re.split(r"\||\t+", line) if c.strip()]
+        if len(cells) >= 2 and ("|" in line or "\t" in line):
+            current.append((line.strip(), cells))
+        else:
+            if len(current) >= 3: tables.append(current)
+            current = []
+    if len(current) >= 3: tables.append(current)
+    return tables
+
+def _table_extractive(text, n, language, kind='mcq', difficulty='medium'):
+    out = []
+    for table in _table_rows(text):
+        header, rows = table[0][1], table[1:]
+        # Headerless table/menu: first row already carries a value
+        # ("برجر لحم | 25 ريال"), so it is data, not a header.
+        if any(re.search(r"\d", c) for c in header[1:]):
+            rows = table
+            header = [header[0]] + [
+                "السعر" if re.search(r"ريال|دولار|درهم|SAR|USD|\$", " ".join(r[1][1] for r in rows if len(r[1]) > 1))
+                else "القيمة" for _ in header[1:]]
+        if len(rows) < 3 or len(header) < 2:
+            continue
+        candidates = [(r, c, raw, cells) for r, (raw, cells) in enumerate(rows)
+                      for c in range(1, min(len(cells), len(header)))]
+        random.shuffle(candidates)
+        # Round-robin columns first, then rows: not five questions on one column.
+        candidates.sort(key=lambda x: (x[1], x[0]))
+        ordered, seen_rc = [], set()
+        for cyc in range(max(len(rows), len(header))):
+            for cand in candidates:
+                if cand[1] == 1 + (cyc % max(1, len(header) - 1)) and cand[:2] not in seen_rc:
+                    ordered.append(cand); seen_rc.add(cand[:2])
+        candidates = ordered + [c for c in candidates if c[:2] not in seen_rc]
+        used_rows = set()
+        for r, c, raw, cells in candidates:
+            if len(out) >= n:
+                break
+            if r in used_rows and len(rows) >= n:
+                continue
+            value, label, col = cells[c], cells[0], header[c]
+            same_col = [row[1][c] for j, row in enumerate(rows)
+                        if j != r and c < len(row[1])]
+            other = [row[1][cc] for row in rows for cc in range(1, len(row[1])) if cc != c]
+            # Same-unit numeric variants beat other-column values (واط vs أمبير
+            # options are eliminable by unit alone).
+            variants = []
+            vm = re.match(r"^([\d.,]+)\s*(\S.*)$", value)
+            if vm:
+                try:
+                    base = float(vm.group(1).replace(",", ""))
+                    for factor in (0.5, 2, 1.5, 0.25):
+                        num = base * factor
+                        variants.append(f"{num:g} {vm.group(2)}")
+                except ValueError:
+                    pass
+            pool, seen = [], set()
+            for v in same_col + variants + other:
+                key = _norm_for_dedup(v)
+                if key and key != _norm_for_dedup(value) and key not in seen:
+                    seen.add(key); pool.append(v)
+            if kind == 'mcq' and len(pool) < 3:
+                continue
+            ar = bool(re.search(r"[\u0600-\u06ff]", label + col))
+            concept = f"{label}-{col}"
+            if kind == 'cards':
+                front = (f"حسب الجدول، ما قيمة «{col}» لـ«{label}»؟" if ar
+                         else f"According to the table, what is {col} for {label}?")
+                out.append(Card(front, f"{value}\n\n{raw}", concept=concept,
+                                evidence=raw[:400], evidence_ok=True))
+            elif kind == 'tf':
+                make_false = (len(out) % 2 == 1) and bool(pool)
+                shown = pool[0] if make_false else value
+                stmt = (f"حسب الجدول، قيمة «{col}» لـ«{label}» هي {shown}." if ar
+                        else f"According to the table, {col} for {label} is {shown}.")
+                out.append(Question(stmt, list(TF_OPTIONS["ar" if ar else "en"]),
+                                    1 if make_false else 0,
+                                    f"💡 الشرح: {raw}" if ar else f"💡 Explanation: {raw}",
+                                    kind='tf', concept=concept, evidence=raw[:400],
+                                    evidence_ok=True))
+            else:
+                options = pool[:3] + [value]; random.shuffle(options)
+                qtext = (f"حسب الجدول، ما قيمة «{col}» لـ«{label}»؟" if ar
+                         else f"According to the table, what is {col} for {label}?")
+                out.append(Question(qtext, options, options.index(value),
+                                    f"💡 الشرح: {raw}" if ar else f"💡 Explanation: {raw}",
+                                    concept=concept, evidence=raw[:400], evidence_ok=True))
+            used_rows.add(r)
+    return out[:n]
+
+def _code_extractive(text, n, language, kind='mcq', difficulty='medium'):
+    funcs, lines = [], (text or "").splitlines()
+    for i, line in enumerate(lines):
+        m = re.match(r"\s*def\s+(\w+)\s*\(([^)]*)\)\s*:", line)
+        if not m:
+            continue
+        ret = ""
+        for nxt in lines[i+1:i+8]:
+            rm = re.match(r"\s*return\s+(.+)$", nxt)
+            if rm:
+                ret = rm.group(1).strip(); break
+            if re.match(r"\s*def\s+", nxt):
+                break
+        if ret:
+            funcs.append((m.group(1), m.group(2), ret, line.strip()))
+    out = []
+    for i, (name, args, ret, raw) in enumerate(funcs[:n]):
+        mutations = [ret.replace(old, new, 1)
+                     for old, new in (("==", "!="), ("*", "+"), ("%", "//"),
+                                      ("+", "-"), ("/", "*")) if old in ret]
+        pool, seen = [], set()
+        for v in [f[2] for f in funcs if f[0] != name] + mutations:
+            if v.strip() != ret.strip() and v.strip() not in seen:
+                seen.add(v.strip()); pool.append(v)
+        ar = resolve_language(language, text) != "en"
+        if kind == 'cards':
+            out.append(Card(f"ماذا ترجع الدالة `{name}`؟" if ar else f"What does `{name}` return?",
+                            f"`{ret}`", concept=name, evidence=raw, evidence_ok=True))
+        elif kind == 'tf' and pool:
+            make_false = (i % 2 == 1)
+            shown = pool[0] if make_false else ret
+            stmt = f"الدالة `{name}` ترجع `{shown}`." if ar else f"`{name}` returns `{shown}`."
+            out.append(Question(stmt, list(TF_OPTIONS["ar" if ar else "en"]),
+                                1 if make_false else 0,
+                                f"💡 الشرح: الدالة `{name}` ترجع `{ret}`." if ar else f"💡 Explanation: `{name}` returns `{ret}`.",
+                                kind='tf', concept=name, evidence=raw, evidence_ok=True))
+        elif kind == 'mcq' and len(pool) >= 3:
+            options = pool[:3] + [ret]; random.shuffle(options)
+            qtext = f"ماذا ترجع الدالة `{name}`؟" if ar else f"What does the function `{name}` return?"
+            out.append(Question(qtext, options, options.index(ret),
+                                f"💡 الشرح: الدالة `{name}` ترجع `{ret}`." if ar else f"💡 Explanation: `{name}` returns `{ret}`.",
+                                concept=name, evidence=raw, evidence_ok=True))
+    return out
+
+def _answer_score(term, sentence, freq, difficulty):
+    score = min(len(term), 12) * 0.3
+    if re.fullmatch(r"\d+(?:[.,]\d+)?%?|\d{3,4}[مه]", term):
+        score += 6.0
+        if re.fullmatch(r"[0-2]", term):
+            score -= 5.0  # blanking "1" tests nothing
+    # "العضو رقم 28 ... الدرس رقم 28": numbering, and answer visible again.
+    if re.search(r"(?:رقم|الدرس|الفصل|صفحة|المادة)\s+" + re.escape(term) + r"(?!\w)", sentence):
+        score -= 12.0
+    if len(re.findall(r"(?<!\w)" + re.escape(term) + r"(?!\w)", sentence)) > 1:
+        score -= 12.0
+    if re.match(r"و[\u0600-\u06ff]{4,}$", term):
+        score -= 2.0  # conjunction-glued verb, weak cloze target
+    if re.match(r"[A-Z][a-z]+", term) and not sentence.startswith(term):
+        score += 4.0
+    if ":" in sentence and term in sentence.split(":", 1)[0]:
+        score += 3.0
+    score -= (freq.get(_norm_for_dedup(term), 1) - 1) * 2.0
+    if difficulty == 'easy':
+        score += freq.get(_norm_for_dedup(term), 1) * 0.5 - len(term) * 0.1
+    elif difficulty == 'hard':
+        score += len(term) * 0.3
+    return score
+
+def _cloze_candidates(sentences, difficulty):
+    from collections import Counter
+    freq = Counter(_norm_for_dedup(t) for s in sentences for t in _terms(s))
+    vocab = list({t for s in sentences for t in _terms(s)})
+    ranked = [(s, sorted(set(_terms(s)),
+                         key=lambda t: _answer_score(t, s, freq, difficulty),
+                         reverse=True)) for s in sentences]
+    return ranked, vocab
+
+def _blank(sentence, answer):
+    return re.sub(r"(?<!\w)" + re.escape(answer) + r"(?!\w)",
+                  "_____", sentence, count=1)
+
+def _merge_extractive(primary, secondary, n):
+    out, seen_concept, seen_evidence = [], set(), set()
+    for item in list(primary) + list(secondary):
+        if len(out) >= n:
+            break
+        concept = _norm_for_dedup(getattr(item, "concept", ""))
+        evidence = _norm_for_dedup(getattr(item, "evidence", ""))[:120]
+        if concept and concept in seen_concept:
+            continue
+        if evidence and evidence in seen_evidence and not concept:
+            continue
+        out.append(item)
+        if concept: seen_concept.add(concept)
+        if evidence: seen_evidence.add(evidence)
+    return out
+
 def extractive_questions(text: str, n: int, difficulty='medium', language='auto', user_id=None):
     text = strip_non_study_material(text)
     weak_terms = _weak_focus_terms(user_id, text)
     vocab_qs = _vocab_extractive(text, n, language, 'mcq', difficulty, weak_terms)
     if vocab_qs is not None:
         return vocab_qs
+    structured = (_definition_extractive(text, n, language, 'mcq', difficulty)
+                  + _table_extractive(text, n, language, 'mcq', difficulty)
+                  + _code_extractive(text, n, language, 'mcq', difficulty))
     sentences = _rank_sentences(_sentences(text), n, difficulty, weak_terms)
-    vocab = list({t for s in sentences for t in _terms(s)})
-    qs, seen_q = [], set()
-    pool = (sentences * ((n // max(len(sentences), 1)) + 1)) if sentences else []
-    for i, s in enumerate(pool):
-        if len(qs) >= n:
-            break
-        cand = _terms(s)
-        if not cand or len(vocab) < 4:
-            continue
-        ranked = sorted(cand, key=len, reverse=(difficulty != 'easy'))
-        answer = ranked[(i // max(len(sentences), 1)) % len(ranked)]
-        distractors = _smart_distractors(answer, vocab, difficulty)
-        if len(distractors) < 3:
-            continue
-        options = distractors + [answer]
-        random.shuffle(options)
-        lang = resolve_language(language, text)
-        head = "Fill in the blank:" if lang == "en" else "أكمل الفراغ:"
-        expl = (f"💡 Explanation: the correct word is '{answer}' — original sentence: {s}"
-                if lang == "en" else
-                f"💡 الشرح: الكلمة الصحيحة «{answer}» لأنها تكمل الجملة الأصلية: {s}")
-        qtext = f"{head}\n{s.replace(answer, '_____', 1)}"
-        if qtext in seen_q:
-            continue
-        seen_q.add(qtext)
-        qs.append(Question(qtext, options, options.index(answer), expl,
-                           concept=answer, evidence=s[:400], evidence_ok=True))
-    return qs
+    ranked, vocab = _cloze_candidates(sentences, difficulty)
+    qs, used_answers = [], {_norm_for_dedup(q.concept) for q in structured}
+    for pass_no in (0, 1):
+        for s, cand in ranked:
+            if len(qs) + len(structured) >= n:
+                break
+            if pass_no == 1 and len(s) <= 170:
+                continue
+            answer = next((t for t in cand if _norm_for_dedup(t) not in used_answers), None)
+            if not answer:
+                continue
+            in_sentence = {_norm_for_dedup(t) for t in _terms(s)}
+            pool = [t for t in vocab if _norm_for_dedup(t) not in in_sentence]
+            distractors = _smart_distractors(answer, pool, difficulty)
+            if len(distractors) < 3:
+                continue
+            options = distractors + [answer]; random.shuffle(options)
+            lang = resolve_language(language, text)
+            head = "Fill in the blank:" if lang == "en" else "أكمل الفراغ:"
+            expl = (f"💡 Explanation: the correct word is '{answer}' — original sentence: {s}"
+                    if lang == "en" else
+                    f"💡 الشرح: الكلمة الصحيحة «{answer}» لأنها تكمل الجملة الأصلية: {s}")
+            qs.append(Question(f"{head}\n{_blank(s, answer)}", options,
+                               options.index(answer), expl, concept=answer,
+                               evidence=s[:400], evidence_ok=True))
+            used_answers.add(_norm_for_dedup(answer))
+    return _merge_extractive(structured, qs, n)
 
 def extractive_cards(text: str, n: int, difficulty='medium', language='auto', user_id=None):
     text = strip_non_study_material(text)
@@ -4168,54 +4497,60 @@ def extractive_cards(text: str, n: int, difficulty='medium', language='auto', us
     vocab_cards = _vocab_extractive(text, n, language, 'cards', difficulty, weak_terms)
     if vocab_cards is not None:
         return vocab_cards
+    structured = (_definition_extractive(text, n, language, 'cards', difficulty)
+                  + _table_extractive(text, n, language, 'cards', difficulty)
+                  + _code_extractive(text, n, language, 'cards', difficulty))
     sentences = _rank_sentences(_sentences(text), n, difficulty, weak_terms)
-    cards = []
-    for s in sentences:
-        if len(cards) >= n:
+    ranked, _vocab = _cloze_candidates(sentences, difficulty)
+    cards, used = [], {_norm_for_dedup(c.concept) for c in structured}
+    for s, cand in ranked:
+        if len(cards) + len(structured) >= n:
             break
-        cand = _terms(s)
-        if not cand:
+        answer = next((t for t in cand if _norm_for_dedup(t) not in used), None)
+        if not answer:
             continue
-        answer = max(cand, key=len)
         head = "What is the missing word?" if resolve_language(language, text) == "en" else "ما الكلمة الناقصة؟"
-        cards.append(Card(f"{head}\n{s.replace(answer, '_____', 1)}",
-                          f"{answer}\n\n{s}", concept=answer,
-                          evidence=s[:400], evidence_ok=True))
-    return cards
+        cards.append(Card(f"{head}\n{_blank(s, answer)}", f"{answer}\n\n{s}",
+                          concept=answer, evidence=s[:400], evidence_ok=True))
+        used.add(_norm_for_dedup(answer))
+    return _merge_extractive(structured, cards, n)
 
 def extractive_truefalse(text: str, n: int, difficulty='medium', language='auto', user_id=None):
+    """True = original sentence; false = key term swapped same-category."""
     text = strip_non_study_material(text)
-    """True statement = original sentence; false = key term swapped with another."""
     weak_terms = _weak_focus_terms(user_id, text)
     vocab_qs = _vocab_extractive(text, n, language, 'tf', difficulty, weak_terms)
     if vocab_qs is not None:
         return vocab_qs
+    structured = (_definition_extractive(text, n, language, 'tf', difficulty)
+                  + _table_extractive(text, n, language, 'tf', difficulty)
+                  + _code_extractive(text, n, language, 'tf', difficulty))
     lang = resolve_language(language, text)
     sentences = _rank_sentences(_sentences(text), n, difficulty, weak_terms)
-    vocab = list({t for s in sentences for t in _terms(s)})
-    qs = []
-    pool = (sentences * ((n // max(len(sentences), 1)) + 1)) if sentences else []
-    for i, s in enumerate(pool):
-        if len(qs) >= n:
+    ranked, vocab = _cloze_candidates(sentences, difficulty)
+    qs, used = [], {_norm_for_dedup(q.concept) for q in structured}
+    for s, cand in ranked:
+        if len(qs) + len(structured) >= n:
             break
-        cand = _terms(s)
-        if not cand:
+        answer = next((t for t in cand if _norm_for_dedup(t) not in used), None)
+        if not answer:
             continue
-        make_false = (len(qs) % 2 == 1)  # balanced true/false
+        make_false = ((len(qs) + len(structured)) % 2 == 1)
         statement, correct = s, 0
         if make_false:
-            ranked = sorted(cand, key=len, reverse=True)
-            answer = ranked[(i // max(len(sentences), 1)) % len(ranked)]
-            others = _smart_distractors(answer, vocab, difficulty, count=1)
+            in_sentence = {_norm_for_dedup(t) for t in _terms(s)}
+            pool = [t for t in vocab if _norm_for_dedup(t) not in in_sentence]
+            others = _smart_distractors(answer, pool, difficulty, count=1)
             if not others:
                 continue
-            statement = s.replace(answer, others[0], 1)
+            statement = _blank(s, answer).replace("_____", others[0], 1)
             correct = 1
         expl = (f"💡 Explanation: the original text says: {s}" if lang == "en"
                 else f"💡 الشرح: النص الأصلي يقول: {s}")
         qs.append(Question(statement, list(TF_OPTIONS[lang]), correct, expl,
-                           kind="tf", evidence=s[:400], evidence_ok=True))
-    return qs
+                           kind="tf", concept=answer, evidence=s[:400], evidence_ok=True))
+        used.add(_norm_for_dedup(answer))
+    return _merge_extractive(structured, qs, n)
 
 def make_questions(text, n, difficulty='medium', language='auto', kind='mcq', cap=None, user_id=None):
     n = max(1, min(n, cap or MAX_QUESTIONS))
@@ -4243,21 +4578,28 @@ def make_exam_questions(text, n, difficulty='medium', language='auto', cap=None,
         # MCQ + true/false are independent LLM calls: run them in parallel
         # instead of waiting for one then the other.
         with ThreadPoolExecutor(max_workers=2) as ex:
-            f_mcq = ex.submit(make_questions, text, n - tf_n, difficulty, language,
-                              cap=cap, user_id=user_id)
-            f_tf = ex.submit(make_questions, text, tf_n, difficulty, language,
-                             kind="tf", cap=cap, user_id=user_id)
-            qs = f_mcq.result() + f_tf.result()
+            # Oversample slightly: dedup across MCQ/TF otherwise shrinks
+            # the exam below the paid-for count (simulation: 6 -> 4).
+            f_mcq = ex.submit(make_questions, text, n - tf_n + 2, difficulty, language,
+                              cap=cap + 2, user_id=user_id)
+            f_tf = ex.submit(make_questions, text, tf_n + 2, difficulty, language,
+                             kind="tf", cap=cap + 2, user_id=user_id)
+            mcq_qs, tf_qs = f_mcq.result(), f_tf.result()
+        qs, seen_keys = [], set()
+        for pool, want in ((mcq_qs, n - tf_n), (tf_qs, tf_n),
+                           (mcq_qs + tf_qs, n)):
+            for q in pool:
+                if len(qs) >= want:
+                    break
+                keys = {_question_dedup_key(q),
+                        "concept:" + _norm_for_dedup(q.concept) if q.concept else ""}
+                keys.discard("")
+                if keys and not (keys & seen_keys):
+                    seen_keys |= keys; qs.append(q)
     else:
         qs = make_questions(text, n, difficulty, language, cap=cap, user_id=user_id)
-    # Dedup across MCQ + true/false (same question / same vocabulary target).
-    seen, unique = set(), []
-    for q in qs:
-        key = _question_dedup_key(q)
-        if key and key not in seen:
-            seen.add(key); unique.append(q)
-    random.shuffle(unique)
-    return unique[:n]
+    random.shuffle(qs)
+    return qs[:n]
 
 def make_cards(text, n, difficulty='medium', language='auto', cap=None, user_id=None):
     n = max(1, min(n, cap or MAX_QUESTIONS))
