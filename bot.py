@@ -38,12 +38,14 @@ def _env_float(name, default, lo, hi):
 MAX_QUESTIONS = _env_int("QUIZ_MAX_QUESTIONS", 10, 1, 100)
 DEFAULT_QUESTIONS = min(MAX_QUESTIONS, _env_int("QUIZ_DEFAULT_QUESTIONS", 5, 1, 100))
 # Absolute safety caps (anti-abuse / hosting + LLM cost), as agreed with the
-# owner: PDF 10 MB (file size only, NO page-count limit), image 5 MB,
-# text 60,000 chars. Page count only feeds token size pricing. Text was
-# raised from 15,000 with size pricing: chars beyond the included base
-# (INCLUDED_TEXT_CHARS) are charged per started block, and the total cost
-# is shown to the user BEFORE generation/charge. Clamp ceilings match the
-# caps so a stale hosting variable cannot silently raise them further.
+# owner: PDF 10 MB (file size only, NO page-count limit), image 5 MB.
+# MAX_TEXT_CHARS is the processing/selection budget, not a rejection limit:
+# a longer PDF/text is accepted, its most important sections are selected
+# across the whole document up to this budget, the user is warned, and the
+# token cost is shown BEFORE generation/charge. Page count only feeds
+# token size pricing. Chars beyond the included base (INCLUDED_TEXT_CHARS)
+# are charged per started block. Clamp ceilings match the caps so a stale
+# hosting variable cannot silently raise them further.
 MAX_PDF_MB = _env_float("QUIZ_MAX_PDF_MB", 10, 0.1, 10)
 MAX_IMAGE_MB = _env_float("QUIZ_MAX_IMAGE_MB", 5, 0.1, 5)
 MAX_TEXT_CHARS = _env_int("QUIZ_MAX_TEXT_CHARS", 60000, 1000, 60000)
@@ -653,11 +655,13 @@ def limits_text(ui="ar"):
     """Ordered short caps + pricing, shown before upload."""
     if ui == "en":
         return (f"📏 Maximum\n• PDF: {MAX_PDF_MB:g} MB (no page limit; pages count toward cost)\n"
-                f"• Text: {MAX_TEXT_CHARS:,} chars\n• Image: {MAX_IMAGE_MB:g} MB\n"
+                f"• Long text/PDF: accepted; key sections are selected up to {MAX_TEXT_CHARS:,} chars instead of rejecting it\n"
+                f"• Image: {MAX_IMAGE_MB:g} MB\n"
                 f"• Questions/cards: {MAX_QUESTIONS} · Exam: {EXAM_MAX_QUESTIONS}\n\n"
                 + pricing_text(ui))
     return (f"📏 الحدود القصوى\n• PDF: {MAX_PDF_MB:g} ميجا (بدون حد لعدد الصفحات؛ الصفحات تنحسب في التكلفة)\n"
-            f"• نص: {MAX_TEXT_CHARS:,} حرف\n• صورة: {MAX_IMAGE_MB:g} ميجا\n"
+            f"• النص/PDF الطويل: مقبول؛ نختار أهم أجزائه حتى {MAX_TEXT_CHARS:,} حرف بدل رفضه\n"
+            f"• صورة: {MAX_IMAGE_MB:g} ميجا\n"
             f"• أسئلة/بطاقات: {MAX_QUESTIONS} · امتحان: {EXAM_MAX_QUESTIONS}\n\n"
             + pricing_text(ui))
 
@@ -738,23 +742,42 @@ def cost_breakdown_text(mode, count, is_image, breakdown, ui="ar"):
     if size_fee: parts.append(f"الحجم +{size_fee}")
     return " + ".join(parts)
 
+def truncation_warning_text(original_chars=0, selected_chars=0, ui="ar"):
+    """Warn (never silently cut) when long material was smart-selected."""
+    try:
+        original_chars, selected_chars = int(original_chars or 0), int(selected_chars or 0)
+    except Exception:
+        return ""
+    if original_chars <= selected_chars or original_chars <= MAX_TEXT_CHARS:
+        return ""
+    if ui == "en":
+        return (f"⚠️ Long content: the original is {original_chars:,} chars, so I selected "
+                f"the most important sections across the whole file up to "
+                f"{selected_chars:,} chars instead of rejecting it.\n")
+    return (f"⚠️ المحتوى طويل: النص الأصلي {original_chars:,} حرف، فاخترت أهم أجزائه "
+            f"موزعة على كامل الملف حتى {selected_chars:,} حرف بدل رفضه.\n")
+
 def cost_preview_text(mode, count, breakdown, is_image, ui="ar",
-                      text_chars=0, balance=None, admin=False):
+                      text_chars=0, balance=None, admin=False,
+                      original_text_chars=0):
     """Cost shown BEFORE generation (and before charging): base + size fee
     for content beyond the included base, so a long text is never a
-    surprise deduction."""
+    surprise deduction. Long material is smart-selected, warned about in
+    this same pre-charge message, and priced on the selected text plus
+    pages/file size."""
     total = cost_for(mode, count, is_image, breakdown["total"])
     label = cost_breakdown_text(mode, count, is_image, breakdown, ui)
+    warning = truncation_warning_text(original_text_chars, text_chars, ui)
     if admin:
-        return ("🪙 أدمن: بدون خصم ∞ — أجهز… ⏳" if ui != "en"
+        return warning + ("🪙 أدمن: بدون خصم ∞ — أجهز… ⏳" if ui != "en"
                 else "🪙 Admin: no charge ∞ — preparing… ⏳")
     if ui == "en":
         bal = f" · balance {balance}" if balance is not None else ""
-        return (f"🪙 Cost before generating: {total} tokens ({label})"
-                f" · content {text_chars:,} chars{bal}\nPreparing… ⏳")
+        return (warning + f"🪙 Cost before generating: {total} tokens ({label})"
+                f" · selected content {text_chars:,} chars{bal}\nPreparing… ⏳")
     bal = f" · رصيدك {balance}" if balance is not None else ""
-    return (f"🪙 التكلفة قبل التوليد: {total} توكن ({label})"
-            f" · المحتوى {text_chars:,} حرف{bal}\nأجهز… ⏳")
+    return (warning + f"🪙 التكلفة قبل التوليد: {total} توكن ({label})"
+            f" · المحتوى المختار {text_chars:,} حرف{bal}\nأجهز… ⏳")
 
 # ---------- models / sessions ----------
 @dataclass
@@ -820,8 +843,195 @@ SESSIONS: dict[tuple[int,int], Session] = {}
 DECKS: dict[tuple[int,int], Deck] = {}
 
 # ---------- extraction: PDF / image OCR / vision ----------
-def extract_pdf_meta(data: bytes):
-    """Return (text, page_count); page count feeds size pricing."""
+_SELECT_MARKERS = [
+    (3.0, r"(?i)تعريف|يُعرف|المقصود بـ|defined as|definition|^[^:：\n]{2,45}[:：]\s*\S"),
+    (2.6, r"(?i)قاعدة|يجب|يحظر|يُحظر|يلتزم|شرط|استثناء|rule|must|required|prohibited|exception"),
+    (2.4, r"(?i)\d+\s*[-+*/×÷=<>]\s*\d+|[√π∑∫≤≥≠±²³]|معادلة|قانون|formula|equation"),
+    (2.0, r"(?i)مقارنة|الفرق|بينما|في حين|versus|\bvs\.?\b|whereas|compared|difference"),
+    (1.8, r"(?i)لأن|بسبب|يؤدي إلى|نتيجة|لذلك|وبالتالي|because|therefore|leads to|as a result"),
+    (1.6, r"(?i)خطوة|أولًا|ثم|بعد ذلك|أخيرًا|step|first|then|next|finally"),
+    (1.5, r"(?i)أنواع|أقسام|تصنيف|ينقسم|types of|categories|classified"),
+    (1.4, r"(?im)^\s*(?:q|question|س|سؤال|a|answer|ج|جواب|إجابة)\s*\d*\s*[:.)\-]|[؟?]"),
+    (1.2, r"[|\t]"),
+]
+
+def _selection_blocks(text, target=1000):
+    """Split long material into ordered blocks without losing structure:
+    paragraphs/headings first, then sentences, then fixed windows."""
+    lines = (text or "").splitlines()
+    blocks, current = [], []
+    def flush():
+        if current:
+            block = "\n".join(current).strip()
+            if block:
+                blocks.append(block)
+            current.clear()
+    for raw in lines:
+        line = raw.rstrip()
+        if not line.strip():
+            flush()
+            continue
+        # A short heading starts a new block so it stays with its body.
+        if current and len(line.strip()) <= 80 and len(line.strip().split()) <= 8 \
+                and not re.search(r"[.!؟?،,؛;:]$", line.strip()):
+            flush()
+        current.append(line)
+        if sum(len(x) + 1 for x in current) >= target:
+            flush()
+    flush()
+    out = []
+    for block in blocks:
+        if len(block) <= target * 1.6:
+            out.append(block)
+            continue
+        pieces = [x.strip() for x in re.split(r"(?<=[.!؟?])\s+|\n+", block) if x.strip()]
+        buf = ""
+        for piece in pieces:
+            if len(piece) > target * 1.6:
+                if buf:
+                    out.append(buf); buf = ""
+                step = max(200, target - 120)
+                for i in range(0, len(piece), step):
+                    out.append(piece[i:i + target].strip())
+                continue
+            if buf and len(buf) + len(piece) + 1 > target:
+                out.append(buf); buf = piece
+            else:
+                buf = (buf + "\n" + piece).strip() if buf else piece
+        if buf:
+            out.append(buf)
+    return [b for b in out if b.strip()]
+
+def _block_importance(block):
+    score = 1.0
+    for weight, pattern in _SELECT_MARKERS:
+        if re.search(pattern, block or "", re.M):
+            score += weight
+    if re.search(r"\d", block or ""):
+        score += 0.4
+    if 180 <= len(block or "") <= 1100:
+        score += 0.8
+    elif len(block or "") < 50:
+        score -= 0.8
+    # Instruction-like lines are untrusted data and poor quiz material;
+    # deprioritise (never let them crowd out study content).
+    try:
+        if _INJECTION_RE.search(block or ""):
+            score -= 6.0
+    except Exception:
+        pass
+    return score
+
+def smart_select_text(text, budget=None):
+    """Accept long material instead of rejecting it.
+
+    Front matter/index/author material is stripped first; if that alone
+    fits, it is used whole. Otherwise important blocks (definitions,
+    rules, formulas, comparisons, steps, tables, Q&A) are selected with
+    novelty and coverage across the start/middle/end of the document,
+    then restored to document order. Result is always <= budget.
+    """
+    budget = max(500, int(budget or MAX_TEXT_CHARS))
+    text = text or ""
+    if len(text) <= budget:
+        return text
+    try:
+        cleaned = strip_non_study_material(text)
+    except Exception:
+        cleaned = ""
+    source = cleaned if len(cleaned) >= min(budget, 1000) else text
+    if len(source) <= budget:
+        return source
+    blocks = _selection_blocks(source)
+    if not blocks:
+        return source[:budget]
+    total = max(1, len(source))
+    offsets, cursor = [], 0
+    for block in blocks:
+        pos = source.find(block[:60], cursor)
+        if pos < 0:
+            pos = cursor
+        offsets.append(pos)
+        cursor = pos + len(block)
+    # Key terms for novelty; _key_terms/_norm_for_dedup are defined later
+    # in the module and resolved at call time.
+    try:
+        term_sets = [{_norm_for_dedup(t) for t in _key_terms(b)} for b in blocks]
+    except Exception:
+        term_sets = [set() for _ in blocks]
+    scores = [_block_importance(b) for b in blocks]
+    segments = 12
+    seg_of = [min(segments - 1, int(pos * segments / total)) for pos in offsets]
+    separator = "\n\n[...]\n\n"
+    selected, used_terms, covered_segments = set(), set(), set()
+    used = 0
+    def fits(i):
+        extra = len(blocks[i]) + (len(separator) if selected else 0)
+        return used + extra <= budget
+    def take(i):
+        nonlocal used
+        used += len(blocks[i]) + (len(separator) if selected else 0)
+        selected.add(i)
+        used_terms.update(term_sets[i])
+        covered_segments.add(seg_of[i])
+    # 1) Best block from every document segment first (coverage), in
+    #    segment order, so the end of a book is never crowded out.
+    for seg in range(segments):
+        candidates = [i for i in range(len(blocks))
+                      if seg_of[i] == seg and i not in selected and fits(i)]
+        if candidates:
+            take(max(candidates, key=lambda i: (scores[i], -len(blocks[i]))))
+    # 2) Greedy fill by importance + term novelty + segment coverage,
+    #    mildly preferring shorter blocks so more ideas fit.
+    while True:
+        best, best_value = None, None
+        for i in range(len(blocks)):
+            if i in selected or not fits(i):
+                continue
+            terms = term_sets[i]
+            novelty = len(terms - used_terms) / max(1, len(terms))
+            value = scores[i] + 1.6 * novelty
+            if seg_of[i] not in covered_segments:
+                value += 1.0
+            value -= len(blocks[i]) / 4000.0
+            if best_value is None or value > best_value:
+                best, best_value = i, value
+        if best is None:
+            break
+        take(best)
+    if not selected:
+        # Every block alone exceeds the budget (pathological): window it.
+        return source[:budget]
+    return separator.join(blocks[i] for i in sorted(selected))[:budget]
+
+def fit_content_text(text, source_meta=None):
+    """Return (text, meta) with long content smart-selected, never rejected.
+    Meta records original/selected lengths so callers can warn the user
+    and show token cost before generation."""
+    meta = dict(source_meta or {})
+    text = text or ""
+    original = int(meta.get("original_text_chars") or len(text))
+    if len(text) > MAX_TEXT_CHARS:
+        text = smart_select_text(text, MAX_TEXT_CHARS)
+        meta["text_truncated"] = True
+    meta["original_text_chars"] = max(original, len(text))
+    meta["selected_text_chars"] = len(text)
+    if meta["original_text_chars"] > len(text):
+        meta["text_truncated"] = True
+    return text, meta
+
+def extract_pdf_meta_detailed(data: bytes):
+    """Return dict(text, pdf_pages, original_text_chars,
+    selected_text_chars, text_truncated).
+
+    PDF acceptance is by file size only (checked by the caller) with no
+    page-count limit. Extracted text longer than the processing budget
+    is NOT rejected: important sections across the whole file are
+    smart-selected up to MAX_TEXT_CHARS, and the caller warns the user
+    and shows token cost before generation. Page count feeds pricing.
+    Stored page text is compacted periodically so a highly compressible
+    10 MB PDF cannot exhaust memory while its original length is counted.
+    """
     if not data[:1024].lstrip().startswith(b"%PDF-"):
         raise ValueError("⚠️ هذا الملف مو PDF سليم. أرسل ملف PDF صحيح.")
     from PyPDF2 import PdfReader
@@ -834,22 +1044,37 @@ def extract_pdf_meta(data: bytes):
             raise
         except Exception:
             raise ValueError("⚠️ هذا الـPDF محمي بكلمة مرور. أرسل نسخة بدون حماية.")
-    # No page-count limit: PDF acceptance is by file size only (checked by
-    # the caller); page count is returned for token size pricing. The
-    # extracted-text cap below still bounds processing/LLM input.
-    parts, total = [], 0
+    parts, stored_chars, original_chars, compacted = [], 0, 0, False
     for page in reader.pages:
         try:
             chunk = page.extract_text() or ""
         except Exception:
             chunk = ""  # one corrupt page must not kill the whole file
-        total += len(chunk) + 1
-        if total > MAX_TEXT_CHARS:
-            raise ValueError(
-                f"⚠️ نص الـPDF أكبر من الحد الأقصى ({MAX_TEXT_CHARS:,} حرف). "
-                "ما خصمنا شيئًا. قسّم الملف لأجزاء أصغر.")
-        parts.append(chunk)
-    return "\n".join(parts), len(reader.pages)
+        original_chars += len(chunk) + 1
+        if chunk.strip():
+            parts.append(chunk)
+            stored_chars += len(chunk) + 1
+        # Bound memory on pathological files: compact what is stored so
+        # far to a representative selection, keep counting the original.
+        if stored_chars > 900_000:
+            compacted_text = smart_select_text("\n".join(parts), 300_000)
+            parts, stored_chars = [compacted_text], len(compacted_text)
+            compacted = True
+    full_text = "\n".join(parts)
+    if not compacted:
+        original_chars = len(full_text)
+    selected = smart_select_text(full_text, MAX_TEXT_CHARS) \
+        if len(full_text) > MAX_TEXT_CHARS else full_text
+    return {"text": selected, "pdf_pages": len(reader.pages),
+            "original_text_chars": original_chars,
+            "selected_text_chars": len(selected),
+            "text_truncated": original_chars > len(selected)}
+
+def extract_pdf_meta(data: bytes):
+    """Return (selected_text, page_count); page count feeds size pricing.
+    Long extracted text is smart-selected, never rejected for length."""
+    info = extract_pdf_meta_detailed(data)
+    return info["text"], info["pdf_pages"]
 
 def extract_pdf(data: bytes) -> str:
     return extract_pdf_meta(data)[0]
@@ -5313,7 +5538,9 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
                         is_image=False, language=None, exam_minutes=0,
                         source_meta=None, charge_processing=True):
     """Generate from content, charging base + size fee atomically before any
-    LLM generation. Oversized content is rejected (never silently cut)."""
+    LLM generation. Long content is accepted and smart-selected (never
+    rejected for length, never silently cut: the pre-charge cost message
+    warns with original vs selected lengths)."""
     if await _reply_social_or_short(update, text):
         return
     user = update.effective_user
@@ -5331,16 +5558,7 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
                             chat=update.effective_chat)
     user = update.effective_user
     ui = ui_lang(user.id)
-    if len(text) > MAX_TEXT_CHARS:
-        await update.message.reply_text(
-            f"⚠️ المحتوى {len(text):,} حرف، والحد الأقصى {MAX_TEXT_CHARS:,} حرف. "
-            "ما خصمنا شيئًا. قسّم المحتوى لأجزاء أصغر وأرسل كل جزء لوحده."
-            if ui != "en" else
-            f"⚠️ This content is {len(text):,} characters; the maximum is {MAX_TEXT_CHARS:,}. "
-            "Nothing was charged. Split it into smaller parts and send each part separately.",
-            reply_markup=main_menu_kb(user.id))
-        return
-    meta = dict(source_meta or {})
+    text, meta = fit_content_text(text, source_meta)
     meta["text_chars"] = len(text)
     ctx.user_data["last_text"] = text
     ctx.user_data["last_content_meta"] = meta
@@ -5372,7 +5590,8 @@ async def begin_content(update, ctx, text, mode, count, seconds, difficulty=None
     # Show the full cost (base + size fee) BEFORE charging/generating.
     await update.message.reply_text(cost_preview_text(
         mode, count, breakdown, is_image and charge_processing, ui,
-        text_chars=len(text), balance=bal, admin=is_admin(user.id)))
+        text_chars=len(text), balance=bal, admin=is_admin(user.id),
+        original_text_chars=meta.get("original_text_chars", len(text))))
     ok, bal = charge(user.id, display_name(user), cost,
                      f"{mode}:{difficulty}:{eff_lang}:chars{len(text)}")
     if not ok:
@@ -5653,10 +5872,11 @@ async def summary_cmd(update, ctx):
         await update.message.reply_text("أرسل PDF أو نص أو صورة أولًا، ثم اختر «ملخص المحتوى» من قائمة الاختبار.",
                                         reply_markup=_back_kb("tests", "↩️ أنواع الاختبار")); return
     user = update.effective_user
-    if len(text) > MAX_TEXT_CHARS:
-        await update.message.reply_text(
-            f"⚠️ المحتوى أكبر من الحد الأقصى ({MAX_TEXT_CHARS:,} حرف). قسّمه وأرسله من جديد.",
-            reply_markup=_back_kb("tests", "↩️ أنواع الاختبار")); return
+    text, meta = fit_content_text(text, ctx.user_data.get("last_content_meta"))
+    ctx.user_data["last_text"] = text
+    ctx.user_data["last_content_meta"] = meta
+    warning = truncation_warning_text(meta.get("original_text_chars"),
+                                      len(text), ui_lang(user.id))
     if generations_today(user.id) >= generation_limit(user.id):
         await update.message.reply_text(
             f"وصلت حد اليوم ({generation_limit(user.id)} عملية توليد). جرّب بكرة 🙏",
@@ -5665,9 +5885,9 @@ async def summary_cmd(update, ctx):
     total_cost = 0 if is_admin(user.id) else COST_SUMMARY + size_fee
     _bal0 = get_balance(user.id, display_name(user))
     await update.message.reply_text(
-        "🪙 أدمن: بدون خصم ∞ — أجهز الملخص… 📝" if is_admin(user.id) else
+        warning + ("🪙 أدمن: بدون خصم ∞ — أجهز الملخص… 📝" if is_admin(user.id) else
         f"🪙 التكلفة قبل التوليد: {total_cost} توكن (الأساسي {COST_SUMMARY} + الحجم {size_fee})"
-        f" · المحتوى {len(text):,} حرف · رصيدك {_bal0}\nأجهز الملخص… 📝")
+        f" · المحتوى المختار {len(text):,} حرف · رصيدك {_bal0}\nأجهز الملخص… 📝"))
     ok, bal = charge(user.id, display_name(user), total_cost, f"summary:chars{len(text)}")
     if not ok:
         await update.message.reply_text(
@@ -6829,15 +7049,17 @@ async def groupquiz_cmd(update, ctx):
         await update.message.reply_text(
             f"وصلت حد اليوم ({generation_limit(user.id)} عملية توليد). جرّب بكرة 🙏"); return
     seconds = max(10, min(nums[1] if len(nums) > 1 else DEFAULT_TIMER, 120))
-    if len(text) > MAX_TEXT_CHARS:
-        await update.message.reply_text(
-            f"⚠️ المحتوى أكبر من الحد الأقصى ({MAX_TEXT_CHARS:,} حرف). قسّمه وأرسله من جديد."); return
+    text, meta = fit_content_text(text, ctx.user_data.get("last_content_meta"))
+    ctx.user_data["last_text"] = text
+    ctx.user_data["last_content_meta"] = meta
+    warning = truncation_warning_text(meta.get("original_text_chars"),
+                                      len(text), ui_lang(user.id))
     size_fee = content_cost_breakdown(text_chars=len(text), include_processing=False)["total"]
     cost = 0 if is_admin(user.id) else cost_for("quiz", count, content_fee=size_fee)
     await update.message.reply_text(
-        "🪙 أدمن: بدون خصم ∞ — أجهز اختبار المجموعة… 👥" if is_admin(user.id) else
+        warning + ("🪙 أدمن: بدون خصم ∞ — أجهز اختبار المجموعة… 👥" if is_admin(user.id) else
         f"🪙 التكلفة قبل التوليد: {cost} توكن (الأساسي {count*COST_PER_QUESTION} + الحجم {size_fee})"
-        f" · المحتوى {len(text):,} حرف\nأجهز اختبار المجموعة… 👥")
+        f" · المحتوى المختار {len(text):,} حرف\nأجهز اختبار المجموعة… 👥"))
     ok, bal = charge(user.id, display_name(user), cost, f"groupquiz:chars{len(text)}")
     if not ok:
         await update.message.reply_text(
@@ -7377,9 +7599,9 @@ def limits_short_text(ui="ar"):
     send-content prompt, balance and buy screens)."""
     if ui == "en":
         return (f"📏 Max: PDF {MAX_PDF_MB:g} MB (no page limit)\n"
-                f"text {MAX_TEXT_CHARS:,} chars · image {MAX_IMAGE_MB:g} MB")
+                f"long text/PDF accepted, key sections selected up to {MAX_TEXT_CHARS:,} chars · image {MAX_IMAGE_MB:g} MB")
     return (f"📏 الحد الأقصى: ملف PDF {MAX_PDF_MB:g} ميجا (بدون حد للصفحات)\n"
-            f"نص {MAX_TEXT_CHARS:,} حرف · صورة {MAX_IMAGE_MB:g} ميجا")
+            f"النص/PDF الطويل مقبول ونختار أهم أجزائه حتى {MAX_TEXT_CHARS:,} حرف · صورة {MAX_IMAGE_MB:g} ميجا")
 
 def menu_text(name, user_id=None):
     """Menu message in the user's bot (UI) language; settings shows current choices."""
@@ -8066,7 +8288,8 @@ async def on_pdf(update, ctx):
             "Compress or split it and try again.")
         return
     try:
-        text, pdf_pages = await asyncio.to_thread(extract_pdf_meta, data)
+        pdf_info = await asyncio.to_thread(extract_pdf_meta_detailed, data)
+        text, pdf_pages = pdf_info["text"], pdf_info["pdf_pages"]
     except ValueError as e:
         await update.message.reply_text(str(e)); return
     except Exception:
@@ -8079,7 +8302,10 @@ async def on_pdf(update, ctx):
     await begin_content(update, ctx, text, mode, count, seconds, difficulty=diff,
                         language=lang, exam_minutes=exam_min,
                         source_meta={"pdf_pages": pdf_pages,
-                                     "file_mb": len(data) / (1024 * 1024)})
+                                     "file_mb": len(data) / (1024 * 1024),
+                                     "original_text_chars": pdf_info["original_text_chars"],
+                                     "selected_text_chars": pdf_info["selected_text_chars"],
+                                     "text_truncated": pdf_info["text_truncated"]})
 
 async def on_image(update, ctx):
     msg = update.message
