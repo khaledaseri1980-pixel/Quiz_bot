@@ -16,3 +16,7 @@ services:
         value: "20"
       - key: QUIZ_COOLDOWN_SECONDS
         value: "20"
+      - key: QUIZ_ADMIN_IDS
+        sync: false
+      - key: QUIZ_DB_PATH
+        value: /app/data/quiz.db
