@@ -16,6 +16,8 @@ import json
 import os
 import re
 import threading
+import time
+import traceback
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
@@ -47,6 +49,8 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
+BUILD_ID = "2026-12-30-evening"
+_LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 
 _USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{4,31}$")
@@ -5655,8 +5659,13 @@ async def setup_bot_commands(bot) -> None:
 # ---------------------------------------------------------------- runtime
 def health_payload() -> dict:
     """Small, secret-free payload for Render/GitHub keep-awake checks."""
+    age = (None if _LAST_SCHEDULER_TICK is None else
+           round(time.monotonic() - _LAST_SCHEDULER_TICK, 1))
     return {"ok": True, "service": "telegram-automation-bot",
-            "store": store.backend}
+            "store": store.backend, "build": BUILD_ID,
+            "uptime_seconds": round(
+                (datetime.now(timezone.utc) - STARTED_AT).total_seconds()),
+            "scheduler_age_seconds": age}
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -5704,8 +5713,10 @@ def start_health_server(port: int | None = None):
 
 
 async def scheduler_loop(app: Application):
+    global _LAST_SCHEDULER_TICK
     tick = 0
     while True:
+        _LAST_SCHEDULER_TICK = time.monotonic()
         try:
             await publish_due(app)
             tick += 1
@@ -5753,6 +5764,29 @@ def main():
     app.run_polling(drop_pending_updates=True)
 
 
+async def on_error(update, context):
+    """Never fail silently: log the traceback for Render Logs and tell
+    the user something went wrong instead of leaving them waiting.
+    Polling errors (e.g. Conflict from a second instance using the
+    same token) have no chat to reply to, so they are only logged."""
+    err = context.error
+    print(f"[error] {type(err).__name__}: {err}")
+    traceback.print_exception(type(err), err, err.__traceback__)
+    if "conflict" in str(err).lower():
+        print("[error] Conflict: another instance is polling with the "
+              "same bot token. Suspend the old quiz-yourself-bot "
+              "Render service so only this service runs.")
+    chat = getattr(update, "effective_chat", None)
+    if chat is not None:
+        try:
+            await context.bot.send_message(
+                chat.id,
+                "صار خطأ داخلي وما اكتمل طلبك. جرّب مرة ثانية، "
+                "وإذا تكرر أرسل /start من جديد.")
+        except Exception:
+            pass
+
+
 def register_handlers(app):
     """All handlers; every BOT_COMMANDS entry has its own handler."""
     app.add_handler(CommandHandler("start", cmd_start))
@@ -5773,6 +5807,7 @@ def register_handlers(app):
                                    on_successful_payment))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, on_message))
+    app.add_error_handler(on_error)
 
 
 if __name__ == "__main__":
