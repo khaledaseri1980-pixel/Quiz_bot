@@ -49,7 +49,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2026-12-31-referral-commissions"
+BUILD_ID = "2026-12-31-owner-smooth-fix"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 
@@ -241,7 +241,7 @@ BUTTON_TRANSLATIONS_EN = {
     "إلغاء الاشتراك": "Cancel subscription",
     "حظر المستخدم": "Ban user", "إلغاء الحظر": "Unban user",
     "تأكيد": "Confirm", "إرسال الآن": "Send now",
-    "أكواد الخصم": "Discount codes", "عندي كود خصم": "I have a discount code",
+    "أكواد الخصم والإحالة": "Discount and referral codes", "إحصائيات المستخدمين": "User statistics", "عندي كود خصم": "I have a discount code",
     "إلغاء الكود": "Remove code",
     "أدوات المطور": "Developer tools",
     "حالة النظام": "System status",
@@ -886,24 +886,21 @@ async def show_plans(update: Update, context):
     if user_language(uid) == "en":
         lines = ["Subscription", "",
                  "Prepare your content once and let your channel "
-                 "publish regularly while you relax.",
-                 "Upload photos and videos, schedule them by day, and "
-                 "the bot publishes on time with templates, buttons, "
-                 "and notifications.", ""]
+                 "publish regularly while you relax.", ""]
         if plan == "owner":
             role_name = "Bot owner" if user_role(uid) == "owner" else "Admin"
-            lines += [f"Current plan: {role_name}, all features unlimited.", ""]
+            lines += ["Current plan", "",
+                      f"{role_name} - all features unlimited.", ""]
         else:
             info = core.plan_limits(plan)
-            lines += [f"Current plan: {PLAN_NAMES_EN[plan]}",
-                      f"Usage: {channel_count(uid)}/{info['channels']} "
-                      f"channels, {pending_count(uid)}/{info['posts']} "
-                      "scheduled posts"]
+            lines += ["Current plan", "", PLAN_NAMES_EN[plan],
+                      f"Channels: {channel_count(uid)} of {info['channels']}",
+                      f"Scheduled posts: {pending_count(uid)} of {info['posts']}"]
             if plan != "free" and sub:
                 lines.append("Expires: " + core.format_dt(
                     sub.get("expires_at"), user_timezone(uid)))
             lines.append("")
-        lines.append("Plan comparison for 30 days:")
+        lines += ["Plan comparison (30 days)", ""]
         for key in ("free", "basic", "pro", "teams"):
             info = core.PLANS[key]
             price = "Free" if key == "free" else f"{info['stars']} Stars"
@@ -913,20 +910,23 @@ async def show_plans(update: Update, context):
             if key == plan:
                 tags.append("Current plan")
             suffix = f" ({', '.join(tags)})" if tags else ""
-            lines.append(f"- {PLAN_NAMES_EN[key]}: {price}, "
-                         f"{info['channels']} channels, {info['posts']} "
-                         f"scheduled posts{suffix}")
-        lines += ["", "Why upgrade?",
-                  "- More room for channels and scheduled posts.",
+            lines.append(f"{PLAN_NAMES_EN[key]} - {price}{suffix}")
+            lines.append(f"   {info['channels']} channels | "
+                         f"{info['posts']} scheduled posts")
+            lines.append("")
+        lines += ["Why upgrade?", "",
+                  "- More channels and scheduled posts.",
                   "- Prepare content batches for days or weeks at once.",
-                  "- Ready templates, post buttons, and a media library.",
-                  "- Notifications, statistics, and a publishing log.",
+                  "- Templates, buttons, notifications, statistics, "
+                  "and a publishing log.",
                   "",
-                  "A paid subscription exempts you from forced channel "
-                  "joining and in-bot ads. Forced joining and ads apply "
-                  "to the free plan only.\nPayment uses Telegram Stars "
-                  "and activates immediately. Renewing before expiry "
-                  "adds 30 days to your remaining time.",
+                  "Forced joining and ads", "",
+                  "Free plan only. Any paid plan exempts you.",
+                  "",
+                  "Payment and renewal", "",
+                  "Payment uses Telegram Stars and activates immediately.",
+                  "Renewing before expiry adds 30 days to your "
+                  "remaining time.",
                   "", "Choose a plan to view details and subscribe or renew:"]
         rows = []
         if plan in ("basic", "pro", "teams"):
@@ -945,25 +945,24 @@ async def show_plans(update: Update, context):
         "الاشتراك",
         "",
         "جهّز محتواك مرة وحدة، وخل قناتك تنشر بانتظام وانت مرتاح.",
-        "ارفع صورك ومقاطعك، جدولها بالأيام، وخلي البوت ينشرها "
-        "في وقتها مع قوالب وأزرار وتنبيهات.",
         "",
     ]
     if plan == "owner":
         role_name = "مالك البوت" if user_role(uid) == "owner" else "أدمن"
-        lines += [f"خطتك الحالية: {role_name}، كل الميزات بدون حدود.", ""]
+        lines += ["خطتك الحالية", "", f"{role_name} - كل الميزات بدون حدود.", ""]
     else:
         info = core.plan_limits(plan)
         lines += [
-            f"خطتك الحالية: {info['name']}",
-            f"استهلاكك: {channel_count(uid)}/{info['channels']} قناة، "
-            f"{pending_count(uid)}/{info['posts']} منشور مجدول",
+            "خطتك الحالية", "",
+            info["name"],
+            f"القنوات: {channel_count(uid)} من {info['channels']}",
+            f"المنشورات المجدولة: {pending_count(uid)} من {info['posts']}",
         ]
         if plan != "free" and sub:
             lines.append(
                 f"تنتهي: {core.format_dt(sub.get('expires_at'), user_timezone(uid))}")
         lines.append("")
-    lines += ["مقارنة الخطط لمدة 30 يوم:"]
+    lines += ["مقارنة الخطط (30 يوم)", ""]
     for key in ("free", "basic", "pro", "teams"):
         info = core.PLANS[key]
         price = "مجانية" if key == "free" else f"{info['stars']} نجمة"
@@ -973,22 +972,25 @@ async def show_plans(update: Update, context):
         if key == plan:
             tags.append("خطتك الحالية")
         suffix = f" ({'، '.join(tags)})" if tags else ""
+        lines.append(f"{info['name']} - {price}{suffix}")
         lines.append(
-            f"- {info['name']}: {price}، {info['channels']} قناة، "
-            f"{info['posts']} منشور مجدول{suffix}")
+            f"   {info['channels']} قناة | {info['posts']} منشور مجدول")
+        lines.append("")
     lines += [
-        "",
         "ليش ترقّي؟",
-        "- مساحة أكبر لقنواتك ومنشوراتك المجدولة.",
-        "- تجهيز دفعات محتوى لأيام أو أسابيع من مرة وحدة.",
-        "- قوالب جاهزة وأزرار تحت المنشورات ومكتبة وسائط.",
-        "- تنبيهات وإحصائيات وسجل نشر يساعدك تتابع قنواتك.",
         "",
-        core.PAID_EXEMPTION_NOTE + " الإعلانات والاشتراك الإجباري "
-        "للخطة المجانية فقط.\n"
-        "الدفع بالنجوم داخل تلجرام، والتفعيل مباشرة بعد الدفع. "
-        "التجديد قبل الانتهاء يضيف 30 يوم فوق المدة الباقية، "
-        "فما تضيع عليك أيام.",
+        "- قنوات ومنشورات مجدولة أكثر.",
+        "- تجهيز دفعات محتوى لأيام أو أسابيع من مرة وحدة.",
+        "- قوالب وأزرار وتنبيهات وإحصائيات وسجل نشر.",
+        "",
+        "الاشتراك الإجباري والإعلانات",
+        "",
+        "للخطة المجانية فقط. أي خطة مدفوعة تعفيك منها.",
+        "",
+        "الدفع والتجديد",
+        "",
+        "الدفع بالنجوم داخل تلجرام، والتفعيل مباشرة بعد الدفع.",
+        "التجديد قبل الانتهاء يضيف 30 يوم فوق المدة الباقية.",
         "",
         "اختر خطة لعرض تفاصيلها والاشتراك أو التجديد:",
     ]
@@ -1027,7 +1029,7 @@ async def show_plan_detail(update: Update, context, plan_key: str):
         lines = [title, "", copy_en["audience"], "",
                  "Price: Free" if plan_key == "free" else
                  f"Price: {info['stars']} Stars for 30 days",
-                 "", "Includes:"]
+                 "", "Includes:", ""]
         lines += [f"- {benefit}" for benefit in copy_en["benefits"]]
         if plan == "owner":
             role_name = "bot owner" if user_role(uid) == "owner" else "admin"
@@ -1075,7 +1077,7 @@ async def show_plan_detail(update: Update, context, plan_key: str):
         lines.append("السعر: مجانية")
     else:
         lines.append(f"السعر: {info['stars']} نجمة لمدة 30 يوم")
-    lines += ["", "تشمل:"]
+    lines += ["", "تشمل:", ""]
     lines += [f"- {benefit}" for benefit in copy["benefits"]]
     if plan == "owner":
         role_name = "مالك البوت" if user_role(uid) == "owner" else "أدمن"
@@ -1511,7 +1513,80 @@ async def show_welcome(update, context):
 
 
 # ---------------------------------------------------------------- owner
+_OWNER_SNAPSHOT: dict = {"at": 0.0, "data": None, "store_id": None}
+_OWNER_SNAPSHOT_TTL = 15.0
+_OWNER_COLLECTIONS = ("users", "subscriptions", "payments", "channels",
+                      "posts", "logs", "discount_codes")
+
+
+def invalidate_owner_snapshot() -> None:
+    _OWNER_SNAPSHOT["at"] = 0.0
+    _OWNER_SNAPSHOT["data"] = None
+    _OWNER_SNAPSHOT["store_id"] = None
+
+
+async def _store_list(name: str) -> list[dict]:
+    alist = getattr(store, "alist", None)
+    if alist is not None:
+        return await alist(name)
+    return await asyncio.to_thread(store.list, name)
+
+
+async def _store_put(name: str, doc_id: str, doc: dict):
+    aput = getattr(store, "aput", None)
+    if aput is not None:
+        return await aput(name, doc_id, doc)
+    return await asyncio.to_thread(store.put, name, doc_id, doc)
+
+
+def _build_owner_snapshot(collections: dict) -> dict:
+    return {
+        "collections": collections,
+        "dashboard": core.owner_dashboard(
+            collections["users"], collections["subscriptions"],
+            collections["payments"], collections["channels"],
+            collections["posts"], collections["logs"]),
+        "users": core.owner_users(
+            collections["users"], collections["subscriptions"],
+            collections["channels"], collections["posts"]),
+    }
+
+
+async def owner_snapshot(force: bool = False) -> dict:
+    """One parallel, briefly cached read set for every owner screen.
+
+    Owner screens used to call store.list() for the same collections
+    several times in one tap, synchronously on the event loop, which
+    made buttons feel stuck on Firestore. Collections are now fetched
+    in parallel through the async store API and the computed snapshot
+    is reused for a few seconds; owner mutations invalidate it.
+    """
+    import time as _time
+    now = _time.monotonic()
+    cached = _OWNER_SNAPSHOT["data"]
+    if _OWNER_SNAPSHOT.get("store_id") != id(store):
+        cached = None
+    if cached is not None and not force and \
+            now - _OWNER_SNAPSHOT["at"] < _OWNER_SNAPSHOT_TTL:
+        return cached
+    async def load(name):
+        alist = getattr(store, "alist", None)
+        if alist is not None:
+            return await alist(name)
+        return await asyncio.to_thread(store.list, name)
+    values = await asyncio.gather(
+        *(load(name) for name in _OWNER_COLLECTIONS))
+    data = _build_owner_snapshot(dict(zip(_OWNER_COLLECTIONS, values)))
+    _OWNER_SNAPSHOT["at"] = _time.monotonic()
+    _OWNER_SNAPSHOT["data"] = data
+    _OWNER_SNAPSHOT["store_id"] = id(store)
+    return data
+
+
 def owner_dashboard_data() -> dict:
+    cached = _OWNER_SNAPSHOT["data"]
+    if cached is not None and _OWNER_SNAPSHOT.get("store_id") == id(store):
+        return cached["dashboard"]
     return core.owner_dashboard(
         store.list("users"), store.list("subscriptions"),
         store.list("payments"), store.list("channels"),
@@ -1519,6 +1594,9 @@ def owner_dashboard_data() -> dict:
 
 
 def owner_users_data() -> list[dict]:
+    cached = _OWNER_SNAPSHOT["data"]
+    if cached is not None and _OWNER_SNAPSHOT.get("store_id") == id(store):
+        return cached["users"]
     return core.owner_users(
         store.list("users"), store.list("subscriptions"),
         store.list("channels"), store.list("posts"))
@@ -1538,7 +1616,8 @@ def _user_label(u: dict) -> str:
 async def show_owner_dashboard(update, context):
     if user_role(update.effective_user.id) != "owner":
         return await deny(update, context)
-    d = owner_dashboard_data()
+    snap = await owner_snapshot()
+    d = snap["dashboard"]
     by_plan = d["by_plan"]
     pct = d["plan_percentages"]
     lines = [
@@ -1568,7 +1647,7 @@ async def show_owner_dashboard(update, context):
         f"سجل النشر: ناجح {d['published_logs']}، "
         f"فاشل {d['failed_logs']}",
     ]
-    recent = owner_users_data()[:5]
+    recent = snap["users"][:5]
     if recent:
         lines += ["", "أحدث نشاط:"]
         for u in recent:
@@ -1578,7 +1657,7 @@ async def show_owner_dashboard(update, context):
                 f"آخر نشاط {_fmt_date(u['last_seen'])}")
     await render(update, context, "\n".join(lines),
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("المستخدمون",
+            [InlineKeyboardButton("إحصائيات المستخدمين",
                                   callback_data="owner_users:0"),
              InlineKeyboardButton("الخطط والاشتراكات",
                                   callback_data="owner_plans")],
@@ -1590,7 +1669,7 @@ async def show_owner_dashboard(update, context):
                                   callback_data="owner_broadcast"),
              InlineKeyboardButton("التنبيهات",
                                   callback_data="owner_alerts")],
-            [InlineKeyboardButton("أكواد الخصم",
+            [InlineKeyboardButton("أكواد الخصم والإحالة",
                                   callback_data="owner_codes"),
              InlineKeyboardButton("تصدير البيانات",
                                   callback_data="owner_export_menu")],
@@ -1598,10 +1677,18 @@ async def show_owner_dashboard(update, context):
             [InlineKeyboardButton("الرجوع", callback_data="settings")]]))
 
 
+async def cmd_owner(update, context):
+    """Hidden /owner command: owner only, not in the command menu."""
+    track_user(update, context)
+    if user_role(update.effective_user.id) != "owner":
+        return await deny(update, context)
+    await show_owner_dashboard(update, context)
+
+
 async def show_owner_users(update, context, page: int = 0):
     if user_role(update.effective_user.id) != "owner":
         return await deny(update, context)
-    users = owner_users_data()
+    users = (await owner_snapshot())["users"]
     per_page = 10
     pages = max(1, (len(users) + per_page - 1) // per_page)
     page = min(max(0, page), pages - 1)
@@ -1648,7 +1735,8 @@ async def show_owner_users(update, context, page: int = 0):
 async def show_owner_plans(update, context):
     if user_role(update.effective_user.id) != "owner":
         return await deny(update, context)
-    d = owner_dashboard_data()
+    snap = await owner_snapshot()
+    d = snap["dashboard"]
     lines = ["الخطط والاشتراكات", "",
              f"إجمالي المستخدمين: {d['total_users']}",
              f"مدفوع فعال: {d['active_paid']} "
@@ -1658,7 +1746,7 @@ async def show_owner_plans(update, context):
                      f"{d['by_plan'][key]} "
                      f"({d['plan_percentages'][key]}%)")
     lists = core.subscription_expiry_lists(
-        store.list("subscriptions"), owner_users_data())
+        snap["collections"]["subscriptions"], snap["users"])
     lines += ["", f"تنتهي خلال 7 أيام: {len(lists['expiring'])}"]
     for u in lists["expiring"][:10]:
         lines.append(f"- {_user_label(u)} | "
@@ -1671,7 +1759,7 @@ async def show_owner_plans(update, context):
                      f"انتهت {_fmt_date(u['expires_at'])}")
     await render(update, context, "\n".join(lines),
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("المستخدمون",
+            [InlineKeyboardButton("إحصائيات المستخدمين",
                                   callback_data="owner_users:0"),
              InlineKeyboardButton("تحديث", callback_data="owner_plans")],
             [InlineKeyboardButton("الرجوع",
@@ -1681,10 +1769,10 @@ async def show_owner_plans(update, context):
 async def export_owner_stats(update, context):
     if user_role(update.effective_user.id) != "owner":
         return await deny(update, context)
-    csv_text = core.stats_export_csv(owner_dashboard_data(),
-                                     store.list("payments"),
-                                     owner_users_data(),
-                                     store.list("discount_codes"))
+    snap = await owner_snapshot()
+    csv_text = core.stats_export_csv(
+        snap["dashboard"], snap["collections"]["payments"],
+        snap["users"], snap["collections"]["discount_codes"])
     await context.bot.send_document(
         update.effective_chat.id,
         document=io.BytesIO(csv_text.encode("utf-8-sig")),
@@ -1959,9 +2047,10 @@ async def show_banned(update, context):
 async def show_owner_stats(update, context):
     if not _is_owner(update):
         return await deny(update, context)
+    snap = await owner_snapshot()
+    cols = snap["collections"]
     periods = core.period_stats(
-        store.list("users"), store.list("payments"),
-        store.list("posts"), store.list("logs"))
+        cols["users"], cols["payments"], cols["posts"], cols["logs"])
     lines = ["الإحصائيات التفصيلية", ""]
     for days, label in ((1, "آخر يوم"), (7, "آخر 7 أيام"),
                         (30, "آخر 30 يوم")):
@@ -1974,7 +2063,7 @@ async def show_owner_stats(update, context):
                   f"نشرت: {s['posts_published']}", ""]
     lines.append("أكثر القنوات نشاطًا (حسب المنشور):")
     tops = [c for c in core.top_channels(
-        store.list("channels"), store.list("posts")) if c["published"]]
+        cols["channels"], cols["posts"]) if c["published"]]
     if tops:
         for c in tops:
             title = core.strip_emojis(c["title"]) or "قناة"
@@ -1982,7 +2071,7 @@ async def show_owner_stats(update, context):
     else:
         lines.append("- لا توجد منشورات منشورة بعد.")
     lines += ["", "أكثر المستخدمين نشرًا:"]
-    publishers = [u for u in core.top_publishers(owner_users_data())
+    publishers = [u for u in core.top_publishers(snap["users"])
                   if u["posts_published"]]
     if publishers:
         for u in publishers:
@@ -2001,7 +2090,7 @@ async def show_owner_stats(update, context):
 async def show_owner_payments(update, context, page: int = 0):
     if not _is_owner(update):
         return await deny(update, context)
-    payments = sorted(store.list("payments"),
+    payments = sorted((await owner_snapshot())["collections"]["payments"],
                       key=lambda p: p.get("paid_at") or "",
                       reverse=True)
     refunds = [p for p in payments if core.is_refund_payment(p)]
@@ -2052,7 +2141,7 @@ BROADCAST_AUDIENCES = (
 async def show_owner_broadcast(update, context):
     if not _is_owner(update):
         return await deny(update, context)
-    rows_data = owner_users_data()
+    rows_data = (await owner_snapshot())["users"]
     rows = []
     for key, label in BROADCAST_AUDIENCES:
         count = len(core.broadcast_audience(rows_data, key, OWNER_IDS))
@@ -2240,7 +2329,7 @@ async def show_owner_export_menu(update, context):
 async def export_owner_users(update, context):
     if not _is_owner(update):
         return await deny(update, context)
-    csv_text = core.users_export_csv(owner_users_data())
+    csv_text = core.users_export_csv((await owner_snapshot())["users"])
     await context.bot.send_document(
         update.effective_chat.id,
         document=io.BytesIO(csv_text.encode("utf-8-sig")),
@@ -2475,7 +2564,7 @@ def _code_summary(code: dict) -> str:
 async def show_owner_codes(update, context):
     if not _is_owner(update):
         return await deny(update, context)
-    codes = sorted(store.list("discount_codes"),
+    codes = sorted((await owner_snapshot())["collections"]["discount_codes"],
                    key=lambda c: c.get("created_at") or "",
                    reverse=True)
     rows = [
@@ -2573,7 +2662,7 @@ async def show_owner_code_detail(update, context, raw: str,
 async def show_owner_marketers(update, context):
     if not _is_owner(update):
         return await deny(update, context)
-    codes = [c for c in store.list("discount_codes")
+    codes = [c for c in (await owner_snapshot())["collections"]["discount_codes"]
              if c.get("referral")]
     codes.sort(key=lambda c: core.referral_stats(c)[
         "commission_remaining"], reverse=True)
@@ -3886,7 +3975,11 @@ def _setting_value_label(key: str, value, lang: str) -> str:
 
 
 def settings_menu(uid: int, settings: dict) -> InlineKeyboardMarkup:
-    rows = [
+    rows = []
+    if user_role(uid) == "owner":
+        rows.append([InlineKeyboardButton("لوحة المالك",
+                                          callback_data="owner_dash")])
+    rows += [
         [InlineKeyboardButton("اللغة", callback_data="language"),
          InlineKeyboardButton("المنطقة الزمنية",
                               callback_data="settings:timezone")],
@@ -3913,9 +4006,6 @@ def settings_menu(uid: int, settings: dict) -> InlineKeyboardMarkup:
     # backup, owner dashboard and roles stay here because they are
     # settings/admin branches with no separate command of their own.
     role = user_role(uid)
-    if role == "owner":
-        rows.append([InlineKeyboardButton("لوحة المالك",
-                                          callback_data="owner_dash")])
     if core.role_can(role, "manage_roles"):
         rows.append([InlineKeyboardButton("الأدمن والصلاحيات",
                                           callback_data="roles")])
@@ -4398,7 +4488,10 @@ async def add_channel(update: Update, context, ref: str):
             reply_markup=back_markup("channels"))
         return
     try:
-        member = await bot.get_chat_member(chat.id, bot.id)
+        bot_id = getattr(bot, "id", None)
+        if not bot_id:
+            bot_id = (await bot.get_me()).id
+        member = await bot.get_chat_member(chat.id, bot_id)
         can_post = getattr(member, "can_post_messages", None)
         if member.status not in ("administrator", "creator") or can_post is False:
             await render(update, context,
@@ -4412,8 +4505,21 @@ async def add_channel(update: Update, context, ref: str):
                      reply_markup=back_markup("channels"))
         return
     uid = update.effective_user.id
+    try:
+        existing = await _store_list("channels")
+    except Exception as exc:
+        print(f"[bot] add_channel list failed: {exc!r}")
+        await render(update, context,
+            "تعذر قراءة قنواتك الحالية.\n\nجرّب مرة ثانية، وإذا تكرر "
+            "الخطأ ارجع للقائمة الرئيسية وحاول بعد شوي.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("حاول مرة ثانية",
+                                      callback_data="ch_add")],
+                [InlineKeyboardButton("القائمة الرئيسية",
+                                      callback_data="home")]]))
+        return
     if any(c.get("chat_id") == chat.id and c.get("added_by") == uid
-           for c in store.list("channels")):
+           for c in existing):
         await render(update, context, "هذي القناة مضافة عندك من قبل.",
                      reply_markup=back_markup("channels"))
         return
@@ -4426,7 +4532,21 @@ async def add_channel(update: Update, context, ref: str):
         "paused": False, "created_at": core.iso(datetime.now(timezone.utc)),
         "added_by": update.effective_user.id,
     }
-    store.put("channels", doc["id"], doc)
+    try:
+        await _store_put("channels", doc["id"], doc)
+    except Exception as exc:
+        print(f"[bot] add_channel save failed: {exc!r}")
+        await render(update, context,
+            "وصلت للقناة وتأكدت من صلاحية النشر، لكن تعذر حفظها.\n\n"
+            "جرّب مرة ثانية. إذا تكرر الخطأ فالمشكلة غالبًا في "
+            "الاتصال بقاعدة البيانات.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("حاول مرة ثانية",
+                                      callback_data="ch_add")],
+                [InlineKeyboardButton("القائمة الرئيسية",
+                                      callback_data="home")]]))
+        return
+    invalidate_owner_snapshot()
     clear_state(context)
     await render(update, context,
         f"أضفت القناة: {doc['title']} ({doc['username'] or doc['chat_id']})",
@@ -6254,10 +6374,22 @@ async def send_channel_picker(update, context):
                 request_title=True, request_username=True))],
          [KeyboardButton("إلغاء")]],
         resize_keyboard=True, one_time_keyboard=True)
-    await context.bot.send_message(
-        update.effective_chat.id,
-        "اضغط زر «اختر القناة» تحت واختر قناتك.",
-        reply_markup=markup)
+    try:
+        await context.bot.send_message(
+            update.effective_chat.id,
+            "اضغط زر «اختر القناة» تحت واختر قناتك.",
+            reply_markup=markup)
+    except TelegramError as exc:
+        print(f"[bot] channel picker failed: {exc!r}")
+        await render(update, context,
+            "تعذر فتح منتقي القنوات من تلجرام.\n\n"
+            "تقدر تدخل معرف القناة بنفسك، مثل @YourChannel، "
+            "بعد ما تضيف البوت أدمن فيها بصلاحية نشر.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("أدخل المعرف بنفسي",
+                                      callback_data="ch_type")],
+                [InlineKeyboardButton("الرجوع",
+                                      callback_data="channels")]]))
 
 
 ROLE_CHOICES = [("admin", "أدمن"), ("editor", "محرر"),
@@ -6481,17 +6613,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     data = query.data or ""
     is_current = _record_ui_update(update, context)
-    # Pure navigation taps are safe to drop when a newer command/screen
-    # has already won the concurrent-update race. In particular, an old
-    # Contact/Ads tap must never replace a newer /start main menu with
-    # the contact-configuration message. Action taps (publish, cancel,
-    # delete, toggles, ...) are not dropped here.
-    if not is_current and data in (
-            "home", "help", "help_guide", "legal", "legal_terms",
-            "legal_privacy", "help_terms", "help_privacy", "language",
-            "settings", "appearance", "plans", "updates", "contact",
-            "ads", "channels", "pending", "templates", "media",
-            "stats", "log"):
+    if not is_current:
+        # A newer command/screen already won; an old tap must never
+        # reopen its screen (e.g. add-channel) over the newer one.
         try:
             await query.answer()
         except TelegramError:
@@ -6529,6 +6653,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_banned(uid):
         await show_banned(update, context)
         return
+    if data.startswith("owner_") and data not in (
+            "owner_dash", "owner_users", "owner_plans", "owner_stats",
+            "owner_payments", "owner_codes", "owner_marketers",
+            "owner_export_menu", "owner_alerts", "owner_broadcast") \
+            and not data.startswith(("owner_users:", "owner_payments:",
+                                     "owner_user:", "owner_code:")):
+        invalidate_owner_snapshot()
     exempt = ("plans", "plan_detail", "plan_buy", "help", "help_guide",
               "help_terms", "help_privacy", "legal", "legal_terms",
               "legal_privacy", "language", "lang", "settings", "set",
@@ -6536,6 +6667,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
               "contact", "ads", "join_check", "dev", "discount_enter",
               "discount_clear", "discount_free_confirm",
               "discount_free_do")
+    if head.startswith("owner_"):
+        exempt = exempt + (head,)
     if head not in exempt:
         if not await anti_spam_ok(update, context):
             return
@@ -7939,12 +8072,27 @@ async def on_error(update, context):
               "same bot token. Suspend the old quiz-yourself-bot "
               "Render service so only this service runs.")
     chat = getattr(update, "effective_chat", None)
-    if chat is not None:
+    if chat is not None and not getattr(update, "effective_user", None):
         try:
             await context.bot.send_message(
-                chat.id,
-                "صار خطأ داخلي وما اكتمل طلبك. جرّب مرة ثانية، "
-                "وإذا تكرر أرسل /start من جديد.")
+                chat.id, "صار خطأ داخلي وما اكتمل طلبك. جرّب مرة ثانية.")
+        except Exception:
+            pass
+    elif chat is not None:
+        try:
+            clear_state(context)
+            rows = [[InlineKeyboardButton(
+                "القائمة الرئيسية", callback_data="home")]]
+            if update.effective_user.id in OWNER_IDS:
+                rows.insert(0, [InlineKeyboardButton(
+                    "لوحة المالك", callback_data="owner_dash")])
+            await render(
+                update, context,
+                "صار خطأ داخلي وما اكتمل طلبك.\n\n"
+                "ألغيت الخطوة الحالية عشان ما تلخبط التنقل. "
+                "جرّب مرة ثانية من الأزرار تحت.",
+                reply_markup=InlineKeyboardMarkup(rows),
+                fresh=getattr(update, "callback_query", None) is None)
         except Exception:
             pass
 
@@ -7957,6 +8105,9 @@ def _current_command(handler):
     """
     async def wrapped(update, context):
         if _record_ui_update(update, context):
+            # Any command abandons a half-finished button flow (e.g.
+            # add-channel) instead of being read as its text input.
+            clear_state(context)
             user = getattr(update, "effective_user", None)
             if user is not None:
                 await track_and_notify(update, context)
@@ -7992,6 +8143,8 @@ def register_handlers(app):
     app.add_handler(CommandHandler("plans", _current_command(show_plans)))
     app.add_handler(CommandHandler(
         "devtools", _current_command(cmd_devtools)))
+    app.add_handler(CommandHandler(
+        "owner", _current_command(cmd_owner)))
     app.add_handler(PreCheckoutQueryHandler(on_pre_checkout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT,
                                    on_successful_payment))

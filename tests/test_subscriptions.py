@@ -1,0 +1,189 @@
+import asyncio
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import bot
+import core
+
+NOW = datetime(2026, 12, 30, tzinfo=timezone.utc)
+
+
+def test_plan_prices_and_limits():
+    assert core.PLANS["free"] == {"name": "المجانية", "stars": 0,
+                                  "channels": 1, "posts": 10}
+    assert (core.PLANS["basic"]["stars"], core.PLANS["basic"]["channels"],
+            core.PLANS["basic"]["posts"]) == (150, 3, 100)
+    assert (core.PLANS["pro"]["stars"], core.PLANS["pro"]["channels"],
+            core.PLANS["pro"]["posts"]) == (400, 10, 1000)
+    assert core.PLANS["teams"]["stars"] == 1000
+    assert core.PLANS["teams"]["channels"] > core.PLANS["pro"]["channels"]
+    assert core.PLANS["teams"]["posts"] > core.PLANS["pro"]["posts"]
+
+
+def test_expiry_falls_back_to_free():
+    active = {"plan": "pro", "expires_at": core.iso(NOW + timedelta(days=1))}
+    expired = {"plan": "pro", "expires_at": core.iso(NOW - timedelta(seconds=1))}
+    assert core.effective_plan(active, NOW) == "pro"
+    assert core.effective_plan(expired, NOW) == "free"
+    assert core.effective_plan(None, NOW) == "free"
+
+
+def test_renewal_stacks_and_expired_restarts():
+    active = {"plan": "basic",
+              "expires_at": core.iso(NOW + timedelta(days=10))}
+    sub = core.apply_payment(active, "basic", "charge1", NOW)
+    assert core.parse_iso(sub["expires_at"]) == NOW + timedelta(days=40)
+    expired = {"plan": "basic",
+               "expires_at": core.iso(NOW - timedelta(days=5))}
+    sub = core.apply_payment(expired, "pro", "charge2", NOW)
+    assert sub["plan"] == "pro"
+    assert core.parse_iso(sub["expires_at"]) == NOW + timedelta(days=30)
+
+
+def test_limits_and_owner_unlimited():
+    assert core.within_limit(9, 10)
+    assert not core.within_limit(10, 10)
+    assert not core.within_limit(8, 10, adding=3)  # batch rejected whole
+    assert core.within_limit(999999, None)  # owner
+
+
+def test_invoice_payload_and_stars_wiring():
+    assert core.parse_invoice_payload("sub:pro:123") == ("pro", 123)
+    assert core.parse_invoice_payload("sub:free:123") is None
+    assert core.parse_invoice_payload("junk") is None
+    src = open(os.path.join(os.path.dirname(__file__), "..", "bot.py"),
+               encoding="utf-8").read()
+    for needle in ('currency="XTR"', "PreCheckoutQueryHandler",
+                   "filters.SUCCESSFUL_PAYMENT", '"plans"',
+                   "limit_hit(update, context, \"channels\")",
+                   "limit_hit(update, context, \"posts\""):
+        assert needle in src
+    # plan buttons carry no emojis
+    for info in core.PLANS.values():
+        assert core.strip_emojis(info["name"]) == info["name"]
+
+
+def _capture(monkeypatch):
+    seen = []
+
+    async def fake_render(update, context, text, reply_markup=None,
+                          fresh=False):
+        seen.append((text, reply_markup))
+    monkeypatch.setattr(bot, "render", fake_render)
+    return seen
+
+
+def _update(uid=7):
+    return SimpleNamespace(effective_user=SimpleNamespace(id=uid),
+                           effective_chat=SimpleNamespace(id=99),
+                           callback_query=None)
+
+
+def _labels(markup):
+    return [b.text for row in markup.inline_keyboard for b in row]
+
+
+def _callbacks(markup):
+    return [b.callback_data for row in markup.inline_keyboard for b in row]
+
+
+def _no_emoji(markup):
+    return all(core.strip_emojis(x) == x for x in _labels(markup))
+
+
+def test_plans_screen_comparison_current_and_neat_buttons(monkeypatch):
+    seen = _capture(monkeypatch)
+    monkeypatch.setattr(bot, "user_role", lambda uid: None)
+    monkeypatch.setattr(bot, "subscription", lambda uid: None)
+    monkeypatch.setattr(bot, "channel_count", lambda uid: 1)
+    monkeypatch.setattr(bot, "pending_count", lambda uid: 4)
+    asyncio.run(bot.show_plans(_update(), SimpleNamespace(user_data={})))
+    text, markup = seen[-1]
+    assert "خطتك الحالية\n\nالمجانية" in text
+    assert "القنوات: 1 من 1" in text and "المنشورات المجدولة: 4 من 10" in text
+    for needle in ("مقارنة الخطط", "الأساسية - 150 نجمة",
+                   "الاحترافية - 400 نجمة", "الأكثر اختيارًا",
+                   "الفرق - 1000 نجمة", "ليش ترقّي؟",
+                   "التفعيل مباشرة بعد الدفع"):
+        assert needle in text
+    assert [[b.text for b in row] for row in markup.inline_keyboard] == [
+        ["الأساسية - 150 نجمة", "الاحترافية - 400 نجمة - الأكثر اختيارًا"],
+        ["الفرق - 1000 نجمة", "خطتي الحالية"],
+        ["الرجوع"],
+    ]
+    assert _callbacks(markup) == [
+        "plan_detail:basic", "plan_detail:pro", "plan_detail:teams",
+        "plan_detail:current", "home"]
+    assert _no_emoji(markup)
+
+
+def test_plans_screen_paid_current_has_renew_button(monkeypatch):
+    seen = _capture(monkeypatch)
+    monkeypatch.setattr(bot, "user_role", lambda uid: None)
+    monkeypatch.setattr(bot, "subscription", lambda uid: {
+        "plan": "pro", "expires_at": core.iso(NOW + timedelta(days=20))})
+    monkeypatch.setattr(bot, "channel_count", lambda uid: 3)
+    monkeypatch.setattr(bot, "pending_count", lambda uid: 80)
+    asyncio.run(bot.show_plans(_update(), SimpleNamespace(user_data={})))
+    text, markup = seen[-1]
+    assert "خطتك الحالية\n\nالاحترافية" in text and "تنتهي:" in text
+    assert _labels(markup)[0] == "تجديد خطتي الحالية - 400 نجمة"
+    assert _callbacks(markup)[0] == "plan_buy:pro"
+    assert "خطتك الحالية: الاحترافية - 400 نجمة - الأكثر اختيارًا" in _labels(markup)
+    assert _no_emoji(markup)
+
+
+def test_plan_detail_buy_renew_and_back(monkeypatch):
+    seen = _capture(monkeypatch)
+    monkeypatch.setattr(bot, "user_role", lambda uid: None)
+    monkeypatch.setattr(bot, "subscription", lambda uid: None)
+    asyncio.run(bot.show_plan_detail(
+        _update(), SimpleNamespace(user_data={}), "pro"))
+    text, markup = seen[-1]
+    assert "الخطة الاحترافية - الأكثر اختيارًا" in text
+    assert "10 قنوات" in text and "1000 منشور مجدول" in text
+    assert _labels(markup) == ["اشترك الآن - 400 نجمة",
+                               "عندي كود خصم",
+                               "الرجوع لمقارنة الخطط"]
+    assert _callbacks(markup) == ["plan_buy:pro",
+                                   "discount_enter:pro", "plans"]
+    assert _no_emoji(markup)
+
+    monkeypatch.setattr(bot, "subscription", lambda uid: {
+        "plan": "basic", "expires_at": core.iso(NOW + timedelta(days=5))})
+    asyncio.run(bot.show_plan_detail(
+        _update(), SimpleNamespace(user_data={}), "basic"))
+    text, markup = seen[-1]
+    assert "هذي خطتك الحالية" in text
+    assert _labels(markup)[0] == "جدد الآن - 150 نجمة"
+    assert _callbacks(markup) == ["plan_buy:basic",
+                                   "discount_enter:basic", "plans"]
+
+
+def test_owner_and_admin_all_features_unlimited(monkeypatch):
+    roles = {1: "owner", 2: "admin", 3: "editor", 4: "viewer"}
+    monkeypatch.setattr(bot, "user_role", lambda uid: roles.get(uid))
+    monkeypatch.setattr(bot, "subscription", lambda uid: None)
+    actions = ("view", "schedule", "publish_now", "manage_media",
+               "manage_templates", "manage_channels", "manage_roles",
+               "backup", "restore", "delete_post", "future_feature")
+    for uid in (1, 2):
+        assert bot.is_unlimited(uid)
+        assert bot.user_plan(uid) == "owner"
+        assert bot.plan_limit(uid, "channels") is None
+        assert bot.plan_limit(uid, "posts") is None
+        assert all(bot.allowed(uid, action) for action in actions)
+        assert all(core.role_can(roles[uid], action) for action in actions)
+    assert not bot.is_unlimited(3)
+    assert not bot.allowed(3, "manage_roles")
+    assert not bot.allowed(4, "schedule")
+
+    seen = _capture(monkeypatch)
+    asyncio.run(bot.show_plans(_update(2), SimpleNamespace(user_data={})))
+    text, markup = seen[-1]
+    assert "أدمن - كل الميزات بدون حدود" in text
+    assert not any(c.startswith("plan_buy:") for c in _callbacks(markup))
+    assert _no_emoji(markup)
