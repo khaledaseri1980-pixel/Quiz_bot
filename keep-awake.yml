@@ -1,0 +1,52 @@
+name: Keep Render bot awake
+
+# Render Free spins a web service down after 15 minutes without inbound
+# HTTP traffic. Ping /health every 5 minutes (offset from the top of
+# the hour, when GitHub schedules are most likely to be delayed).
+on:
+  schedule:
+    - cron: "2-59/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keep-render-bot-awake
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    name: Ping /health
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Wake the Render service
+        env:
+          # Prefer a repository variable (the URL is not secret); a
+          # repository secret with the same name also works.
+          RENDER_SERVICE_URL: ${{ vars.RENDER_SERVICE_URL || secrets.RENDER_SERVICE_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RENDER_SERVICE_URL:-}" ]; then
+            echo "::error::Set RENDER_SERVICE_URL in GitHub Settings > Secrets and variables > Actions (Variables tab), e.g. https://telegram-automation-bot.onrender.com"
+            exit 1
+          fi
+
+          base="${RENDER_SERVICE_URL%/}"
+          base="${base%/health}"
+          url="${base}/health"
+          echo "Pinging ${url}"
+
+          # A sleeping free service can take about a minute to wake, so
+          # allow a long first response and retry transient failures.
+          curl --fail --show-error --silent \
+            --connect-timeout 15 \
+            --max-time 120 \
+            --retry 3 \
+            --retry-delay 10 \
+            --retry-all-errors \
+            --header "User-Agent: github-actions-keep-awake" \
+            "${url}"
+          echo
+          echo "Render bot health check succeeded."
