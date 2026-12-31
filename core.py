@@ -697,7 +697,8 @@ def owner_dashboard(users, subscriptions, payments, channels, posts,
     }
 
 
-def stats_export_csv(dashboard: dict, payments, users=None) -> str:
+def stats_export_csv(dashboard: dict, payments, users=None,
+                     codes=None) -> str:
     """Owner stats export: summary, plans, users, then payments."""
     out = io.StringIO()
     writer = csv.writer(out, lineterminator="\n")
@@ -723,10 +724,58 @@ def stats_export_csv(dashboard: dict, payments, users=None) -> str:
         writer.writerow([u.get(k, "") for k in (
             "id", "username", "first_name", "plan", "expires_at",
             "first_seen", "last_seen", "channels_count")])
-    writer.writerow(["payment_id", "user_id", "plan", "stars", "paid_at"])
+    writer.writerow(["payment_id", "user_id", "plan", "stars", "paid_at",
+                     "discount_code", "referral_code",
+                     "affiliate_name", "commission_stars"])
     for p in payments or []:
         writer.writerow([p.get(k, "") for k in
-                         ("id", "user_id", "plan", "stars", "paid_at")])
+                         ("id", "user_id", "plan", "stars", "paid_at",
+                          "discount_code", "referral_code",
+                          "affiliate_name", "commission_stars")])
+    writer.writerow(["referral_code", "affiliate_name",
+                     "affiliate_username", "affiliate_user_id",
+                     "discount_type", "discount_value",
+                     "commission_type", "commission_value", "active",
+                     "paying_users", "sales_count", "gross_stars",
+                     "commission_total", "commission_paid",
+                     "commission_remaining"])
+    for code in codes or []:
+        if not is_referral_code(code):
+            continue
+        stats = referral_stats(code)
+        writer.writerow([
+            code.get("code", ""), code.get("affiliate_name", ""),
+            code.get("affiliate_username", ""),
+            code.get("affiliate_user_id", ""), code.get("type", ""),
+            code.get("value", 0), code.get("commission_type", ""),
+            code.get("commission_value", 0),
+            bool(code.get("active", True)), stats["paying_users"],
+            stats["sales_count"], stats["gross_stars"],
+            stats["commission_total"], stats["commission_paid"],
+            stats["commission_remaining"]])
+    writer.writerow(["referral_sale_charge_id", "referral_code",
+                     "affiliate_name", "user_id", "username", "plan",
+                     "amount_stars", "commission_stars", "at"])
+    for code in codes or []:
+        if not is_referral_code(code):
+            continue
+        for sale in code.get("referral_sales") or []:
+            writer.writerow([
+                sale.get("charge_id", ""), code.get("code", ""),
+                code.get("affiliate_name", ""), sale.get("user_id", ""),
+                sale.get("username", ""), sale.get("plan", ""),
+                sale.get("amount", 0), sale.get("commission", 0),
+                sale.get("at", "")])
+    writer.writerow(["commission_payout_id", "referral_code",
+                     "affiliate_name", "amount_stars", "at"])
+    for code in codes or []:
+        if not is_referral_code(code):
+            continue
+        for payout in code.get("commission_payouts") or []:
+            writer.writerow([
+                payout.get("id", ""), code.get("code", ""),
+                code.get("affiliate_name", ""),
+                payout.get("amount", 0), payout.get("at", "")])
     return out.getvalue()
 
 def search_owner_users(rows, query: str) -> list[dict]:
@@ -882,7 +931,8 @@ def users_export_csv(rows) -> str:
 
 
 # ------------------------------------------------- discount codes
-DISCOUNT_TYPES = ("percent", "fixed", "final", "free")
+DISCOUNT_TYPES = ("percent", "fixed", "final", "free", "none")
+COMMISSION_TYPES = ("percent", "fixed")
 DISCOUNT_AUDIENCES = ("all", "new", "first_paid", "specific")
 
 
@@ -901,6 +951,8 @@ def compute_discount_price(code: dict, base_price: int) -> int:
     value = int(code.get("value") or 0)
     if kind == "free":
         return 0
+    if kind == "none":
+        return base_price
     if kind == "percent":
         pct = min(100, max(0, value))
         price = int(base_price * (100 - pct) / 100 + 0.5)
@@ -976,6 +1028,96 @@ def redeem_discount(code: dict, user_id: int, plan_key: str,
                "used_count": len(redemptions),
                "updated_at": iso(base)}
     return updated, True
+
+
+def is_referral_code(code: dict | None) -> bool:
+    return bool(code and code.get("referral"))
+
+
+def compute_commission(code: dict, amount: int) -> int:
+    """Commission in Stars from the actual amount paid after discount."""
+    amount = max(0, int(amount or 0))
+    value = max(0, int(code.get("commission_value") or 0))
+    if not amount or not value:
+        return 0
+    if code.get("commission_type") == "percent":
+        return int(amount * min(100, value) / 100 + 0.5)
+    if code.get("commission_type") == "fixed":
+        return value
+    return 0
+
+
+def _same_affiliate(code: dict, user_id: int, username: str = "") -> bool:
+    affiliate_id = code.get("affiliate_user_id")
+    if affiliate_id not in (None, "") and str(affiliate_id).isdigit() \
+            and int(affiliate_id) == int(user_id):
+        return True
+    affiliate_username = str(
+        code.get("affiliate_username") or "").strip().lstrip("@").lower()
+    return bool(affiliate_username and username
+                and affiliate_username == username.strip().lstrip("@").lower())
+
+
+def record_referral_sale(code: dict, user_id: int, username: str,
+                         plan_key: str, amount: int, charge_id: str,
+                         base: datetime | None = None):
+    """Record one commission per real Stars charge.
+
+    Returns (updated_code, sale_or_None). Free/manual payments never call
+    this from the bot, amount<=0 is rejected here too, and the affiliate
+    cannot earn from their own purchase when identified by id/username.
+    """
+    if not is_referral_code(code) or int(amount or 0) <= 0 \
+            or _same_affiliate(code, user_id, username):
+        return code, None
+    sales = list(code.get("referral_sales") or [])
+    if any(s.get("charge_id") == charge_id for s in sales):
+        return code, None
+    base = base or datetime.now(timezone.utc)
+    commission = compute_commission(code, int(amount))
+    sale = {
+        "charge_id": charge_id, "user_id": int(user_id),
+        "username": (username or "").lstrip("@"), "plan": plan_key,
+        "amount": int(amount), "commission": commission,
+        "commission_type": code.get("commission_type") or "",
+        "commission_value": int(code.get("commission_value") or 0),
+        "affiliate_name": code.get("affiliate_name") or "",
+        "at": iso(base)}
+    sales.append(sale)
+    updated = {**code, "referral_sales": sales, "updated_at": iso(base)}
+    return updated, sale
+
+
+def referral_stats(code: dict) -> dict:
+    sales = list(code.get("referral_sales") or [])
+    payouts = list(code.get("commission_payouts") or [])
+    total = sum(int(s.get("commission") or 0) for s in sales)
+    paid = sum(int(p.get("amount") or 0) for p in payouts)
+    return {
+        "paying_users": len({int(s.get("user_id") or 0)
+                             for s in sales if s.get("user_id")}),
+        "sales_count": len(sales),
+        "gross_stars": sum(int(s.get("amount") or 0) for s in sales),
+        "commission_total": total,
+        "commission_paid": paid,
+        "commission_remaining": max(0, total - paid),
+    }
+
+
+def record_commission_payout(code: dict, amount: int, payout_id: str,
+                             base: datetime | None = None):
+    """Record a full/partial payout once; never above the remaining due."""
+    payouts = list(code.get("commission_payouts") or [])
+    if any(p.get("id") == payout_id for p in payouts):
+        return code, None
+    amount = int(amount or 0)
+    if amount <= 0 or amount > referral_stats(code)["commission_remaining"]:
+        return code, None
+    base = base or datetime.now(timezone.utc)
+    payout = {"id": payout_id, "amount": amount, "at": iso(base)}
+    payouts.append(payout)
+    return {**code, "commission_payouts": payouts,
+            "updated_at": iso(base)}, payout
 
 
 def auto_backup_due(last_sent_date: str | None, today: str) -> bool:

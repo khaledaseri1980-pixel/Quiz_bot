@@ -49,7 +49,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2026-12-31-owner-discount-codes"
+BUILD_ID = "2026-12-31-referral-commissions"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 
@@ -173,6 +173,7 @@ DEFAULT_USER_SETTINGS = {
     "owner_alerts": True,
     "owner_notify_new_user": True,
     "owner_notify_payment": True,
+    "owner_notify_referral": True,
     "auto_backup": True,
 }
 
@@ -1199,6 +1200,8 @@ async def on_successful_payment(update: Update, context):
     payment_doc = {"id": charge, "user_id": uid, "plan": plan_key,
                    "stars": payment.total_amount,
                    "paid_at": core.iso(datetime.now(timezone.utc))}
+    referral_sale = None
+    referral_code_doc = None
     if parsed["code"]:
         code_doc = get_discount_code(parsed["code"])
         if code_doc:
@@ -1206,9 +1209,20 @@ async def on_successful_payment(update: Update, context):
                 code_doc, uid, plan_key,
                 core.PLANS[plan_key]["stars"],
                 payment.total_amount, charge)
+            if _consumed:
+                updated, referral_sale = core.record_referral_sale(
+                    updated, uid,
+                    getattr(update.effective_user, "username", "") or "",
+                    plan_key, payment.total_amount, charge)
+                referral_code_doc = updated
             store.put("discount_codes", code_doc["code"], updated)
         payment_doc["discount_code"] = parsed["code"]
         payment_doc["price_before"] = core.PLANS[plan_key]["stars"]
+        if referral_sale:
+            payment_doc["referral_code"] = parsed["code"]
+            payment_doc["affiliate_name"] = (
+                referral_code_doc.get("affiliate_name") or "")
+            payment_doc["commission_stars"] = referral_sale["commission"]
         context.user_data.pop("discount", None)
     store.put("payments", charge, payment_doc)
     tg = update.effective_user
@@ -1222,6 +1236,16 @@ async def on_successful_payment(update: Update, context):
         f"ينتهي: {_fmt_date(sub['expires_at'])}"
         + (f"\nكود الخصم: {parsed['code']}" if parsed["code"] else ""),
         "owner_notify_payment", exclude_uid=uid)
+    if referral_sale:
+        await notify_owners(
+            context.bot,
+            f"عملية إحالة جديدة بالكود {parsed['code']}\n"
+            f"المسوّق: {referral_code_doc.get('affiliate_name') or '-'} | "
+            f"المشتري: {uid}\n"
+            f"الخطة: {core.PLANS[plan_key]['name']} | "
+            f"الدفع: {payment.total_amount} نجمة | "
+            f"العمولة المستحقة: {referral_sale['commission']} نجمة",
+            "owner_notify_referral", exclude_uid=uid)
     await render(update, context,
         f"تم تفعيل اشتراك {core.PLANS[plan_key]['name']}.\n"
         f"ينتهي: {core.format_dt(sub['expires_at'], user_timezone(uid))}",
@@ -1659,13 +1683,14 @@ async def export_owner_stats(update, context):
         return await deny(update, context)
     csv_text = core.stats_export_csv(owner_dashboard_data(),
                                      store.list("payments"),
-                                     owner_users_data())
+                                     owner_users_data(),
+                                     store.list("discount_codes"))
     await context.bot.send_document(
         update.effective_chat.id,
         document=io.BytesIO(csv_text.encode("utf-8-sig")),
         filename=f"automation-stats-{datetime.now():%Y%m%d-%H%M}.csv",
         caption="إحصائيات المالك: ملخص المستخدمين والخطط والنشاط "
-                "والإيرادات وقائمة المستخدمين وكل عمليات الدفع.")
+                "والإيرادات والمستخدمين والمدفوعات وأكواد الإحالة والعمولات.")
     await render(update, context, "صدّرت الإحصائيات في الملف اللي فوق.",
                  reply_markup=back_markup("owner_dash"), fresh=True)
 
@@ -2119,7 +2144,8 @@ async def do_owner_broadcast(update, context):
 OWNER_ALERT_TOGGLES = (
     ("owner_alerts", "تنبيهات المالك العامة"),
     ("owner_notify_new_user", "تنبيه مستخدم جديد"),
-    ("owner_notify_payment", "تنبيه شراء أو تجديد اشتراك"))
+    ("owner_notify_payment", "تنبيه شراء أو تجديد اشتراك"),
+    ("owner_notify_referral", "تنبيه عملية إحالة وعمولة"))
 
 
 async def show_owner_alerts(update, context):
@@ -2136,7 +2162,7 @@ async def show_owner_alerts(update, context):
                                       callback_data="owner_dash")])
     await render(update, context,
                  "التنبيهات\n\nتنبيه فوري عند تسجيل مستخدم جديد "
-                 "وعند شراء أو تجديد اشتراك.",
+                 "وعند شراء أو تجديد اشتراك وعملية إحالة جديدة.",
                  reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -2402,7 +2428,8 @@ def _code_summary(code: dict) -> str:
     kind = {"percent": f"خصم {code.get('value')}%",
             "fixed": f"خصم {code.get('value')} نجمة",
             "final": f"سعر نهائي {code.get('value')} نجمة",
-            "free": "مجاني 100%"}.get(code.get("type"), "-")
+            "free": "مجاني 100%",
+            "none": "بدون خصم"}.get(code.get("type"), "-")
     plans = code.get("plans") or []
     plans_text = ("كل الخطط" if not plans else "، ".join(
         core.PLANS[p]["name"] for p in plans if p in core.PLANS))
@@ -2424,6 +2451,22 @@ def _code_summary(code: dict) -> str:
         f"حد أدنى للسعر: {code.get('min_price') or 1} نجمة",
         f"التقييد: {audience.get(code.get('audience') or 'all')}",
     ]
+    if code.get("referral"):
+        identity = []
+        if code.get("affiliate_username"):
+            identity.append(f"@{code['affiliate_username']}")
+        if code.get("affiliate_user_id"):
+            identity.append(f"المعرف {code['affiliate_user_id']}")
+        commission = (
+            f"{code.get('commission_value')}% من مبلغ الدفع بعد الخصم"
+            if code.get("commission_type") == "percent"
+            else f"{code.get('commission_value')} نجمة لكل اشتراك مدفوع")
+        lines += [
+            "النوع: كود إحالة وعمولة",
+            f"صاحب الكود: {code.get('affiliate_name') or '-'}"
+            + (f" ({' | '.join(identity)})" if identity else ""),
+            f"عمولة صاحب الكود: {commission}",
+        ]
     if code.get("note"):
         lines.append(f"ملاحظة: {code['note']}")
     return "\n".join(lines)
@@ -2435,8 +2478,14 @@ async def show_owner_codes(update, context):
     codes = sorted(store.list("discount_codes"),
                    key=lambda c: c.get("created_at") or "",
                    reverse=True)
-    rows = [[InlineKeyboardButton("إنشاء كود خصم",
-                                  callback_data="owner_code_new")]]
+    rows = [
+        [InlineKeyboardButton("إنشاء كود خصم",
+                              callback_data="owner_code_new"),
+         InlineKeyboardButton("إنشاء كود إحالة وعمولة",
+                              callback_data="owner_ref_new")],
+        [InlineKeyboardButton("المسوّقون والعمولات",
+                              callback_data="owner_marketers")],
+    ]
     for code in codes[:30]:
         state = "مفعّل" if code.get("active", True) else "معطّل"
         total = int(code.get("total_limit") or 0)
@@ -2444,12 +2493,14 @@ async def show_owner_codes(update, context):
             f"/{total}" if total else "")
         rows.append([InlineKeyboardButton(
             core.strip_emojis(
-                f"{code['code']} - {state} - استخدام {usage}")[:45],
+                f"{code['code']} - {state} - استخدام {usage}"
+                + (f" - إحالة {code.get('affiliate_name') or ''}"
+                   if code.get("referral") else ""))[:45],
             callback_data=f"owner_code:{code['code']}")])
     rows.append([InlineKeyboardButton("الرجوع",
                                       callback_data="owner_dash")])
     await render(update, context,
-                 f"أكواد الخصم ({len(codes)})",
+                 f"أكواد الخصم والإحالة ({len(codes)})",
                  reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -2468,8 +2519,18 @@ async def show_owner_code_detail(update, context, raw: str,
     if notice:
         lines += [notice, ""]
     lines += [_code_summary(code), "",
-              f"إيراد النجوم من الكود: {revenue}",
-              "لنسخ الكود اضغط عليه:", f"`{code['code']}`"]
+              f"إيراد النجوم من الكود: {revenue}"]
+    if code.get("referral"):
+        stats = core.referral_stats(code)
+        lines += [
+            f"المستخدمون الدافعون: {stats['paying_users']} | "
+            f"عمليات مدفوعة: {stats['sales_count']}",
+            f"إجمالي المبيعات: {stats['gross_stars']} نجمة",
+            f"العمولة المستحقة إجمالًا: {stats['commission_total']} نجمة",
+            f"العمولة المدفوعة: {stats['commission_paid']} نجمة",
+            f"العمولة المتبقية: {stats['commission_remaining']} نجمة",
+        ]
+    lines += ["لنسخ الكود اضغط عليه:", f"`{code['code']}`"]
     if redemptions:
         lines += ["", "أحدث الاستخدامات:"]
         for r in list(reversed(redemptions))[:10]:
@@ -2490,10 +2551,170 @@ async def show_owner_code_detail(update, context, raw: str,
         [InlineKeyboardButton(
             "حذف الكود",
             callback_data=f"owner_code_delete:{code['code']}")],
-        [InlineKeyboardButton("الرجوع", callback_data="owner_codes")],
     ]
+    if code.get("referral"):
+        rows += [
+            [InlineKeyboardButton(
+                "تسجيل دفع عمولة",
+                callback_data=f"owner_ref_payout:{code['code']}"),
+             InlineKeyboardButton(
+                 "سجل العمولات",
+                 callback_data=f"owner_ref_history:{code['code']}")],
+            [InlineKeyboardButton("المسوّقون والعمولات",
+                                  callback_data="owner_marketers")],
+        ]
+    rows.append([InlineKeyboardButton("الرجوع",
+                                      callback_data="owner_codes")])
     await render(update, context, "\n".join(lines),
                  reply_markup=InlineKeyboardMarkup(rows))
+
+
+
+async def show_owner_marketers(update, context):
+    if not _is_owner(update):
+        return await deny(update, context)
+    codes = [c for c in store.list("discount_codes")
+             if c.get("referral")]
+    codes.sort(key=lambda c: core.referral_stats(c)[
+        "commission_remaining"], reverse=True)
+    lines = [f"المسوّقون والعمولات ({len(codes)})", ""]
+    if not codes:
+        lines.append("لا توجد أكواد إحالة بعد.")
+    rows = [[InlineKeyboardButton(
+        "إنشاء كود إحالة وعمولة", callback_data="owner_ref_new")]]
+    for code in codes[:30]:
+        stats = core.referral_stats(code)
+        identity = (f" @{code['affiliate_username']}"
+                    if code.get("affiliate_username") else "")
+        lines += [
+            f"{code.get('affiliate_name') or 'بدون اسم'}{identity} | "
+            f"الكود {code['code']}",
+            f"دافعون: {stats['paying_users']} | مبيعات: "
+            f"{stats['gross_stars']} نجمة | مستحق: "
+            f"{stats['commission_total']} | مدفوع: "
+            f"{stats['commission_paid']} | متبقٍ: "
+            f"{stats['commission_remaining']} نجمة",
+            "",
+        ]
+        rows.append([InlineKeyboardButton(
+            core.strip_emojis(
+                f"{code.get('affiliate_name') or code['code']} - "
+                f"{code['code']} - متبقٍ "
+                f"{stats['commission_remaining']}")[:45],
+            callback_data=f"owner_code:{code['code']}")])
+    rows.append([InlineKeyboardButton("الرجوع",
+                                      callback_data="owner_codes")])
+    await render(update, context, "\n".join(lines).rstrip(),
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_referral_history(update, context, raw: str):
+    if not _is_owner(update):
+        return await deny(update, context)
+    code = get_discount_code(raw)
+    if not code or not code.get("referral"):
+        return await show_owner_marketers(update, context)
+    stats = core.referral_stats(code)
+    lines = [f"سجل عمولات {code['code']}",
+             f"صاحب الكود: {code.get('affiliate_name') or '-'}",
+             f"المستحق: {stats['commission_total']} | المدفوع: "
+             f"{stats['commission_paid']} | المتبقي: "
+             f"{stats['commission_remaining']} نجمة", "",
+             "أحدث عمليات الإحالة المدفوعة:"]
+    sales = list(reversed(code.get("referral_sales") or []))[:15]
+    if not sales:
+        lines.append("لا توجد عمليات بعد.")
+    for sale in sales:
+        plan = core.PLANS.get(sale.get("plan") or "free", {}).get(
+            "name", sale.get("plan"))
+        handle = f" @{sale['username']}" if sale.get("username") else ""
+        lines.append(
+            f"- {_fmt_date(sale.get('at'))} | مستخدم "
+            f"{sale.get('user_id')}{handle} | {plan} | دفع "
+            f"{sale.get('amount')} | عمولة {sale.get('commission')} نجمة")
+    lines += ["", "دفعات العمولة المسجلة:"]
+    payouts = list(reversed(code.get("commission_payouts") or []))[:15]
+    if not payouts:
+        lines.append("لا توجد دفعات بعد.")
+    for payout in payouts:
+        lines.append(f"- {_fmt_date(payout.get('at'))} | "
+                     f"{payout.get('amount')} نجمة")
+    await render(update, context, "\n".join(lines),
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(
+                         "تسجيل دفع عمولة",
+                         callback_data=f"owner_ref_payout:{code['code']}")],
+                     [InlineKeyboardButton(
+                         "الرجوع",
+                         callback_data=f"owner_code:{code['code']}")]]))
+
+
+async def show_referral_payout(update, context, raw: str):
+    if not _is_owner(update):
+        return await deny(update, context)
+    code = get_discount_code(raw)
+    if not code or not code.get("referral"):
+        return await show_owner_marketers(update, context)
+    remaining = core.referral_stats(code)["commission_remaining"]
+    rows = []
+    if remaining:
+        rows += [
+            [InlineKeyboardButton(
+                f"دفع الكل - {remaining} نجمة",
+                callback_data=f"owner_ref_pay_confirm:{code['code']}:"
+                              f"{remaining}")],
+            [InlineKeyboardButton(
+                "دفع مبلغ جزئي",
+                callback_data=f"owner_ref_pay_partial:{code['code']}")],
+        ]
+    rows.append([InlineKeyboardButton(
+        "الرجوع", callback_data=f"owner_code:{code['code']}")])
+    await render(update, context,
+                 f"تسجيل دفع عمولة {code['code']}\n"
+                 f"صاحب الكود: {code.get('affiliate_name') or '-'}\n"
+                 f"المتبقي المستحق: {remaining} نجمة\n\n"
+                 "هذا تسجيل محاسبي فقط، والدفع الفعلي للمسوّق "
+                 "يتم خارج البوت.",
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def confirm_referral_payout(update, context, raw: str,
+                                  amount: int):
+    if not _is_owner(update):
+        return await deny(update, context)
+    code = get_discount_code(raw)
+    if not code or not code.get("referral"):
+        return await show_owner_marketers(update, context)
+    remaining = core.referral_stats(code)["commission_remaining"]
+    if amount <= 0 or amount > remaining:
+        return await show_referral_payout(update, context, raw)
+    await render(update, context,
+                 f"تأكيد تسجيل دفع {amount} نجمة لصاحب الكود "
+                 f"{code['code']}؟\nالمتبقي قبل الدفع: {remaining} نجمة",
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(
+                         "تأكيد تسجيل الدفع",
+                         callback_data=f"owner_ref_pay_do:{code['code']}:"
+                                       f"{amount}")],
+                     [InlineKeyboardButton(
+                         "الرجوع",
+                         callback_data=f"owner_ref_payout:{code['code']}")]]))
+
+
+async def do_referral_payout(update, context, raw: str, amount: int):
+    if not _is_owner(update):
+        return await deny(update, context)
+    code = get_discount_code(raw)
+    if not code or not code.get("referral"):
+        return await show_owner_marketers(update, context)
+    updated, payout = core.record_commission_payout(
+        code, amount, core.new_id("commission_"))
+    if not payout:
+        return await show_referral_payout(update, context, raw)
+    store.put("discount_codes", code["code"], updated)
+    await show_owner_code_detail(
+        update, context, raw,
+        notice=f"سجلت دفع عمولة {amount} نجمة.")
 
 
 def _draft(context) -> dict:
@@ -2513,7 +2734,87 @@ async def show_owner_code_new(update, context):
                          "أكتب كودًا بنفسي",
                          callback_data="owner_code_manual")],
                      [InlineKeyboardButton(
+                         "إنشاء كود إحالة وعمولة",
+                         callback_data="owner_ref_new")],
+                     [InlineKeyboardButton(
                          "الرجوع", callback_data="owner_codes")]]))
+
+
+async def show_owner_ref_new(update, context):
+    if not _is_owner(update):
+        return await deny(update, context)
+    context.user_data["code_draft"] = {"plans": [], "referral": True}
+    await render(update, context,
+                 "إنشاء كود إحالة وعمولة جديد\n"
+                 "المستخدم يقدر ياخذ خصمًا، وصاحب الكود ياخذ "
+                 "عمولة على كل اشتراك مدفوع فعليًا.",
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(
+                         "توليد كود عشوائي",
+                         callback_data="owner_code_random")],
+                     [InlineKeyboardButton(
+                         "أكتب كودًا بنفسي",
+                         callback_data="owner_code_manual")],
+                     [InlineKeyboardButton(
+                         "الرجوع", callback_data="owner_codes")]]))
+
+
+async def show_referral_affiliate_name(update, context):
+    if not _is_owner(update):
+        return await deny(update, context)
+    draft = _draft(context)
+    context.user_data["state"] = "owner_ref_name"
+    current = draft.get("affiliate_name") or ""
+    await render(update, context,
+                 f"الكود: {draft.get('code')}\n"
+                 "اكتب اسم صاحب الكود أو المسوّق."
+                 + (f"\nالحالي: {current}" if current else ""),
+                 reply_markup=back_markup("owner_codes"))
+
+
+async def show_referral_affiliate_identity(update, context):
+    if not _is_owner(update):
+        return await deny(update, context)
+    context.user_data["state"] = "owner_ref_identity"
+    await render(update, context,
+                 "اكتب @username صاحب الكود أو رقم معرفه في تلجرام "
+                 "(اختياري، ويساعد منع عمولته إذا اشترى بكوده بنفسه).",
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(
+                         "تخطي بدون معرف",
+                         callback_data="owner_ref_identity_skip")],
+                     [InlineKeyboardButton(
+                         "الرجوع", callback_data="owner_codes")]]))
+
+
+async def show_referral_commission_type(update, context):
+    if not _is_owner(update):
+        return await deny(update, context)
+    await render(update, context,
+                 "اختر عمولة صاحب الكود:",
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(
+                         "نسبة من مبلغ الدفع",
+                         callback_data="owner_ref_comm_type:percent")],
+                     [InlineKeyboardButton(
+                         "مبلغ ثابت لكل اشتراك مدفوع",
+                         callback_data="owner_ref_comm_type:fixed")],
+                     [InlineKeyboardButton(
+                         "الرجوع", callback_data="owner_codes")]]))
+
+
+async def owner_referral_commission_type(update, context, kind: str):
+    if not _is_owner(update):
+        return await deny(update, context)
+    if kind not in core.COMMISSION_TYPES:
+        return await show_referral_commission_type(update, context)
+    _draft(context)["commission_type"] = kind
+    context.user_data["state"] = "owner_ref_comm_value"
+    prompt = ("اكتب نسبة العمولة من 1 إلى 100. تنحسب من مبلغ "
+              "الدفع الفعلي بعد الخصم." if kind == "percent"
+              else "اكتب مبلغ العمولة الثابت بالنجوم لكل اشتراك مدفوع.")
+    await render(update, context, prompt,
+                 reply_markup=back_markup("owner_codes"))
 
 
 async def owner_code_random(update, context):
@@ -2525,14 +2826,20 @@ async def owner_code_random(update, context):
         code = "".join(secrets.choice(alphabet) for _ in range(8))
         if not get_discount_code(code):
             break
-    context.user_data["code_draft"] = {"code": code, "plans": []}
+    referral = bool(_draft(context).get("referral"))
+    context.user_data["code_draft"] = {
+        "code": code, "plans": [], "referral": referral}
+    if referral:
+        return await show_referral_affiliate_name(update, context)
     await show_code_type(update, context)
 
 
 async def owner_code_manual(update, context):
     if not _is_owner(update):
         return await deny(update, context)
-    context.user_data["code_draft"] = {"plans": []}
+    referral = bool(_draft(context).get("referral"))
+    context.user_data["code_draft"] = {
+        "plans": [], "referral": referral}
     context.user_data["state"] = "owner_code_text"
     await render(update, context,
                  "اكتب الكود (حروف وأرقام و- أو _، من 2 إلى 32).",
@@ -2541,19 +2848,37 @@ async def owner_code_manual(update, context):
 
 async def show_code_type(update, context):
     draft = _draft(context)
-    rows = [
-        [InlineKeyboardButton("نسبة مئوية",
-                              callback_data="owner_code_type:percent"),
-         InlineKeyboardButton("مبلغ ثابت بالنجوم",
-                              callback_data="owner_code_type:fixed")],
-        [InlineKeyboardButton("سعر نهائي مخصص",
-                              callback_data="owner_code_type:final"),
-         InlineKeyboardButton("مجاني 100%",
-                              callback_data="owner_code_type:free")],
-        [InlineKeyboardButton("الرجوع", callback_data="owner_codes")],
-    ]
+    if draft.get("referral"):
+        rows = [
+            [InlineKeyboardButton(
+                "خصم نسبة مئوية",
+                callback_data="owner_code_type:percent"),
+             InlineKeyboardButton(
+                 "خصم مبلغ ثابت",
+                 callback_data="owner_code_type:fixed")],
+            [InlineKeyboardButton(
+                "بدون خصم للمستخدم",
+                callback_data="owner_code_type:none")],
+            [InlineKeyboardButton("الرجوع",
+                                  callback_data="owner_codes")],
+        ]
+        prompt = "اختر خصم المستخدم اللي يستخدم كود الإحالة:"
+    else:
+        rows = [
+            [InlineKeyboardButton("نسبة مئوية",
+                                  callback_data="owner_code_type:percent"),
+             InlineKeyboardButton("مبلغ ثابت بالنجوم",
+                                  callback_data="owner_code_type:fixed")],
+            [InlineKeyboardButton("سعر نهائي مخصص",
+                                  callback_data="owner_code_type:final"),
+             InlineKeyboardButton("مجاني 100%",
+                                  callback_data="owner_code_type:free")],
+            [InlineKeyboardButton("الرجوع",
+                                  callback_data="owner_codes")],
+        ]
+        prompt = "اختر نوع الخصم:"
     await render(update, context,
-                 f"الكود: {draft.get('code')}\nاختر نوع الخصم:",
+                 f"الكود: {draft.get('code')}\n{prompt}",
                  reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -2563,7 +2888,13 @@ async def owner_code_type_chosen(update, context, kind: str):
     if kind not in core.DISCOUNT_TYPES:
         return await show_code_type(update, context)
     draft = _draft(context)
+    if draft.get("referral") and kind not in ("percent", "fixed", "none"):
+        return await show_code_type(update, context)
     draft["type"] = kind
+    if kind == "none":
+        draft["value"] = 0
+        draft["min_price"] = 1
+        return await show_referral_commission_type(update, context)
     if kind == "free":
         draft["value"] = 0
         draft["min_price"] = 0
@@ -2776,6 +3107,17 @@ async def save_owner_code(update, context):
         "created_at": (existing.get("created_at") or core.iso(now)
                        if existing else core.iso(now)),
         "updated_at": core.iso(now),
+        "referral": bool(draft.get("referral")),
+        "affiliate_name": (draft.get("affiliate_name") or "")[:100],
+        "affiliate_username": (
+            draft.get("affiliate_username") or "").lstrip("@")[:64],
+        "affiliate_user_id": draft.get("affiliate_user_id") or "",
+        "commission_type": draft.get("commission_type") or "",
+        "commission_value": int(draft.get("commission_value") or 0),
+        "referral_sales": (existing.get("referral_sales") or []
+                           if existing else []),
+        "commission_payouts": (existing.get("commission_payouts") or []
+                               if existing else []),
     }
     store.put("discount_codes", code_name, doc)
     context.user_data.pop("code_draft", None)
@@ -2791,6 +3133,8 @@ async def owner_code_edit(update, context, raw: str):
     if not code:
         return await show_owner_codes(update, context)
     context.user_data["code_draft"] = {**code, "editing": True}
+    if code.get("referral"):
+        return await show_referral_affiliate_name(update, context)
     await show_code_type(update, context)
 
 
@@ -2860,7 +3204,36 @@ async def owner_code_text_received(update, context, state: str,
             return await retry("الكود موجود من قبل. اكتب كودًا ثاني.")
         draft["code"] = code
         context.user_data.pop("state", None)
+        if draft.get("referral"):
+            return await show_referral_affiliate_name(update, context)
         return await show_code_type(update, context)
+    if state == "owner_ref_name":
+        if not text:
+            context.user_data["state"] = state
+            return await retry("اكتب اسم صاحب الكود.")
+        draft["affiliate_name"] = text[:100]
+        context.user_data.pop("state", None)
+        return await show_referral_affiliate_identity(update, context)
+    if state == "owner_ref_identity":
+        identity = text.strip()
+        if identity.isdigit():
+            draft["affiliate_user_id"] = int(identity)
+            draft["affiliate_username"] = ""
+        elif identity:
+            draft["affiliate_username"] = identity.lstrip("@")[:64]
+            draft["affiliate_user_id"] = ""
+        context.user_data.pop("state", None)
+        return await show_code_type(update, context)
+    if state.startswith("owner_ref_pay_amount:"):
+        code_name = state.split(":", 1)[1]
+        raw_amount = text.translate(
+            str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+        if not raw_amount.isdigit() or int(raw_amount) < 1:
+            context.user_data["state"] = state
+            return await retry("اكتب مبلغ العمولة بالنجوم.")
+        context.user_data.pop("state", None)
+        return await confirm_referral_payout(
+            update, context, code_name, int(raw_amount))
     if state == "owner_code_note":
         draft["note"] = text[:200]
         context.user_data.pop("state", None)
@@ -2898,6 +3271,18 @@ async def owner_code_text_received(update, context, state: str,
             context.user_data["state"] = state
             return await retry("القيمة لازم تكون أكبر من صفر.")
         draft["value"] = value
+        if draft.get("referral"):
+            return await show_referral_commission_type(update, context)
+        return await show_code_plans(update, context)
+    if state == "owner_ref_comm_value":
+        kind = draft.get("commission_type")
+        if kind == "percent" and not 1 <= value <= 100:
+            context.user_data["state"] = state
+            return await retry("نسبة العمولة لازم تكون من 1 إلى 100.")
+        if value < 1:
+            context.user_data["state"] = state
+            return await retry("قيمة العمولة لازم تكون أكبر من صفر.")
+        draft["commission_value"] = value
         return await show_code_plans(update, context)
     if state == "owner_code_total":
         draft["total_limit"] = value
@@ -6447,6 +6832,44 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await do_free_discount(update, context, data.split(":")[1])
     elif data == "owner_codes":
         await show_owner_codes(update, context)
+    elif data == "owner_ref_new":
+        await show_owner_ref_new(update, context)
+    elif data == "owner_marketers":
+        await show_owner_marketers(update, context)
+    elif data == "owner_ref_identity_skip":
+        if not _is_owner(update):
+            await deny(update, context)
+        else:
+            _draft(context)["affiliate_username"] = ""
+            _draft(context)["affiliate_user_id"] = ""
+            context.user_data.pop("state", None)
+            await show_code_type(update, context)
+    elif data.startswith("owner_ref_comm_type:"):
+        await owner_referral_commission_type(
+            update, context, data.split(":", 1)[1])
+    elif data.startswith("owner_ref_history:"):
+        await show_referral_history(update, context,
+                                    data.split(":", 1)[1])
+    elif data.startswith("owner_ref_payout:"):
+        await show_referral_payout(update, context,
+                                   data.split(":", 1)[1])
+    elif data.startswith("owner_ref_pay_partial:"):
+        _code = data.split(":", 1)[1]
+        if not _is_owner(update):
+            await deny(update, context)
+        else:
+            context.user_data["state"] = f"owner_ref_pay_amount:{_code}"
+            await render(update, context,
+                         "اكتب مبلغ دفع العمولة الجزئي بالنجوم.",
+                         reply_markup=back_markup(
+                             f"owner_ref_payout:{_code}"))
+    elif data.startswith("owner_ref_pay_confirm:"):
+        _h, _code, _amount = data.split(":")
+        await confirm_referral_payout(update, context, _code,
+                                      int(_amount))
+    elif data.startswith("owner_ref_pay_do:"):
+        _h, _code, _amount = data.split(":")
+        await do_referral_payout(update, context, _code, int(_amount))
     elif data == "owner_code_new":
         await show_owner_code_new(update, context)
     elif data == "owner_code_random":
@@ -7110,7 +7533,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await discount_code_received(update, context, msg.text or "")
         return
     if str(context.user_data.get("state") or "").startswith(
-            "owner_code_"):
+            ("owner_code_", "owner_ref_")):
         if user_role(uid) != "owner":
             context.user_data.pop("state", None)
             await deny(update, context)
