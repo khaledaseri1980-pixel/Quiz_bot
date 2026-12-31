@@ -11,6 +11,7 @@ Firebase credentials it falls back to a local JSON file for testing.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import io
 import json
 import os
@@ -49,8 +50,147 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2026-12-31-owner-smooth-fix"
+BUILD_ID = "2026-12-31-button-speed-fix"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
+
+# Per-tap memoisation. One button tap used to re-read the same user /
+# role / subscription / settings / collection many times (visible()
+# alone read the role once per listed item), and every synchronous
+# store call on a cache miss blocked the event loop -- including the
+# callback ack of every other tap. Now the tap wrapper prefetches the
+# needed docs/lists in parallel off the event loop, and helpers below
+# serve repeats from this memo. Entries carry the store's per-
+# collection write version, so a write inside the same tap (delete a
+# post, then re-render the list) invalidates exactly that collection.
+_TAP_CACHE: contextvars.ContextVar = contextvars.ContextVar(
+    "tap_cache", default=None)
+_TAP_STATS = {"count": 0, "last_ms": 0.0, "avg_ms": 0.0,
+              "slowest_ms": 0.0, "last_head": "",
+              "last_cache_misses": 0, "last_cache_hits": 0}
+
+
+def _store_version(collection: str) -> int:
+    versions = getattr(store, "versions", None) or {}
+    return versions.get(collection, 0)
+
+
+def _tap_get(collection: str, doc_id) -> dict | None:
+    cache = _TAP_CACHE.get()
+    if cache is None:
+        return store.get(collection, str(doc_id))
+    key = (collection, str(doc_id))
+    entry = cache["docs"].get(key)
+    if entry is not None and entry[0] == _store_version(collection):
+        return entry[1]
+    doc = store.get(collection, str(doc_id))
+    cache["docs"][key] = (_store_version(collection), doc)
+    return doc
+
+
+def _tap_list(collection: str) -> list[dict]:
+    cache = _TAP_CACHE.get()
+    if cache is None:
+        return store.list(collection)
+    entry = cache["lists"].get(collection)
+    if entry is not None and entry[0] == _store_version(collection):
+        return entry[1]
+    docs = store.list(collection)
+    cache["lists"][collection] = (_store_version(collection), docs)
+    return docs
+
+
+def _new_tap_cache() -> dict:
+    return {"docs": {}, "lists": {}, "settings": {}, "role": {},
+            "plan": {}}
+
+
+# Collections each screen actually needs, prefetched in parallel
+# before the handler runs so no synchronous Firestore read can block
+# the event loop (or the ack) mid-tap.
+_TAP_LISTS = {
+    "channels": ("channels",), "ch": ("channels",),
+    "ch_add": ("channels",), "ch_pause": ("channels",),
+    "schedule": ("channels",), "sched_ch": ("channels",),
+    "batch": ("channels",), "welcome_start": ("channels",),
+    "media": ("media",), "media_filter": ("media",),
+    "media_page": ("media",), "media_search": ("media",),
+    "media_clear_search": ("media",), "media_query": ("media",),
+    "sched_media": ("media",), "batch_media": ("media",),
+    "templates": ("templates",),
+    "pending": ("posts",), "pending_select": ("posts",),
+    "pending_toggle": ("posts",), "pending_action": ("posts",),
+    "post": ("posts",), "stats": ("posts", "logs", "channels"),
+    "log": ("logs", "posts"),
+    "plans": ("channels", "posts"), "plan_detail": ("channels", "posts"),
+    "set": ("templates",),
+    "dev": ("users", "channels", "posts", "logs", "payments",
+            "subscriptions", "templates", "media"),
+    "backup": ("channels", "templates", "posts", "media"),
+    "roles": ("roles",),
+}
+
+
+async def _prefetch_tap(uid: int, head: str):
+    """Load this tap's docs/lists in parallel, off the event loop.
+
+    Memory-cache hits are taken without any network call; misses run
+    in worker threads concurrently. Owner skips role/subscription
+    reads (owner short-circuits them everywhere)."""
+    cache = _TAP_CACHE.get()
+    if cache is None:
+        return
+    jobs = []
+
+    async def load_doc(collection, doc_id):
+        peek = getattr(store, "peek_doc", None)
+        if peek is not None:
+            found, doc = peek(collection, str(doc_id))
+            if found:
+                cache["docs"][(collection, str(doc_id))] = (
+                    _store_version(collection), doc)
+                return
+        aget = getattr(store, "aget", None)
+        doc = await (aget(collection, str(doc_id)) if aget
+                     else asyncio.to_thread(store.get, collection,
+                                            str(doc_id)))
+        cache["docs"][(collection, str(doc_id))] = (
+            _store_version(collection), doc)
+
+    async def load_list(collection):
+        peek = getattr(store, "peek_list", None)
+        if peek is not None:
+            found, docs = peek(collection)
+            if found:
+                cache["lists"][collection] = (
+                    _store_version(collection), docs)
+                return
+        alist = getattr(store, "alist", None)
+        docs = await (alist(collection) if alist
+                      else asyncio.to_thread(store.list, collection))
+        cache["lists"][collection] = (_store_version(collection), docs)
+
+    jobs.append(load_doc("users", uid))
+    if uid not in OWNER_IDS:
+        jobs.append(load_doc("roles", uid))
+        jobs.append(load_doc("subscriptions", uid))
+    names = _TAP_LISTS.get(head, ())
+    if uid in OWNER_IDS and head in ("plans", "plan_detail"):
+        names = ()  # owner screen shows no channel/post counts
+    for name in names:
+        jobs.append(load_list(name))
+    await asyncio.gather(*jobs, return_exceptions=True)
+
+
+def _record_tap_stats(head: str, started: float, hits0: int,
+                      misses0: int):
+    ms = (time.monotonic() - started) * 1000
+    _TAP_STATS["count"] += 1
+    _TAP_STATS["last_ms"] = ms
+    _TAP_STATS["slowest_ms"] = max(_TAP_STATS["slowest_ms"], ms)
+    _TAP_STATS["avg_ms"] += (ms - _TAP_STATS["avg_ms"]) / _TAP_STATS["count"]
+    _TAP_STATS["last_head"] = head
+    _TAP_STATS["last_cache_hits"] = getattr(store, "hits", 0) - hits0
+    _TAP_STATS["last_cache_misses"] = getattr(store, "misses", 0) - misses0
 
 
 _USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{4,31}$")
@@ -329,7 +469,12 @@ def normalize_language(value) -> str:
 
 
 def get_user_settings(user_id: int) -> dict:
-    doc = store.get("users", str(user_id)) or {}
+    cache = _TAP_CACHE.get()
+    if cache is not None:
+        entry = cache["settings"].get(user_id)
+        if entry is not None and entry[0] == _store_version("users"):
+            return dict(entry[1])
+    doc = _tap_get("users", user_id) or {}
     settings = dict(DEFAULT_USER_SETTINGS)
     saved = doc.get("settings") or {}
     if isinstance(saved, dict):
@@ -350,6 +495,9 @@ def get_user_settings(user_id: int) -> dict:
         settings["appearance_style"] = "organized"
     if settings.get("label_style") not in ("short", "clear"):
         settings["label_style"] = "short"
+    if cache is not None:
+        cache["settings"][user_id] = (_store_version("users"),
+                                      dict(settings))
     return settings
 
 
@@ -566,7 +714,8 @@ def clear_state(context):
     _cancel_panel_task(context)
     panel = {k: context.user_data.get(k)
              for k in ("_panel_chat_id", "_panel_message_id", "_language",
-                       "_tracked_user", "_tracked_at", "_ui_update_id")}
+                       "_tracked_user", "_tracked_at", "_ui_update_id",
+                       "_forced_ok_until")}
     context.user_data.clear()
     context.user_data.update({k: v for k, v in panel.items() if v})
 
@@ -594,11 +743,19 @@ async def _replace_panel(update, context, text, reply_markup):
         chat_id, text, reply_markup=reply_markup)
     _remember_panel(context, msg)
     if old_id and old_chat is not None and old_id != msg.message_id:
-        try:
-            await context.bot.delete_message(
-                chat_id=old_chat, message_id=old_id)
-        except TelegramError:
-            pass
+        # Deleting the old panel is housekeeping: never make the user
+        # wait a second Telegram round-trip for it.
+        async def _delete_old():
+            try:
+                await context.bot.delete_message(
+                    chat_id=old_chat, message_id=old_id)
+            except TelegramError:
+                pass
+        app = getattr(context, "application", None)
+        if app is not None:
+            app.create_task(_delete_old())
+        else:
+            asyncio.create_task(_delete_old())
     return msg
 
 
@@ -639,10 +796,17 @@ async def render(update: Update, context, text: str,
                 msg = await context.bot.edit_message_text(
                     text, chat_id=panel_chat, message_id=panel_id,
                     reply_markup=reply_markup)
-                try:
-                    await query.edit_message_reply_markup(reply_markup=None)
-                except TelegramError:
-                    pass
+                async def _strip_old():
+                    try:
+                        await query.edit_message_reply_markup(
+                            reply_markup=None)
+                    except TelegramError:
+                        pass
+                app = getattr(context, "application", None)
+                if app is not None:
+                    app.create_task(_strip_old())
+                else:
+                    asyncio.create_task(_strip_old())
                 _remember_panel(
                     context, msg if hasattr(msg, "message_id") else
                     type("M", (), {"chat_id": panel_chat,
@@ -701,8 +865,16 @@ async def render(update: Update, context, text: str,
 def user_role(user_id: int) -> str | None:
     if user_id in OWNER_IDS:
         return "owner"
-    doc = store.get("roles", str(user_id))
-    return doc.get("role") if doc else None
+    cache = _TAP_CACHE.get()
+    if cache is not None:
+        entry = cache["role"].get(user_id)
+        if entry is not None and entry[0] == _store_version("roles"):
+            return entry[1]
+    doc = _tap_get("roles", user_id)
+    role = doc.get("role") if doc else None
+    if cache is not None:
+        cache["role"][user_id] = (_store_version("roles"), role)
+    return role
 
 
 def allowed(user_id: int, action: str) -> bool:
@@ -724,7 +896,7 @@ def is_team(user_id: int) -> bool:
 
 
 def subscription(user_id: int) -> dict | None:
-    return store.get("subscriptions", str(user_id))
+    return _tap_get("subscriptions", user_id)
 
 
 def is_unlimited(user_id: int) -> bool:
@@ -734,7 +906,16 @@ def is_unlimited(user_id: int) -> bool:
 def user_plan(user_id: int) -> str:
     if is_unlimited(user_id):
         return "owner"  # internal unlimited marker for owner and admin
-    return core.effective_plan(subscription(user_id))
+    cache = _TAP_CACHE.get()
+    if cache is not None:
+        entry = cache["plan"].get(user_id)
+        if entry is not None and entry[0] == _store_version(
+                "subscriptions"):
+            return entry[1]
+    plan = core.effective_plan(subscription(user_id))
+    if cache is not None:
+        cache["plan"][user_id] = (_store_version("subscriptions"), plan)
+    return plan
 
 
 def plan_limit(user_id: int, kind: str):
@@ -744,7 +925,8 @@ def plan_limit(user_id: int, kind: str):
 
 
 def visible(doc: dict, user_id: int, field: str) -> bool:
-    return is_team(user_id) or doc.get(field) == user_id
+    # Own docs first: no role read per listed item.
+    return doc.get(field) == user_id or is_team(user_id)
 
 
 def channels_for(user_id: int) -> list[dict]:
@@ -752,18 +934,18 @@ def channels_for(user_id: int) -> list[dict]:
 
 
 def posts_for(user_id: int) -> list[dict]:
-    return [p for p in store.list("posts")
+    return [p for p in _tap_list("posts")
             if visible(p, user_id, "created_by")]
 
 
 def pending_count(user_id: int) -> int:
-    return sum(1 for p in store.list("posts")
+    return sum(1 for p in _tap_list("posts")
                if p.get("created_by") == user_id
                and p.get("status") == "pending")
 
 
 def channel_count(user_id: int) -> int:
-    return sum(1 for c in store.list("channels")
+    return sum(1 for c in _tap_list("channels")
                if c.get("added_by") == user_id)
 
 
@@ -1278,7 +1460,7 @@ def track_user(update, context=None) -> tuple[dict, bool]:
         import time as _time
         if cached and _time.monotonic() - stamp < 3600:
             return cached, False
-    doc = store.get("users", str(uid))
+    doc = _tap_get("users", uid)
     now = datetime.now(timezone.utc)
     if doc is None:
         doc = {"id": str(uid), "user_id": uid,
@@ -1329,9 +1511,10 @@ async def missing_forced_channels(context, uid: int) -> list[dict]:
     admin of a forced channel yet) we fail open and warn the owner
     once a day instead of locking every free user out.
     """
-    doc = store.get("users", str(uid)) or {}
+    doc = _tap_get("users", uid) or {}
     verified = core.parse_iso(doc.get("forced_verified_at"))
     if verified and datetime.now(timezone.utc) - verified < timedelta(hours=12):
+        context.user_data["_forced_ok_until"] = time.monotonic() + 12 * 3600
         return []
     missing = []
     members = await asyncio.gather(
@@ -1356,6 +1539,7 @@ async def missing_forced_channels(context, uid: int) -> list[dict]:
     if not missing and doc:
         doc["forced_verified_at"] = core.iso(datetime.now(timezone.utc))
         store.put("users", str(uid), doc)
+        context.user_data["_forced_ok_until"] = time.monotonic() + 12 * 3600
     return missing
 
 
@@ -1421,7 +1605,13 @@ async def show_forced_join(update, context, missing, just_checked=False):
 
 
 async def ensure_access(update, context) -> bool:
-    """Free-plan forced-join gate; paid/owner/admin are exempt."""
+    """Free-plan forced-join gate; paid/owner/admin are exempt.
+
+    A membership verified in this session (same 12h window the stored
+    forced_verified_at already allowed) skips the plan/doc/member
+    checks entirely on internal navigation taps."""
+    if context.user_data.get("_forced_ok_until", 0) > time.monotonic():
+        return True
     uid = update.effective_user.id
     if not core.needs_forced_join(user_plan(uid)):
         return True
@@ -2028,7 +2218,7 @@ async def do_owner_ban(update, context, uid: int, ban: bool):
 def is_banned(user_id: int) -> bool:
     if user_id in OWNER_IDS:
         return False
-    doc = store.get("users", str(user_id)) or {}
+    doc = _tap_get("users", user_id) or {}
     return bool(doc.get("banned"))
 
 
@@ -3410,16 +3600,25 @@ def dev_status_text() -> str:
     uptime = datetime.now(timezone.utc) - STARTED_AT
     hours, rem = divmod(int(uptime.total_seconds()), 3600)
     minutes = rem // 60
-    counts = {name: len(store.list(name)) for name in
-              ("users", "channels", "posts", "logs", "payments",
-               "subscriptions", "templates", "media")}
-    pending = sum(1 for post in store.list("posts")
+    lists = {name: _tap_list(name) for name in
+             ("users", "channels", "posts", "logs", "payments",
+              "subscriptions", "templates", "media")}
+    counts = {name: len(docs) for name, docs in lists.items()}
+    pending = sum(1 for post in lists["posts"]
                   if post.get("status") == "pending")
-    failed = sum(1 for log in store.list("logs")
+    failed = sum(1 for log in lists["logs"]
                  if log.get("status") == "failed")
+    tap = _TAP_STATS
     return (
         "أدوات المطور\n\n"
+        f"النسخة: {BUILD_ID}\n"
         f"مدة التشغيل: {hours} ساعة و{minutes} دقيقة\n"
+        f"آخر ضغطة زر: {tap['last_ms']:.0f}ms "
+        f"({tap['last_head'] or '-'}) | متوسط: {tap['avg_ms']:.0f}ms | "
+        f"أبطأ: {tap['slowest_ms']:.0f}ms | ضغطات: {tap['count']}\n"
+        f"قراءات آخر ضغطة: من Firestore "
+        f"{tap['last_cache_misses']} | من الكاش "
+        f"{tap['last_cache_hits']}\n"
         f"التخزين: {store.backend}\n"
         "الوسائط: " + ("Firebase Storage" if media_storage.enabled
                        else "معرف تلجرام file_id") + "\n"
@@ -4058,7 +4257,8 @@ async def show_settings(update, context, notice: str = "",
     uid = update.effective_user.id
     settings = get_user_settings(uid)
     lang = settings["language"]
-    template = store.get("templates", settings.get("default_template_id") or "")
+    _tpl_id = settings.get("default_template_id") or ""
+    template = _tap_get("templates", _tpl_id) if _tpl_id else None
     template_name = (template or {}).get("name") or tr(
         lang, "بدون قالب", "No template")
     lines = [
@@ -4427,7 +4627,7 @@ async def show_reset_settings(update, context):
 
 # ---------------------------------------------------------------- channels
 def channels() -> list[dict]:
-    return sorted(store.list("channels"),
+    return sorted(_tap_list("channels"),
                   key=lambda c: c.get("created_at") or "")
 
 
@@ -5208,7 +5408,7 @@ TEMPLATES_HELP_TEXT = (
 
 def create_example_template(user_id: int) -> tuple[dict, bool]:
     """Create the ready example once per user. Returns (doc, created)."""
-    for t in store.list("templates"):
+    for t in _tap_list("templates"):
         if t.get("added_by") == user_id and \
                 t.get("body") == TEMPLATE_EXAMPLE_BODY:
             return t, False
@@ -5370,7 +5570,7 @@ async def show_media(update: Update, context, notice: str = ""):
     type_filter = data.get("media_filter", "all")
     query = data.get("media_query", "")
     page = int(data.get("media_page", 1) or 1)
-    items = [m for m in store.list("media")
+    items = [m for m in _tap_list("media")
              if visible(m, update.effective_user.id, "added_by")]
     result = filter_media(items, type_filter, query, page)
     data["media_page"] = result["page"]
@@ -6609,6 +6809,51 @@ async def apply_post_button(update, context, rows):
 
 # ---------------------------------------------------------------- callbacks
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Tap entry point: ack first, prefetch in parallel, then handle.
+
+    The ack task is created before anything else and the prefetch
+    await immediately yields, so Telegram stops the button spinner
+    without waiting for Firestore or the next screen. join_check
+    answers itself with an alert, so it is not acked here."""
+    query = update.callback_query
+    data = query.data or ""
+    head = data.split(":")[0]
+    started = time.monotonic()
+    hits0 = getattr(store, "hits", 0)
+    misses0 = getattr(store, "misses", 0)
+    ack_task = None
+    if data != "join_check":
+        async def _ack():
+            try:
+                await query.answer()
+            except TelegramError:
+                pass
+        app = getattr(context, "application", None)
+        ack_task = (app.create_task(_ack()) if app is not None
+                    else asyncio.create_task(_ack()))
+    token = _TAP_CACHE.set(_new_tap_cache())
+    try:
+        if _record_ui_update(update, context):
+            await _prefetch_tap(update.effective_user.id, head)
+        elif ack_task is None and data != "join_check":
+            # create_task discarded the ack (or unavailable): answer
+            # the stale tap directly so its spinner still stops.
+            try:
+                await query.answer()
+            except TelegramError:
+                pass
+        await _on_callback_inner(update, context)
+        if ack_task is not None and not ack_task.done():
+            # One loop turn so the ack actually starts sending even
+            # when this tap needed no other await (stale tap).
+            await asyncio.sleep(0)
+    finally:
+        _record_tap_stats(head, started, hits0, misses0)
+        _TAP_CACHE.reset(token)
+
+
+async def _on_callback_inner(update: Update,
+                             context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     uid = update.effective_user.id
     data = query.data or ""
@@ -6616,25 +6861,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_current:
         # A newer command/screen already won; an old tap must never
         # reopen its screen (e.g. add-channel) over the newer one.
-        try:
-            await query.answer()
-        except TelegramError:
-            pass
+        # (Already acked by on_callback.)
         return
-    if data != "join_check":
-        # Ack immediately in the background; rendering the next screen
-        # must not wait for the ack round-trip. join_check answers
-        # itself with an alert when still missing.
-        async def _ack():
-            try:
-                await query.answer()
-            except TelegramError:
-                pass
-        app = getattr(context, "application", None)
-        if app is not None:
-            app.create_task(_ack())
-        else:
-            asyncio.create_task(_ack())
+    # Ack already sent by on_callback before prefetch/handling.
     action_map = {"channels": "view", "schedule": "schedule",
                   "batch": "schedule", "media": "view",
                   "templates": "view", "pending": "view", "stats": "view",
@@ -6675,6 +6904,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not await ensure_access(update, context):
             return
     if data == "join_check":
+        context.user_data.pop("_forced_ok_until", None)
         doc = store.get("users", str(uid)) or {}
         doc.pop("forced_verified_at", None)
         if doc:
@@ -7650,6 +7880,15 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ---------------------------------------------------------------- messages
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    token = _TAP_CACHE.set(_new_tap_cache())
+    try:
+        await _on_message_inner(update, context)
+    finally:
+        _TAP_CACHE.reset(token)
+
+
+async def _on_message_inner(update: Update,
+                            context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     msg = update.message
     if msg is None:
@@ -8104,12 +8343,33 @@ def _current_command(handler):
     tap stale, so it cannot overwrite this command's screen afterwards.
     """
     async def wrapped(update, context):
+        token = _TAP_CACHE.set(_new_tap_cache())
+        started = time.monotonic()
+        hits0 = getattr(store, "hits", 0)
+        misses0 = getattr(store, "misses", 0)
+        head = "command"
+        try:
+            await _wrapped_inner(update, context)
+        finally:
+            _record_tap_stats(head, started, hits0, misses0)
+            _TAP_CACHE.reset(token)
+
+    async def _wrapped_inner(update, context):
         if _record_ui_update(update, context):
             # Any command abandons a half-finished button flow (e.g.
             # add-channel) instead of being read as its text input.
             clear_state(context)
             user = getattr(update, "effective_user", None)
             if user is not None:
+                text0 = ((getattr(update, "message", None).text or "")
+                         if getattr(update, "message", None) else "")
+                cmd0 = text0.split()[0].split("@")[0].lstrip("/").lower() \
+                    if text0.startswith("/") else ""
+                await _prefetch_tap(user.id, {
+                    "settings": "settings", "plans": "plans",
+                    "stats": "stats", "log": "log",
+                    "devtools": "dev", "backup": "backup",
+                }.get(cmd0, ""))
                 await track_and_notify(update, context)
                 text = ((getattr(update, "message", None).text or "")
                         if getattr(update, "message", None) else "")

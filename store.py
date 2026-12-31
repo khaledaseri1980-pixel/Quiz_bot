@@ -33,6 +33,7 @@ class JsonStore:
     def __init__(self, path: str = "data.json"):
         self.path = path
         self._lock = threading.Lock()
+        self.versions = {name: 0 for name in COLLECTIONS}
         self._data = {name: {} for name in COLLECTIONS}
         if os.path.exists(path):
             try:
@@ -52,6 +53,7 @@ class JsonStore:
     def put(self, collection: str, doc_id: str, doc: dict) -> dict:
         with self._lock:
             self._data[collection][str(doc_id)] = deepcopy(doc)
+            self.versions[collection] = self.versions.get(collection, 0) + 1
             self._save()
         return doc
 
@@ -62,6 +64,7 @@ class JsonStore:
     def delete(self, collection: str, doc_id: str) -> bool:
         with self._lock:
             existed = self._data[collection].pop(str(doc_id), None) is not None
+            self.versions[collection] = self.versions.get(collection, 0) + 1
             self._save()
         return existed
 
@@ -70,6 +73,7 @@ class JsonStore:
 
     def put_many(self, collection: str, docs: list[dict]) -> int:
         with self._lock:
+            self.versions[collection] = self.versions.get(collection, 0) + 1
             for doc in docs:
                 doc_id = doc.get("id") or doc.get("user_id")
                 if doc_id is not None:
@@ -79,6 +83,7 @@ class JsonStore:
 
     def delete_many(self, collection: str, doc_ids: list) -> int:
         with self._lock:
+            self.versions[collection] = self.versions.get(collection, 0) + 1
             for doc_id in doc_ids:
                 self._data[collection].pop(str(doc_id), None)
             self._save()
@@ -169,6 +174,10 @@ class CachedStore:
         self._lists: dict[str, tuple] = {}     # col->(expiry,[docs])
         self.hits = 0
         self.misses = 0
+        # Per-collection write versions: per-tap memoisation in bot.py
+        # compares these so a write inside the same tap invalidates
+        # exactly the affected collection, never serving stale lists.
+        self.versions = {name: 0 for name in COLLECTIONS}
         self._refreshing: set[str] = set()
 
     def _ttl(self, collection: str) -> float:
@@ -291,12 +300,17 @@ class CachedStore:
             docs.append(deepcopy(doc))
             self._lists[collection] = (expiry, docs)
 
+    def _bump(self, collection: str):
+        self.versions[collection] = self.versions.get(collection, 0) + 1
+
     def put(self, collection: str, doc_id: str, doc: dict) -> dict:
+        self._bump(collection)
         result = self.inner.put(collection, doc_id, doc)
         self._cache_put(collection, doc, doc_id)
         return result
 
     def put_many(self, collection: str, docs: list[dict]) -> int:
+        self._bump(collection)
         if hasattr(self.inner, "put_many"):
             count = self.inner.put_many(collection, docs)
         else:
@@ -309,11 +323,13 @@ class CachedStore:
         return count
 
     def delete(self, collection: str, doc_id: str) -> bool:
+        self._bump(collection)
         result = self.inner.delete(collection, doc_id)
         self._cache_delete(collection, [doc_id])
         return result
 
     def delete_many(self, collection: str, doc_ids: list) -> int:
+        self._bump(collection)
         if hasattr(self.inner, "delete_many"):
             count = self.inner.delete_many(collection, doc_ids)
         else:
@@ -342,6 +358,20 @@ class CachedStore:
             self._lists.pop(collection, None)
             for key in [k for k in self._docs if k[0] == collection]:
                 del self._docs[key]
+
+    def peek_doc(self, collection: str, doc_id: str):
+        """(found, doc) from memory only; never touches Firestore."""
+        found, doc = self._fresh_doc(collection, doc_id)
+        if not found:
+            found, doc = self._stale_doc(collection, doc_id)
+        return found, (deepcopy(doc) if doc else None)
+
+    def peek_list(self, collection: str):
+        """(found, docs) from memory only; never touches Firestore."""
+        entry = self._lists.get(collection)
+        if entry is None:
+            return False, None
+        return True, deepcopy(entry[1])
 
     def cache_stats(self) -> dict:
         return {"hits": self.hits, "misses": self.misses,
