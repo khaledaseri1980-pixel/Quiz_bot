@@ -49,7 +49,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2026-12-30-evening"
+BUILD_ID = "2026-12-30-contact-isolation"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 
@@ -98,7 +98,16 @@ def normalize_contact_url(value: str) -> str:
     return ""
 
 
+_CONTACT_WARNING_SEEN = set()
+
+
 def _contact_url(*env_names):
+    """Resolve an optional contact/ads link without ever raising.
+
+    A missing or invalid value is only a missing optional link: it
+    returns "" so /start, Help and every other screen still render.
+    Only the explicit Contact/Ads screens explain the misconfiguration.
+    """
     for name in env_names:
         value = os.environ.get(name, "").strip()
         if not value:
@@ -106,10 +115,13 @@ def _contact_url(*env_names):
         url = normalize_contact_url(value)
         if url:
             return url
-        print(f"WARNING: {name} is not a valid Telegram username/link "
-              f"and was ignored. Set it to your @username (not a phone "
-              f"number or numeric id), a https://t.me/username link, "
-              f"or tg://user?id=<numeric id>.")
+        warning_key = (name, value)
+        if warning_key not in _CONTACT_WARNING_SEEN:
+            _CONTACT_WARNING_SEEN.add(warning_key)
+            print(f"WARNING: {name} is not a valid Telegram username/link "
+                  f"and was ignored. Set it to your @username (not a phone "
+                  f"number or numeric id), a https://t.me/username link, "
+                  f"or tg://user?id=<numeric id>.")
     return ""
 
 
@@ -505,9 +517,31 @@ def _cancel_panel_task(context):
         task.cancel()
 
 
+def _record_ui_update(update, context) -> bool:
+    """Record the newest UI update; False when this one is stale.
+
+    Updates run concurrently for speed, so an older Contact/Ads tap can
+    finish after a newer /start (for example after Render wakes up).
+    Telegram update_ids increase, therefore a strictly smaller id than
+    the newest one already handled must not overwrite the newer screen.
+    Equal ids are allowed because a command wrapper and its handler can
+    both record the same update. Fake/legacy updates without an id are
+    never rejected.
+    """
+    update_id = getattr(update, "update_id", None)
+    if not isinstance(update_id, int):
+        return True
+    newest = context.user_data.get("_ui_update_id")
+    if isinstance(newest, int) and update_id < newest:
+        return False
+    context.user_data["_ui_update_id"] = update_id
+    return True
+
+
 def clear_if_command(update, context):
     """A typed command abandons any half-finished button flow."""
     if getattr(update, "callback_query", None) is None:
+        _record_ui_update(update, context)
         clear_state(context)
 
 
@@ -516,7 +550,7 @@ def clear_state(context):
     _cancel_panel_task(context)
     panel = {k: context.user_data.get(k)
              for k in ("_panel_chat_id", "_panel_message_id", "_language",
-                       "_tracked_user", "_tracked_at")}
+                       "_tracked_user", "_tracked_at", "_ui_update_id")}
     context.user_data.clear()
     context.user_data.update({k: v for k, v in panel.items() if v})
 
@@ -1652,6 +1686,8 @@ async def show_home(update: Update, context: ContextTypes.DEFAULT_TYPE,
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _record_ui_update(update, context):
+        return  # a newer tap/screen already superseded this /start
     doc, _is_new = track_user(update, context)
     if not await ensure_access(update, context):
         return
@@ -1925,6 +1961,7 @@ async def show_help_guide(update: Update, context):
 
 
 async def show_contact(update: Update, context, ads=False):
+    """The only screen allowed to report a bad contact/ads link."""
     lang = user_language(update.effective_user.id)
     url = ads_url() if ads else contact_url()
     label = "للإعلانات" if ads else "تواصل معنا"
@@ -4600,6 +4637,23 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     uid = update.effective_user.id
     data = query.data or ""
+    is_current = _record_ui_update(update, context)
+    # Pure navigation taps are safe to drop when a newer command/screen
+    # has already won the concurrent-update race. In particular, an old
+    # Contact/Ads tap must never replace a newer /start main menu with
+    # the contact-configuration message. Action taps (publish, cancel,
+    # delete, toggles, ...) are not dropped here.
+    if not is_current and data in (
+            "home", "help", "help_guide", "legal", "legal_terms",
+            "legal_privacy", "help_terms", "help_privacy", "language",
+            "settings", "appearance", "plans", "updates", "contact",
+            "ads", "channels", "pending", "templates", "media",
+            "stats", "log"):
+        try:
+            await query.answer()
+        except TelegramError:
+            pass
+        return
     if data != "join_check":
         # Ack immediately in the background; rendering the next screen
         # must not wait for the ack round-trip. join_check answers
@@ -5391,6 +5445,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if msg is None:
         return
+    # Record (never reject) content updates: a newer message makes an
+    # older queued Contact/Ads navigation tap stale, while album items
+    # arriving out of order are still all processed.
+    _record_ui_update(update, context)
     track_user(update, context)
     if not await anti_spam_ok(update, context, limit_multiplier=2):
         return
@@ -5787,21 +5845,38 @@ async def on_error(update, context):
             pass
 
 
+def _current_command(handler):
+    """Drop a command that lost the concurrent-update race.
+
+    Recording the command also makes any older Contact/Ads navigation
+    tap stale, so it cannot overwrite this command's screen afterwards.
+    """
+    async def wrapped(update, context):
+        if _record_ui_update(update, context):
+            await handler(update, context)
+    return wrapped
+
+
 def register_handlers(app):
     """All handlers; every BOT_COMMANDS entry has its own handler."""
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("myid", cmd_myid))
-    app.add_handler(CommandHandler("help", show_help))
-    app.add_handler(CommandHandler("settings", show_settings))
-    app.add_handler(CommandHandler("language", show_language))
-    app.add_handler(CommandHandler("terms", show_terms))
-    app.add_handler(CommandHandler("privacy", show_privacy))
-    app.add_handler(CommandHandler("backup", cmd_backup))
-    app.add_handler(CommandHandler("restore", cmd_restore))
-    app.add_handler(CommandHandler("log", cmd_log))
-    app.add_handler(CommandHandler("stats", cmd_stats))
-    app.add_handler(CommandHandler("plans", show_plans))
-    app.add_handler(CommandHandler("devtools", cmd_devtools))
+    app.add_handler(CommandHandler("start", _current_command(cmd_start)))
+    app.add_handler(CommandHandler("myid", _current_command(cmd_myid)))
+    app.add_handler(CommandHandler("help", _current_command(show_help)))
+    app.add_handler(CommandHandler(
+        "settings", _current_command(show_settings)))
+    app.add_handler(CommandHandler(
+        "language", _current_command(show_language)))
+    app.add_handler(CommandHandler("terms", _current_command(show_terms)))
+    app.add_handler(CommandHandler(
+        "privacy", _current_command(show_privacy)))
+    app.add_handler(CommandHandler("backup", _current_command(cmd_backup)))
+    app.add_handler(CommandHandler(
+        "restore", _current_command(cmd_restore)))
+    app.add_handler(CommandHandler("log", _current_command(cmd_log)))
+    app.add_handler(CommandHandler("stats", _current_command(cmd_stats)))
+    app.add_handler(CommandHandler("plans", _current_command(show_plans)))
+    app.add_handler(CommandHandler(
+        "devtools", _current_command(cmd_devtools)))
     app.add_handler(PreCheckoutQueryHandler(on_pre_checkout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT,
                                    on_successful_payment))
