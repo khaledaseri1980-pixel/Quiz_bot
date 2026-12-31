@@ -29,7 +29,7 @@ from telegram import (BotCommand, ChatAdministratorRights,
                       KeyboardButtonRequestUsers, LabeledPrice,
                       ReplyKeyboardMarkup, ReplyKeyboardRemove, Update)
 from telegram.constants import ParseMode
-from telegram.error import TelegramError
+from telegram.error import RetryAfter, TelegramError
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler,
                           PreCheckoutQueryHandler, filters)
@@ -49,7 +49,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2026-12-30-contact-isolation"
+BUILD_ID = "2026-12-31-owner-discount-codes"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 
@@ -171,6 +171,8 @@ DEFAULT_USER_SETTINGS = {
     "appearance_style": "organized",   # organized | simple | minimal
     "label_style": "short",            # short | clear
     "owner_alerts": True,
+    "owner_notify_new_user": True,
+    "owner_notify_payment": True,
     "auto_backup": True,
 }
 
@@ -227,6 +229,19 @@ BUTTON_TRANSLATIONS_EN = {
     "كل أسبوع": "Every week", "كل القنوات": "All channels",
     "كل يوم": "Every day", "كل يومين": "Every 2 days",
     "للإعلانات": "For advertising", "لوحة المالك": "Owner dashboard",
+    "المستخدمون": "Users", "الخطط والاشتراكات": "Plans and subscriptions",
+    "تحديث": "Refresh", "الإحصائيات التفصيلية": "Detailed statistics",
+    "المدفوعات": "Payments", "رسالة جماعية": "Broadcast message",
+    "التنبيهات": "Alerts", "تصدير البيانات": "Export data",
+    "بحث عن مستخدم": "Search users",
+    "تصدير الإحصائيات الكاملة": "Export full statistics",
+    "تصدير المستخدمين": "Export users",
+    "منح أو تمديد اشتراك": "Grant or extend subscription",
+    "إلغاء الاشتراك": "Cancel subscription",
+    "حظر المستخدم": "Ban user", "إلغاء الحظر": "Unban user",
+    "تأكيد": "Confirm", "إرسال الآن": "Send now",
+    "أكواد الخصم": "Discount codes", "عندي كود خصم": "I have a discount code",
+    "إلغاء الكود": "Remove code",
     "أدوات المطور": "Developer tools",
     "حالة النظام": "System status",
     "آخر الأخطاء": "Recent failures",
@@ -1030,9 +1045,21 @@ async def show_plan_detail(update: Update, context, plan_key: str):
         rows = []
         if plan != "owner" and plan_key != "free":
             verb = "Renew now" if plan_key == plan else "Subscribe now"
+            applied = applied_discount(context, uid, plan_key)
+            if applied:
+                lines += ["", f"Discount code {applied[0]['code']}: "
+                          f"{info['stars']} -> {applied[1]} Stars"]
+            price = applied[1] if applied else info["stars"]
             rows.append([InlineKeyboardButton(
-                f"{verb} - {info['stars']} Stars",
+                f"{verb} - {price} Stars",
                 callback_data=f"plan_buy:{plan_key}")])
+            rows.append([InlineKeyboardButton(
+                "I have a discount code",
+                callback_data=f"discount_enter:{plan_key}")])
+            if applied:
+                rows.append([InlineKeyboardButton(
+                    "Remove code",
+                    callback_data=f"discount_clear:{plan_key}")])
         rows.append([InlineKeyboardButton(
             "Back to plan comparison", callback_data="plans")])
         await render(update, context, "\n".join(lines),
@@ -1067,9 +1094,24 @@ async def show_plan_detail(update: Update, context, plan_key: str):
     rows = []
     if plan != "owner" and plan_key != "free":
         verb = "جدد الآن" if plan_key == plan else "اشترك الآن"
+        applied = applied_discount(context, uid, plan_key)
+        if applied:
+            lines += ["", f"كود الخصم {applied[0]['code']}: "
+                      f"السعر قبل {info['stars']} نجمة، "
+                      f"بعد الخصم {applied[1]} نجمة"]
+        price = applied[1] if applied else info["stars"]
+        buy_label = (f"تفعيل مجاني بالكود" if applied and price == 0
+                     else f"{verb} - {price} نجمة")
         rows.append([InlineKeyboardButton(
-            core.strip_emojis(f"{verb} - {info['stars']} نجمة"),
+            core.strip_emojis(buy_label),
             callback_data=f"plan_buy:{plan_key}")])
+        rows.append([InlineKeyboardButton(
+            "عندي كود خصم",
+            callback_data=f"discount_enter:{plan_key}")])
+        if applied:
+            rows.append([InlineKeyboardButton(
+                "إلغاء الكود",
+                callback_data=f"discount_clear:{plan_key}")])
     rows.append([InlineKeyboardButton("الرجوع لمقارنة الخطط",
                                       callback_data="plans")])
     await render(update, context, "\n".join(lines),
@@ -1082,8 +1124,14 @@ async def buy_plan(update: Update, context, plan_key: str):
     if not info or plan_key == "free" or is_unlimited(uid):
         await show_plans(update, context)
         return
+    applied = applied_discount(context, uid, plan_key)
+    if applied and applied[1] == 0:
+        return await confirm_free_discount(update, context, plan_key)
     lang = user_language(uid)
     plan_name = PLAN_NAMES_EN[plan_key] if lang == "en" else info["name"]
+    amount = applied[1] if applied else info["stars"]
+    payload = f"sub:{plan_key}:{uid}" + (
+        f":{applied[0]['code']}:{amount}" if applied else "")
     await context.bot.send_invoice(
         chat_id=update.effective_chat.id,
         title=tr(lang, f"اشتراك {plan_name}، بوت أتمتة القنوات",
@@ -1093,11 +1141,11 @@ async def buy_plan(update: Update, context, plan_key: str):
                        f"{info['posts']} منشور مجدول.",
                        f"30 days: {info['channels']} channels and "
                        f"{info['posts']} scheduled posts."),
-        payload=f"sub:{plan_key}:{uid}",
+        payload=payload,
         provider_token="", currency="XTR",
         prices=[LabeledPrice(tr(lang, f"اشتراك {plan_name}",
                                 f"{plan_name} subscription"),
-                             info["stars"])],
+                             amount)],
         start_parameter=f"sub-{plan_key}")
     await render(update, context,
                  tr(lang, "الفاتورة فوق. بعد الدفع يتفعل اشتراكك مباشرة.",
@@ -1108,20 +1156,32 @@ async def buy_plan(update: Update, context, plan_key: str):
 
 async def on_pre_checkout(update: Update, context):
     query = update.pre_checkout_query
-    parsed = core.parse_invoice_payload(query.invoice_payload)
-    ok = bool(parsed and parsed[1] == query.from_user.id
-              and query.currency == "XTR"
-              and query.total_amount == core.PLANS[parsed[0]]["stars"])
+    parsed = core.parse_invoice_payload_full(query.invoice_payload)
+    ok = bool(parsed and parsed["user_id"] == query.from_user.id
+              and not is_banned(query.from_user.id)
+              and query.currency == "XTR")
+    if ok and parsed["code"]:
+        valid, _e, final, _c = check_discount(
+            parsed["code"], parsed["plan"], query.from_user.id,
+            getattr(query.from_user, "username", "") or "")
+        ok = bool(valid and final == parsed["amount"]
+                  and query.total_amount == final and final > 0)
+    elif ok:
+        ok = query.total_amount == core.PLANS[parsed["plan"]]["stars"]
     await query.answer(ok=ok,
                        error_message=None if ok else "فاتورة غير صالحة، حاول من زر الاشتراك.")
 
 
 async def on_successful_payment(update: Update, context):
     payment = update.message.successful_payment
-    parsed = core.parse_invoice_payload(payment.invoice_payload)
+    parsed = core.parse_invoice_payload_full(payment.invoice_payload)
     uid = update.effective_user.id
-    if not parsed or parsed[1] != uid or payment.currency != "XTR" \
-            or payment.total_amount != core.PLANS[parsed[0]]["stars"]:
+    expected = (parsed["amount"] if parsed and parsed["code"]
+                else core.PLANS[parsed["plan"]]["stars"]
+                if parsed else None)
+    if not parsed or parsed["user_id"] != uid \
+            or payment.currency != "XTR" \
+            or payment.total_amount != expected:
         await render(update, context,
                      "استلمت الدفع لكن ما قدرت أتحقق منه. تواصل معنا من المساعدة.",
                      reply_markup=BACK, fresh=True)
@@ -1130,14 +1190,38 @@ async def on_successful_payment(update: Update, context):
     if store.get("payments", charge):  # idempotent: never double-extend
         await show_plans(update, context)
         return
-    plan_key = parsed[0]
-    sub = core.apply_payment(subscription(uid), plan_key, charge)
+    plan_key = parsed["plan"]
+    previous = subscription(uid)
+    was_paid = core.effective_plan(previous) != "free"
+    sub = core.apply_payment(previous, plan_key, charge)
     sub["user_id"] = uid
     store.put("subscriptions", str(uid), sub)
-    store.put("payments", charge,
-              {"id": charge, "user_id": uid, "plan": plan_key,
-               "stars": payment.total_amount,
-               "paid_at": core.iso(datetime.now(timezone.utc))})
+    payment_doc = {"id": charge, "user_id": uid, "plan": plan_key,
+                   "stars": payment.total_amount,
+                   "paid_at": core.iso(datetime.now(timezone.utc))}
+    if parsed["code"]:
+        code_doc = get_discount_code(parsed["code"])
+        if code_doc:
+            updated, _consumed = core.redeem_discount(
+                code_doc, uid, plan_key,
+                core.PLANS[plan_key]["stars"],
+                payment.total_amount, charge)
+            store.put("discount_codes", code_doc["code"], updated)
+        payment_doc["discount_code"] = parsed["code"]
+        payment_doc["price_before"] = core.PLANS[plan_key]["stars"]
+        context.user_data.pop("discount", None)
+    store.put("payments", charge, payment_doc)
+    tg = update.effective_user
+    handle = f" @{tg.username}" if getattr(tg, "username", "") else ""
+    await notify_owners(
+        context.bot,
+        f"{'تجديد' if was_paid else 'شراء'} اشتراك: "
+        f"{getattr(tg, 'first_name', '') or 'بدون اسم'}{handle} "
+        f"({uid})\nالخطة: {core.PLANS[plan_key]['name']} | "
+        f"{payment.total_amount} نجمة\n"
+        f"ينتهي: {_fmt_date(sub['expires_at'])}"
+        + (f"\nكود الخصم: {parsed['code']}" if parsed["code"] else ""),
+        "owner_notify_payment", exclude_uid=uid)
     await render(update, context,
         f"تم تفعيل اشتراك {core.PLANS[plan_key]['name']}.\n"
         f"ينتهي: {core.format_dt(sub['expires_at'], user_timezone(uid))}",
@@ -1175,7 +1259,7 @@ def track_user(update, context=None) -> tuple[dict, bool]:
                "username": getattr(tg_user, "username", "") or "",
                "first_name": getattr(tg_user, "first_name", "") or "",
                "first_seen": core.iso(now), "last_seen": core.iso(now),
-               "welcomed": False,
+               "welcomed": False, "owner_notified_new": False,
                "language": normalize_language(
                    getattr(tg_user, "language_code", "ar")),
                "settings": {**DEFAULT_USER_SETTINGS,
@@ -1410,53 +1494,1421 @@ def owner_dashboard_data() -> dict:
         store.list("posts"), store.list("logs"))
 
 
+def owner_users_data() -> list[dict]:
+    return core.owner_users(
+        store.list("users"), store.list("subscriptions"),
+        store.list("channels"), store.list("posts"))
+
+
+def _fmt_date(value) -> str:
+    dt = core.parse_iso(value)
+    return dt.astimezone(core.tz(TZ_NAME)).strftime("%Y-%m-%d") if dt else "-"
+
+
+def _user_label(u: dict) -> str:
+    name = core.strip_emojis(u.get("first_name") or "") or "بدون اسم"
+    handle = f" @{u['username']}" if u.get("username") else ""
+    return f"{name}{handle}"
+
+
 async def show_owner_dashboard(update, context):
     if user_role(update.effective_user.id) != "owner":
         return await deny(update, context)
     d = owner_dashboard_data()
     by_plan = d["by_plan"]
+    pct = d["plan_percentages"]
     lines = [
         "لوحة المالك", "",
-        f"المستخدمون: {d['total_users']} "
-        f"(جدد آخر 7 أيام: {d['new_users_7d']})",
-        f"اشتراكات مدفوعة فعالة: {d['active_paid']}",
-        f"- مجانية: {by_plan['free']}",
-        f"- أساسية: {by_plan['basic']}",
-        f"- احترافية: {by_plan['pro']}",
-        f"- فرق: {by_plan['teams']}",
+        f"المستخدمون: {d['total_users']}",
+        f"جدد آخر 7 أيام: {d['new_users_7d']} | "
+        f"آخر 30 يوم: {d['new_users_30d']}",
+        f"نشطون اليوم: {d['active_today']} | "
+        f"آخر 7 أيام: {d['active_7d']} | آخر 30 يوم: {d['active_30d']}",
+        "",
+        f"اشتراكات مدفوعة فعالة: {d['active_paid']} "
+        f"(نسبة التحويل: {d['conversion_rate']}%)",
+        f"- مجانية: {by_plan['free']} ({pct['free']}%)",
+        f"- أساسية: {by_plan['basic']} ({pct['basic']}%)",
+        f"- احترافية: {by_plan['pro']} ({pct['pro']}%)",
+        f"- فرق: {by_plan['teams']} ({pct['teams']}%)",
+        f"تنتهي خلال 7 أيام: {d['expiring_7d']}",
         "",
         f"الإيرادات بالنجوم: {d['revenue_stars_total']} إجمالي، "
         f"{d['revenue_stars_30d']} آخر 30 يوم "
         f"({d['payments_count']} عملية دفع)",
         "",
-        f"القنوات المدارة: {d['channels']}",
+        f"القنوات المدارة: {d['channels']} "
+        f"(متوسط {d['avg_channels_per_user']} لكل مستخدم)",
         f"المنشورات: مجدول {d['posts']['pending']}، "
         f"منشور {d['posts']['published']}، فاشل {d['posts']['failed']}",
         f"سجل النشر: ناجح {d['published_logs']}، "
         f"فاشل {d['failed_logs']}",
-        "",
-        "تقدر تصدّر إحصائيات المالك من الزر تحت.",
     ]
+    recent = owner_users_data()[:5]
+    if recent:
+        lines += ["", "أحدث نشاط:"]
+        for u in recent:
+            lines.append(
+                f"- {_user_label(u)} | "
+                f"{core.PLANS[u['plan']]['name']} | "
+                f"آخر نشاط {_fmt_date(u['last_seen'])}")
     await render(update, context, "\n".join(lines),
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("تصدير الإحصائيات",
-                                  callback_data="owner_export")],
+            [InlineKeyboardButton("المستخدمون",
+                                  callback_data="owner_users:0"),
+             InlineKeyboardButton("الخطط والاشتراكات",
+                                  callback_data="owner_plans")],
+            [InlineKeyboardButton("الإحصائيات التفصيلية",
+                                  callback_data="owner_stats"),
+             InlineKeyboardButton("المدفوعات",
+                                  callback_data="owner_payments:0")],
+            [InlineKeyboardButton("رسالة جماعية",
+                                  callback_data="owner_broadcast"),
+             InlineKeyboardButton("التنبيهات",
+                                  callback_data="owner_alerts")],
+            [InlineKeyboardButton("أكواد الخصم",
+                                  callback_data="owner_codes"),
+             InlineKeyboardButton("تصدير البيانات",
+                                  callback_data="owner_export_menu")],
+            [InlineKeyboardButton("تحديث", callback_data="owner_dash")],
             [InlineKeyboardButton("الرجوع", callback_data="settings")]]))
+
+
+async def show_owner_users(update, context, page: int = 0):
+    if user_role(update.effective_user.id) != "owner":
+        return await deny(update, context)
+    users = owner_users_data()
+    per_page = 10
+    pages = max(1, (len(users) + per_page - 1) // per_page)
+    page = min(max(0, page), pages - 1)
+    lines = [f"المستخدمون ({len(users)}) - صفحة {page + 1} من {pages}",
+             "مرتبون حسب الأحدث نشاطًا.", ""]
+    chunk = users[page * per_page:(page + 1) * per_page]
+    if not chunk:
+        lines.append("لا يوجد مستخدمون بعد.")
+    for u in chunk:
+        plan = core.PLANS[u["plan"]]["name"]
+        expiry = (f" حتى {_fmt_date(u['expires_at'])}"
+                  if u["plan"] != "free" and u["expires_at"] else "")
+        lines += [
+            _user_label(u),
+            f"المعرف: {u['id']} | الخطة: {plan}{expiry}",
+            f"القنوات: {u['channels_count']} | مجدول: "
+            f"{u['posts_pending']} | منشور: {u['posts_published']}",
+            f"التسجيل: {_fmt_date(u['first_seen'])} | "
+            f"آخر نشاط: {_fmt_date(u['last_seen'])}",
+            "",
+        ]
+    rows = [[InlineKeyboardButton("بحث عن مستخدم",
+                                  callback_data="owner_search")]]
+    for u in chunk:
+        label = core.strip_emojis(
+            f"{_user_label(u)} ({u['id']})")[:40] or str(u["id"])
+        rows.append([InlineKeyboardButton(
+            label, callback_data=f"owner_user:{u['id']}")])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(
+            "السابق", callback_data=f"owner_users:{page - 1}"))
+    if page < pages - 1:
+        nav.append(InlineKeyboardButton(
+            "التالي", callback_data=f"owner_users:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton("الرجوع",
+                                      callback_data="owner_dash")])
+    await render(update, context, "\n".join(lines).rstrip(),
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_owner_plans(update, context):
+    if user_role(update.effective_user.id) != "owner":
+        return await deny(update, context)
+    d = owner_dashboard_data()
+    lines = ["الخطط والاشتراكات", "",
+             f"إجمالي المستخدمين: {d['total_users']}",
+             f"مدفوع فعال: {d['active_paid']} "
+             f"(نسبة التحويل: {d['conversion_rate']}%)", ""]
+    for key in ("free", "basic", "pro", "teams"):
+        lines.append(f"- {core.PLANS[key]['name']}: "
+                     f"{d['by_plan'][key]} "
+                     f"({d['plan_percentages'][key]}%)")
+    lists = core.subscription_expiry_lists(
+        store.list("subscriptions"), owner_users_data())
+    lines += ["", f"تنتهي خلال 7 أيام: {len(lists['expiring'])}"]
+    for u in lists["expiring"][:10]:
+        lines.append(f"- {_user_label(u)} | "
+                     f"{core.PLANS[u['plan']]['name']} | "
+                     f"تنتهي {_fmt_date(u['expires_at'])}")
+    lines += ["", f"انتهت مؤخرًا (آخر 30 يوم): {len(lists['expired'])}"]
+    for u in lists["expired"][:10]:
+        lines.append(f"- {_user_label(u)} | "
+                     f"{core.PLANS[u['plan']]['name']} | "
+                     f"انتهت {_fmt_date(u['expires_at'])}")
+    await render(update, context, "\n".join(lines),
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("المستخدمون",
+                                  callback_data="owner_users:0"),
+             InlineKeyboardButton("تحديث", callback_data="owner_plans")],
+            [InlineKeyboardButton("الرجوع",
+                                  callback_data="owner_dash")]]))
 
 
 async def export_owner_stats(update, context):
     if user_role(update.effective_user.id) != "owner":
         return await deny(update, context)
     csv_text = core.stats_export_csv(owner_dashboard_data(),
-                                     store.list("payments"))
+                                     store.list("payments"),
+                                     owner_users_data())
     await context.bot.send_document(
         update.effective_chat.id,
         document=io.BytesIO(csv_text.encode("utf-8-sig")),
         filename=f"automation-stats-{datetime.now():%Y%m%d-%H%M}.csv",
-        caption="إحصائيات المالك: ملخص المستخدمين والاشتراكات "
-                "والإيرادات وكل عمليات الدفع.")
+        caption="إحصائيات المالك: ملخص المستخدمين والخطط والنشاط "
+                "والإيرادات وقائمة المستخدمين وكل عمليات الدفع.")
     await render(update, context, "صدّرت الإحصائيات في الملف اللي فوق.",
                  reply_markup=back_markup("owner_dash"), fresh=True)
+
+
+
+def _is_owner(update) -> bool:
+    return user_role(update.effective_user.id) == "owner"
+
+
+def _owner_row(uid: int) -> dict | None:
+    for row in owner_users_data():
+        if row["id"] == uid:
+            return row
+    return None
+
+
+async def show_owner_user_card(update, context, uid: int,
+                               notice: str = ""):
+    if not _is_owner(update):
+        return await deny(update, context)
+    u = _owner_row(uid)
+    if u is None:
+        await render(update, context, "المستخدم غير موجود.",
+                     reply_markup=back_markup("owner_users:0"))
+        return
+    plan = core.PLANS[u["plan"]]["name"]
+    expiry = (f" حتى {_fmt_date(u['expires_at'])}"
+              if u["plan"] != "free" and u["expires_at"] else "")
+    lines = []
+    if notice:
+        lines += [notice, ""]
+    lines += [
+        "بطاقة مستخدم", "",
+        _user_label(u),
+        f"المعرف: {u['id']}",
+        f"الخطة: {plan}{expiry}",
+        f"الحالة: {'محظور' if u.get('banned') else 'نشط'}",
+        f"القنوات: {u['channels_count']} | مجدول: "
+        f"{u['posts_pending']} | منشور: {u['posts_published']}",
+        f"التسجيل: {_fmt_date(u['first_seen'])} | "
+        f"آخر نشاط: {_fmt_date(u['last_seen'])}",
+    ]
+    rows = []
+    if uid in OWNER_IDS:
+        lines += ["", "هذا حساب المالك، كل الميزات بدون حدود."]
+    else:
+        rows.append([InlineKeyboardButton(
+            "منح أو تمديد اشتراك", callback_data=f"owner_grant:{uid}")])
+        if u["plan"] != "free":
+            rows.append([InlineKeyboardButton(
+                "إلغاء الاشتراك",
+                callback_data=f"owner_cancel_sub:{uid}")])
+        if u.get("banned"):
+            rows.append([InlineKeyboardButton(
+                "إلغاء الحظر", callback_data=f"owner_unban:{uid}")])
+        else:
+            rows.append([InlineKeyboardButton(
+                "حظر المستخدم", callback_data=f"owner_ban:{uid}")])
+    rows.append([InlineKeyboardButton("الرجوع",
+                                      callback_data="owner_users:0")])
+    await render(update, context, "\n".join(lines),
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_owner_search(update, context):
+    if not _is_owner(update):
+        return await deny(update, context)
+    context.user_data["state"] = "owner_search"
+    await render(update, context,
+                 "اكتب اسم المستخدم أو @username أو رقمه للبحث.",
+                 reply_markup=back_markup("owner_users:0"))
+
+
+async def owner_search_received(update, context, query: str):
+    if not _is_owner(update):
+        return await deny(update, context)
+    context.user_data.pop("state", None)
+    results = core.search_owner_users(owner_users_data(), query)[:10]
+    if not results:
+        await render(update, context,
+                     f"ما لقيت مستخدم يطابق: {query}",
+                     reply_markup=InlineKeyboardMarkup([
+                         [InlineKeyboardButton(
+                             "بحث عن مستخدم",
+                             callback_data="owner_search")],
+                         [InlineKeyboardButton(
+                             "الرجوع", callback_data="owner_users:0")]]),
+                     fresh=True)
+        return
+    rows = [[InlineKeyboardButton(
+        core.strip_emojis(f"{_user_label(u)} ({u['id']})")[:40]
+        or str(u["id"]), callback_data=f"owner_user:{u['id']}")]
+        for u in results]
+    rows.append([InlineKeyboardButton("الرجوع",
+                                      callback_data="owner_users:0")])
+    await render(update, context,
+                 f"نتائج البحث عن: {query} ({len(results)})",
+                 reply_markup=InlineKeyboardMarkup(rows), fresh=True)
+
+
+async def show_owner_grant(update, context, uid: int):
+    if not _is_owner(update):
+        return await deny(update, context)
+    rows = [[InlineKeyboardButton(
+        core.PLANS[key]["name"],
+        callback_data=f"owner_grant_plan:{uid}:{key}")]
+        for key in ("basic", "pro", "teams")]
+    rows.append([InlineKeyboardButton("الرجوع",
+                                      callback_data=f"owner_user:{uid}")])
+    await render(update, context, "اختر الخطة اللي تمنحها أو تمددها:",
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_owner_grant_days(update, context, uid: int, plan: str):
+    if not _is_owner(update):
+        return await deny(update, context)
+    if plan not in ("basic", "pro", "teams"):
+        return await show_owner_grant(update, context, uid)
+    rows = [[InlineKeyboardButton(
+        f"{days} يوم",
+        callback_data=f"owner_grant_confirm:{uid}:{plan}:{days}")]
+        for days in (7, 30, 90, 365)]
+    rows.append([InlineKeyboardButton("الرجوع",
+                                      callback_data=f"owner_grant:{uid}")])
+    await render(update, context,
+                 f"خطة {core.PLANS[plan]['name']}. اختر المدة:",
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def confirm_owner_grant(update, context, uid: int, plan: str,
+                              days: int):
+    """First tap shows confirmation; the confirm callback executes."""
+    if not _is_owner(update):
+        return await deny(update, context)
+    u = _owner_row(uid)
+    if u is None or uid in OWNER_IDS:
+        await render(update, context, "ما يمدي منح هذا المستخدم.",
+                     reply_markup=back_markup("owner_users:0"))
+        return
+    await render(update, context,
+                 f"تأكيد منح {_user_label(u)} خطة "
+                 f"{core.PLANS[plan]['name']} لمدة {days} يوم؟\n"
+                 "إذا عنده نفس الخطة فعالة، تتمدد من تاريخ انتهائها.",
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(
+                         "تأكيد",
+                         callback_data=(
+                             f"owner_grant_do:{uid}:{plan}:{days}"))],
+                     [InlineKeyboardButton(
+                         "الرجوع",
+                         callback_data=f"owner_grant:{uid}")]]))
+
+
+async def do_owner_grant(update, context, uid: int, plan: str,
+                         days: int):
+    if not _is_owner(update):
+        return await deny(update, context)
+    if uid in OWNER_IDS:
+        return await show_owner_user_card(update, context, uid)
+    sub = core.grant_subscription(subscription(uid), plan, days)
+    sub["user_id"] = uid
+    store.put("subscriptions", str(uid), sub)
+    rec_id = core.new_id("manual_")
+    store.put("payments", rec_id, {
+        "id": rec_id, "user_id": uid, "plan": plan, "stars": 0,
+        "manual": True, "type": "manual_grant", "days": days,
+        "granted_by": update.effective_user.id,
+        "paid_at": core.iso(datetime.now(timezone.utc))})
+    await show_owner_user_card(
+        update, context, uid,
+        notice=f"منحت خطة {core.PLANS[plan]['name']} لمدة {days} يوم. "
+               f"تنتهي {_fmt_date(sub['expires_at'])}.")
+
+
+async def confirm_owner_cancel_sub(update, context, uid: int):
+    if not _is_owner(update):
+        return await deny(update, context)
+    u = _owner_row(uid)
+    name = _user_label(u) if u else str(uid)
+    await render(update, context,
+                 f"تأكيد إلغاء اشتراك {name} ورجوعه للمجانية فورًا؟",
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(
+                         "تأكيد",
+                         callback_data=f"owner_cancel_do:{uid}")],
+                     [InlineKeyboardButton(
+                         "الرجوع",
+                         callback_data=f"owner_user:{uid}")]]))
+
+
+async def do_owner_cancel_sub(update, context, uid: int):
+    if not _is_owner(update):
+        return await deny(update, context)
+    old = subscription(uid) or {}
+    sub = core.cancel_subscription()
+    sub["user_id"] = uid
+    store.put("subscriptions", str(uid), sub)
+    rec_id = core.new_id("manual_")
+    store.put("payments", rec_id, {
+        "id": rec_id, "user_id": uid,
+        "plan": old.get("plan") or "free", "stars": 0,
+        "manual": True, "type": "manual_cancel",
+        "granted_by": update.effective_user.id,
+        "paid_at": core.iso(datetime.now(timezone.utc))})
+    await show_owner_user_card(update, context, uid,
+                               notice="ألغيت الاشتراك.")
+
+
+async def confirm_owner_ban(update, context, uid: int, ban: bool):
+    if not _is_owner(update):
+        return await deny(update, context)
+    u = _owner_row(uid)
+    name = _user_label(u) if u else str(uid)
+    action = "حظر" if ban else "إلغاء حظر"
+    note = ("بيوقف استخدام البوت فورًا، وبياناته ما تنحذف."
+            if ban else "بيرجع يقدر يستخدم البوت.")
+    await render(update, context,
+                 f"تأكيد {action} {name}؟\n{note}",
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(
+                         "تأكيد",
+                         callback_data=(
+                             f"owner_{'ban' if ban else 'unban'}_do:{uid}"))],
+                     [InlineKeyboardButton(
+                         "الرجوع",
+                         callback_data=f"owner_user:{uid}")]]))
+
+
+async def do_owner_ban(update, context, uid: int, ban: bool):
+    if not _is_owner(update):
+        return await deny(update, context)
+    if uid in OWNER_IDS:
+        return await show_owner_user_card(
+            update, context, uid, notice="المالك ما ينحظر.")
+    doc = store.get("users", str(uid)) or {
+        "id": str(uid), "user_id": uid, "username": "",
+        "first_name": "", "settings": dict(DEFAULT_USER_SETTINGS)}
+    doc["banned"] = ban
+    doc["banned_at"] = core.iso(datetime.now(timezone.utc)) if ban else ""
+    doc["banned_by"] = update.effective_user.id if ban else ""
+    store.put("users", str(uid), doc)
+    await show_owner_user_card(
+        update, context, uid,
+        notice="حظرت المستخدم." if ban else "ألغيت الحظر.")
+
+
+def is_banned(user_id: int) -> bool:
+    if user_id in OWNER_IDS:
+        return False
+    doc = store.get("users", str(user_id)) or {}
+    return bool(doc.get("banned"))
+
+
+async def show_banned(update, context):
+    rows = []
+    url = contact_url()
+    if url:
+        rows.append([InlineKeyboardButton("تواصل معنا", url=url)])
+    await render(update, context,
+                 "حسابك موقوف من استخدام البوت حاليًا. "
+                 "إذا تشوف إن ذا خطأ، تواصل مع إدارة البوت.",
+                 reply_markup=InlineKeyboardMarkup(rows) if rows else None,
+                 fresh=update.callback_query is None)
+
+
+async def show_owner_stats(update, context):
+    if not _is_owner(update):
+        return await deny(update, context)
+    periods = core.period_stats(
+        store.list("users"), store.list("payments"),
+        store.list("posts"), store.list("logs"))
+    lines = ["الإحصائيات التفصيلية", ""]
+    for days, label in ((1, "آخر يوم"), (7, "آخر 7 أيام"),
+                        (30, "آخر 30 يوم")):
+        s = periods[days]
+        lines += [f"{label}:",
+                  f"- مستخدمون جدد: {s['new_users']}",
+                  f"- إيرادات: {s['revenue_stars']} نجمة "
+                  f"({s['payments']} عملية دفع)",
+                  f"- منشورات أنشئت: {s['posts_created']} | "
+                  f"نشرت: {s['posts_published']}", ""]
+    lines.append("أكثر القنوات نشاطًا (حسب المنشور):")
+    tops = [c for c in core.top_channels(
+        store.list("channels"), store.list("posts")) if c["published"]]
+    if tops:
+        for c in tops:
+            title = core.strip_emojis(c["title"]) or "قناة"
+            lines.append(f"- {title}: {c['published']} منشور")
+    else:
+        lines.append("- لا توجد منشورات منشورة بعد.")
+    lines += ["", "أكثر المستخدمين نشرًا:"]
+    publishers = [u for u in core.top_publishers(owner_users_data())
+                  if u["posts_published"]]
+    if publishers:
+        for u in publishers:
+            lines.append(f"- {_user_label(u)}: "
+                         f"{u['posts_published']} منشور")
+    else:
+        lines.append("- لا يوجد نشر بعد.")
+    await render(update, context, "\n".join(lines),
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton("تحديث",
+                                           callback_data="owner_stats")],
+                     [InlineKeyboardButton("الرجوع",
+                                           callback_data="owner_dash")]]))
+
+
+async def show_owner_payments(update, context, page: int = 0):
+    if not _is_owner(update):
+        return await deny(update, context)
+    payments = sorted(store.list("payments"),
+                      key=lambda p: p.get("paid_at") or "",
+                      reverse=True)
+    refunds = [p for p in payments if core.is_refund_payment(p)]
+    per_page = 10
+    pages = max(1, (len(payments) + per_page - 1) // per_page)
+    page = min(max(0, page), pages - 1)
+    lines = [f"المدفوعات ({len(payments)}) - صفحة {page + 1} من {pages}",
+             f"استردادات مسجلة: {len(refunds)}"
+             + ("" if refunds else " (لا توجد استردادات مسجلة)"), ""]
+    chunk = payments[page * per_page:(page + 1) * per_page]
+    if not chunk:
+        lines.append("لا توجد عمليات دفع بعد.")
+    for p in chunk:
+        if p.get("manual"):
+            kind = ("منح يدوي" if p.get("type") == "manual_grant"
+                    else "إلغاء يدوي")
+            amount = kind
+        elif core.is_refund_payment(p):
+            amount = f"استرداد {abs(int(p.get('stars') or 0))} نجمة"
+        else:
+            amount = f"{p.get('stars') or 0} نجمة"
+        plan = core.PLANS.get(p.get("plan") or "free", {}).get(
+            "name", p.get("plan") or "-")
+        lines.append(f"- {_fmt_date(p.get('paid_at'))} | "
+                     f"مستخدم {p.get('user_id')} | {plan} | {amount}")
+    rows = []
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(
+            "السابق", callback_data=f"owner_payments:{page - 1}"))
+    if page < pages - 1:
+        nav.append(InlineKeyboardButton(
+            "التالي", callback_data=f"owner_payments:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton("الرجوع",
+                                      callback_data="owner_dash")])
+    await render(update, context, "\n".join(lines),
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+BROADCAST_AUDIENCES = (
+    ("all", "كل المستخدمين"), ("free", "المجانيون"),
+    ("paid", "المدفوعون"), ("basic", "الأساسية"),
+    ("pro", "الاحترافية"), ("teams", "الفرق"))
+
+
+async def show_owner_broadcast(update, context):
+    if not _is_owner(update):
+        return await deny(update, context)
+    rows_data = owner_users_data()
+    rows = []
+    for key, label in BROADCAST_AUDIENCES:
+        count = len(core.broadcast_audience(rows_data, key, OWNER_IDS))
+        rows.append([InlineKeyboardButton(
+            f"{label} ({count})",
+            callback_data=f"owner_bc_aud:{key}")])
+    rows.append([InlineKeyboardButton("الرجوع",
+                                      callback_data="owner_dash")])
+    await render(update, context,
+                 "رسالة جماعية\n\nاختر الجمهور. المالك والمحظورون "
+                 "مستثنون تلقائيًا.",
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def owner_broadcast_audience_chosen(update, context, audience):
+    if not _is_owner(update):
+        return await deny(update, context)
+    if audience not in dict(BROADCAST_AUDIENCES):
+        return await show_owner_broadcast(update, context)
+    context.user_data["owner_bc_audience"] = audience
+    context.user_data["state"] = "owner_broadcast_text"
+    label = dict(BROADCAST_AUDIENCES)[audience]
+    count = len(core.broadcast_audience(
+        owner_users_data(), audience, OWNER_IDS))
+    await render(update, context,
+                 f"الجمهور: {label} ({count} مستلم)\n"
+                 "اكتب نص الرسالة الجماعية الآن.",
+                 reply_markup=back_markup("owner_broadcast"))
+
+
+async def owner_broadcast_text_received(update, context, text: str):
+    if not _is_owner(update):
+        return await deny(update, context)
+    text = (text or "").strip()
+    if not text:
+        await render(update, context, "اكتب نص الرسالة أول.",
+                     reply_markup=back_markup("owner_broadcast"),
+                     fresh=True)
+        return
+    audience = context.user_data.get("owner_bc_audience", "all")
+    context.user_data["owner_bc_text"] = text
+    context.user_data.pop("state", None)
+    count = len(core.broadcast_audience(
+        owner_users_data(), audience, OWNER_IDS))
+    label = dict(BROADCAST_AUDIENCES).get(audience, audience)
+    await render(update, context,
+                 f"معاينة الرسالة الجماعية\n\n{text}\n\n"
+                 f"الجمهور: {label} | المستلمون: {count}",
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(
+                         "إرسال الآن", callback_data="owner_bc_send")],
+                     [InlineKeyboardButton(
+                         "إلغاء", callback_data="owner_broadcast")]]),
+                 fresh=True)
+
+
+async def do_owner_broadcast(update, context):
+    if not _is_owner(update):
+        return await deny(update, context)
+    text = context.user_data.get("owner_bc_text") or ""
+    audience = context.user_data.get("owner_bc_audience", "all")
+    if not text:
+        return await show_owner_broadcast(update, context)
+    recipients = core.broadcast_audience(
+        owner_users_data(), audience, OWNER_IDS)
+    sent = failed = 0
+    for uid in recipients:
+        try:
+            await context.bot.send_message(uid, text)
+            sent += 1
+        except RetryAfter as exc:
+            await asyncio.sleep(float(exc.retry_after) + 1)
+            try:
+                await context.bot.send_message(uid, text)
+                sent += 1
+            except TelegramError:
+                failed += 1
+        except TelegramError:
+            failed += 1
+        await asyncio.sleep(0.05)
+    context.user_data.pop("owner_bc_text", None)
+    context.user_data.pop("owner_bc_audience", None)
+    await render(update, context,
+                 f"اكتمل الإرسال الجماعي.\nنجح: {sent} | فشل: {failed}\n"
+                 "الفشل غالبًا لأن المستخدم حظر البوت أو ما بدأه.",
+                 reply_markup=back_markup("owner_dash"))
+
+
+OWNER_ALERT_TOGGLES = (
+    ("owner_alerts", "تنبيهات المالك العامة"),
+    ("owner_notify_new_user", "تنبيه مستخدم جديد"),
+    ("owner_notify_payment", "تنبيه شراء أو تجديد اشتراك"))
+
+
+async def show_owner_alerts(update, context):
+    if not _is_owner(update):
+        return await deny(update, context)
+    settings = get_user_settings(update.effective_user.id)
+    rows = []
+    for key, label in OWNER_ALERT_TOGGLES:
+        state = "مفعّل" if settings.get(key, True) else "معطّل"
+        rows.append([InlineKeyboardButton(
+            f"{label}: {state}",
+            callback_data=f"owner_alert_toggle:{key}")])
+    rows.append([InlineKeyboardButton("الرجوع",
+                                      callback_data="owner_dash")])
+    await render(update, context,
+                 "التنبيهات\n\nتنبيه فوري عند تسجيل مستخدم جديد "
+                 "وعند شراء أو تجديد اشتراك.",
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def toggle_owner_alert(update, context, key: str):
+    if not _is_owner(update):
+        return await deny(update, context)
+    if key not in dict(OWNER_ALERT_TOGGLES):
+        return await show_owner_alerts(update, context)
+    uid = update.effective_user.id
+    doc = store.get("users", str(uid)) or {
+        "id": str(uid), "user_id": uid,
+        "settings": dict(DEFAULT_USER_SETTINGS)}
+    settings = {**DEFAULT_USER_SETTINGS, **(doc.get("settings") or {})}
+    settings[key] = not settings.get(key, True)
+    doc["settings"] = settings
+    store.put("users", str(uid), doc)
+    await show_owner_alerts(update, context)
+
+
+async def notify_owners(bot, text: str, kind: str,
+                        exclude_uid: int | None = None):
+    """Instant owner alert, respecting the owner's alert settings."""
+    for uid in OWNER_IDS:
+        if uid == exclude_uid:
+            continue
+        settings = get_user_settings(uid)
+        if not settings.get("owner_alerts", True):
+            continue
+        if kind and not settings.get(kind, True):
+            continue
+        try:
+            await bot.send_message(uid, text)
+        except TelegramError:
+            pass
+
+
+async def track_and_notify(update, context=None):
+    """Track the user; alert owners once for a brand-new user only.
+
+    Old user documents have no owner_notified_new flag and are treated
+    as already notified, so restarts never re-alert for old users.
+    """
+    doc, _is_new = track_user(update, context)
+    uid = update.effective_user.id
+    if doc.get("owner_notified_new") is False and uid not in OWNER_IDS:
+        doc["owner_notified_new"] = True
+        store.put("users", str(uid), doc)
+        if context is not None and getattr(context, "bot", None):
+            handle = (f" @{doc['username']}"
+                      if doc.get("username") else "")
+            await notify_owners(
+                context.bot,
+                f"مستخدم جديد في البوت: "
+                f"{doc.get('first_name') or 'بدون اسم'}{handle}\n"
+                f"المعرف: {uid}",
+                "owner_notify_new_user", exclude_uid=uid)
+    return doc, _is_new
+
+
+async def show_owner_export_menu(update, context):
+    if not _is_owner(update):
+        return await deny(update, context)
+    await render(update, context, "تصدير البيانات",
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(
+                         "تصدير الإحصائيات الكاملة",
+                         callback_data="owner_export")],
+                     [InlineKeyboardButton(
+                         "تصدير المستخدمين",
+                         callback_data="owner_export_users")],
+                     [InlineKeyboardButton(
+                         "الرجوع", callback_data="owner_dash")]]))
+
+
+async def export_owner_users(update, context):
+    if not _is_owner(update):
+        return await deny(update, context)
+    csv_text = core.users_export_csv(owner_users_data())
+    await context.bot.send_document(
+        update.effective_chat.id,
+        document=io.BytesIO(csv_text.encode("utf-8-sig")),
+        filename=f"automation-users-{datetime.now():%Y%m%d-%H%M}.csv",
+        caption="بيانات مستخدمي البوت: الخطة والقنوات والنشاط والحظر.")
+    await render(update, context, "صدّرت المستخدمين في الملف اللي فوق.",
+                 reply_markup=back_markup("owner_export_menu"),
+                 fresh=True)
+
+
+
+# ---------------------------------------------------------- discount codes
+DISCOUNT_ERRORS = {
+    "not_found": "الكود غير موجود. تأكد من كتابته وحاول مرة ثانية.",
+    "inactive": "الكود غير مفعّل حاليًا.",
+    "not_started": "الكود ما بدأ بعد.",
+    "expired": "الكود منتهي.",
+    "plan_not_included": "الكود ما يشمل هذي الخطة.",
+    "exhausted": "الكود استنفد حد الاستخدام.",
+    "already_used": "استخدمت هذا الكود من قبل ووصلت حدك.",
+    "new_only": "الكود مخصص للمستخدمين الجدد فقط.",
+    "first_only": "الكود مخصص لأول اشتراك فقط.",
+    "specific_only": "الكود مخصص لمستخدم محدد.",
+}
+
+
+def get_discount_code(raw: str) -> dict | None:
+    code = core.normalize_discount_code(raw)
+    return store.get("discount_codes", code) if code else None
+
+
+def discount_context(uid: int, username: str = "") -> dict:
+    doc = store.get("users", str(uid)) or {}
+    first_seen = core.parse_iso(doc.get("first_seen"))
+    is_new = bool(first_seen and first_seen
+                  >= datetime.now(timezone.utc) - timedelta(days=30))
+    had_paid = any(
+        int(p.get("user_id") or 0) == uid and not p.get("manual")
+        and int(p.get("stars") or 0) > 0
+        for p in store.list("payments"))
+    had_any_sub = had_paid or any(
+        int(p.get("user_id") or 0) == uid
+        and p.get("type") in ("manual_grant", "discount_free")
+        for p in store.list("payments"))
+    return {"is_new": is_new, "is_first_paid": not had_any_sub,
+            "username": username or doc.get("username") or ""}
+
+
+def check_discount(raw: str, plan_key: str, uid: int,
+                   username: str = ""):
+    code = get_discount_code(raw)
+    ctx = discount_context(uid, username)
+    used = core.discount_used_by_user(code, uid) if code else 0
+    ok, error, final = core.validate_discount(
+        code, plan_key, uid, username=ctx["username"],
+        used_by_user=used, is_new=ctx["is_new"],
+        is_first_paid=ctx["is_first_paid"])
+    return ok, error, final, code
+
+
+def applied_discount(context, uid: int, plan_key: str):
+    """(code_doc, final_price) if a valid code is applied, else None."""
+    applied = (context.user_data.get("discount") or {}) \
+        if context is not None else {}
+    if applied.get("plan") != plan_key or not applied.get("code"):
+        return None
+    ok, _error, final, code = check_discount(
+        applied["code"], plan_key, uid)
+    return (code, final) if ok else None
+
+
+async def show_discount_enter(update, context, plan_key: str):
+    if plan_key not in ("basic", "pro", "teams"):
+        return await show_plans(update, context)
+    context.user_data["discount_plan"] = plan_key
+    context.user_data["state"] = "discount_code"
+    await render(update, context,
+                 f"اكتب كود الخصم لخطة {core.PLANS[plan_key]['name']}.",
+                 reply_markup=back_markup(f"plan_detail:{plan_key}"))
+
+
+async def discount_code_received(update, context, text: str):
+    uid = update.effective_user.id
+    plan_key = context.user_data.get("discount_plan") or "pro"
+    context.user_data.pop("state", None)
+    username = getattr(update.effective_user, "username", "") or ""
+    ok, error, final, code = check_discount(
+        text, plan_key, uid, username)
+    if not ok:
+        await render(update, context,
+                     DISCOUNT_ERRORS.get(error, "الكود غير صالح."),
+                     reply_markup=InlineKeyboardMarkup([
+                         [InlineKeyboardButton(
+                             "عندي كود خصم",
+                             callback_data=f"discount_enter:{plan_key}")],
+                         [InlineKeyboardButton(
+                             "الرجوع",
+                             callback_data=f"plan_detail:{plan_key}")]]),
+                     fresh=True)
+        return
+    context.user_data["discount"] = {
+        "code": code["code"], "plan": plan_key}
+    before = core.PLANS[plan_key]["stars"]
+    await render(update, context,
+                 f"تم تطبيق الكود {code['code']}.\n"
+                 f"السعر قبل الخصم: {before} نجمة\n"
+                 f"السعر بعد الخصم: {final} نجمة\n"
+                 f"وفّرت: {before - final} نجمة",
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(
+                         "متابعة الاشتراك",
+                         callback_data=f"plan_detail:{plan_key}")],
+                     [InlineKeyboardButton(
+                         "إلغاء الكود",
+                         callback_data=f"discount_clear:{plan_key}")]]),
+                 fresh=True)
+
+
+async def clear_discount(update, context, plan_key: str):
+    context.user_data.pop("discount", None)
+    await show_plan_detail(update, context, plan_key)
+
+
+async def confirm_free_discount(update, context, plan_key: str):
+    uid = update.effective_user.id
+    applied = applied_discount(context, uid, plan_key)
+    if not applied or applied[1] != 0:
+        return await show_plan_detail(update, context, plan_key)
+    code = applied[0]
+    await render(update, context,
+                 f"الكود {code['code']} يعطيك خطة "
+                 f"{core.PLANS[plan_key]['name']} مجانًا لمدة 30 يوم.\n"
+                 "تأكيد التفعيل؟",
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(
+                         "تأكيد التفعيل",
+                         callback_data=f"discount_free_do:{plan_key}")],
+                     [InlineKeyboardButton(
+                         "الرجوع",
+                         callback_data=f"plan_detail:{plan_key}")]]))
+
+
+async def do_free_discount(update, context, plan_key: str):
+    uid = update.effective_user.id
+    if is_banned(uid) or is_unlimited(uid):
+        return await show_plans(update, context)
+    applied = applied_discount(context, uid, plan_key)
+    if not applied or applied[1] != 0:
+        return await show_plan_detail(update, context, plan_key)
+    code = applied[0]
+    charge = core.new_id("codefree_")
+    updated, consumed = core.redeem_discount(
+        code, uid, plan_key, core.PLANS[plan_key]["stars"], 0, charge)
+    if not consumed:
+        return await show_plans(update, context)
+    store.put("discount_codes", code["code"], updated)
+    previous = subscription(uid)
+    sub = core.apply_payment(previous, plan_key, charge)
+    sub["user_id"] = uid
+    store.put("subscriptions", str(uid), sub)
+    store.put("payments", charge, {
+        "id": charge, "user_id": uid, "plan": plan_key, "stars": 0,
+        "manual": True, "type": "discount_free",
+        "discount_code": code["code"],
+        "price_before": core.PLANS[plan_key]["stars"],
+        "paid_at": core.iso(datetime.now(timezone.utc))})
+    context.user_data.pop("discount", None)
+    tg = update.effective_user
+    handle = f" @{tg.username}" if getattr(tg, "username", "") else ""
+    await notify_owners(
+        context.bot,
+        f"تفعيل مجاني بكود خصم: "
+        f"{getattr(tg, 'first_name', '') or 'بدون اسم'}{handle} ({uid})\n"
+        f"الكود: {code['code']} | الخطة: {core.PLANS[plan_key]['name']}",
+        "owner_notify_payment", exclude_uid=uid)
+    await render(update, context,
+                 f"تم تفعيل اشتراك {core.PLANS[plan_key]['name']} "
+                 f"بالكود {code['code']}.\n"
+                 f"ينتهي: {_fmt_date(sub['expires_at'])}",
+                 reply_markup=main_menu_for(uid), fresh=True)
+
+
+# ------------------------------------------------- owner code management
+def _code_summary(code: dict) -> str:
+    kind = {"percent": f"خصم {code.get('value')}%",
+            "fixed": f"خصم {code.get('value')} نجمة",
+            "final": f"سعر نهائي {code.get('value')} نجمة",
+            "free": "مجاني 100%"}.get(code.get("type"), "-")
+    plans = code.get("plans") or []
+    plans_text = ("كل الخطط" if not plans else "، ".join(
+        core.PLANS[p]["name"] for p in plans if p in core.PLANS))
+    total = int(code.get("total_limit") or 0)
+    per = int(code.get("per_user_limit") or 0)
+    audience = {"all": "كل المستخدمين", "new": "جدد فقط",
+                "first_paid": "أول اشتراك فقط",
+                "specific": f"مستخدم محدد: {code.get('specific_user')}"}
+    lines = [
+        f"الكود: {code['code']}",
+        f"الحالة: {'مفعّل' if code.get('active', True) else 'معطّل'}",
+        f"النوع: {kind}",
+        f"الخطط: {plans_text}",
+        f"الاستخدام: {code.get('used_count') or 0}"
+        + (f" من {total}" if total else " (غير محدود)"),
+        f"لكل مستخدم: {per if per else 'غير محدود'}",
+        f"البداية: {_fmt_date(code.get('starts_at'))} | "
+        f"النهاية: {_fmt_date(code.get('ends_at'))}",
+        f"حد أدنى للسعر: {code.get('min_price') or 1} نجمة",
+        f"التقييد: {audience.get(code.get('audience') or 'all')}",
+    ]
+    if code.get("note"):
+        lines.append(f"ملاحظة: {code['note']}")
+    return "\n".join(lines)
+
+
+async def show_owner_codes(update, context):
+    if not _is_owner(update):
+        return await deny(update, context)
+    codes = sorted(store.list("discount_codes"),
+                   key=lambda c: c.get("created_at") or "",
+                   reverse=True)
+    rows = [[InlineKeyboardButton("إنشاء كود خصم",
+                                  callback_data="owner_code_new")]]
+    for code in codes[:30]:
+        state = "مفعّل" if code.get("active", True) else "معطّل"
+        total = int(code.get("total_limit") or 0)
+        usage = f"{code.get('used_count') or 0}" + (
+            f"/{total}" if total else "")
+        rows.append([InlineKeyboardButton(
+            core.strip_emojis(
+                f"{code['code']} - {state} - استخدام {usage}")[:45],
+            callback_data=f"owner_code:{code['code']}")])
+    rows.append([InlineKeyboardButton("الرجوع",
+                                      callback_data="owner_dash")])
+    await render(update, context,
+                 f"أكواد الخصم ({len(codes)})",
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_owner_code_detail(update, context, raw: str,
+                                 notice: str = ""):
+    if not _is_owner(update):
+        return await deny(update, context)
+    code = get_discount_code(raw)
+    if not code:
+        await render(update, context, "الكود غير موجود.",
+                     reply_markup=back_markup("owner_codes"))
+        return
+    redemptions = code.get("redemptions") or []
+    revenue = sum(int(r.get("price_after") or 0) for r in redemptions)
+    lines = []
+    if notice:
+        lines += [notice, ""]
+    lines += [_code_summary(code), "",
+              f"إيراد النجوم من الكود: {revenue}",
+              "لنسخ الكود اضغط عليه:", f"`{code['code']}`"]
+    if redemptions:
+        lines += ["", "أحدث الاستخدامات:"]
+        for r in list(reversed(redemptions))[:10]:
+            plan = core.PLANS.get(r.get("plan") or "free", {}).get(
+                "name", r.get("plan"))
+            lines.append(
+                f"- {_fmt_date(r.get('at'))} | مستخدم {r.get('user_id')} "
+                f"| {plan} | {r.get('price_before')} إلى "
+                f"{r.get('price_after')} نجمة")
+    toggle = "تعطيل الكود" if code.get("active", True) \
+        else "تفعيل الكود"
+    rows = [
+        [InlineKeyboardButton(
+            "تعديل الكود",
+            callback_data=f"owner_code_edit:{code['code']}"),
+         InlineKeyboardButton(
+             toggle, callback_data=f"owner_code_toggle:{code['code']}")],
+        [InlineKeyboardButton(
+            "حذف الكود",
+            callback_data=f"owner_code_delete:{code['code']}")],
+        [InlineKeyboardButton("الرجوع", callback_data="owner_codes")],
+    ]
+    await render(update, context, "\n".join(lines),
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+def _draft(context) -> dict:
+    return context.user_data.setdefault("code_draft", {})
+
+
+async def show_owner_code_new(update, context):
+    if not _is_owner(update):
+        return await deny(update, context)
+    context.user_data.pop("code_draft", None)
+    await render(update, context, "إنشاء كود خصم جديد",
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(
+                         "توليد كود عشوائي",
+                         callback_data="owner_code_random")],
+                     [InlineKeyboardButton(
+                         "أكتب كودًا بنفسي",
+                         callback_data="owner_code_manual")],
+                     [InlineKeyboardButton(
+                         "الرجوع", callback_data="owner_codes")]]))
+
+
+async def owner_code_random(update, context):
+    if not _is_owner(update):
+        return await deny(update, context)
+    import secrets
+    alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+    while True:
+        code = "".join(secrets.choice(alphabet) for _ in range(8))
+        if not get_discount_code(code):
+            break
+    context.user_data["code_draft"] = {"code": code, "plans": []}
+    await show_code_type(update, context)
+
+
+async def owner_code_manual(update, context):
+    if not _is_owner(update):
+        return await deny(update, context)
+    context.user_data["code_draft"] = {"plans": []}
+    context.user_data["state"] = "owner_code_text"
+    await render(update, context,
+                 "اكتب الكود (حروف وأرقام و- أو _، من 2 إلى 32).",
+                 reply_markup=back_markup("owner_code_new"))
+
+
+async def show_code_type(update, context):
+    draft = _draft(context)
+    rows = [
+        [InlineKeyboardButton("نسبة مئوية",
+                              callback_data="owner_code_type:percent"),
+         InlineKeyboardButton("مبلغ ثابت بالنجوم",
+                              callback_data="owner_code_type:fixed")],
+        [InlineKeyboardButton("سعر نهائي مخصص",
+                              callback_data="owner_code_type:final"),
+         InlineKeyboardButton("مجاني 100%",
+                              callback_data="owner_code_type:free")],
+        [InlineKeyboardButton("الرجوع", callback_data="owner_codes")],
+    ]
+    await render(update, context,
+                 f"الكود: {draft.get('code')}\nاختر نوع الخصم:",
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def owner_code_type_chosen(update, context, kind: str):
+    if not _is_owner(update):
+        return await deny(update, context)
+    if kind not in core.DISCOUNT_TYPES:
+        return await show_code_type(update, context)
+    draft = _draft(context)
+    draft["type"] = kind
+    if kind == "free":
+        draft["value"] = 0
+        draft["min_price"] = 0
+        return await show_code_plans(update, context)
+    context.user_data["state"] = "owner_code_value"
+    prompt = {"percent": "اكتب نسبة الخصم من 1 إلى 100.",
+              "fixed": "اكتب مبلغ الخصم بالنجوم.",
+              "final": "اكتب السعر النهائي بالنجوم."}[kind]
+    await render(update, context, prompt,
+                 reply_markup=back_markup("owner_codes"))
+
+
+async def show_code_plans(update, context):
+    draft = _draft(context)
+    selected = draft.get("plans") or []
+    rows = [[InlineKeyboardButton(
+        "كل الخطط", callback_data="owner_code_plans_all")]]
+    for key in ("basic", "pro", "teams"):
+        mark = "مختارة: " if key in selected else ""
+        rows.append([InlineKeyboardButton(
+            f"{mark}{core.PLANS[key]['name']}",
+            callback_data=f"owner_code_plan_toggle:{key}")])
+    rows.append([InlineKeyboardButton(
+        "تم، التالي", callback_data="owner_code_plans_done")])
+    rows.append([InlineKeyboardButton("الرجوع",
+                                      callback_data="owner_codes")])
+    await render(update, context,
+                 "اختر الخطط المشمولة. بدون اختيار يعني كل الخطط.",
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_code_total_limit(update, context):
+    rows = [
+        [InlineKeyboardButton("غير محدود",
+                              callback_data="owner_code_total:0"),
+         InlineKeyboardButton("10 مرات",
+                              callback_data="owner_code_total:10")],
+        [InlineKeyboardButton("50 مرة",
+                              callback_data="owner_code_total:50"),
+         InlineKeyboardButton("100 مرة",
+                              callback_data="owner_code_total:100")],
+        [InlineKeyboardButton("رقم مخصص",
+                              callback_data="owner_code_total:custom")],
+        [InlineKeyboardButton("الرجوع", callback_data="owner_codes")],
+    ]
+    await render(update, context, "حد الاستخدام الإجمالي:",
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_code_per_user(update, context):
+    rows = [
+        [InlineKeyboardButton("مرة واحدة لكل مستخدم",
+                              callback_data="owner_code_per:1"),
+         InlineKeyboardButton("غير محدود",
+                              callback_data="owner_code_per:0")],
+        [InlineKeyboardButton("رقم مخصص",
+                              callback_data="owner_code_per:custom")],
+        [InlineKeyboardButton("الرجوع", callback_data="owner_codes")],
+    ]
+    await render(update, context, "حد الاستخدام لكل مستخدم:",
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_code_validity(update, context):
+    draft = _draft(context)
+    rows = []
+    if draft.get("editing"):
+        rows.append([InlineKeyboardButton(
+            "إبقاء التواريخ الحالية",
+            callback_data="owner_code_validity:keep")])
+    rows += [
+        [InlineKeyboardButton("بدون انتهاء",
+                              callback_data="owner_code_validity:none"),
+         InlineKeyboardButton("7 أيام",
+                              callback_data="owner_code_validity:7")],
+        [InlineKeyboardButton("30 يوم",
+                              callback_data="owner_code_validity:30"),
+         InlineKeyboardButton("90 يوم",
+                              callback_data="owner_code_validity:90")],
+        [InlineKeyboardButton("تاريخ نهاية يدوي",
+                              callback_data="owner_code_validity:custom")],
+        [InlineKeyboardButton("الرجوع", callback_data="owner_codes")],
+    ]
+    await render(update, context, "مدة صلاحية الكود:",
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_code_start(update, context):
+    rows = [
+        [InlineKeyboardButton("يبدأ الآن",
+                              callback_data="owner_code_start:now")],
+        [InlineKeyboardButton("تاريخ بداية يدوي",
+                              callback_data="owner_code_start:custom")],
+        [InlineKeyboardButton("الرجوع", callback_data="owner_codes")],
+    ]
+    await render(update, context, "متى يبدأ الكود؟",
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_code_min_price(update, context):
+    if _draft(context).get("type") == "free":
+        return await show_code_audience(update, context)
+    rows = [
+        [InlineKeyboardButton("بدون حد أدنى (1 نجمة)",
+                              callback_data="owner_code_min:1"),
+         InlineKeyboardButton("10 نجوم",
+                              callback_data="owner_code_min:10")],
+        [InlineKeyboardButton("50 نجمة",
+                              callback_data="owner_code_min:50"),
+         InlineKeyboardButton("رقم مخصص",
+                              callback_data="owner_code_min:custom")],
+        [InlineKeyboardButton("الرجوع", callback_data="owner_codes")],
+    ]
+    await render(update, context, "الحد الأدنى للسعر بعد الخصم:",
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_code_audience(update, context):
+    rows = [
+        [InlineKeyboardButton("كل المستخدمين",
+                              callback_data="owner_code_aud:all")],
+        [InlineKeyboardButton("مستخدمون جدد فقط",
+                              callback_data="owner_code_aud:new"),
+         InlineKeyboardButton("أول اشتراك فقط",
+                              callback_data="owner_code_aud:first_paid")],
+        [InlineKeyboardButton("مستخدم محدد",
+                              callback_data="owner_code_aud:specific")],
+        [InlineKeyboardButton("الرجوع", callback_data="owner_codes")],
+    ]
+    await render(update, context, "من يقدر يستخدم الكود؟",
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_code_note(update, context):
+    rows = [
+        [InlineKeyboardButton("بدون ملاحظة",
+                              callback_data="owner_code_note:none")],
+        [InlineKeyboardButton("أكتب ملاحظة أو حملة",
+                              callback_data="owner_code_note:write")],
+        [InlineKeyboardButton("الرجوع", callback_data="owner_codes")],
+    ]
+    await render(update, context, "ملاحظة داخلية للكود؟",
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_code_preview(update, context):
+    draft = _draft(context)
+    preview = {**draft, "active": True,
+               "used_count": draft.get("used_count") or 0}
+    if draft.get("validity_days"):
+        preview["ends_at"] = core.iso(
+            datetime.now(timezone.utc)
+            + timedelta(days=int(draft["validity_days"])))
+    await render(update, context,
+                 "معاينة الكود قبل الحفظ:\n\n" + _code_summary(preview),
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(
+                         "حفظ الكود", callback_data="owner_code_save")],
+                     [InlineKeyboardButton(
+                         "إلغاء", callback_data="owner_codes")]]))
+
+
+async def save_owner_code(update, context):
+    if not _is_owner(update):
+        return await deny(update, context)
+    draft = _draft(context)
+    code_name = core.normalize_discount_code(draft.get("code") or "")
+    if not core.valid_discount_code(code_name):
+        await render(update, context, "الكود غير صالح.",
+                     reply_markup=back_markup("owner_codes"))
+        return
+    existing = get_discount_code(code_name)
+    if existing and not draft.get("editing"):
+        await render(update, context,
+                     "الكود موجود من قبل. اختر كودًا ثاني.",
+                     reply_markup=back_markup("owner_code_new"))
+        return
+    now = datetime.now(timezone.utc)
+    if draft.get("keep_dates") and existing:
+        starts_at = existing.get("starts_at") or ""
+        ends_at = existing.get("ends_at") or ""
+    else:
+        starts_at = draft.get("starts_at") or core.iso(now)
+        if draft.get("ends_at"):
+            ends_at = draft["ends_at"]
+        elif draft.get("validity_days"):
+            start_dt = core.parse_iso(starts_at) or now
+            ends_at = core.iso(start_dt + timedelta(
+                days=int(draft["validity_days"])))
+        else:
+            ends_at = ""
+    doc = {
+        "id": code_name, "code": code_name,
+        "type": draft.get("type") or "percent",
+        "value": int(draft.get("value") or 0),
+        "plans": list(draft.get("plans") or []),
+        "total_limit": int(draft.get("total_limit") or 0),
+        "per_user_limit": int(draft.get("per_user_limit") or 0),
+        "starts_at": starts_at, "ends_at": ends_at,
+        "min_price": int(draft.get("min_price") or 0),
+        "audience": draft.get("audience") or "all",
+        "specific_user": draft.get("specific_user") or "",
+        "note": draft.get("note") or "",
+        "active": (existing.get("active", True)
+                   if existing else True),
+        "used_count": (existing.get("used_count") or 0
+                       if existing else 0),
+        "redemptions": (existing.get("redemptions") or []
+                        if existing else []),
+        "created_at": (existing.get("created_at") or core.iso(now)
+                       if existing else core.iso(now)),
+        "updated_at": core.iso(now),
+    }
+    store.put("discount_codes", code_name, doc)
+    context.user_data.pop("code_draft", None)
+    context.user_data.pop("state", None)
+    await show_owner_code_detail(update, context, code_name,
+                                 notice="حفظت الكود.")
+
+
+async def owner_code_edit(update, context, raw: str):
+    if not _is_owner(update):
+        return await deny(update, context)
+    code = get_discount_code(raw)
+    if not code:
+        return await show_owner_codes(update, context)
+    context.user_data["code_draft"] = {**code, "editing": True}
+    await show_code_type(update, context)
+
+
+async def owner_code_toggle(update, context, raw: str):
+    if not _is_owner(update):
+        return await deny(update, context)
+    code = get_discount_code(raw)
+    if code:
+        code["active"] = not code.get("active", True)
+        code["updated_at"] = core.iso(datetime.now(timezone.utc))
+        store.put("discount_codes", code["code"], code)
+    await show_owner_code_detail(update, context, raw,
+                                 notice="حدّثت حالة الكود.")
+
+
+async def confirm_owner_code_delete(update, context, raw: str):
+    if not _is_owner(update):
+        return await deny(update, context)
+    code = core.normalize_discount_code(raw)
+    await render(update, context,
+                 f"تأكيد حذف الكود {code} نهائيًا؟",
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(
+                         "تأكيد الحذف",
+                         callback_data=f"owner_code_delete_do:{code}")],
+                     [InlineKeyboardButton(
+                         "الرجوع",
+                         callback_data=f"owner_code:{code}")]]))
+
+
+async def do_owner_code_delete(update, context, raw: str):
+    if not _is_owner(update):
+        return await deny(update, context)
+    store.delete("discount_codes", core.normalize_discount_code(raw))
+    await show_owner_codes(update, context)
+
+
+def _parse_owner_date(text: str, end_of_day: bool = False):
+    try:
+        day = datetime.strptime((text or "").strip(), "%Y-%m-%d")
+    except ValueError:
+        return None
+    zone = core.tz(TZ_NAME)
+    if end_of_day:
+        day = day.replace(hour=23, minute=59, second=59)
+    return core.iso(day.replace(tzinfo=zone))
+
+
+async def owner_code_text_received(update, context, state: str,
+                                   text: str):
+    if not _is_owner(update):
+        return await deny(update, context)
+    draft = _draft(context)
+    text = (text or "").strip()
+
+    async def retry(message):
+        await render(update, context, message,
+                     reply_markup=back_markup("owner_codes"),
+                     fresh=True)
+
+    if state == "owner_code_text":
+        code = core.normalize_discount_code(text)
+        if not core.valid_discount_code(code):
+            return await retry(
+                "الكود لازم يكون 2-32 حرف أو رقم أو - أو _.")
+        if get_discount_code(code):
+            return await retry("الكود موجود من قبل. اكتب كودًا ثاني.")
+        draft["code"] = code
+        context.user_data.pop("state", None)
+        return await show_code_type(update, context)
+    if state == "owner_code_note":
+        draft["note"] = text[:200]
+        context.user_data.pop("state", None)
+        return await show_code_preview(update, context)
+    if state == "owner_code_specific":
+        if not text:
+            return await retry("اكتب رقم المستخدم أو @username.")
+        draft["specific_user"] = text.lstrip("@")[:64]
+        context.user_data.pop("state", None)
+        return await show_code_note(update, context)
+    if state in ("owner_code_end_date", "owner_code_start_date"):
+        parsed = _parse_owner_date(
+            text, end_of_day=state == "owner_code_end_date")
+        if not parsed:
+            return await retry("اكتب التاريخ بصيغة 2027-01-31.")
+        context.user_data.pop("state", None)
+        if state == "owner_code_end_date":
+            draft["ends_at"] = parsed
+            draft.pop("validity_days", None)
+            return await show_code_start(update, context)
+        draft["starts_at"] = parsed
+        return await show_code_min_price(update, context)
+    # numeric states
+    raw = text.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+    if not raw.isdigit():
+        return await retry("اكتب رقمًا صحيحًا.")
+    value = int(raw)
+    context.user_data.pop("state", None)
+    if state == "owner_code_value":
+        kind = draft.get("type")
+        if kind == "percent" and not 1 <= value <= 100:
+            context.user_data["state"] = state
+            return await retry("النسبة لازم تكون من 1 إلى 100.")
+        if value < 1:
+            context.user_data["state"] = state
+            return await retry("القيمة لازم تكون أكبر من صفر.")
+        draft["value"] = value
+        return await show_code_plans(update, context)
+    if state == "owner_code_total":
+        draft["total_limit"] = value
+        return await show_code_per_user(update, context)
+    if state == "owner_code_per":
+        draft["per_user_limit"] = value
+        return await show_code_validity(update, context)
+    if state == "owner_code_min":
+        draft["min_price"] = max(1, value)
+        return await show_code_audience(update, context)
+    return await show_owner_codes(update, context)
 
 
 # ---------------------------------------------------------- devtools
@@ -1688,7 +3140,10 @@ async def show_home(update: Update, context: ContextTypes.DEFAULT_TYPE,
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _record_ui_update(update, context):
         return  # a newer tap/screen already superseded this /start
-    doc, _is_new = track_user(update, context)
+    doc, _is_new = await track_and_notify(update, context)
+    if is_banned(update.effective_user.id):
+        await show_banned(update, context)
+        return
     if not await ensure_access(update, context):
         return
     if not doc.get("welcomed"):
@@ -4261,6 +5716,9 @@ async def publish_post(app: Application, post: dict) -> bool:
 
 async def publish_due(app: Application):
     for post in core.due_posts(await store.alist("posts")):
+        creator = post.get("created_by")
+        if creator and is_banned(int(creator)):
+            continue  # stays pending; resumes if unbanned
         await publish_post(app, post)
 
 
@@ -4679,12 +6137,20 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if head in action_map and not allowed(uid, action_map[head]):
         await deny(update, context)
         return
-    track_user(update, context)
+    if data.startswith("owner_") and user_role(uid) != "owner":
+        await deny(update, context)
+        return
+    await track_and_notify(update, context)
+    if is_banned(uid):
+        await show_banned(update, context)
+        return
     exempt = ("plans", "plan_detail", "plan_buy", "help", "help_guide",
               "help_terms", "help_privacy", "legal", "legal_terms",
               "legal_privacy", "language", "lang", "settings", "set",
               "toggle", "appearance", "updates",
-              "contact", "ads", "join_check", "dev")
+              "contact", "ads", "join_check", "dev", "discount_enter",
+              "discount_clear", "discount_free_confirm",
+              "discount_free_do")
     if head not in exempt:
         if not await anti_spam_ok(update, context):
             return
@@ -4907,6 +6373,193 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await show_owner_dashboard(update, context)
     elif data == "owner_export":
         await export_owner_stats(update, context)
+    elif data.startswith("owner_users:"):
+        try:
+            page = int(data.split(":", 1)[1])
+        except ValueError:
+            page = 0
+        await show_owner_users(update, context, page)
+    elif data == "owner_plans":
+        await show_owner_plans(update, context)
+    elif data.startswith("owner_user:"):
+        await show_owner_user_card(update, context,
+                                   int(data.split(":")[1]))
+    elif data == "owner_search":
+        await show_owner_search(update, context)
+    elif data.startswith("owner_grant_plan:"):
+        _h, _uid, _plan = data.split(":")
+        await show_owner_grant_days(update, context, int(_uid), _plan)
+    elif data.startswith("owner_grant_confirm:"):
+        _h, _uid, _plan, _days = data.split(":")
+        await confirm_owner_grant(update, context, int(_uid), _plan,
+                                  int(_days))
+    elif data.startswith("owner_grant_do:"):
+        _h, _uid, _plan, _days = data.split(":")
+        await do_owner_grant(update, context, int(_uid), _plan,
+                             int(_days))
+    elif data.startswith("owner_grant:"):
+        await show_owner_grant(update, context, int(data.split(":")[1]))
+    elif data.startswith("owner_cancel_do:"):
+        await do_owner_cancel_sub(update, context,
+                                  int(data.split(":")[1]))
+    elif data.startswith("owner_cancel_sub:"):
+        await confirm_owner_cancel_sub(update, context,
+                                       int(data.split(":")[1]))
+    elif data.startswith("owner_ban_do:"):
+        await do_owner_ban(update, context, int(data.split(":")[1]), True)
+    elif data.startswith("owner_unban_do:"):
+        await do_owner_ban(update, context, int(data.split(":")[1]),
+                           False)
+    elif data.startswith("owner_ban:"):
+        await confirm_owner_ban(update, context,
+                                int(data.split(":")[1]), True)
+    elif data.startswith("owner_unban:"):
+        await confirm_owner_ban(update, context,
+                                int(data.split(":")[1]), False)
+    elif data == "owner_stats":
+        await show_owner_stats(update, context)
+    elif data.startswith("owner_payments:"):
+        await show_owner_payments(update, context,
+                                  int(data.split(":")[1]))
+    elif data == "owner_broadcast":
+        await show_owner_broadcast(update, context)
+    elif data.startswith("owner_bc_aud:"):
+        await owner_broadcast_audience_chosen(
+            update, context, data.split(":", 1)[1])
+    elif data == "owner_bc_send":
+        await do_owner_broadcast(update, context)
+    elif data == "owner_alerts":
+        await show_owner_alerts(update, context)
+    elif data.startswith("owner_alert_toggle:"):
+        await toggle_owner_alert(update, context,
+                                 data.split(":", 1)[1])
+    elif data == "owner_export_menu":
+        await show_owner_export_menu(update, context)
+    elif data == "owner_export_users":
+        await export_owner_users(update, context)
+    elif data.startswith("discount_enter:"):
+        await show_discount_enter(update, context, data.split(":")[1])
+    elif data.startswith("discount_clear:"):
+        await clear_discount(update, context, data.split(":")[1])
+    elif data.startswith("discount_free_confirm:"):
+        await confirm_free_discount(update, context, data.split(":")[1])
+    elif data.startswith("discount_free_do:"):
+        await do_free_discount(update, context, data.split(":")[1])
+    elif data == "owner_codes":
+        await show_owner_codes(update, context)
+    elif data == "owner_code_new":
+        await show_owner_code_new(update, context)
+    elif data == "owner_code_random":
+        await owner_code_random(update, context)
+    elif data == "owner_code_manual":
+        await owner_code_manual(update, context)
+    elif data.startswith("owner_code_type:"):
+        await owner_code_type_chosen(update, context,
+                                     data.split(":", 1)[1])
+    elif data == "owner_code_plans_all":
+        _draft(context)["plans"] = []
+        await show_code_plans(update, context)
+    elif data.startswith("owner_code_plan_toggle:"):
+        _plan = data.split(":", 1)[1]
+        _plans = _draft(context).setdefault("plans", [])
+        if _plan in _plans:
+            _plans.remove(_plan)
+        else:
+            _plans.append(_plan)
+        await show_code_plans(update, context)
+    elif data == "owner_code_plans_done":
+        await show_code_total_limit(update, context)
+    elif data.startswith("owner_code_total:"):
+        _v = data.split(":", 1)[1]
+        if _v == "custom":
+            context.user_data["state"] = "owner_code_total"
+            await render(update, context, "اكتب حد الاستخدام الإجمالي.",
+                         reply_markup=back_markup("owner_codes"))
+        else:
+            _draft(context)["total_limit"] = int(_v)
+            await show_code_per_user(update, context)
+    elif data.startswith("owner_code_per:"):
+        _v = data.split(":", 1)[1]
+        if _v == "custom":
+            context.user_data["state"] = "owner_code_per"
+            await render(update, context,
+                         "اكتب حد الاستخدام لكل مستخدم.",
+                         reply_markup=back_markup("owner_codes"))
+        else:
+            _draft(context)["per_user_limit"] = int(_v)
+            await show_code_validity(update, context)
+    elif data.startswith("owner_code_validity:"):
+        _v = data.split(":", 1)[1]
+        if _v == "custom":
+            context.user_data["state"] = "owner_code_end_date"
+            await render(update, context,
+                         "اكتب تاريخ النهاية بصيغة 2027-01-31.",
+                         reply_markup=back_markup("owner_codes"))
+        elif _v == "keep":
+            _draft(context)["keep_dates"] = True
+            await show_code_min_price(update, context)
+        elif _v == "none":
+            _draft(context).pop("validity_days", None)
+            _draft(context)["ends_at"] = ""
+            await show_code_start(update, context)
+        else:
+            _draft(context)["validity_days"] = int(_v)
+            _draft(context)["ends_at"] = ""
+            await show_code_start(update, context)
+    elif data.startswith("owner_code_start:"):
+        _v = data.split(":", 1)[1]
+        if _v == "custom":
+            context.user_data["state"] = "owner_code_start_date"
+            await render(update, context,
+                         "اكتب تاريخ البداية بصيغة 2027-01-31.",
+                         reply_markup=back_markup("owner_codes"))
+        else:
+            _draft(context)["starts_at"] = ""
+            await show_code_min_price(update, context)
+    elif data.startswith("owner_code_min:"):
+        _v = data.split(":", 1)[1]
+        if _v == "custom":
+            context.user_data["state"] = "owner_code_min"
+            await render(update, context,
+                         "اكتب الحد الأدنى للسعر بالنجوم.",
+                         reply_markup=back_markup("owner_codes"))
+        else:
+            _draft(context)["min_price"] = int(_v)
+            await show_code_audience(update, context)
+    elif data.startswith("owner_code_aud:"):
+        _v = data.split(":", 1)[1]
+        _draft(context)["audience"] = _v
+        if _v == "specific":
+            context.user_data["state"] = "owner_code_specific"
+            await render(update, context,
+                         "اكتب رقم المستخدم أو @username.",
+                         reply_markup=back_markup("owner_codes"))
+        else:
+            await show_code_note(update, context)
+    elif data.startswith("owner_code_note:"):
+        _v = data.split(":", 1)[1]
+        if _v == "write":
+            context.user_data["state"] = "owner_code_note"
+            await render(update, context, "اكتب الملاحظة الداخلية.",
+                         reply_markup=back_markup("owner_codes"))
+        else:
+            _draft(context)["note"] = ""
+            await show_code_preview(update, context)
+    elif data == "owner_code_save":
+        await save_owner_code(update, context)
+    elif data.startswith("owner_code_edit:"):
+        await owner_code_edit(update, context, data.split(":", 1)[1])
+    elif data.startswith("owner_code_toggle:"):
+        await owner_code_toggle(update, context, data.split(":", 1)[1])
+    elif data.startswith("owner_code_delete_do:"):
+        await do_owner_code_delete(update, context,
+                                   data.split(":", 1)[1])
+    elif data.startswith("owner_code_delete:"):
+        await confirm_owner_code_delete(update, context,
+                                        data.split(":", 1)[1])
+    elif data.startswith("owner_code:"):
+        await show_owner_code_detail(update, context,
+                                     data.split(":", 1)[1])
     elif data == "plans":
         await show_plans(update, context)
     elif data.startswith("plan_detail:"):
@@ -5449,7 +7102,35 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # older queued Contact/Ads navigation tap stale, while album items
     # arriving out of order are still all processed.
     _record_ui_update(update, context)
-    track_user(update, context)
+    await track_and_notify(update, context)
+    if is_banned(uid):
+        await show_banned(update, context)
+        return
+    if context.user_data.get("state") == "discount_code":
+        await discount_code_received(update, context, msg.text or "")
+        return
+    if str(context.user_data.get("state") or "").startswith(
+            "owner_code_"):
+        if user_role(uid) != "owner":
+            context.user_data.pop("state", None)
+            await deny(update, context)
+            return
+        await owner_code_text_received(
+            update, context, context.user_data["state"],
+            msg.text or "")
+        return
+    if context.user_data.get("state") in (
+            "owner_search", "owner_broadcast_text"):
+        if user_role(uid) != "owner":
+            context.user_data.pop("state", None)
+            await deny(update, context)
+            return
+        if context.user_data["state"] == "owner_search":
+            await owner_search_received(update, context, msg.text or "")
+        else:
+            await owner_broadcast_text_received(
+                update, context, msg.text or "")
+        return
     if not await anti_spam_ok(update, context, limit_multiplier=2):
         return
     if not await ensure_access(update, context):
@@ -5853,6 +7534,17 @@ def _current_command(handler):
     """
     async def wrapped(update, context):
         if _record_ui_update(update, context):
+            user = getattr(update, "effective_user", None)
+            if user is not None:
+                await track_and_notify(update, context)
+                text = ((getattr(update, "message", None).text or "")
+                        if getattr(update, "message", None) else "")
+                command = text.split()[0].split("@")[0].lower() \
+                    if text.startswith("/") else ""
+                if is_banned(user.id) and command not in (
+                        "/help", "/terms", "/privacy"):
+                    await show_banned(update, context)
+                    return
             await handler(update, context)
     return wrapped
 

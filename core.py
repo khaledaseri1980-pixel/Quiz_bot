@@ -5,7 +5,9 @@ Firebase installed. bot.py and store.py build on top of this.
 """
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -469,8 +471,19 @@ def apply_payment(sub: dict | None, plan_key: str, charge_id: str,
 
 
 def parse_invoice_payload(payload: str) -> tuple[str, int] | None:
-    m = re.fullmatch(r"sub:(basic|pro|teams):(\d+)", payload or "")
-    return (m.group(1), int(m.group(2))) if m else None
+    full = parse_invoice_payload_full(payload)
+    return (full["plan"], full["user_id"]) if full else None
+
+
+def parse_invoice_payload_full(payload: str) -> dict | None:
+    m = re.fullmatch(
+        r"sub:(basic|pro|teams):(\d+)(?::([A-Z0-9_-]{2,32}):(\d+))?",
+        payload or "")
+    if not m:
+        return None
+    return {"plan": m.group(1), "user_id": int(m.group(2)),
+            "code": m.group(3) or "",
+            "amount": int(m.group(4)) if m.group(4) else None}
 
 
 # ------------------------------------------------- forced join / ads
@@ -548,6 +561,66 @@ def _doc_user_id(doc: dict):
     return None
 
 
+def owner_users(users, subscriptions, channels, posts,
+                base: datetime | None = None) -> list[dict]:
+    """Per-user rows for the owner, most recently active first.
+
+    Only fields already stored on the user document are exposed
+    (name/username/first_seen/last_seen) plus plan and counts.
+    """
+    base = base or datetime.now(timezone.utc)
+    rows: dict[int, dict] = {}
+
+    def row(uid: int) -> dict:
+        return rows.setdefault(uid, {
+            "id": uid, "username": "", "first_name": "",
+            "plan": "free", "expires_at": "",
+            "first_seen": "", "last_seen": "",
+            "channels_count": 0, "posts_pending": 0, "banned": False,
+            "posts_published": 0})
+
+    for doc in users or []:
+        uid = _doc_user_id(doc)
+        if not uid:
+            continue
+        r = row(uid)
+        r["username"] = str(doc.get("username") or "").lstrip("@")
+        r["first_name"] = str(doc.get("first_name") or "")
+        r["first_seen"] = str(doc.get("first_seen") or "")
+        r["last_seen"] = str(doc.get("last_seen") or "")
+        r["banned"] = bool(doc.get("banned"))
+    for sub in subscriptions or []:
+        uid = _doc_user_id(sub)
+        if not uid:
+            continue
+        r = row(uid)
+        plan = effective_plan(sub, base)
+        # Keep the strongest active plan if duplicates ever exist.
+        order = list(PLANS)
+        if order.index(plan) >= order.index(r["plan"]):
+            r["plan"] = plan
+            r["expires_at"] = (str(sub.get("expires_at") or "")
+                               if plan != "free" else "")
+    for ch in channels or []:
+        uid = ch.get("added_by")
+        if uid is not None and str(uid).isdigit():
+            row(int(uid))["channels_count"] += 1
+    for post in posts or []:
+        uid = post.get("created_by")
+        if uid is None or not str(uid).isdigit():
+            continue
+        if post.get("status") == "pending":
+            row(int(uid))["posts_pending"] += 1
+        elif post.get("status") == "published":
+            row(int(uid))["posts_published"] += 1
+
+    def sort_key(r):
+        seen = parse_iso(r["last_seen"]) or parse_iso(r["first_seen"])
+        return (seen is not None, seen or base, r["id"])
+
+    return sorted(rows.values(), key=sort_key, reverse=True)
+
+
 def owner_dashboard(users, subscriptions, payments, channels, posts,
                     logs, base: datetime | None = None) -> dict:
     """Aggregate users / subscriptions / revenue for the owner."""
@@ -564,32 +637,57 @@ def owner_dashboard(users, subscriptions, payments, channels, posts,
             user_ids.add(uid)
     by_plan = {key: 0 for key in PLANS}
     active_paid = 0
+    expiring_7d = 0
     for sub in subscriptions or []:
         plan = effective_plan(sub, base)
         if plan != "free":
             by_plan[plan] += 1
             active_paid += 1
+            expiry = parse_iso(sub.get("expires_at"))
+            if expiry and expiry <= base + timedelta(days=7):
+                expiring_7d += 1
     by_plan["free"] = max(0, len(user_ids) - active_paid)
-    revenue_total = sum(int(p.get("stars") or 0) for p in payments or [])
+    total = len(user_ids)
+    revenue_total = sum(int(p.get("stars") or 0) for p in payments or []
+                        if not p.get("manual"))
     revenue_30d = sum(
         int(p.get("stars") or 0) for p in payments or []
-        if (parse_iso(p.get("paid_at")) or base) >= base - timedelta(days=30))
-    new_7d = sum(
-        1 for u in users or []
-        if (parse_iso(u.get("first_seen")) or base - timedelta(days=8))
-        >= base - timedelta(days=7))
+        if not p.get("manual")
+        and (parse_iso(p.get("paid_at")) or base) >= base - timedelta(days=30))
+
+    def _count(field, cutoff):
+        return sum(1 for u in users or []
+                   if (parse_iso(u.get(field)) or cutoff - timedelta(days=1))
+                   >= cutoff)
+
+    zone = tz(DEFAULT_TZ)
+    local_base = base.astimezone(zone)
+    today_start = datetime(local_base.year, local_base.month,
+                           local_base.day, tzinfo=zone)
     status_counts = {"pending": 0, "published": 0, "failed": 0}
     for post in posts or []:
         if post.get("status") in status_counts:
             status_counts[post["status"]] += 1
     return {
-        "total_users": len(user_ids),
-        "new_users_7d": new_7d,
+        "total_users": total,
+        "new_users_7d": _count("first_seen", base - timedelta(days=7)),
+        "new_users_30d": _count("first_seen", base - timedelta(days=30)),
+        "active_today": _count("last_seen", today_start),
+        "active_7d": _count("last_seen", base - timedelta(days=7)),
+        "active_30d": _count("last_seen", base - timedelta(days=30)),
         "active_paid": active_paid,
+        "conversion_rate": round(active_paid * 100 / total, 1) if total else 0.0,
+        "expiring_7d": expiring_7d,
         "by_plan": by_plan,
+        "plan_percentages": {
+            key: round(count * 100 / total, 1) if total else 0.0
+            for key, count in by_plan.items()},
+        "avg_channels_per_user": (
+            round(len(channels or []) / total, 2) if total else 0.0),
         "revenue_stars_total": revenue_total,
         "revenue_stars_30d": revenue_30d,
-        "payments_count": len(payments or []),
+        "payments_count": sum(1 for p in payments or []
+                                  if not p.get("manual")),
         "channels": len(channels or []),
         "posts": status_counts,
         "published_logs": sum(1 for log in logs or []
@@ -599,23 +697,285 @@ def owner_dashboard(users, subscriptions, payments, channels, posts,
     }
 
 
-def stats_export_csv(dashboard: dict, payments) -> str:
-    """Owner stats export: summary rows, then every payment."""
-    lines = ["section,key,value"]
-    for key in ("total_users", "new_users_7d", "active_paid",
+def stats_export_csv(dashboard: dict, payments, users=None) -> str:
+    """Owner stats export: summary, plans, users, then payments."""
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(["section", "key", "value"])
+    for key in ("total_users", "new_users_7d", "new_users_30d",
+                "active_today", "active_7d", "active_30d",
+                "active_paid", "conversion_rate", "expiring_7d",
+                "avg_channels_per_user",
                 "revenue_stars_total", "revenue_stars_30d",
                 "payments_count", "channels", "published_logs",
                 "failed_logs"):
-        lines.append(f"summary,{key},{dashboard.get(key, 0)}")
+        writer.writerow(["summary", key, dashboard.get(key, 0)])
     for plan, count in (dashboard.get("by_plan") or {}).items():
-        lines.append(f"plan,{plan},{count}")
+        writer.writerow(["plan", plan, count])
+    for plan, pct in (dashboard.get("plan_percentages") or {}).items():
+        writer.writerow(["plan_percentage", plan, pct])
     for status, count in (dashboard.get("posts") or {}).items():
-        lines.append(f"posts,{status},{count}")
-    lines.append("payment_id,user_id,plan,stars,paid_at")
+        writer.writerow(["posts", status, count])
+    writer.writerow(["id", "username", "first_name", "plan",
+                     "expires_at", "first_seen", "last_seen",
+                     "channels_count"])
+    for u in users or []:
+        writer.writerow([u.get(k, "") for k in (
+            "id", "username", "first_name", "plan", "expires_at",
+            "first_seen", "last_seen", "channels_count")])
+    writer.writerow(["payment_id", "user_id", "plan", "stars", "paid_at"])
     for p in payments or []:
-        lines.append(",".join(str(p.get(k, "")) for k in
-                              ("id", "user_id", "plan", "stars", "paid_at")))
-    return "\n".join(lines) + "\n"
+        writer.writerow([p.get(k, "") for k in
+                         ("id", "user_id", "plan", "stars", "paid_at")])
+    return out.getvalue()
+
+def search_owner_users(rows, query: str) -> list[dict]:
+    """Match owner user rows by id, @username or first name."""
+    q = (query or "").strip().lstrip("@").lower()
+    if not q:
+        return []
+    out = []
+    for r in rows or []:
+        if (q == str(r.get("id"))
+                or q in str(r.get("username") or "").lower()
+                or q in str(r.get("first_name") or "").lower()):
+            out.append(r)
+    return out
+
+
+def broadcast_audience(rows, audience: str, owner_ids=()) -> list[int]:
+    """Recipient ids for a broadcast; owners and banned excluded."""
+    owners = {int(x) for x in owner_ids or ()}
+    out = []
+    for r in rows or []:
+        uid = int(r["id"])
+        if uid in owners or r.get("banned"):
+            continue
+        plan = r.get("plan") or "free"
+        if audience == "all" or plan == audience or (
+                audience == "paid" and plan != "free"):
+            out.append(uid)
+    return out
+
+
+def grant_subscription(sub: dict | None, plan_key: str, days: int,
+                       base: datetime | None = None) -> dict:
+    """Manual grant/extend: same active plan stacks, else replaces."""
+    if plan_key not in PLANS or plan_key == "free":
+        raise ValueError("خطة مدفوعة غير معروفة")
+    if days <= 0:
+        raise ValueError("المدة لازم تكون موجبة")
+    base = base or datetime.now(timezone.utc)
+    expiry = parse_iso((sub or {}).get("expires_at"))
+    start = expiry if (sub and sub.get("plan") == plan_key
+                       and expiry and expiry > base) else base
+    return {"plan": plan_key,
+            "expires_at": iso(start + timedelta(days=days)),
+            "manual": True, "updated_at": iso(base)}
+
+
+def cancel_subscription(base: datetime | None = None) -> dict:
+    base = base or datetime.now(timezone.utc)
+    return {"plan": "free", "expires_at": iso(base),
+            "manual": True, "cancelled_at": iso(base),
+            "updated_at": iso(base)}
+
+
+def period_stats(users, payments, posts, logs,
+                 base: datetime | None = None) -> dict:
+    """Growth / revenue / publishing for 1, 7 and 30 day windows."""
+    base = base or datetime.now(timezone.utc)
+    out = {}
+    for days in (1, 7, 30):
+        cutoff = base - timedelta(days=days)
+        out[days] = {
+            "new_users": sum(
+                1 for u in users or []
+                if (parse_iso(u.get("first_seen")) or cutoff) >= cutoff
+                and parse_iso(u.get("first_seen"))),
+            "revenue_stars": sum(
+                int(p.get("stars") or 0) for p in payments or []
+                if not p.get("manual")
+                and parse_iso(p.get("paid_at"))
+                and parse_iso(p.get("paid_at")) >= cutoff),
+            "payments": sum(
+                1 for p in payments or []
+                if not p.get("manual") and parse_iso(p.get("paid_at"))
+                and parse_iso(p.get("paid_at")) >= cutoff),
+            "posts_created": sum(
+                1 for p in posts or []
+                if parse_iso(p.get("created_at"))
+                and parse_iso(p.get("created_at")) >= cutoff),
+            "posts_published": sum(
+                1 for log in logs or []
+                if log.get("status") == "published"
+                and parse_iso(log.get("published_at"))
+                and parse_iso(log.get("published_at")) >= cutoff),
+        }
+    return out
+
+
+def top_channels(channels, posts, limit: int = 5) -> list[dict]:
+    counts: dict = {}
+    for post in posts or []:
+        if post.get("status") == "published":
+            key = post.get("channel_id")
+            counts[key] = counts.get(key, 0) + 1
+    rows = [{"title": ch.get("title") or str(ch.get("chat_id")),
+             "username": ch.get("username") or "",
+             "published": counts.get(ch.get("chat_id"), 0),
+             "added_by": ch.get("added_by")}
+            for ch in channels or []]
+    rows.sort(key=lambda r: r["published"], reverse=True)
+    return rows[:limit]
+
+
+def top_publishers(rows, limit: int = 5) -> list[dict]:
+    return sorted(rows or [],
+                  key=lambda r: r.get("posts_published", 0),
+                  reverse=True)[:limit]
+
+
+def subscription_expiry_lists(subscriptions, rows,
+                              base: datetime | None = None) -> dict:
+    """Expiring within 7 days + expired within the last 30 days."""
+    base = base or datetime.now(timezone.utc)
+    by_id = {int(r["id"]): r for r in rows or []}
+    expiring, expired = [], []
+    for sub in subscriptions or []:
+        uid = _doc_user_id(sub)
+        expiry = parse_iso(sub.get("expires_at"))
+        if not uid or not expiry or sub.get("plan") not in PLANS \
+                or sub.get("plan") == "free":
+            continue
+        item = {**by_id.get(uid, {"id": uid, "username": "",
+                                  "first_name": ""}),
+                "plan": sub["plan"], "expires_at": sub.get("expires_at")}
+        if base < expiry <= base + timedelta(days=7):
+            expiring.append(item)
+        elif base - timedelta(days=30) <= expiry <= base:
+            expired.append(item)
+    expiring.sort(key=lambda r: r["expires_at"])
+    expired.sort(key=lambda r: r["expires_at"], reverse=True)
+    return {"expiring": expiring, "expired": expired}
+
+
+def is_refund_payment(payment: dict) -> bool:
+    return (str(payment.get("type") or "").lower() == "refund"
+            or str(payment.get("status") or "").lower() == "refunded"
+            or int(payment.get("stars") or 0) < 0)
+
+
+def users_export_csv(rows) -> str:
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(["id", "username", "first_name", "plan",
+                     "expires_at", "first_seen", "last_seen",
+                     "channels_count", "posts_pending",
+                     "posts_published", "banned"])
+    for u in rows or []:
+        writer.writerow([u.get(k, "") for k in (
+            "id", "username", "first_name", "plan", "expires_at",
+            "first_seen", "last_seen", "channels_count",
+            "posts_pending", "posts_published", "banned")])
+    return out.getvalue()
+
+
+# ------------------------------------------------- discount codes
+DISCOUNT_TYPES = ("percent", "fixed", "final", "free")
+DISCOUNT_AUDIENCES = ("all", "new", "first_paid", "specific")
+
+
+def normalize_discount_code(value: str) -> str:
+    return re.sub(r"\s+", "", (value or "")).upper()
+
+
+def valid_discount_code(value: str) -> bool:
+    return bool(re.fullmatch(r"[A-Z0-9_-]{2,32}",
+                             normalize_discount_code(value)))
+
+
+def compute_discount_price(code: dict, base_price: int) -> int:
+    """Final Stars price; never below 1 unless explicitly free."""
+    kind = code.get("type")
+    value = int(code.get("value") or 0)
+    if kind == "free":
+        return 0
+    if kind == "percent":
+        pct = min(100, max(0, value))
+        price = int(base_price * (100 - pct) / 100 + 0.5)
+    elif kind == "fixed":
+        price = base_price - value
+    elif kind == "final":
+        price = value
+    else:
+        price = base_price
+    floor = max(1, int(code.get("min_price") or 1))
+    return min(base_price, max(floor, price))
+
+
+def validate_discount(code: dict | None, plan_key: str, user_id: int,
+                      username: str = "", used_by_user: int = 0,
+                      is_new: bool = False, is_first_paid: bool = False,
+                      base: datetime | None = None):
+    """Return (ok, error_key, final_price)."""
+    base = base or datetime.now(timezone.utc)
+    base_price = PLANS.get(plan_key, PLANS["free"])["stars"]
+    if not code:
+        return False, "not_found", base_price
+    if not code.get("active", True):
+        return False, "inactive", base_price
+    starts = parse_iso(code.get("starts_at"))
+    ends = parse_iso(code.get("ends_at"))
+    if starts and base < starts:
+        return False, "not_started", base_price
+    if ends and base > ends:
+        return False, "expired", base_price
+    plans = code.get("plans") or []
+    if plans and plan_key not in plans:
+        return False, "plan_not_included", base_price
+    total_limit = int(code.get("total_limit") or 0)
+    if total_limit and int(code.get("used_count") or 0) >= total_limit:
+        return False, "exhausted", base_price
+    per_user = int(code.get("per_user_limit") or 0)
+    if per_user and used_by_user >= per_user:
+        return False, "already_used", base_price
+    audience = code.get("audience") or "all"
+    if audience == "new" and not is_new:
+        return False, "new_only", base_price
+    if audience == "first_paid" and not is_first_paid:
+        return False, "first_only", base_price
+    if audience == "specific":
+        target = str(code.get("specific_user") or "").strip().lstrip("@")
+        if target.lower() not in (str(user_id),
+                                  (username or "").lower()):
+            return False, "specific_only", base_price
+    return True, "", compute_discount_price(code, base_price)
+
+
+def discount_used_by_user(code: dict, user_id: int) -> int:
+    return sum(1 for r in code.get("redemptions") or []
+               if int(r.get("user_id") or 0) == int(user_id))
+
+
+def redeem_discount(code: dict, user_id: int, plan_key: str,
+                    price_before: int, price_after: int,
+                    charge_id: str,
+                    base: datetime | None = None) -> tuple[dict, bool]:
+    """Consume once per charge_id. Returns (updated_code, consumed)."""
+    redemptions = list(code.get("redemptions") or [])
+    if any(r.get("charge_id") == charge_id for r in redemptions):
+        return code, False
+    base = base or datetime.now(timezone.utc)
+    redemptions.append({
+        "user_id": int(user_id), "plan": plan_key,
+        "price_before": int(price_before),
+        "price_after": int(price_after),
+        "charge_id": charge_id, "at": iso(base)})
+    updated = {**code, "redemptions": redemptions,
+               "used_count": len(redemptions),
+               "updated_at": iso(base)}
+    return updated, True
 
 
 def auto_backup_due(last_sent_date: str | None, today: str) -> bool:

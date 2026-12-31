@@ -21,7 +21,8 @@ import time
 from copy import deepcopy
 
 COLLECTIONS = ("channels", "templates", "posts", "media", "roles", "logs",
-               "settings", "subscriptions", "payments", "users")
+               "settings", "subscriptions", "payments", "users",
+               "discount_codes")
 
 
 class JsonStore:
