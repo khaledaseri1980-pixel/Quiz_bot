@@ -50,7 +50,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2026-12-31-button-speed-fix"
+BUILD_ID = "2026-12-31-welcome-intro"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -324,7 +324,7 @@ BUTTON_TRANSLATIONS_EN = {
     "أكتب أزراري بنفسي": "Write my own buttons",
     "إضافة بصلاحية": "Add with role", "إضافة قناة": "Add channel",
     "إضافة مثال جاهز": "Add ready example", "إلغاء": "Cancel",
-    "ابدأ أول منشور": "Start first post",
+    "ابدأ أول منشور": "Start first post", "ابدأ الآن": "Start now",
     "اختر قالبًا للدفعة": "Choose batch template",
     "استخدام في منشور جديد": "Use in a new post",
     "الأدمن والصلاحيات": "Admins and roles",
@@ -1666,41 +1666,45 @@ async def schedule_rate_ok(update, context, adding: int = 1) -> bool:
 
 
 async def show_welcome(update, context):
+    """One-time first-entry intro, shown before the forced-join gate.
+
+    Telegram has no centred panel, so the intro is a short, spaced
+    message in the middle of the chat: title, one benefit line and
+    three steps. It is marked seen as soon as it is shown, so later
+    /start taps go straight to the gate/home. Tapping Start now runs
+    the normal callback path, which applies banned/forced-join and
+    permission checks before any publishing screen.
+    """
     uid = update.effective_user.id
     lang = user_language(uid)
     doc = store.get("users", str(uid)) or {"id": str(uid), "user_id": uid}
     doc["welcomed"] = True
     store.put("users", str(uid), doc)
-    exempt = not core.needs_forced_join(user_plan(uid))
+    cached = context.user_data.get("_tracked_user")
+    if isinstance(cached, dict) and cached.get("user_id") == uid:
+        cached["welcomed"] = True
     text = tr(lang,
         "أهلًا بك في بوت أتمتة القنوات\n\n"
-        "جهّز محتواك مرة وحدة، والبوت ينشره في قناتك بانتظام.\n\n"
-        "أول منشور في دقيقة:\n"
-        "1. أضف البوت أدمن في قناتك بصلاحية نشر.\n"
-        "2. اضغط «ابدأ أول منشور» واختر قناتك من تلجرام بزر.\n"
-        "3. ارفع صورة أو نصًا واختر وقت النشر بزر.\n"
-        "4. راجع المعاينة وأكد الجدولة.\n\n"
-        + (core.PAID_EXEMPTION_NOTE if not exempt else
-           "خطتك معفاة من الاشتراك الإجباري ومن الإعلانات."),
+        "جهّز منشوراتك مرة وحدة، والبوت ينشرها في قناتك "
+        "في الوقت اللي تختاره.\n\n"
+        "كيف تبدأ؟\n\n"
+        "1. أضف البوت أدمن في قناتك بصلاحية نشر.\n\n"
+        "2. ارفع نصًا أو صورة أو مقطعًا.\n\n"
+        "3. اختر وقت النشر، والبوت يتكفل بالباقي.",
         "Welcome to the Channel Automation Bot\n\n"
-        "Prepare your content once and the bot publishes it to your "
-        "channel on schedule.\n\n"
-        "Your first post in a minute:\n"
-        "1. Add the bot as a channel admin with posting permission.\n"
-        "2. Tap Start first post and send your channel username.\n"
-        "3. Upload a photo or text and choose a publish time.\n"
-        "4. Review the preview and confirm scheduling.\n\n"
-        + ("A paid subscription exempts you from forced channel "
-           "joining and in-bot ads." if not exempt else
-           "Your plan is exempt from forced joining and ads."))
+        "Prepare your posts once, and the bot publishes them to "
+        "your channel at the time you choose.\n\n"
+        "How to start\n\n"
+        "1. Add the bot as a channel admin with posting permission.\n\n"
+        "2. Upload text, a photo, or a video.\n\n"
+        "3. Choose a publish time, and the bot handles the rest.")
     await render(update, context, text,
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("ابدأ أول منشور",
+            [InlineKeyboardButton("ابدأ الآن",
                                   callback_data="welcome_start")],
-            [InlineKeyboardButton("القائمة الرئيسية",
-                                  callback_data="home")]]),
+            [InlineKeyboardButton("شرح الاستخدام",
+                                  callback_data="help_guide")]]),
         fresh=update.callback_query is None)
-
 
 # ---------------------------------------------------------------- owner
 _OWNER_SNAPSHOT: dict = {"at": 0.0, "data": None, "store_id": None}
@@ -3817,10 +3821,13 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_banned(update.effective_user.id):
         await show_banned(update, context)
         return
-    if not await ensure_access(update, context):
-        return
+    # First entry: the simple intro comes before the forced-join
+    # gate. It is shown once; tapping Start now (or a later /start)
+    # goes through ensure_access as usual.
     if not doc.get("welcomed"):
         await show_welcome(update, context)
+        return
+    if not await ensure_access(update, context):
         return
     await show_home(update, context)
 
