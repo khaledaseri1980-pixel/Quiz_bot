@@ -50,7 +50,15 @@ def parse_options(text):
         "بدون تكرار", "بلا تكرار", "لا تكرر", "ما تكرر",
         "don't repeat", "do not repeat", "no repeat",
         "without repeating", "never repeat"))
-    if any(w in low for w in ("عشوائي", "عشوائيا", "خلط", "اخلط",
+    neg_random = any(w in low for w in (
+        "مو عشوائي", "مش عشوائي", "ليس عشوائي", "لا عشوائي",
+        "بدون عشوائي", "بلا عشوائي", "بدون خلط", "بلا خلط",
+        "لا تخلط", "ما تخلط", "not random", "no random",
+        "never random", "without random", "not shuffled",
+        "no shuffle", "don't shuffle", "do not shuffle"))
+    if neg_random:
+        out["order"] = "ordered"
+    elif any(w in low for w in ("عشوائي", "عشوائيا", "خلط", "اخلط",
                               "random", "shuffle")):
         out["order"] = "random"
     elif any(w in low for w in ("بالترتيب", "in order", "ordered")):
@@ -65,15 +73,28 @@ def parse_options(text):
         out["cycles"] = 0
     else:
         m = re.search(r"(\d+)\s*(دورات|دورة|مرات|times|cycles)", low)
-        words = {"دورتين": 2, "مرتين": 2, "twice": 2,
-                 "ثلاث دورات": 3, "أربع دورات": 4, "خمس دورات": 5}
+        words = {"دورتين": 2, "مرتين": 2, "twice": 2}
+        for stem, n in (("ثلاث", 3), ("أربع", 4), ("اربع", 4),
+                        ("خمس", 5), ("ست", 6), ("سبع", 7),
+                        ("ثمان", 8), ("تسع", 9), ("عشر", 10)):
+            for unit in ("دورات", "مرات"):
+                words[f"{stem} {unit}"] = n
+                words[f"{stem}ة {unit}"] = n
+        for stem, n in (("three", 3), ("four", 4), ("five", 5),
+                        ("six", 6), ("seven", 7), ("eight", 8),
+                        ("nine", 9), ("ten", 10)):
+            for unit in ("times", "cycles"):
+                words[f"{stem} {unit}"] = n
         for w, n in words.items():
             if w in low:
                 out["cycles"] = n
                 break
         else:
             if m:
-                out["cycles"] = max(1, min(MAX_CYCLES, int(m.group(1))))
+                digits = m.group(1).lstrip("0") or "0"
+                # Never int() an attacker-sized digit string.
+                out["cycles"] = (MAX_CYCLES if len(digits) > 3 else
+                                 max(1, min(MAX_CYCLES, int(digits))))
             elif any(w in low for w in ("كرر", "تكرار", "إذا خلصت",
                                         "اذا خلصت", "repeat", "again")):
                 out["cycles"] = 0
@@ -83,7 +104,11 @@ def parse_options(text):
 def is_stop_request(text):
     low = (text or "").lower()
     if any(w in low for w in ("لا توقف", "لا أوقف", "لا اوقف",
-                               "don't stop", "do not stop")):
+                               "ما توقف", "ما توقفش", "مش توقف",
+                               "لا تلغي", "ما تلغي", "لا تحذف تكرار",
+                               "ما تحذف تكرار", "don't stop",
+                               "do not stop", "never stop",
+                               "not stop", "no stopping")):
         return False
     stop = any(w in low for w in ("أوقف", "اوقف", "وقف", "احذف",
                                   "إلغاء", "الغاء", "stop", "cancel",
@@ -95,6 +120,9 @@ def is_stop_request(text):
 
 
 def valid_cycles(value):
+    if isinstance(value, str) and len(value.strip().lstrip("+-")) > 3 \
+            and value.strip().lstrip("+-").isdigit():
+        return MAX_CYCLES if not value.strip().startswith("-") else 1
     try:
         n = int(value)
     except (TypeError, ValueError):

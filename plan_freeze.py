@@ -33,6 +33,13 @@ ADVANCED_PROTECTION_FIELDS = (
     "readonly_window")
 
 
+def _safe_int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _channel_key(ch):
     return (str(ch.get("created_at") or ""), str(ch.get("id") or ""))
 
@@ -45,7 +52,7 @@ def active_channel_ids(channels, capacity, selected=None):
     own = sorted(channels or [], key=_channel_key)
     if capacity is None:
         return [c["id"] for c in own]
-    capacity = max(0, int(capacity))
+    capacity = max(0, _safe_int(capacity))
     own_ids = [c["id"] for c in own]
     chosen = list(dict.fromkeys(
         cid for cid in (selected or []) if cid in own_ids))
@@ -84,7 +91,7 @@ def frozen_post_ids(posts, capacity_by_creator, frozen_channels):
         if capacity is None:
             continue
         items.sort(key=_post_key)
-        for post in items[max(0, int(capacity)):]:
+        for post in items[max(0, _safe_int(capacity)):]:
             frozen.add(post["id"])
     return frozen
 
@@ -98,6 +105,8 @@ def shifted_times(posts, now, min_gap_minutes=5):
     items = sorted(posts or [], key=_post_key)
     if not items:
         return {}
+    if isinstance(now, datetime) and now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
     def parse(value):
         try:
             return datetime.fromisoformat(
@@ -132,8 +141,13 @@ def shifted_times(posts, now, min_gap_minutes=5):
 def expiry_notice_kind(expires_at, now):
     """'pre3' three days before, 'expiry' on the last day (with a
     one-day catch-up if the bot was down), else None."""
-    if expires_at is None:
+    if not isinstance(expires_at, datetime) \
+            or not isinstance(now, datetime):
         return None
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
     left = expires_at - now
     if timedelta(days=2) < left <= timedelta(days=3):
         return "pre3"
@@ -146,6 +160,7 @@ def effective_protection(channel, owner_rank, first_protected=True):
     """Channel copy with only the protection the owner's current
     plan includes.  Stored settings are never modified."""
     ch = dict(channel or {})
+    owner_rank = _safe_int(owner_rank)
     ch["_protection_rank"] = owner_rank
     if owner_rank >= 1:
         if owner_rank < 2:
