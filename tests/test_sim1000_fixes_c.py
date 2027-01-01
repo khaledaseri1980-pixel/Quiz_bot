@@ -10,6 +10,7 @@ feature_allowed unknown names, second_base_url private IPs,
 id-less docs in freeze math, store put_many atomicity and
 delete_many actual count.
 """
+import gzip
 import json
 import os
 import sys
@@ -205,7 +206,8 @@ def test_backup_export_and_strip_secrets(tmp_path, monkeypatch):
         "pwd": "SECRETVAL4",
         "note": f"توكن {FAKE_TOKEN}",
         "nested": {"password": "SECRETVAL5", "keep": "yes"}})
-    payload = json.loads(bot.backup_bytes().decode("utf-8"))
+    payload = json.loads(gzip.decompress(
+        bot.backup_bytes()).decode("utf-8"))
     text = json.dumps(payload, ensure_ascii=False)
     for secret in ("SECRETVAL", "SECRETVAL2", "SECRETVAL3",
                    "SECRETVAL4", "SECRETVAL5", FAKE_TOKEN):

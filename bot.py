@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import gzip
 import hashlib
 import hmac
 import io
@@ -23,6 +24,7 @@ import time
 import traceback
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from urllib.parse import urlparse
 
 from telegram import (BotCommand, ChatAdministratorRights,
@@ -32,8 +34,8 @@ from telegram import (BotCommand, ChatAdministratorRights,
                       KeyboardButtonRequestUsers, LabeledPrice,
                       ReplyKeyboardMarkup, ReplyKeyboardRemove, Update)
 from telegram.constants import ParseMode
-from telegram.error import (BadRequest, NetworkError, RetryAfter,
-                            TelegramError)
+from telegram.error import (BadRequest, Forbidden, NetworkError,
+                            RetryAfter, TelegramError)
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler,
                           MessageReactionHandler,
@@ -141,6 +143,33 @@ _SEND_LOCK = asyncio.Lock()
 _SEND_STATE = {"next_global": 0.0, "per_chat": {}}
 
 
+# A flood-wait is honoured, but never without a cap: an absurd
+# RetryAfter must not park a broadcast/alert for hours or push a
+# post's retry years out.  Inline retries cap at a minute (then
+# the send counts as failed); a post's next retry caps at an hour
+# and counts as an attempt, so it eventually fails loudly.
+MAX_INLINE_RETRY_AFTER = 60
+MAX_POST_RETRY_AFTER = 3600
+
+
+def _retry_after_seconds(exc, cap) -> float:
+    raw = _retry_after_raw(exc)
+    if raw in (float("inf"), float("-inf")):
+        return float(cap)
+    return min(max(raw, 0.0), float(cap))
+
+
+def _retry_after_raw(exc) -> float:
+    value = getattr(exc, "retry_after", None)
+    if hasattr(value, "total_seconds"):  # future PTB timedelta
+        value = value.total_seconds()
+    try:
+        raw = float(value)
+    except (TypeError, ValueError):
+        return float("inf")
+    return raw if raw == raw else float("inf")
+
+
 async def send_pace(chat_id=None):
     async with _SEND_LOCK:
         now = time.monotonic()
@@ -159,7 +188,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-02-sim1000-complete"
+BUILD_ID = "2027-01-02-gap-sims-fixes"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -940,6 +969,7 @@ _NAV_SCREEN_PREFIXES = (
     "owner_code:", "ownl:", "log_page:", "log_filter:",
     "log_channel:", "media_page:", "media_filter:",
     "library_picker_page:", "pending_select_page:", "invite:",
+    "stats_page:",
     "churn:", "copy_ch:", "copy_to:", "copy_when:",
     "freeze_ch:", "batch_cycles:", "batch_interval:",
     "sched_ch:", "batch_ch:", "ai_ch:", "ai_cap_ch:",
@@ -2641,6 +2671,114 @@ async def buy_plan(update: Update, context, plan_key: str):
                  reply_markup=back_markup("plans"), fresh=True)
 
 
+def _already_refunded_error(exc) -> bool:
+    """Telegram saying the charge was already refunded is success,
+    never a reason to pay the same money a second way."""
+    msg = str(exc).lower()
+    return "already" in msg and "refund" in msg
+
+
+def _store_transact(keys, fn):
+    """transact_docs on the real store; a plain get/put emulation
+    only for minimal test doubles that lack transactions."""
+    transact = getattr(store, "transact_docs", None)
+    if transact is not None:
+        return transact(keys, fn)
+    current = {k: store.get(k[0], k[1]) for k in keys}
+    updates, result = fn(current)
+    for (collection, doc_id), doc in (updates or {}).items():
+        if doc is None:
+            store.delete(collection, doc_id)
+        else:
+            store.put(collection, doc_id, doc)
+    return result
+
+
+def _claim_payment_refund(uid, charge, amount, reason):
+    """Atomically claim the one refund attempt for a charge.
+
+    Returns (state, claim_id): claimed / refunded / granted /
+    blocked / in_progress.  A grant recorded under this charge
+    (subscription last_charge_id or an add-on purchase) blocks the
+    refund even if the payment record itself was lost in a crash,
+    so money is never returned while the grant stays live.  The
+    claim expires after two minutes so a crash mid-refund can be
+    retried; Telegram's already-refunded answer then reconciles.
+    """
+    if not charge:
+        return "blocked", None
+    claim_id = core.new_id("refund_")
+    now = datetime.now(timezone.utc)
+    keys = [("payments", charge), ("subscriptions", str(uid)),
+            ("addons", str(uid))]
+
+    def fn(current):
+        existing = current.get(("payments", charge))
+        if existing and existing.get("status") == "refunded":
+            return {}, ("refunded", None)
+        sub = current.get(("subscriptions", str(uid))) or {}
+        addons = current.get(("addons", str(uid))) or {}
+        granted = sub.get("last_charge_id") == charge or any(
+            isinstance(x, dict) and x.get("charge_id") == charge
+            for x in (addons.get("purchases") or []))
+        if granted:
+            if not existing or existing.get("status") in (
+                    "refund_pending", "refund_failed"):
+                doc = dict(existing or {})
+                doc.update({"id": charge, "user_id": uid,
+                            "stars": amount, "status": "granted",
+                            "paid_at": doc.get("paid_at")
+                            or core.iso(now)})
+                doc.pop("refund_claim_id", None)
+                return {("payments", charge): doc}, ("granted", None)
+            return {}, ("granted", None)
+        if existing and existing.get("status") not in (
+                None, "refund_pending", "refund_failed"):
+            return {}, ("blocked", None)
+        if existing and existing.get("refund_claim_id"):
+            claimed_at = core.parse_iso(
+                existing.get("refund_claimed_at") or "")
+            if claimed_at and now - claimed_at < timedelta(
+                    seconds=120):
+                return {}, ("in_progress", None)
+        doc = dict(existing or {})
+        doc.update({"id": charge, "user_id": uid, "stars": amount,
+                    "status": "refund_pending", "reason": reason,
+                    "refund_claim_id": claim_id,
+                    "refund_claimed_at": core.iso(now),
+                    "last_refund_attempt_at": core.iso(now),
+                    "refund_attempts": core.safe_int(
+                        doc.get("refund_attempts")) + 1,
+                    "paid_at": doc.get("paid_at") or core.iso(now)})
+        return {("payments", charge): doc}, ("claimed", claim_id)
+
+    return _store_transact(keys, fn)
+
+
+def _finalize_payment_refund(charge, claim_id, refunded) -> bool:
+    """Record a refund outcome only for the claim owner; a
+    concurrent refunded record is never overwritten."""
+    def fn(current):
+        doc = current.get(("payments", charge))
+        if not doc:
+            return {}, False
+        if doc.get("status") == "refunded":
+            return {}, True
+        if claim_id and doc.get("refund_claim_id") != claim_id:
+            return {}, False
+        doc = dict(doc)
+        doc["status"] = "refunded" if refunded else "refund_failed"
+        doc.pop("refund_claim_id", None)
+        doc.pop("refund_claimed_at", None)
+        if refunded:
+            doc["refunded_at"] = core.iso(
+                datetime.now(timezone.utc))
+        return {("payments", charge): doc}, refunded
+
+    return bool(_store_transact([("payments", charge)], fn))
+
+
+
 def _process_payment(uid, username, charge, amount, code_name,
                      discount_plan, base_price, grant_kind, grant_key,
                      days=core.SUBSCRIPTION_DAYS):
@@ -2684,7 +2822,10 @@ def _process_payment(uid, username, charge, amount, code_name,
 
     def fn(current):
         if current[("payments", charge)]:
-            return {}, {"status": "duplicate"}
+            existing = current[("payments", charge)]
+            return {}, {"status": "duplicate", "doc": existing,
+                        "payment_status": existing.get("status"),
+                        "reason": existing.get("reason")}
         user = current[("users", str(uid))] or {}
         payment_doc = {"id": charge, "user_id": uid,
                        "stars": amount,
@@ -2783,50 +2924,90 @@ def _process_payment(uid, username, charge, amount, code_name,
     return store.transact_docs(keys, fn)
 
 
-async def _refund_pending(context, uid, charge):
+async def _refund_pending(context, uid, charge, amount=None,
+                          reason="refund_pending"):
+    """Refund a recorded no-grant payment exactly once.
+
+    Safe to call on a duplicate delivery and from the periodic
+    sweep: the atomic claim means concurrent callers cannot both
+    hit the API, and an already-refunded answer is success."""
+    existing = store.get("payments", charge) if charge else None
+    if amount is None:
+        amount = core.safe_int((existing or {}).get("stars"))
+    state, claim_id = _claim_payment_refund(
+        uid, charge, amount, (existing or {}).get("reason") or reason)
+    if state == "refunded":
+        return True
+    if state != "claimed":
+        return False
+    refunded = False
     refund = getattr(context.bot, "refund_star_payment", None)
-    if refund is None:
-        return False
+    if refund is not None:
+        try:
+            await refund(uid, charge)
+            refunded = True
+        except Exception as exc:
+            refunded = _already_refunded_error(exc)
     try:
-        await refund(uid, charge)
+        _finalize_payment_refund(charge, claim_id, refunded)
     except Exception:
-        return False
-    doc = store.get("payments", charge) or {}
-    doc["status"] = "refunded"
-    store.put("payments", charge, doc)
-    return True
+        # Still refund_pending with an expiring claim: the sweep
+        # retries and already-refunded reconciles the record.
+        pass
+    return refunded
+
+
+async def _retry_pending_refunds(bot):
+    """Periodic sweep (via verify_ad_deals/scheduler): a
+    refund_pending/refund_failed payment is retried until Telegram
+    returns it, at most every 15 minutes per charge."""
+    now = datetime.now(timezone.utc)
+    context = SimpleNamespace(bot=bot)
+    for doc in store.list("payments"):
+        try:
+            if not isinstance(doc, dict) or doc.get("status") not in (
+                    "refund_pending", "refund_failed"):
+                continue
+            charge = doc.get("id")
+            uid = core.safe_int(doc.get("user_id"))
+            amount = core.safe_int(doc.get("stars"))
+            if not charge or not uid or amount <= 0:
+                continue
+            last = core.parse_iso(
+                doc.get("last_refund_attempt_at") or "")
+            if last and now - last < timedelta(minutes=15):
+                continue
+            await _refund_pending(context, uid, charge, amount,
+                                  doc.get("reason") or "sweep")
+        except Exception as exc:
+            print(f"[refund-sweep] {doc.get('id') if isinstance(doc, dict) else '?'}: {exc}")
+            continue
 
 
 async def _auto_refund(context, uid, charge, amount, reason):
     """Record then refund a payment that granted nothing.
 
     Money taken without a grant is never left for manual review
-    when Telegram can simply return it."""
-    existing = store.get("payments", charge) if charge else None
-    if existing and existing.get("status") == "refunded":
+    when Telegram can simply return it.  The atomic claim keeps a
+    concurrent duplicate from overwriting refunded with
+    refund_failed or refunding twice."""
+    state, claim_id = _claim_payment_refund(uid, charge, amount, reason)
+    if state == "refunded":
         return True
-    if existing and existing.get("status") not in (
-            "refund_pending", "refund_failed"):
-        return False  # already granted/recorded: never double-refund
-    doc = dict(existing or {})
-    doc.update({"id": charge, "user_id": uid,
-                "stars": amount, "status": "refund_pending",
-                "reason": reason,
-                "paid_at": doc.get("paid_at") or core.iso(
-                    datetime.now(timezone.utc))})
-    if charge:
-        store.put("payments", charge, doc)
+    if state != "claimed":
+        return False
     refunded = False
     refund = getattr(context.bot, "refund_star_payment", None)
     if refund is not None and charge:
         try:
             await refund(uid, charge)
             refunded = True
-        except Exception:
-            refunded = False
-    doc["status"] = "refunded" if refunded else "refund_failed"
-    if charge:
-        store.put("payments", charge, doc)
+        except Exception as exc:
+            refunded = _already_refunded_error(exc)
+    try:
+        _finalize_payment_refund(charge, claim_id, refunded)
+    except Exception:
+        pass
     try:
         await notify_owners(
             context.bot,
@@ -2836,7 +3017,6 @@ async def _auto_refund(context, uid, charge, amount, reason):
     except Exception:
         pass
     return refunded
-
 
 async def on_pre_checkout(update: Update, context):
     query = update.pre_checkout_query
@@ -2940,18 +3120,72 @@ async def on_successful_payment(update: Update, context):
         parts = unsigned.split(":", 4)
         uid = update.effective_user.id
         charge = payment.telegram_payment_charge_id
-        if store.get("payments", charge):
+        # One atomic transaction: subscription grant + payment
+        # record (+ ban check).  A crash can no longer leave pro
+        # granted with no payment record, which on redelivery
+        # refunded the money while keeping the upgrade.  A legacy
+        # grant is recognised by last_charge_id and backfilled,
+        # never refunded.
+        def _upgrade_fn(current):
+            existing = current.get(("payments", charge))
+            sub = dict(current.get(("subscriptions", str(uid))) or {})
+            if existing:
+                return {}, {"status": "duplicate",
+                            "payment_status": existing.get("status")}
+            if sub.get("last_charge_id") == charge:
+                return {("payments", charge): {
+                    "id": charge, "user_id": uid, "type": "upgrade",
+                    "plan": sub.get("plan"),
+                    "stars": payment.total_amount,
+                    "paid_at": core.iso(
+                        datetime.now(timezone.utc))}}, \
+                    {"status": "duplicate", "payment_status": None}
+            user = current.get(("users", str(uid))) or {}
+            upgrade = core.prorated_upgrade(sub, parts[1]) \
+                if len(parts) == 5 else None
+            if core.safe_bool(user.get("banned")) and uid not in OWNER_IDS:
+                reason = "banned"
+            elif not upgrade or core.safe_int(parts[2]) != uid \
+                    or core.safe_int(parts[3]) != upgrade["amount"] \
+                    or parts[4] != upgrade["expiry"] \
+                    or payment.total_amount != upgrade["amount"] \
+                    or payment.currency != "XTR":
+                reason = "upgrade_mismatch"
+            else:
+                reason = None
+            if reason:
+                return {("payments", charge): {
+                    "id": charge, "user_id": uid, "type": "upgrade",
+                    "plan": parts[1] if len(parts) > 1 else None,
+                    "stars": payment.total_amount,
+                    "status": "refund_pending", "reason": reason,
+                    "paid_at": core.iso(
+                        datetime.now(timezone.utc))}}, \
+                    {"status": "refund_pending", "reason": reason}
+            sub["plan"] = parts[1]
+            sub["last_charge_id"] = charge
+            sub["user_id"] = uid
+            return {("subscriptions", str(uid)): sub,
+                    ("payments", charge): {
+                        "id": charge, "user_id": uid,
+                        "type": "upgrade", "plan": parts[1],
+                        "stars": payment.total_amount,
+                        "paid_at": core.iso(
+                            datetime.now(timezone.utc))}}, \
+                {"status": "granted"}
+        result = _store_transact(
+            [("payments", charge), ("subscriptions", str(uid)),
+             ("users", str(uid))], _upgrade_fn)
+        if result["status"] == "duplicate":
+            if result.get("payment_status") in (
+                    "refund_pending", "refund_failed"):
+                await _refund_pending(
+                    context, uid, charge, payment.total_amount)
             await show_plans(update, context)
             return
-        upgrade = core.prorated_upgrade(
-            subscription(uid), parts[1]) if len(parts) == 5 else None
-        if not upgrade or core.safe_int(parts[2]) != uid \
-                or core.safe_int(parts[3]) != upgrade["amount"] \
-                or payment.total_amount != upgrade["amount"] \
-                or payment.currency != "XTR":
-            refunded = await _auto_refund(
-                context, uid, charge, payment.total_amount,
-                "upgrade_mismatch")
+        if result["status"] == "refund_pending":
+            refunded = await _refund_pending(
+                context, uid, charge, payment.total_amount)
             await render(update, context,
                          "تغير حساب الترقية، و"
                          + ("تم استرداد نجومك تلقائيًا."
@@ -2959,14 +3193,6 @@ async def on_successful_payment(update: Update, context):
                             "سجلنا الدفع للمراجعة والاسترداد."),
                          reply_markup=BACK, fresh=True)
             return
-        sub = subscription(uid) or {}
-        sub["plan"] = parts[1]
-        sub["last_charge_id"] = charge
-        store.put("subscriptions", str(uid), sub)
-        store.put("payments", charge, {
-            "id": charge, "user_id": uid, "type": "upgrade",
-            "plan": parts[1], "stars": payment.total_amount,
-            "paid_at": core.iso(datetime.now(timezone.utc))})
         tg = update.effective_user
         handle = (f" @{_alert_label(tg.username, '')}"
                   if getattr(tg, "username", "") else "")
@@ -2999,10 +3225,10 @@ async def on_successful_payment(update: Update, context):
                 or core.safe_int(parts[2]) != uid \
                 or core.safe_int(parts[3]) != info["stars"] \
                 or payment.total_amount != info["stars"] \
-                or payment.currency != "XTR":
+                or payment.currency != "XTR" or is_banned(uid):
             refunded = await _auto_refund(
                 context, uid, charge, payment.total_amount,
-                "gift_mismatch")
+                "banned" if is_banned(uid) else "gift_mismatch")
             await render(update, context,
                          "دفعة الهدية لا تطابق الفاتورة، و"
                          + ("تم استرداد نجومك تلقائيًا."
@@ -3012,11 +3238,70 @@ async def on_successful_payment(update: Update, context):
             return
         import secrets as _secrets
         code = "GIFT-" + _secrets.token_hex(10).upper()
-        store.put("gift_codes", code, {
-            "id": code, "plan": parts[1], "buyer": uid,
-            "charge_id": charge, "amount": payment.total_amount,
-            "redeemed_by": None,
-            "at": core.iso(datetime.now(timezone.utc))})
+        # Gift code + payment record + ban check in one
+        # transaction: a duplicate delivery finds the same code
+        # through the payment record instead of minting a second
+        # gift, and a ban landing after pre-checkout still refunds.
+        def _gift_fn(current):
+            payment_doc = current.get(("payments", charge))
+            if payment_doc:
+                return {}, {"status": "duplicate",
+                            "code": payment_doc.get("gift_code"),
+                            "payment_status":
+                                payment_doc.get("status")}
+            user = current.get(("users", str(uid))) or {}
+            if core.safe_bool(user.get("banned")) \
+                    and uid not in OWNER_IDS:
+                return {("payments", charge): {
+                    "id": charge, "user_id": uid, "type": "gift",
+                    "plan": parts[1],
+                    "stars": payment.total_amount,
+                    "status": "refund_pending", "reason": "banned",
+                    "paid_at": core.iso(
+                        datetime.now(timezone.utc))}}, \
+                    {"status": "refund_pending"}
+            if current.get(("gift_codes", code)):
+                return {}, {"status": "duplicate", "code": code,
+                            "payment_status": None}
+            return {("gift_codes", code): {
+                        "id": code, "plan": parts[1], "buyer": uid,
+                        "charge_id": charge,
+                        "amount": payment.total_amount,
+                        "redeemed_by": None,
+                        "at": core.iso(datetime.now(timezone.utc))},
+                    ("payments", charge): {
+                        "id": charge, "user_id": uid,
+                        "type": "gift", "plan": parts[1],
+                        "gift_code": code,
+                        "stars": payment.total_amount,
+                        "paid_at": core.iso(
+                            datetime.now(timezone.utc))}}, \
+                {"status": "granted", "code": code}
+        result = _store_transact(
+            [("payments", charge), ("gift_codes", code),
+             ("users", str(uid))], _gift_fn)
+        if result["status"] == "refund_pending":
+            refunded = await _refund_pending(
+                context, uid, charge, payment.total_amount)
+            await render(update, context,
+                         "ما تم إصدار الهدية، و"
+                         + ("تم استرداد نجومك تلقائيًا."
+                            if refunded else
+                            "سجلنا الدفع للمراجعة والاسترداد."),
+                         reply_markup=BACK, fresh=True)
+            return
+        if result["status"] == "duplicate":
+            if result.get("payment_status") in (
+                    "refund_pending", "refund_failed"):
+                await _refund_pending(
+                    context, uid, charge, payment.total_amount)
+                await show_plans(update, context)
+            else:
+                await render(update, context,
+                             f"كود هديتك: {result.get('code')}",
+                             reply_markup=BACK, fresh=True)
+            return
+        code = result["code"]
         tg = update.effective_user
         handle = (f" @{_alert_label(tg.username, '')}"
                   if getattr(tg, "username", "") else "")
@@ -3039,14 +3324,20 @@ async def on_successful_payment(update: Update, context):
             await show_plans(update, context)
             return
         parts = unsigned.split(":")
-        if len(parts) != 3 or core.safe_int(parts[1]) != uid \
+        # A hidden setup service (or a ban after pre-checkout)
+        # refunds instead of accepting money for a service that
+        # is not on sale.
+        if not core.SETUP_SERVICE_VISIBLE or is_banned(uid) \
+                or len(parts) != 3 or core.safe_int(parts[1]) != uid \
                 or core.safe_int(parts[2]) \
                 != core.SETUP_SERVICE_STARS \
                 or payment.total_amount != core.SETUP_SERVICE_STARS \
                 or payment.currency != "XTR":
             refunded = await _auto_refund(
                 context, uid, charge, payment.total_amount,
-                "setup_mismatch")
+                "setup_hidden" if not core.SETUP_SERVICE_VISIBLE
+                else "banned" if is_banned(uid)
+                else "setup_mismatch")
             await render(update, context,
                          "دفعة الإعداد لا تطابق الفاتورة، و"
                          + ("تم استرداد نجومك تلقائيًا."
@@ -3091,10 +3382,24 @@ async def on_successful_payment(update: Update, context):
                             "سجلنا الدفع للمراجعة والاسترداد."),
                          reply_markup=BACK, fresh=True)
             return
-        try:
-            deal, fresh = ads_market.mark_paid(
-                deal, uid, payment.total_amount, charge)
-        except ValueError:
+        def _mark_paid_fn(current):
+            fresh_deal = current.get(("ad_deals", deal["id"]))
+            if not fresh_deal:
+                return {}, (None, False)
+            candidate = {**fresh_deal,
+                         "history": list(fresh_deal.get("history")
+                                         or [])}
+            try:
+                marked, is_fresh = ads_market.mark_paid(
+                    candidate, uid, payment.total_amount, charge)
+            except ValueError:
+                return {}, (None, False)
+            if not is_fresh:
+                return {}, (fresh_deal, False)
+            return {("ad_deals", deal["id"]): marked}, (marked, True)
+        deal, fresh = _store_transact(
+            [("ad_deals", deal["id"])], _mark_paid_fn)
+        if not deal:
             refunded = await _auto_refund(
                 context, uid, charge, payment.total_amount,
                 "admarket_mismatch")
@@ -3105,16 +3410,44 @@ async def on_successful_payment(update: Update, context):
                             "سجلنا الدفع للمراجعة والاسترداد."),
                          reply_markup=BACK, fresh=True)
             return
-        store.put("ad_deals", deal["id"], deal)
+        if deal.get("status") in (
+                "refund_pending", "refund_failed",
+                "refunded_unpublished", "refund_settling"):
+            # Refund intent/state wins over a redelivered payment:
+            # never publish an ad whose money is being returned.
+            await render(update, context,
+                         "هذه الصفقة في مسار الاسترداد، ولن ينشر "
+                         "الإعلان. إن لم يصلك الرد تواصل معنا.",
+                         reply_markup=BACK, fresh=True)
+            return
+        if deal.get("status") in ("publishing",
+                                  "publish_unconfirmed"):
+            await render(update, context,
+                         "استلمت الدفع، ونتيجة النشر قيد التأكد "
+                         "يدويًا؛ لن يعاد نشر الإعلان تلقائيًا.",
+                         reply_markup=BACK, fresh=True)
+            return
         if deal.get("status") == "paid_escrow":
             published = await _publish_ad_deal(context.bot, deal)
             if published:
                 deal = published
             else:
-                await render(update, context,
-                             "استلمت الدفع وحجزته، والنشر "
-                             "يتعاد تلقائيًا؛ إن تعذر نهائيًا "
-                             "يسترد مبلغك كاملًا.",
+                current = store.get("ad_deals", deal["id"]) or {}
+                if current.get("status") in (
+                        "publishing", "publish_unconfirmed"):
+                    text = ("استلمت الدفع، ونتيجة النشر قيد "
+                            "التأكد يدويًا؛ لن يعاد نشر الإعلان "
+                            "تلقائيًا.")
+                elif current.get("status") in (
+                        "refund_pending", "refund_failed",
+                        "refunded_unpublished"):
+                    text = ("تعذر نشر إعلانك، والمبلغ في مسار "
+                            "الاسترداد الكامل.")
+                else:
+                    text = ("استلمت الدفع وحجزته، والنشر "
+                            "يتعاد تلقائيًا؛ إن تعذر نهائيًا "
+                            "يسترد مبلغك كاملًا.")
+                await render(update, context, text,
                              reply_markup=BACK, fresh=True)
                 return
             fresh = True
@@ -3174,6 +3507,16 @@ async def on_successful_payment(update: Update, context):
         days=365 if parsed.get("period") == "year"
         else core.SUBSCRIPTION_DAYS)
     if result["status"] == "duplicate":
+        if result.get("payment_status") in (
+                "refund_pending", "refund_failed"):
+            refunded = await _refund_pending(
+                context, uid, charge, payment.total_amount)
+            await render(update, context,
+                         "ما تم تفعيل الاشتراك، و"
+                         + ("تم استرداد نجومك." if refunded else
+                            "سجلنا الدفع للمراجعة والاسترداد."),
+                         reply_markup=BACK, fresh=True)
+            return
         await show_plans(update, context)
         return
     if result["status"] == "refund_pending":
@@ -3366,27 +3709,27 @@ async def buy_addon(update, context, addon_key: str):
     uid = update.effective_user.id
     lang = user_language(uid)
     info = core.ADDONS.get(addon_key)
-    if not info or is_unlimited(uid):
+    if not info or is_unlimited(uid) or is_banned(uid):
         await show_plans(update, context)
         return
     applied = applied_discount(context, uid, f"addon:{addon_key}")
     if applied and applied[1] == 0:
-        charge = core.new_id("codefree_")
+        # Same atomic path as a paid pack (code consumption +
+        # grant + payment record + ban check in one transaction),
+        # with a charge id kept in the session so a re-tap is a
+        # duplicate, never a second free grant.
         code = applied[0]
-        updated, consumed = core.redeem_discount(
-            code, uid, f"addon:{addon_key}", info["stars"], 0, charge)
-        if not consumed:
-            await show_plans(update, context)
-            return
-        store.put("discount_codes", code["code"], updated)
-        grant_addon(uid, addon_key, charge)
-        store.put("payments", charge, {
-            "id": charge, "user_id": uid, "addon": addon_key,
-            "stars": 0, "manual": True, "type": "discount_free",
-            "discount_code": code["code"],
-            "price_before": info["stars"],
-            "paid_at": core.iso(datetime.now(timezone.utc))})
-        context.user_data.pop("discount", None)
+        charge = context.user_data.setdefault(
+            f"free_addon_charge:{addon_key}:{code['code']}",
+            core.new_id("codefree_"))
+        result = _process_payment(
+            uid, getattr(update.effective_user, "username", "") or "",
+            charge, 0, code["code"], f"addon:{addon_key}",
+            info["stars"], "addon", addon_key)
+        if result["status"] in ("granted", "duplicate"):
+            context.user_data.pop(
+                f"free_addon_charge:{addon_key}:{code['code']}", None)
+            context.user_data.pop("discount", None)
         await show_plans(update, context)
         return
     amount = applied[1] if applied else info["stars"]
@@ -3436,6 +3779,16 @@ async def on_addon_payment(update, context, parsed, payment):
         f"addon:{parsed['addon']}", info["stars"], "addon",
         parsed["addon"])
     if result["status"] == "duplicate":
+        if result.get("payment_status") in (
+                "refund_pending", "refund_failed"):
+            refunded = await _refund_pending(
+                context, uid, charge, payment.total_amount)
+            await render(update, context,
+                         "ما تمت إضافة الباقة، و"
+                         + ("تم استرداد نجومك." if refunded else
+                            "سجلنا الدفع للمراجعة والاسترداد."),
+                         reply_markup=BACK, fresh=True)
+            return
         await show_plans(update, context)
         return
     if result["status"] == "refund_pending":
@@ -4796,7 +5149,14 @@ async def _do_owner_broadcast_locked(update, context):
             await context.bot.send_message(uid, text)
             sent += 1
         except RetryAfter as exc:
-            await asyncio.sleep(float(exc.retry_after) + 1)
+            if _retry_after_raw(exc) > MAX_INLINE_RETRY_AFTER:
+                print(f"[broadcast] flood-wait "
+                      f"{_retry_after_raw(exc):.0f}s for {uid}; "
+                      "not parking the broadcast, counted failed")
+                failed += 1
+                continue
+            await asyncio.sleep(
+                _retry_after_seconds(exc, MAX_INLINE_RETRY_AFTER) + 1)
             try:
                 await context.bot.send_message(uid, text)
                 sent += 1
@@ -4881,7 +5241,13 @@ async def notify_owners(bot, text: str, kind: str,
         try:
             await bot.send_message(uid, text)
         except RetryAfter as exc:
-            await asyncio.sleep(float(exc.retry_after) + 1)
+            if _retry_after_raw(exc) > MAX_INLINE_RETRY_AFTER:
+                print(f"[notify] flood-wait "
+                      f"{_retry_after_raw(exc):.0f}s for {uid}; "
+                      "alert skipped, not parked")
+                continue
+            await asyncio.sleep(
+                _retry_after_seconds(exc, MAX_INLINE_RETRY_AFTER) + 1)
             try:
                 await bot.send_message(uid, text)
             except TelegramError:
@@ -5433,6 +5799,12 @@ async def confirm_referral_payout(update, context, raw: str,
     remaining = core.referral_stats(code)["commission_remaining"]
     if amount <= 0 or amount > remaining:
         return await show_referral_payout(update, context, raw)
+    # The payout id is minted here, at confirmation, and saved in
+    # the session: re-tapping the confirm button reuses it and
+    # records nothing twice.  A new confirmation (a genuinely new
+    # payout, even for the same amount) mints a fresh id.
+    context.user_data[f"ref_payout_id:{code['code']}:{amount}"] = \
+        core.new_id("commission_")
     await render(update, context,
                  f"تأكيد تسجيل دفع {amount} نجمة لصاحب الكود "
                  f"{code['code']}؟\nالمتبقي قبل الدفع: {remaining} نجمة",
@@ -5452,11 +5824,28 @@ async def do_referral_payout(update, context, raw: str, amount: int):
     code = get_discount_code(raw)
     if not code or not code.get("referral"):
         return await show_owner_marketers(update, context)
-    updated, payout = core.record_commission_payout(
-        code, amount, core.new_id("commission_"))
+    # Deterministic for this confirmation: the id saved by
+    # confirm_referral_payout (kept after success, so a re-tap is
+    # a duplicate).  Recorded atomically on the fresh code doc so
+    # a concurrent sale/payout is never overwritten.
+    payout_id = context.user_data.setdefault(
+        f"ref_payout_id:{code['code']}:{amount}",
+        core.new_id("commission_"))
+
+    def _payout_fn(current):
+        fresh = current.get(("discount_codes", code["code"]))
+        if not fresh or not fresh.get("referral"):
+            return {}, None
+        updated, payout = core.record_commission_payout(
+            fresh, amount, payout_id)
+        if not payout:
+            return {}, None
+        return {("discount_codes", code["code"]): updated}, payout
+
+    payout = _store_transact(
+        [("discount_codes", code["code"])], _payout_fn)
     if not payout:
         return await show_referral_payout(update, context, raw)
-    store.put("discount_codes", code["code"], updated)
     await show_owner_code_detail(
         update, context, raw,
         notice=f"سجلت دفع عمولة {amount} نجمة.")
@@ -6668,12 +7057,14 @@ async def owner_backup(update, context):
     import json as _json
     snap = await owner_snapshot()
     data = {k: v for k, v in snap["collections"].items()}
-    payload = _json.dumps(data, ensure_ascii=False, default=str)
+    payload = _json.dumps(data, ensure_ascii=False, default=str,
+                          separators=(",", ":"))
     await context.bot.send_document(
         update.effective_chat.id,
-        document=io.BytesIO(payload.encode("utf-8")),
-        filename=f"bot-backup-{datetime.now():%Y%m%d-%H%M}.json",
-        caption="نسخة احتياطية عند الطلب. فيها بيانات مستخدمين، "
+        document=io.BytesIO(gzip.compress(
+            payload.encode("utf-8"), compresslevel=6, mtime=0)),
+        filename=f"bot-backup-{datetime.now():%Y%m%d-%H%M}.json.gz",
+        caption="نسخة احتياطية مضغوطة عند الطلب. فيها بيانات مستخدمين، "
                 "احفظها في مكان آمن ولا تشاركها.")
     _owner_log("نسخة احتياطية")
     await render(update, context, "أرسلت النسخة الاحتياطية فوق.",
@@ -14330,41 +14721,69 @@ async def ai_bulk_execute(update, context, plan):
 
 
 def compare_channels_rows(uid: int) -> list[dict]:
-    """Own channels ranked by activity, real stored data only."""
-    rows = []
+    """Own channels ranked by activity, real stored data only.
+
+    One group-by pass over posts and one over reactions. The old
+    version rescanned every post per channel and re-listed (and
+    deep-copied) all reactions per channel: O(channels x all data),
+    ~5.9s at Teams scale.
+    """
+    channels = own_channels_all(uid)
     now = datetime.now(timezone.utc)
-    for channel in own_channels_all(uid):
-        mine = [x for x in _tap_list("posts")
-                if x.get("created_by") == uid
-                and (x.get("channel_doc") == channel["id"]
-                     or x.get("channel_id")
-                     == channel.get("chat_id"))]
-        published = [x for x in mine
-                     if x.get("status") == "published"]
-        def since(days):
-            return sum(
-                1 for x in published
-                if (core.parse_iso(x.get("published_at")
-                                   or x.get("scheduled_at"))
-                    or now) >= now - timedelta(days=days))
+    week_ago = now - timedelta(days=7)
+    month_ago = now - timedelta(days=30)
+    rows = []
+    by_doc, by_chat = {}, {}
+    for index, channel in enumerate(channels):
         history = [h.get("subscribers") for h in
                    (channel.get("stats_history") or [])
                    if isinstance(h.get("subscribers"), int)]
-        reactions = sum(
-            core.safe_int(r.get("total") or 0)
-            for r in store.list("reactions")
-            if r.get("chat_id") == channel.get("chat_id"))
         rows.append({
             "title": channel.get("title") or "قناة",
             "subscribers": history[-1] if history else None,
-            "published_7": since(7), "published_30": since(30),
-            "published_total": len(published),
-            "pending": sum(1 for x in mine
-                           if x.get("status") == "pending"),
-            "failed": sum(1 for x in mine
-                          if x.get("status") == "failed"),
-            "reactions": reactions,
+            "published_7": 0, "published_30": 0,
+            "published_total": 0, "pending": 0, "failed": 0,
+            "reactions": 0,
         })
+        by_doc.setdefault(channel.get("id"), []).append(index)
+        by_chat.setdefault(channel.get("chat_id"), []).append(index)
+    for post in _tap_list("posts"):
+        if post.get("created_by") != uid:
+            continue
+        # A post matched a channel by doc id OR chat id before;
+        # keep both, including counting it for two channels when
+        # the two keys disagree.
+        targets = set(by_doc.get(post.get("channel_doc"), ()))
+        targets.update(by_chat.get(post.get("channel_id"), ()))
+        if not targets:
+            continue
+        status = post.get("status")
+        when = None
+        if status == "published":
+            when = (core.parse_iso(post.get("published_at")
+                                   or post.get("scheduled_at"))
+                    or now)
+        for index in targets:
+            row = rows[index]
+            if status == "published":
+                row["published_total"] += 1
+                if when >= week_ago:
+                    row["published_7"] += 1
+                if when >= month_ago:
+                    row["published_30"] += 1
+            elif status == "pending":
+                row["pending"] += 1
+            elif status == "failed":
+                row["failed"] += 1
+    reactions_by_chat = {}
+    for reaction in store.list("reactions"):
+        chat_id = reaction.get("chat_id")
+        reactions_by_chat[chat_id] = (
+            reactions_by_chat.get(chat_id, 0)
+            + core.safe_int(reaction.get("total") or 0))
+    for channel, row in zip(channels, rows):
+        row["reactions"] = reactions_by_chat.get(
+            channel.get("chat_id"), 0)
     rows.sort(key=lambda r: (r["published_30"], r["pending"],
                              r["reactions"]), reverse=True)
     return rows
@@ -15871,18 +16290,51 @@ async def ai_captions_confirm(update, context):
 
 # ------------------------------------------------- trash (7 days)
 def trash_posts(posts: list[dict], user_id: int) -> int:
+    """Move posts to the 7-day trash in batched writes.
+
+    Was 3 sequential writes per post (staff log + trash put + post
+    delete), so trashing a Teams-scale selection meant thousands of
+    round-trips. Now: one put_many, one delete_many, and one
+    aggregated staff-log entry per channel (a single post keeps the
+    exact old log wording). Trash is written before posts are
+    deleted, so a failure mid-way duplicates, never loses.
+    """
+    if not posts:
+        return 0
     now = datetime.now(timezone.utc)
+    unique, seen = [], set()
     for post in posts:
-        _ch = store.get("channels", post.get("channel_doc", ""))
-        if _ch:
-            jabal_actions.log_staff(
-                bot_module(), _ch, user_id, "حذف مجدول",
-                f"حذف منشور مجدول من {post.get('channel_title')}")
-        store.put("trash", post["id"], {
-            **post, "trashed_by": user_id,
-            "deleted_at": core.iso(now),
-            "purge_at": core.iso(now + timedelta(days=7))})
-        store.delete("posts", post["id"])
+        if post["id"] not in seen:
+            seen.add(post["id"])
+            unique.append(post)
+    store.put_many("trash", [{
+        **post, "trashed_by": user_id,
+        "deleted_at": core.iso(now),
+        "purge_at": core.iso(now + timedelta(days=7))}
+        for post in unique])
+    store.delete_many("posts", [post["id"] for post in unique])
+    channels, groups = {}, {}
+    for post in unique:
+        doc_id = post.get("channel_doc", "")
+        if doc_id not in channels:
+            channels[doc_id] = store.get("channels", doc_id)
+        if channels[doc_id]:
+            key = (doc_id, post.get("channel_title"))
+            groups[key] = groups.get(key, 0) + 1
+    logs = []
+    for (doc_id, title), count in groups.items():
+        channel = channels[doc_id]
+        detail = (f"حذف منشور مجدول من {title}" if count == 1 else
+                  f"حذف {count} منشور مجدول من {title}")
+        logs.append({
+            "id": core.new_id("slog_"),
+            "channel_doc": channel.get("id"),
+            "chat_id": channel.get("chat_id"),
+            "channel_title": channel.get("title") or "",
+            "actor_id": user_id, "action": "حذف مجدول",
+            "detail": detail[:300], "at": core.iso(now)})
+    if logs:
+        store.put_many("staff_log", logs)
     return len(posts)
 
 
@@ -18163,10 +18615,20 @@ def _success_rate(published: int, failed: int) -> str:
     return f"{published * 100 // done}%"
 
 
-def format_stats(stats: dict, channels: list[dict],
-                 subscribers: dict | None = None,
-                 tz_name: str = TZ_NAME) -> str:
-    """Neat statistics: totals first, then one block per channel."""
+STATS_PAGE_BUDGET = 3400  # chars per page, under the 3500 cut
+
+
+def format_stats_page(stats: dict, channels: list[dict],
+                      subscribers: dict | None = None,
+                      tz_name: str = TZ_NAME,
+                      page: int = 1) -> dict:
+    """One statistics page: totals first, then channel blocks.
+
+    Channel blocks are packed greedily into pages that fit the
+    budget, so at 25 channels nothing is silently cut by a [:3500]
+    slice: every channel is reachable through the page buttons and
+    the footer says which slice is shown.
+    """
     subscribers = subscribers or {}
     buckets = [stats["channels"].get(str(ch["chat_id"]), {})
                for ch in channels]
@@ -18176,7 +18638,7 @@ def format_stats(stats: dict, channels: list[dict],
                 if b.get("last_published")), default=None)
     nxt = min((b.get("next_scheduled") for b in buckets
                if b.get("next_scheduled")), default=None)
-    lines = [
+    header = [
         "الإحصائيات",
         "",
         f"الإجمالي ({len(channels)} قناة)",
@@ -18190,15 +18652,16 @@ def format_stats(stats: dict, channels: list[dict],
         f"{core.format_dt(nxt, tz_name) if nxt else 'لا يوجد'}",
     ]
     if not channels:
-        lines += ["", "ما عندك قنوات بعد. أضف قناة من «القنوات» "
-                      "وبعدها تظهر إحصائياتها هنا."]
-        return "\n".join(lines)
-    lines += ["", "حسب القناة"]
+        header += ["", "ما عندك قنوات بعد. أضف قناة من «القنوات» "
+                       "وبعدها تظهر إحصائياتها هنا."]
+        return {"text": "\n".join(header), "page": 1, "pages": 1,
+                "shown": (0, 0), "total_channels": 0}
+    blocks = []
     for i, (ch, b) in enumerate(zip(channels, buckets), start=1):
         title = core.strip_emojis(ch.get("title") or "قناة") or "قناة"
         state = " (موقوفة مؤقتًا)" if ch.get("paused") else ""
         subs = subscribers.get(str(ch["chat_id"]))
-        lines += [
+        blocks.append("\n".join([
             "",
             f"{i}. {title}{state}",
             f"المشتركون: {subs if subs is not None else 'غير متاح'}"
@@ -18212,22 +18675,72 @@ def format_stats(stats: dict, channels: list[dict],
             f"{core.format_dt(b.get('last_published'), tz_name) if b.get('last_published') else 'لا يوجد بعد'}"
             f" | الأقرب: "
             f"{core.format_dt(b.get('next_scheduled'), tz_name) if b.get('next_scheduled') else 'لا يوجد'}",
-        ]
-    return "\n".join(lines)
+        ]))
+    head = "\n".join(header + ["", "حسب القناة"])
+    # Reserve room for the page footer when packing.
+    budget = STATS_PAGE_BUDGET - len(head) - 60
+    pages, current, used = [], [], 0
+    for block in blocks:
+        if current and used + len(block) > budget:
+            pages.append(current)
+            current, used = [], 0
+        current.append(block)
+        used += len(block)
+    if current:
+        pages.append(current)
+    page = min(max(1, int(page or 1)), len(pages))
+    shown_blocks = pages[page - 1]
+    start_at = sum(len(pg) for pg in pages[:page - 1])
+    text = head + "".join(shown_blocks)
+    if len(pages) > 1:
+        text += (f"\n\nصفحة {page} من {len(pages)} | القنوات "
+                 f"{start_at + 1}–{start_at + len(shown_blocks)} "
+                 f"من {len(channels)}")
+    return {"text": text, "page": page, "pages": len(pages),
+            "shown": (start_at + 1, start_at + len(shown_blocks)),
+            "total_channels": len(channels)}
 
 
-def stats_menu(settings: dict | None = None) -> InlineKeyboardMarkup:
+def format_stats(stats: dict, channels: list[dict],
+                 subscribers: dict | None = None,
+                 tz_name: str = TZ_NAME) -> str:
+    """Neat statistics: totals first, then one block per channel.
+
+    First page only when channels overflow one page; the footer
+    states the slice instead of cutting silently (show_stats adds
+    the page buttons).
+    """
+    return format_stats_page(stats, channels, subscribers,
+                             tz_name)["text"]
+
+
+def stats_menu(settings: dict | None = None, page: int = 1,
+               pages: int = 1) -> InlineKeyboardMarkup:
     """Statistics-only actions under /stats.
 
     No subscription, help, settings, log, channels, or scheduled-post
     buttons here; each of those lives in its own command/screen.
+    Page buttons appear only when channels overflow one page.
     """
     settings = settings or dict(DEFAULT_USER_SETTINGS)
     rows = [
         [InlineKeyboardButton("تحديث الإحصائيات",
                               callback_data="stats")],
-        [InlineKeyboardButton("الرجوع", callback_data="home")],
     ]
+    if pages > 1:
+        nav = []
+        if page > 1:
+            nav.append(InlineKeyboardButton(
+                "السابق", callback_data=f"stats_page:{page - 1}"))
+        nav.append(InlineKeyboardButton(
+            f"صفحة {page} من {pages}",
+            callback_data="stats_page:current"))
+        if page < pages:
+            nav.append(InlineKeyboardButton(
+                "التالي", callback_data=f"stats_page:{page + 1}"))
+        rows.append(nav)
+    rows.append([InlineKeyboardButton("الرجوع",
+                                      callback_data="home")])
     return reflow_markup(InlineKeyboardMarkup(rows),
                          settings.get("appearance_layout", "balanced"))
 
@@ -18263,9 +18776,15 @@ async def show_stats(update: Update, context):
     stats = core.compute_stats(posts_for(uid), store.list("logs"),
                                my_channels)
     subscribers = await subscriber_counts(context, my_channels)
-    await render(update, context,
-                 format_stats(stats, my_channels, subscribers, user_timezone(uid))[:3500],
-                 reply_markup=stats_menu(settings),
+    if update.callback_query is None:
+        context.user_data["stats_page"] = 1
+    result = format_stats_page(
+        stats, my_channels, subscribers, user_timezone(uid),
+        page=int(context.user_data.get("stats_page", 1) or 1))
+    context.user_data["stats_page"] = result["page"]
+    await render(update, context, result["text"],
+                 reply_markup=stats_menu(settings, result["page"],
+                                         result["pages"]),
                  fresh=update.callback_query is None)
 
 
@@ -18473,38 +18992,20 @@ async def show_roles(update: Update, context, notice: str = ""):
         "اضغط اسم لحذفه.", reply_markup=InlineKeyboardMarkup(rows))
 
 
-_BACKUP_SECRET_KEY_RE = re.compile(
-    r"token|secret|password|passwd|pwd|api_?key|gemini_?key"
-    r"|credential|authorization|(^|_)auth($|_)|private_?key"
-    r"|session|cookie|bearer",
-    re.IGNORECASE)
-
-
-def _strip_backup_secrets(value, depth=0):
-    """Drop secret fields/values from a backup at any depth.
-
-    Defence in depth on export AND restore (sim1000): fields like
-    gemini_key/key/pwd and secret-shaped values hiding under an
-    innocuous key («note») never leave in a backup file and are
-    never written back by a restore."""
-    if depth > 30:
-        return None
-    if isinstance(value, dict):
-        return {k: _strip_backup_secrets(v, depth + 1)
-                for k, v in value.items()
-                if str(k).lower() not in ("key", "pwd")
-                and not _BACKUP_SECRET_KEY_RE.search(str(k))}
-    if isinstance(value, list):
-        return [_strip_backup_secrets(v, depth + 1) for v in value]
-    if isinstance(value, str):
-        return ai_assistant.scrub_secrets(value)
-    return value
+def _backup_scrub_values():
+    """The bot's own live API keys, scrubbed from backups by exact
+    value (one replace over the serialized text in core)."""
+    return (ai_assistant.api_key(), ai_assistant.second_api_key())
 
 
 def backup_bytes() -> bytes:
+    """Gzip-compressed backup. Secret stripping happens once, in
+    core.make_backup; the old path stripped the whole tree twice
+    more (bot._strip_backup_secrets + scrub_secrets per string)
+    and shipped indented JSON, ~32 MB / ~20 s at Teams scale."""
     data = {name: store.list(name) for name in core.BACKUP_COLLECTIONS}
-    payload = _strip_backup_secrets(core.make_backup(data))
-    return json.dumps(payload, ensure_ascii=False, indent=2).encode()
+    return core.encode_backup(core.make_backup(data),
+                              _backup_scrub_values())
 
 
 async def send_backup(update: Update, context,
@@ -18513,8 +19014,8 @@ async def send_backup(update: Update, context,
     await context.bot.send_document(
         update.effective_chat.id,
         document=io.BytesIO(raw),
-        filename=f"automation-backup-{datetime.now():%Y%m%d-%H%M}.json",
-        caption="نسخة احتياطية (قنوات/قوالب/مجدولة/وسائط/صلاحيات). "
+        filename=f"automation-backup-{datetime.now():%Y%m%d-%H%M}.json.gz",
+        caption="نسخة احتياطية مضغوطة (قنوات/قوالب/مجدولة/وسائط). "
                 "للاستعادة: من الإعدادات ثم نسخة احتياطية، أو /restore.")
     await render(update, context,
                  "أرسلت النسخة الاحتياطية في الملف اللي فوق.",
@@ -18530,23 +19031,24 @@ async def restore_backup(update: Update, context):
         return
     doc = update.message.document
     if not doc:
-        await render(update, context, "أرسل ملف النسخة الاحتياطية JSON.",
+        await render(update, context,
+                     "أرسل ملف النسخة الاحتياطية (JSON أو JSON.GZ).",
                      reply_markup=BACK)
         return
-    if (doc.file_size or 0) > 20_000_000:
+    if (doc.file_size or 0) > core.BACKUP_MAX_COMPRESSED_BYTES:
         await render(update, context, "ملف النسخة أكبر من 20 ميجا.",
                      reply_markup=BACK)
         return
     tg_file = await doc.get_file()
-    raw = bytes(await tg_file.download_as_bytearray())[:20_000_001]
-    if len(raw) > 20_000_000:
-        await render(update, context, "ملف النسخة أكبر من 20 ميجا.",
-                     reply_markup=BACK)
-        return
+    raw = bytes(await tg_file.download_as_bytearray())[
+        :core.BACKUP_MAX_COMPRESSED_BYTES + 1]
     try:
-        clean = _strip_backup_secrets(
-            core.validate_backup(json.loads(raw.decode("utf-8"))))
-    except (ValueError, UnicodeDecodeError) as exc:
+        # Accepts gzip and legacy plain JSON; compressed and
+        # decompressed caps enforced in core (zip-bomb bound), and
+        # secrets are stripped in that same single pass.
+        clean = await asyncio.to_thread(
+            core.parse_backup_bytes, raw, _backup_scrub_values())
+    except ValueError as exc:
         await render(update, context, f"{exc}", reply_markup=BACK)
         return
     counts = {}
@@ -18854,10 +19356,38 @@ async def _publish_post_inner(app: Application, post: dict) -> bool:
                 post["channel_id"], content["file_id"], caption=caption,
                 reply_markup=markup)
     except RetryAfter as exc:
-        post["status"] = "pending"  # Telegram refused: nothing was sent
+        # Telegram refused: nothing was sent.  The wait is capped
+        # at an hour; a longer flood-wait counts as an attempt so
+        # the post eventually fails loudly instead of retrying
+        # forever at a time Telegram never promised.
+        post["status"] = "pending"
         post["next_retry_at"] = core.iso(
-            datetime.now(timezone.utc)
-            + timedelta(seconds=float(exc.retry_after) + 1))
+            datetime.now(timezone.utc) + timedelta(
+                seconds=_retry_after_seconds(
+                    exc, MAX_POST_RETRY_AFTER) + 1))
+        if _retry_after_raw(exc) > MAX_POST_RETRY_AFTER:
+            post["attempts"] = int(post.get("attempts", 0)) + 1
+            print(f"[publish] flood-wait "
+                  f"{_retry_after_raw(exc):.0f}s for "
+                  f"{post['id']}; retry capped at "
+                  f"{MAX_POST_RETRY_AFTER}s, attempt "
+                  f"{post['attempts']}/{MAX_ATTEMPTS}")
+            if post["attempts"] >= MAX_ATTEMPTS:
+                post["status"] = "failed"
+                store.put("posts", post["id"], post)
+                await alert_admins(
+                    app, f"فشل نشر منشور في "
+                         f"{post.get('channel_title')} بسبب "
+                         f"انتظار طويل من تلجرام "
+                         f"({_retry_after_raw(exc):.0f} ثانية) "
+                         f"بعد {MAX_ATTEMPTS} محاولات.")
+                await notify_creator(
+                    app, post,
+                    f"فشل نشر منشورك في "
+                    f"{post.get('channel_title')} بسبب انتظار "
+                    "طويل من تلجرام. أعد جدولته لاحقًا.",
+                    kind="notify_failure")
+                return False
         store.put("posts", post["id"], post)
         return False
     except TelegramError as exc:
@@ -19059,20 +19589,29 @@ async def publish_due(app: Application):
                 post["scheduled_at"] = core.iso(shifted[post["id"]])
                 post["next_retry_at"] = None
         if changed:
-            store.put("posts", post["id"], post)
+            # One frozen post whose save fails must not stop all
+            # publishing this tick.
+            try:
+                store.put("posts", post["id"], post)
+            except Exception as exc:
+                print(f"[publish_due] frozen-state save failed "
+                      f"for {post.get('id')}: "
+                      f"{type(exc).__name__}: {exc}")
+                continue
     for post in core.due_posts(posts):
-        if post["id"] in frozen:
-            continue
-        _ch = store.get("channels", post.get("channel_doc") or "")
-        if _ch and core.safe_bool(
-                _ch.get("approval_before_publish")) \
-                and not post.get("approved") \
-                and _ch.get("approval_default") != "publish":
-            continue  # held for approval; never publish blind
-        creator = post.get("created_by")
-        if creator and is_banned(core.safe_int(creator, 0)):
-            continue  # stays pending; resumes if unbanned
         try:
+            if post["id"] in frozen:
+                continue
+            _ch = store.get("channels",
+                            post.get("channel_doc") or "")
+            if _ch and core.safe_bool(
+                    _ch.get("approval_before_publish")) \
+                    and not post.get("approved") \
+                    and _ch.get("approval_default") != "publish":
+                continue  # held for approval; never publish blind
+            creator = post.get("created_by")
+            if creator and is_banned(core.safe_int(creator, 0)):
+                continue  # stays pending; resumes if unbanned
             await publish_post(app, post)
         except Exception as exc:  # one malformed post never blocks rest
             print(f"[publish_due] post {post.get('id')} failed: "
@@ -19491,9 +20030,9 @@ async def auto_backup_check(app: Application):
         try:
             await app.bot.send_document(
                 uid, document=io.BytesIO(raw),
-                filename=f"automation-backup-{today}.json",
-                caption="نسخة احتياطية تلقائية يومية "
-                        "(قنوات/قوالب/مجدولة/وسائط/صلاحيات).")
+                filename=f"automation-backup-{today}.json.gz",
+                caption="نسخة احتياطية تلقائية يومية مضغوطة "
+                        "(قنوات/قوالب/مجدولة/وسائط).")
             sent_any = True
         except TelegramError as exc:
             print(f"[auto-backup] {uid}: {exc}")
@@ -22106,6 +22645,11 @@ async def _on_callback_inner(update: Update,
         await show_pending(update, context)
     elif data == "stats":
         await show_stats(update, context)
+    elif data.startswith("stats_page:"):
+        target = data.split(":", 1)[1]
+        if target.isdigit():
+            context.user_data["stats_page"] = int(target)
+        await show_stats(update, context)
     elif data == "log":
         await show_log(update, context)
     elif data.startswith("log_filter:"):
@@ -22406,22 +22950,37 @@ async def _on_message_inner(update: Update,
     if context.user_data.get("state") == "gift_redeem":
         context.user_data.pop("state", None)
         code = (msg.text or "").strip().upper()
-        doc = store.get("gift_codes", code)
-        if not doc or doc.get("redeemed_by") \
-                or doc.get("plan") not in core.PLANS \
-                or doc.get("plan") == "free":
+        # Consume + grant (+ ban check) in one transaction: a
+        # crash or a second redeemer can never burn the gift
+        # without the subscription, or grant it twice.
+        def _redeem_fn(current):
+            gift = current.get(("gift_codes", code))
+            user = current.get(("users", str(uid))) or {}
+            if not gift or gift.get("redeemed_by") \
+                    or gift.get("plan") not in core.PLANS \
+                    or gift.get("plan") == "free" \
+                    or (core.safe_bool(user.get("banned"))
+                        and uid not in OWNER_IDS):
+                return {}, None
+            gift = dict(gift)
+            gift["redeemed_by"] = uid
+            gift["redeemed_at"] = core.iso(
+                datetime.now(timezone.utc))
+            sub = core.apply_payment(
+                current.get(("subscriptions", str(uid))),
+                gift["plan"], f"gift:{code}")
+            sub["user_id"] = uid
+            return {("gift_codes", code): gift,
+                    ("subscriptions", str(uid)): sub}, (gift, sub)
+        redeemed = _store_transact(
+            [("gift_codes", code), ("subscriptions", str(uid)),
+             ("users", str(uid))], _redeem_fn)
+        if not redeemed:
             await render(update, context,
                          "كود الهدية غير صالح أو مستخدم من قبل.",
                          reply_markup=back_markup("plans"))
             return
-        doc["redeemed_by"] = uid
-        doc["redeemed_at"] = core.iso(datetime.now(timezone.utc))
-        store.put("gift_codes", code, doc)
-        previous = subscription(uid)
-        sub = core.apply_payment(previous, doc["plan"],
-                                 f"gift:{code}")
-        sub["user_id"] = uid
-        store.put("subscriptions", str(uid), sub)
+        doc, sub = redeemed
         tg = update.effective_user
         handle = (f" @{_alert_label(tg.username, '')}"
                   if getattr(tg, "username", "") else "")
@@ -23012,7 +23571,8 @@ async def cmd_restore(update: Update, context):
     if not allowed(update.effective_user.id, "restore"):
         return await deny(update, context)
     context.user_data["state"] = "restore"
-    await render(update, context, "أرسل ملف النسخة الاحتياطية JSON.",
+    await render(update, context,
+                 "أرسل ملف النسخة الاحتياطية (JSON أو JSON.GZ).",
                  reply_markup=BACK)
 
 
@@ -23183,7 +23743,7 @@ def _settle_ad_deal(deal, credits) -> bool:
         if uid and core.safe_int(amt) > 0]
     def _fn(current):
         fresh = current.get(("ad_deals", deal["id"])) or {}
-        if fresh.get("status") != "live":
+        if fresh.get("status") not in ("live", "refund_settling"):
             return {}, False
         updates = {("ad_deals", deal["id"]): deal}
         for uid, amt in credits.items():
@@ -23195,84 +23755,205 @@ def _settle_ad_deal(deal, credits) -> bool:
             doc["balance"] = core.safe_int(doc.get("balance")) + amt
             updates[("ad_balances", str(uid))] = doc
         return updates, True
-    return bool(store.transact_docs(keys, _fn))
+    return bool(_store_transact(keys, _fn))
 
 
 _AD_PUBLISH_LOCK = asyncio.Lock()
+
+
+def _transition_ad_deal(deal_id, allowed_from, new_doc=None,
+                        expect=None, **changes):
+    """Atomically move an ad deal between states (the ad-market
+    twin of _transition_post); None when another path won.
+    expect={field: value} additionally requires those fields, so
+    only the claim owner can finalize its own transition."""
+    def fn(current):
+        doc = current.get(("ad_deals", deal_id))
+        if not doc or doc.get("status") not in allowed_from:
+            return {}, None
+        if expect and any(doc.get(k) != v
+                          for k, v in expect.items()):
+            return {}, None
+        doc = dict(new_doc) if new_doc is not None else {
+            **doc, **changes}
+        return {("ad_deals", deal_id): doc}, doc
+    return _store_transact([("ad_deals", deal_id)], fn)
+
+
+async def _refund_ad_deal(bot, deal, allowed_from, prefix):
+    """Full Stars refund with intent recorded BEFORE the API call.
+
+    The deal first moves to refund_pending, so no publish path
+    (which only claims paid_escrow) can publish it while/after the
+    money goes back, and a crash is resumed by verify_ad_deals.
+    Already-refunded is success.  Returns True/False, or None
+    when another path already owns the deal."""
+    now = datetime.now(timezone.utc)
+    claim_id = core.new_id("adrefund_")
+    intent = _transition_ad_deal(
+        deal["id"], allowed_from, status="refund_pending",
+        expect={"refund_claim_id": deal.get("refund_claim_id")},
+        refund_claim_id=claim_id,
+        refund_intent_at=core.iso(now),
+        last_refund_attempt_at=core.iso(now),
+        refund_attempts=core.safe_int(
+            deal.get("refund_attempts")) + 1)
+    if intent is None:
+        return None
+    deal.update(intent)
+    refunded = False
+    if deal.get("charge_id"):
+        try:
+            await bot.refund_star_payment(
+                deal["advertiser"], deal["charge_id"])
+            refunded = True
+        except Exception as exc:
+            refunded = _already_refunded_error(exc)
+    final = _transition_ad_deal(
+        deal["id"], ("refund_pending",),
+        expect={"refund_claim_id": claim_id},
+        status=("refunded_unpublished" if refunded
+                else "refund_failed"),
+        refunded_at=core.iso(datetime.now(timezone.utc))
+        if refunded else deal.get("refunded_at"))
+    if final:
+        deal.update(final)
+    try:
+        await bot.send_message(
+            deal["advertiser"],
+            prefix + ("تم استرداد مبلغك كاملًا." if refunded
+                      else "سجلنا الاسترداد للمراجعة."))
+    except Exception:
+        pass
+    return refunded
 
 
 async def _publish_ad_deal(bot, deal):
     async with _AD_PUBLISH_LOCK:
         fresh = store.get("ad_deals", deal.get("id") or "") or deal
         if fresh.get("status") == "live":
+            deal.update(fresh)
             return fresh
         if fresh.get("status") != "paid_escrow":
+            # publishing / publish_unconfirmed / refund states are
+            # never auto-(re)published.
             return None
-        return await _publish_ad_deal_locked(bot, fresh)
+        # Atomic claim paid_escrow -> publishing BEFORE sending:
+        # a crash or a failed save after the send leaves the deal
+        # in publishing/publish_unconfirmed, never back in
+        # paid_escrow where the scheduler would post it again.
+        claimed = _transition_ad_deal(
+            fresh["id"], ("paid_escrow",), status="publishing",
+            publishing_at=core.iso(datetime.now(timezone.utc)),
+            publish_claim_id=core.new_id("adpub_"))
+        if claimed is None:
+            current = store.get("ad_deals", fresh["id"]) or {}
+            if current.get("status") == "live":
+                deal.update(current)
+                return current
+            return None
+        deal.update(claimed)
+        return await _publish_ad_deal_locked(bot, deal)
 
 
 async def _publish_ad_deal_locked(bot, deal):
-    """Publish a paid escrow deal; refund in full if impossible.
+    """Publish a claimed (publishing) escrow deal.
 
-    Returns the published deal, or None while a retry is pending
-    (or after a full refund for a missing channel)."""
+    Returns the published deal, or None while a definite-refusal
+    retry is pending, after a full refund, or when the outcome is
+    unconfirmed (never auto-republished)."""
     import ads_market
     ch = store.get("channels", deal.get("channel_doc") or "")
     if not ch or not ch.get("chat_id"):
-        refunded = False
-        if deal.get("charge_id"):
-            try:
-                await bot.refund_star_payment(
-                    deal["advertiser"], deal["charge_id"])
-                refunded = True
-            except Exception:
-                pass
-        deal["status"] = ("refunded_unpublished" if refunded
-                          else "refund_failed")
-        store.put("ad_deals", deal["id"], deal)
-        try:
-            await bot.send_message(
-                deal["advertiser"],
-                "تعذر نشر إعلانك لأن القناة غير متاحة، و"
-                + ("تم استرداد مبلغك كاملًا." if refunded
-                   else "سجلنا الاسترداد للمراجعة."))
-        except Exception:
-            pass
+        await _refund_ad_deal(
+            bot, deal, ("publishing",),
+            "تعذر نشر إعلانك لأن القناة غير متاحة، و")
         return None
     try:
         sent = await bot.send_message(ch.get("chat_id"),
                                       deal["ad_text"])
-    except Exception:
-        deal["publish_attempts"] = core.safe_int(
-            deal.get("publish_attempts")) + 1
-        deal["last_publish_attempt_at"] = core.iso(
-            datetime.now(timezone.utc))
+    except (BadRequest, Forbidden, RetryAfter):
+        # Definite refusal: nothing was sent, safe to retry.
+        attempts = core.safe_int(deal.get("publish_attempts")) + 1
         paid_at = core.parse_iso(deal.get("paid_at") or "")
         stale = paid_at and datetime.now(timezone.utc) - paid_at \
             > timedelta(days=1)
-        if deal["publish_attempts"] >= 20 or stale:
-            refunded = False
-            if deal.get("charge_id"):
-                try:
-                    await bot.refund_star_payment(
-                        deal["advertiser"], deal["charge_id"])
-                    refunded = True
-                except Exception:
-                    pass
-            deal["status"] = ("refunded_unpublished" if refunded
-                              else "refund_failed")
-            try:
-                await bot.send_message(
-                    deal["advertiser"],
-                    "تعذر نشر إعلانك رغم إعادة المحاولة، و"
-                    + ("تم استرداد مبلغك كاملًا." if refunded
-                       else "سجلنا الاسترداد للمراجعة."))
-            except Exception:
-                pass
-        store.put("ad_deals", deal["id"], deal)
+        if attempts >= 20 or stale:
+            _transition_ad_deal(
+                deal["id"], ("publishing",),
+                publish_attempts=attempts,
+                last_publish_attempt_at=core.iso(
+                    datetime.now(timezone.utc)))
+            await _refund_ad_deal(
+                bot, deal, ("publishing",),
+                "تعذر نشر إعلانك رغم إعادة المحاولة، و")
+            return None
+        back = _transition_ad_deal(
+            deal["id"], ("publishing",), status="paid_escrow",
+            publish_attempts=attempts,
+            last_publish_attempt_at=core.iso(
+                datetime.now(timezone.utc)))
+        if back:
+            deal.update(back)
         return None
-    deal = ads_market.mark_published(deal, sent.message_id)
-    store.put("ad_deals", deal["id"], deal)
+    except Exception as exc:
+        # Ambiguous (network/timeout/unknown): the ad may already
+        # be in the channel.  Park it unconfirmed for a human;
+        # never resend it automatically.
+        parked = None
+        try:
+            parked = _transition_ad_deal(
+                deal["id"], ("publishing",),
+                status="publish_unconfirmed",
+                unconfirmed_at=core.iso(
+                    datetime.now(timezone.utc)),
+                unconfirmed_reason=type(exc).__name__)
+        except Exception:
+            pass  # stays publishing, which is also never resent
+        if parked:
+            deal.update(parked)
+        try:
+            await bot.send_message(
+                deal["advertiser"],
+                "ما تأكدت هل وصل إعلانك إلى القناة، فما راح "
+                "أعيد نشره من نفسي. سنتحقق يدويًا ونبلغك؛ "
+                "ومبلغك محجوز حتى يتضح الأمر.")
+        except Exception:
+            pass
+        return None
+    published = ads_market.mark_published(
+        {**deal, "status": "paid_escrow",
+         "history": list(deal.get("history") or [])},
+        sent.message_id)
+    try:
+        saved = _transition_ad_deal(
+            deal["id"], ("publishing",), new_doc=published)
+    except Exception:
+        saved = None
+    if not saved:
+        # Sent, but the live record could not be saved (or the
+        # state moved): park unconfirmed, never republish.
+        try:
+            parked = _transition_ad_deal(
+                deal["id"], ("publishing",),
+                status="publish_unconfirmed",
+                message_id=sent.message_id,
+                unconfirmed_at=core.iso(
+                    datetime.now(timezone.utc)),
+                unconfirmed_reason="save_failed_after_send")
+            if parked:
+                deal.update(parked)
+        except Exception:
+            pass
+        try:
+            await bot.send_message(
+                deal["advertiser"],
+                "نشر إعلانك لكن ما تأكد حفظ النتيجة، فما راح "
+                "أعيد نشره. سنتحقق يدويًا ونبلغك.")
+        except Exception:
+            pass
+        return None
+    deal.update(saved)
     for target, text in (
             (deal["advertiser"],
              "نشر إعلانك والمبلغ محجوز حتى إتمام المدة "
@@ -23287,7 +23968,6 @@ async def _publish_ad_deal_locked(bot, deal):
             pass
     return deal
 
-
 async def verify_ad_deals(bot):
     """Verify live ads still visible; refund/credit automatically.
 
@@ -23300,6 +23980,10 @@ async def verify_ad_deals(bot):
     internally because Telegram only refunds a whole charge."""
     import ads_market
     now = datetime.now(timezone.utc)
+    try:
+        await _retry_pending_refunds(bot)
+    except Exception as exc:
+        print(f"[refund-sweep] {exc}")
     for deal in store.list("ad_deals"):
         try:
             if not isinstance(deal, dict):
@@ -23319,43 +24003,119 @@ async def verify_ad_deals(bot):
                     except Exception:
                         pass
                 continue
-            if deal.get("status") == "refund_failed":
-                # Resume state: a crash or Telegram outage during
-                # the external Stars refund must not strand the
-                # advertiser. Retry at most hourly; Telegram
-                # refund is idempotent per charge, and an
-                # "already refunded" answer counts as success.
+            if deal.get("status") in ("publishing",
+                                      "publish_unconfirmed"):
+                # Ambiguous publish outcome: never auto-republish.
+                # A stale claim parks as unconfirmed and the
+                # advertiser is told once; a human decides.
+                if deal.get("status") == "publishing":
+                    since = core.parse_iso(
+                        deal.get("publishing_at") or "")
+                    if since and now - since < timedelta(minutes=5):
+                        continue
+                    parked = _transition_ad_deal(
+                        deal["id"], ("publishing",),
+                        status="publish_unconfirmed",
+                        unconfirmed_at=core.iso(now),
+                        unconfirmed_reason="interrupted")
+                    if not parked:
+                        continue
+                    deal.update(parked)
+                if not deal.get("unconfirmed_notified"):
+                    marked = _transition_ad_deal(
+                        deal["id"], ("publish_unconfirmed",),
+                        unconfirmed_notified=True)
+                    if marked:
+                        deal.update(marked)
+                        try:
+                            await bot.send_message(
+                                deal["advertiser"],
+                                "ما تأكدت هل وصل إعلانك إلى "
+                                "القناة، فما راح أعيد نشره من "
+                                "نفسي. سنتحقق يدويًا ونبلغك؛ "
+                                "ومبلغك محجوز حتى يتضح الأمر.")
+                        except Exception:
+                            pass
+                continue
+            if deal.get("status") == "refund_settling":
+                # Intent was recorded before the refund API call
+                # and the process died before settling.  Resume:
+                # already-refunded is success and never also
+                # credits the internal balance.
                 last = core.parse_iso(
                     deal.get("last_refund_attempt_at") or "")
-                if last and now - last < timedelta(hours=1):
+                if last and now - last < timedelta(minutes=15):
+                    continue
+                refund_amount = core.safe_int(
+                    deal.get("refund_amount"))
+                amount = core.safe_int(deal.get("amount"))
+                owner_share = core.safe_int(
+                    deal.get("owner_credited"))
+                final = {**deal,
+                         "status": "refunded_early_delete"}
+                refunded = False
+                if refund_amount >= amount and amount > 0 \
+                        and deal.get("charge_id"):
+                    claimed = _transition_ad_deal(
+                        deal["id"], ("refund_settling",),
+                        expect={"last_refund_attempt_at":
+                                deal.get("last_refund_attempt_at")},
+                        last_refund_attempt_at=core.iso(now),
+                        refund_attempts=core.safe_int(
+                            deal.get("refund_attempts")) + 1)
+                    if not claimed:
+                        continue
+                    try:
+                        await bot.refund_star_payment(
+                            deal["advertiser"], deal["charge_id"])
+                        refunded = True
+                    except Exception as exc:
+                        refunded = _already_refunded_error(exc)
+                    credits = ({deal["channel_owner"]: owner_share}
+                               if refunded else {
+                                   deal["advertiser"]:
+                                       refund_amount,
+                                   deal["channel_owner"]:
+                                       owner_share})
+                else:
+                    credits = {deal["advertiser"]: refund_amount,
+                               deal["channel_owner"]: owner_share}
+                if _settle_ad_deal(final, credits):
+                    try:
+                        await bot.send_message(
+                            deal["advertiser"],
+                            "حذف الإعلان قبل إتمام مدته. "
+                            + (f"ورد مبلغك كاملًا {amount} نجمة "
+                               "عبر تلجرام." if refunded else
+                               f"أضيف {refund_amount} نجمة "
+                               "لرصيدك داخل البوت مقابل الجزء "
+                               "غير المنفذ."))
+                    except Exception:
+                        pass
+                continue
+            if deal.get("status") in ("refund_failed",
+                                      "refund_pending"):
+                # Resume state: a crash or Telegram outage during
+                # the external Stars refund must not strand the
+                # advertiser.  Intent is re-claimed atomically
+                # (refund_pending) before the API call, so the ad
+                # can never be published while money goes back;
+                # an "already refunded" answer counts as success.
+                if deal.get("status") == "refund_failed":
+                    throttle = timedelta(hours=1)
+                else:
+                    throttle = timedelta(minutes=15)
+                last = core.parse_iso(
+                    deal.get("last_refund_attempt_at") or "")
+                if last and now - last < throttle:
                     continue
                 if not deal.get("charge_id") or not deal.get(
                         "advertiser"):
                     continue
-                deal["refund_attempts"] = core.safe_int(
-                    deal.get("refund_attempts")) + 1
-                deal["last_refund_attempt_at"] = core.iso(now)
-                refunded = False
-                try:
-                    await bot.refund_star_payment(
-                        deal["advertiser"], deal["charge_id"])
-                    refunded = True
-                except Exception as exc:
-                    if "already" in str(exc).lower() and \
-                            "refund" in str(exc).lower():
-                        refunded = True
-                if refunded:
-                    deal["status"] = "refunded_unpublished"
-                    deal["refunded_at"] = core.iso(now)
-                store.put("ad_deals", deal["id"], deal)
-                if refunded:
-                    try:
-                        await bot.send_message(
-                            deal["advertiser"],
-                            "تم استرداد مبلغ إعلانك كاملًا عبر "
-                            "تلجرام.")
-                    except Exception:
-                        pass
+                refunded = await _refund_ad_deal(
+                    bot, deal,
+                    ("refund_failed", "refund_pending"),
+                    "")
                 continue
             if deal.get("status") == "paid_escrow":
                 last = core.parse_iso(
@@ -23406,6 +24166,19 @@ async def verify_ad_deals(bot):
             if action not in ("refund", "credit_owner"):
                 store.put("ad_deals", deal["id"], deal)
             if action == "refund":
+                # Record refund intent (live -> refund_settling)
+                # BEFORE any refund API call: a crash resumes in
+                # verify instead of refunding twice (Stars plus
+                # internal credit) or losing the settlement.
+                intent = _transition_ad_deal(
+                    deal["id"], ("live",),
+                    new_doc={**deal, "status": "refund_settling",
+                             "refund_intent_at": core.iso(now),
+                             "last_refund_attempt_at": core.iso(now),
+                             "refund_attempts": core.safe_int(
+                                 deal.get("refund_attempts")) + 1})
+                if not intent:
+                    continue
                 refund_amount = core.safe_int(
                     deal.get("refund_amount"))
                 amount = core.safe_int(deal.get("amount"))
@@ -23418,8 +24191,10 @@ async def verify_ad_deals(bot):
                         await bot.refund_star_payment(
                             deal["advertiser"], deal["charge_id"])
                         refunded = True
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        # Already refunded in Stars: success, and
+                        # no internal credit on top of it.
+                        refunded = _already_refunded_error(exc)
                     if refunded:
                         if not _settle_ad_deal(
                                 deal, {deal["channel_owner"]:
@@ -23577,8 +24352,15 @@ def _scheduler_lease() -> bool:
     try:
         return bool(store.transact_docs(
             [("settings", "scheduler_lease")], _fn))
-    except Exception:
-        return True  # storage hiccup: keep publishing, as before
+    except Exception as exc:
+        # Fail closed: if the lease cannot be checked, this
+        # instance might not be the leader, and publishing anyway
+        # risks double-posts/double-credits across overlapping
+        # deploys.  The loop retries in 30s; a storage hiccup
+        # delays a tick instead of duplicating money/posts.
+        print(f"[scheduler] lease check failed, skipping tick: "
+              f"{type(exc).__name__}: {exc}")
+        return False
 
 
 async def scheduler_loop(app: Application):

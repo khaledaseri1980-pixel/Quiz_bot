@@ -40,6 +40,20 @@ def setup(monkeypatch, posts):
         for key in ids:
             data.pop(key, None)
         return len(ids)
+    def put_many(name, docs):
+        if name == "posts":
+            for doc in docs:
+                data[doc["id"]] = doc
+        return len(docs)
+
+    def delete_many(name, ids):
+        if name == "posts":
+            for key in ids:
+                data.pop(key, None)
+        return len(ids)
+
+    monkeypatch.setattr(bot.store, "put_many", put_many)
+    monkeypatch.setattr(bot.store, "delete_many", delete_many)
     monkeypatch.setattr(bot.store, "aput_many", aput_many)
     monkeypatch.setattr(bot.store, "adelete_many", adelete_many)
     seen = []

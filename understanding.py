@@ -25,15 +25,29 @@ EXAMPLES = (
     "«كل منشورات الجمعة أخّرها ساعة إلا الأول» -> "
     '{"action":"select_posts","operation":"shift","shift_hours":1,'
     '"filter":{"weekday":4},"except_positions":[1]}\n'
+    "«احذف القهوة، وأخّر الباقي كله ساعة إلا المباراة» "
+    "(posts: 1 المباراة, 2 القهوة, 3 and 4 others) -> "
+    '{"action":"compound","steps":['
+    '{"action":"delete_posts","positions":[2]},'
+    '{"action":"select_posts","operation":"shift","shift_hours":1,'
+    '"filter":{"all":true},"except_positions":[1,2]}]} '
+    "(«الباقي كله إلا N»: filter all:true and list EVERY excluded "
+    "position explicitly in except_positions, including a post "
+    "another step deletes, so it is not also shifted)\n"
     "«زبطه» with no clear target -> clarify with options\n"
 )
 
 SELECT_RULE = (
     '- {"action":"select_posts","operation":"delete"|"shift",'
-    '"shift_hours":H,"filter":{"channel":"name","weekday":0-6 (Monday=0),'
+    '"shift_hours":H,"filter":{"all":true,"channel":"name",'
+    '"weekday":0-6 (Monday=0),'
     '"type":"text|photo|video|audio|document","keyword":"word"},'
     '"except_positions":[N]} for every pending post matching ALL the '
-    "filter fields. Use it for conditions; at least one filter field.\n")
+    "filter fields. Use it for conditions; at least one filter field, "
+    "never omit the filter or use {}. For «الباقي كله/الكل إلا N» "
+    '(the rest/all except N) use "filter":{"all":true} with '
+    "except_positions listing every excluded position explicitly, "
+    "including any post another compound step deletes.\n")
 
 
 def weekday(value, tz_name: str) -> str:
@@ -182,6 +196,38 @@ def intent_problem(request_text: str, action: dict) -> str:
     return ""
 
 
+def _select_filter_problem(rule) -> str:
+    """Why a select_posts filter cannot be trusted, or "".
+
+    {"all": true} is the one explicit «الكل/الباقي كله» filter:
+    only the literal JSON true counts, so a junk value («true»,
+    1, false) can never silently widen a selection to every post.
+    Other fields beside all:true still narrow it. Shared by
+    expand_selection (clarify) and problem_with (one re-ask via
+    correction_note) so the two never drift apart."""
+    guide = ('select_posts needs a filter: use {"all":true} for '
+             "«الباقي كله/الكل» plus except_positions listing every "
+             "excluded position explicitly (including any post "
+             "another step deletes), or a channel/weekday/type/"
+             "keyword filter; never omit the filter or use {}")
+    if not isinstance(rule, dict) or not rule:
+        return guide
+    if set(rule) - {"all", "channel", "weekday", "type", "keyword"}:
+        return guide
+    if "all" in rule and rule["all"] is not True:
+        return guide
+    if any(v in (None, "") for k, v in rule.items() if k != "all"):
+        return guide
+    if any(k in rule and not isinstance(rule[k], str)
+           for k in ("channel", "keyword", "type")) \
+            or rule.get("type") not in (
+                None, "text", "photo", "video", "audio", "document") \
+            or ("weekday" in rule and str(rule["weekday"])
+                not in {str(d) for d in range(7)}):
+        return guide
+    return ""
+
+
 def expand_selection(action: dict, posts: list[dict],
                      tz_name: str) -> dict:
     """Turn select_posts into an ordinary action on exact positions.
@@ -201,17 +247,14 @@ def expand_selection(action: dict, posts: list[dict],
            "message": "ما لقيت منشورات تطابق الشرط، وضّح أي منشورات "
                       "تقصد. / No post matches; which ones?"}
     rule = action.get("filter")
-    if not isinstance(rule, dict) or not rule or set(rule) - {
-            "channel", "weekday", "type", "keyword"} \
-            or any(v in (None, "") for v in rule.values()):
+    if _select_filter_problem(rule):
         return ask
-    if any(k in rule and not isinstance(rule[k], str)
-           for k in ("channel", "keyword", "type")) \
-            or rule.get("type") not in (
-                None, "text", "photo", "video", "audio", "document") \
-            or ("weekday" in rule and str(rule["weekday"])
-                not in {str(d) for d in range(7)}):
-        return ask
+    # {"all": true} adds no condition of its own: every post is a
+    # candidate, except_positions and any other filter field still
+    # narrow it. The result is an ordinary delete_posts/
+    # reschedule_batch on explicit positions, so a select-all
+    # delete goes through the same confirmation as any delete --
+    # it never executes from here.
     skip = _except_positions(action.get("except_positions"),
                              len(posts or []))
     if skip is None:
@@ -285,6 +328,21 @@ def problem_with(action: dict, posts: list[dict], now: datetime,
         if kind == "reschedule_post" and not step.get("new_time") \
                 and step.get("shift_hours") is None:
             return "reschedule_post needs shift_hours or new_time"
+        # A select_posts with no filter (the «الباقي كله إلا N»
+        # compound used to fail whole on this) or a junk filter is
+        # worth one re-ask with the all:true shape, not a dead end.
+        if kind == "select_posts":
+            if step.get("operation") not in ("delete", "shift"):
+                return ('select_posts operation must be "delete" '
+                        'or "shift"')
+            filter_problem = _select_filter_problem(
+                step.get("filter"))
+            if filter_problem:
+                return filter_problem
+            if _except_positions(step.get("except_positions"),
+                                 len(posts or [])) is None:
+                return ("except_positions must be post numbers "
+                        "from the list")
         # A shift that is missing, textual junk, zero or absurd
         # (-999999) is a mistake to re-ask about, for a selected
         # batch exactly as for one post (sim1000).
@@ -302,11 +360,6 @@ def problem_with(action: dict, posts: list[dict], now: datetime,
                      or _shift_value(step.get("shift_hours")) is None):
             return ("reschedule_post shift_hours must be a non-zero "
                     "number between -720 and 720")
-        if kind == "select_posts" and _except_positions(
-                step.get("except_positions"),
-                len(posts or [])) is None:
-            return ("except_positions must be post numbers from "
-                    "the list")
     return ""
 
 

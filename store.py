@@ -461,6 +461,31 @@ class CachedStore:
             docs.append(deepcopy(doc))
             self._lists[collection] = (expiry, docs)
 
+    def _cache_put_many(self, collection: str, docs: list[dict]):
+        """Batch form of _cache_put: one list rebuild for the whole
+        batch. Calling _cache_put per doc rebuilt (and deep-copied
+        around) the cached list every time, so put_many of a few
+        thousand docs was quadratic in the collection size."""
+        expiry = self._clock() + self._ttl(collection)
+        prepared = {}
+        for doc in docs:
+            doc_id = doc.get("id") or doc.get("user_id")
+            if doc_id is None:
+                continue
+            key = str(doc_id)
+            self._docs[(collection, key)] = (expiry, deepcopy(doc))
+            # Reinsert so a repeated id keeps its last position,
+            # matching sequential _cache_put order.
+            prepared.pop(key, None)
+            prepared[key] = deepcopy(doc)
+        entry = self._lists.get(collection)
+        if entry and prepared:
+            kept = [d for d in entry[1]
+                    if str(d.get("id") or d.get("user_id"))
+                    not in prepared]
+            self._lists[collection] = (
+                expiry, kept + list(prepared.values()))
+
     def _bump(self, collection: str):
         self.versions[collection] = self.versions.get(collection, 0) + 1
 
@@ -488,8 +513,7 @@ class CachedStore:
                 self.inner.put(collection,
                                str(doc.get("id") or doc.get("user_id")), doc)
             count = len(docs)
-        for doc in docs:
-            self._cache_put(collection, doc)
+        self._cache_put_many(collection, docs)
         return count
 
     def delete(self, collection: str, doc_id: str) -> bool:

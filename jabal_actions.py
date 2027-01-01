@@ -18,6 +18,7 @@ or deleting. Honest limits are stated on each screen.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -792,8 +793,10 @@ def security_text(lang="ar"):
         "تلجرام، الأجهزة.")
 
 
-_URL_RE = re.compile(r"(https?://[^\s<>\"']+|www\.[^\s<>\"']+|"
-                     r"t\.me/[A-Za-z0-9_+/]+)", re.I)
+_URL_RE = re.compile(
+    r"(https?://[^\s<>\"']+|www\.[^\s<>\"']+|"
+    r"(?:t\.me|telegram\.(?:me|dog))/[A-Za-z0-9_+/]+|"
+    r"tg://[^\s<>\"']+)", re.I)
 
 
 def extract_urls(text, entities=None):
@@ -1635,6 +1638,48 @@ def is_trusted(ch, author):
                 or (username and username in trusted))
 
 
+# Distributed flood: a whole-group bucket on top of the per-user
+# limit, so many accounts each staying under their own limit still
+# cannot flood the group together.  The default is deliberately
+# light (60 non-staff/trusted messages a minute) and only runs
+# once protection is on; an explicit 0 in the settings turns it
+# off, and old records without the field keep working.
+GROUP_FLOOD_DEFAULT = 60
+GROUP_FLOOD_CYCLE = (0, 30, 60, 120, 240)
+
+
+def group_flood_limit(ch):
+    """Configured group messages/minute; 0 = owner turned it off."""
+    raw = (ch or {}).get("group_rate_limit_per_minute")
+    if raw is None or isinstance(raw, bool):
+        return GROUP_FLOOD_DEFAULT
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return GROUP_FLOOD_DEFAULT
+    if value <= 0:
+        return 0
+    return max(10, min(1000, value))
+
+
+def _group_flood_active(ch):
+    ch = ch or {}
+    if ch.get("group_rate_limit_per_minute") is not None:
+        return group_flood_limit(ch) > 0
+    return bool(ch.get("protection_on") or any(ch.get(k) for k in (
+        "lock_links", "moderation_links", "banned_words",
+        "welcome_enabled", "auto_replies", "raid_mode",
+        "disguised_links", "invite_lock", "hidden_link_lock",
+        "lock_media", "lock_forwards", "lock_comments")))
+
+
+def _is_shortener_host(host):
+    host = (host or "").lower()
+    return bool(host) and (host in core._SHORTENER_HOSTS
+                           or core._registrable(host)
+                           in core._SHORTENER_HOSTS)
+
+
 _ZERO_WIDTH = dict.fromkeys(map(ord, "\u200b\u200c\u200d\ufeff\u00ad"), None)
 _HOMOGLYPHS = {"а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
                "у": "y", "х": "x", "і": "i", "ј": "j", "ѕ": "s",
@@ -1647,6 +1692,12 @@ def _desquash(text):
     out = out.translate(_ZERO_WIDTH)
     out = "".join(_HOMOGLYPHS.get(c, c) for c in out)
     out = re.sub(r"h\s*x\s*x\s*p", "http", out, flags=re.I)
+    # Spaced-out scheme: "h t t p s://evil.example" (only when a
+    # real :// follows, so ordinary spaced letters stay untouched).
+    out = re.sub(
+        r"(?<![A-Za-z])h(?:\s*t){2}\s*p(\s*s)?(?=\s*:\s*/\s*/)",
+        lambda m: "https" if m.group(1) else "http",
+        out, flags=re.I)
     out = re.sub(r"\[\s*\.\s*\]|\(\s*\.\s*\)|\{\s*\.\s*\}",
                  ".", out)
     out = re.sub(r"\s+dot\s+", ".", out, flags=re.I)
@@ -1659,13 +1710,44 @@ def _desquash(text):
 _BARE_URL_RE = re.compile(
     r"(?<![\w@./-])(?:[a-z0-9-]+\.)+[a-z]{2,24}/[^\s<>\"']*",
     re.I)
+# A bare domain with NO path (evil-shop.com) is still a link, but
+# only for well-known TLDs: file names (example.txt, main.py),
+# versions (v1.2.3) and decimals (3.5) must stay ordinary text.
+_KNOWN_TLDS = (
+    "com|net|org|io|co|me|info|biz|xyz|top|site|online|shop|"
+    "store|app|dev|ai|tv|cc|ly|gd|at|gl|gg|fm|to|id|gy|ink|"
+    "club|live|news|pro|vip|win|bid|loan|click|link|one|world|"
+    "today|agency|company|group|life|fun|best|sbs|cfd|quest|"
+    "buzz|rest|work|icu|monster|cyou|sa|ae|eg|kw|qa|bh|om|"
+    "uk|us|de|fr")
+_BARE_DOMAIN_RE = re.compile(
+    r"(?<![\w@./-])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+"
+    r"(?:" + _KNOWN_TLDS + r")(?![\w-])"
+    # report.com.pdf is a file name, not a domain.
+    r"(?!\.(?:txt|pdf|docx?|xlsx?|pptx?|zip|rar|exe|apk|mp[34]|"
+    r"jpe?g|png|gif|webp|json|csv|md|py|js|html?)\b)",
+    re.I)
 
 
 def bare_urls(text):
-    """Plain bare domains with a path (example.com/page): real
-    links for link-lock/raid/invite checks, but not disguised."""
+    """Plain bare domains (example.com/page, and a bare
+    evil-shop.com with no path on a known TLD): real links for
+    link-lock/raid/invite checks, but not disguised."""
     out = []
-    for match in _BARE_URL_RE.findall(text or ""):
+    matches = _BARE_URL_RE.findall(text or "")
+    for match in _BARE_DOMAIN_RE.findall(text or ""):
+        # The label before the TLD needs a letter: 3.5.com and
+        # other number-dot-number text is not a domain.
+        label = match.rsplit(".", 2)[-2] if match.count(".") >= 1 \
+            else ""
+        if any(c.isalpha() for c in label):
+            matches.append(match)
+    # www.bit.ly/abc also matches as bare www.bit.ly; keep only
+    # the fuller form so allow/block path entries still decide.
+    matches = [m for m in matches if not any(
+        other != m and other.lower().startswith(m.lower() + "/")
+        for other in matches)]
+    for match in matches:
         url = "https://" + match.rstrip(").,،؛")
         if url.lower() not in [u.lower() for u in out]:
             out.append(url)
@@ -1682,15 +1764,18 @@ def disguised_urls(text):
     original = (text or "").lower()
     cleaned = _desquash(text)
     candidates = extract_urls(cleaned) + bare_urls(cleaned)
+    # A disguised scheme (hxxp, h t t p s, https : / /) hides the
+    # link even when host/path themselves are written plainly.
+    scheme_disguised = bool(re.search(
+        r"h\s*x\s*x\s*p|(?<![a-z])h(?:\s+t){2}\s+p"
+        r"|https?\s+:|https?:\s+/|https?:/\s+/", original))
     seen, out = set(), []
     for url in candidates:
         host = (urlparse(url).hostname or "").lower()
-        shortener = host in core._SHORTENER_HOSTS or \
-            core._registrable(host) in core._SHORTENER_HOSTS
+        shortener = _is_shortener_host(host)
         bare_form = re.sub(r"^https?://", "", url, flags=re.I)
         hidden = bare_form.lower() not in original or \
-            ("hxxp" in original and bare_form.lower() in original
-             and url.lower() not in original)
+            (scheme_disguised and url.lower() not in original)
         if (shortener or hidden) and url.lower() not in seen:
             seen.add(url.lower()); out.append(url)
     return out
@@ -1764,8 +1849,12 @@ def _norm_word_text(text):
         text = ""
     out = unicodedata.normalize("NFKC", text).lower()
     out = re.sub(r"[\u064b-\u0652\u0640\u200b-\u200f]", "", out)
+    # Cyrillic/Greek lookalikes (stupіd with a Cyrillic і) and
+    # Persian letters standing in for Arabic ones (ک ی گ پ).
+    out = "".join(_HOMOGLYPHS.get(c, c) for c in out)
     out = out.translate(str.maketrans(
         {"أ": "ا", "إ": "ا", "آ": "ا", "ة": "ه", "ى": "ي",
+         "ک": "ك", "ی": "ي", "گ": "ك", "پ": "ب",
          "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
          "7": "t", "@": "a", "$": "s"}))
     out = re.sub(r"(.)\1{2,}", r"\1\1", out)
@@ -1838,6 +1927,38 @@ def banned_word_hit(words, text):
     return False
 
 
+def _repost_fingerprint(text):
+    """Deleted-message fingerprint: normalised letters/digits
+    only, so adding emoji, punctuation or spacing to a deleted
+    message does not change its fingerprint."""
+    return "".join(c for c in _norm_word_text(text or "")
+                   if c.isalnum())
+
+
+def _repost_digests(text):
+    """Hashes to look up for a repost: the emoji/punctuation-free
+    fingerprint, plus the legacy whole-text hash so messages
+    deleted before this fingerprint existed still match."""
+    digests = []
+    fingerprint = _repost_fingerprint(text)
+    if len(fingerprint) >= 3:
+        digests.append(hashlib.sha256(
+            fingerprint.encode()).hexdigest())
+    legacy = hashlib.sha256(
+        _norm_word_text(text or "").encode()).hexdigest()
+    if legacy not in digests:
+        digests.append(legacy)
+    return digests
+
+
+def _repost_store_digest(text):
+    fingerprint = _repost_fingerprint(text)
+    if len(fingerprint) >= 3:
+        return hashlib.sha256(fingerprint.encode()).hexdigest()
+    return hashlib.sha256(
+        _norm_word_text(text or "").encode()).hexdigest()
+
+
 def temp_exempt(ch, author, now=None):
     if author is None:
         return False
@@ -1896,7 +2017,102 @@ _JOIN_BURST = {}  # channel id -> [timestamps]
 
 def is_invite_link(url):
     return bool(re.search(
-        r"(t\.me|telegram\.me)/(\+|joinchat/)", url or "", re.I))
+        r"(?:t\.me|telegram\.(?:me|dog))/(\+|joinchat/)"
+        r"|tg://join(?:chat)?\?invite=", url or "", re.I))
+
+
+# Extra words that turn a copied channel/staff name into an
+# impersonation signal (folded form: ة -> ه, إ -> ا).  A fan name
+# like «كهربيديا فان» has none of these and stays unflagged.
+_IMPERSONATION_EXTRA = {
+    "official", "support", "admin", "administrator", "owner",
+    "team", "help", "service", "services", "verified", "real",
+    "original", "الرسمي", "الرسميه", "رسمي", "دعم", "الدعم",
+    "مشرف", "المشرف", "اداره", "الاداره", "فريق", "حساب",
+    "القناه", "قناه"}
+_USERNAME_SUFFIXES = {
+    "support", "official", "admin", "administrator", "help",
+    "team", "service", "services", "care", "verified", "verify",
+    "real", "original"}
+
+
+def _fold_name(value):
+    """Name fold for impersonation checks: homoglyphs/Persian
+    letters normalised, emoji and punctuation dropped."""
+    folded = _norm_word_text(str(value or ""))
+    folded = "".join(c if c.isalnum() else " " for c in folded)
+    return " ".join(folded.split())
+
+
+def impersonation_hit(ch, author):
+    """'name' / 'username' / '' — a non-staff member copying the
+    channel/staff name (emoji or an official-sounding extra word
+    does not hide it) or a username built on the channel/staff
+    username plus a support-style suffix/prefix.  Alert only;
+    the owner reviews before any action."""
+    if author is None:
+        return ""
+    name = _fold_name(" ".join(filter(None, [
+        getattr(author, "first_name", ""),
+        getattr(author, "last_name", "")])))
+    protected = [_fold_name(e.get("name")) for e in staff_of(ch)]
+    protected.append(_fold_name((ch or {}).get("title")))
+    own_user = str((ch or {}).get("username") or "") \
+        .lstrip("@").lower()
+    if own_user:
+        protected.append(_fold_name(own_user))
+    name_tokens = name.split()
+    name_compact = name.replace(" ", "")
+    for prot in protected:
+        if not prot or not name:
+            continue
+        if name == prot:
+            return "name"
+        prot_tokens = prot.split()
+        prot_compact = prot.replace(" ", "")
+        if len(prot_compact) < 5:
+            continue  # short/common names: exact match only
+        # Protected name as a whole token run, with only
+        # official-sounding extra words around it.
+        for start in range(len(name_tokens) - len(prot_tokens) + 1):
+            if name_tokens[start:start + len(prot_tokens)] \
+                    == prot_tokens:
+                extra = name_tokens[:start] + \
+                    name_tokens[start + len(prot_tokens):]
+                if extra and all(t in _IMPERSONATION_EXTRA
+                                 for t in extra):
+                    return "name"
+        # Glued form: كهربيدياالرسميه / KahrabidiaOfficial.
+        if name_compact.startswith(prot_compact) and \
+                name_compact[len(prot_compact):] \
+                in _IMPERSONATION_EXTRA:
+            return "name"
+    username = (getattr(author, "username", "") or "").lower()
+    if username:
+        bases = [own_user] if own_user else []
+        bases += [str(e.get("username") or "").lstrip("@").lower()
+                  for e in staff_of(ch)]
+        for base in bases:
+            if len(base) < 4 or username == base:
+                continue
+            def _affix_hit(affix):
+                # support / support2 / support_team / 123support,
+                # but not supporters or fan.
+                tokens = [t for t in affix.strip("_").split("_")
+                          if t]
+                if not tokens:
+                    return False
+                first = tokens[0].strip("0123456789")
+                return first in _USERNAME_SUFFIXES and all(
+                    t.isdigit() or t in _USERNAME_SUFFIXES
+                    for t in tokens[1:])
+            if username.startswith(base) and _affix_hit(
+                    username[len(base):]):
+                return "username"
+            if username.endswith(base) and _affix_hit(
+                    username[:-len(base)]):
+                return "username"
+    return ""
 
 
 def hidden_urls(msg):
@@ -1998,7 +2214,7 @@ def moderation_verdict(B, ch, msg):
         if ch.get("raid_mode") and not trusted and (
                 has_media or member_is_new(ch)
                 or extract_urls(text) or bare_urls(text)
-                or disguised_urls(text)):
+                or disguised_urls(text) or hidden_urls(msg)):
             return True, "raid_mode"
         if ch.get("lock_comments") and not trusted:
             return True, "lock_comments"
@@ -2039,11 +2255,20 @@ def moderation_verdict(B, ch, msg):
                 return True, "media_lock_timed"
         if ch.get("mass_mention_lock") and not trusted:
             mentions = len(re.findall(r"@[A-Za-z0-9_]{4,}", text))
-            entities = list(getattr(msg, "entities", None) or [])
+            entities = list(getattr(msg, "entities", None) or []) \
+                + list(getattr(msg, "caption_entities", None)
+                       or [])
             mentions = max(mentions, sum(
                 1 for e in entities
                 if getattr(e, "type", "") in
                 ("mention", "text_mention")))
+            # Mentions hidden as text_link -> tg://user?id=...
+            # count too; they carry no @name in the text.
+            mentions += sum(
+                1 for e in entities
+                if getattr(e, "type", "") == "text_link"
+                and re.match(r"tg://user\?id=\d+",
+                             getattr(e, "url", "") or "", re.I))
             threshold = _penalty_int(
                 ch.get("mass_mention_threshold"), 5, 2, 50)
             if mentions > threshold:
@@ -2070,12 +2295,17 @@ def moderation_verdict(B, ch, msg):
     entities = list(getattr(msg, "entities", None) or []) + list(
         getattr(msg, "caption_entities", None) or [])
     urls = extract_urls(text, entities)
-    urls += [u for u in bare_urls(text)
+    # Inline-button links are links too: they go through the
+    # same block/allow/lock/suspicious checks as typed ones.
+    urls += [u for u in bare_urls(text) + hidden_urls(msg)
              if u.lower() not in [x.lower() for x in urls]]
     disguised = []
+    disguised_set = set()
     if ch.get("disguised_links") or ch.get("lock_links") \
             or ch.get("raid_mode"):
-        disguised = [u for u in disguised_urls(text)
+        disguised_all = disguised_urls(text)
+        disguised_set = {u.lower() for u in disguised_all}
+        disguised = [u for u in disguised_all
                      if u.lower() not in [x.lower() for x in urls]]
     for url in urls + disguised:
         if any(_entry_matches(e, url)
@@ -2089,14 +2319,18 @@ def moderation_verdict(B, ch, msg):
         parsed = urlparse(url)
         own_path = parsed.path.lower().strip("/")
         if own and (parsed.hostname or "").lower() in (
-                "t.me", "telegram.me") and (
+                "t.me", "telegram.me", "telegram.dog") and (
                 own_path == own
                 or own_path.startswith(own + "/")):
             continue
+        if own and re.match(
+                r"tg://resolve\?domain=" + re.escape(own)
+                + r"(?:&|$)", url, re.I):
+            continue
         if ch.get("disguised_links") and not trusted and (
-                url in disguised
-                or (urlparse(url).hostname or "").lower()
-                in core._SHORTENER_HOSTS):
+                url.lower() in disguised_set
+                or _is_shortener_host(
+                    (urlparse(url).hostname or "").lower())):
             return True, "disguised_link"
         if quarantine_blocks(ch) and not trusted and not is_staff:
             return True, "quarantine"
@@ -4290,6 +4524,30 @@ async def on_group_message(B, update, context):
             except TelegramError:
                 pass
             return True
+    # Distributed flood: one bucket for the whole group, so many
+    # accounts each under the per-user limit cannot flood together.
+    # Staff and trusted members are exempt and do not count.
+    if uid and core.safe_int(ch.get("_protection_rank"), 1) >= 1 \
+            and _group_flood_active(ch) \
+            and channel_rank(B, ch, uid) not in (
+                "owner", "admin", "manager", "supervisor") \
+            and not is_trusted(ch, update.effective_user) \
+            and not temp_exempt(ch, update.effective_user):
+        now_ts = datetime.now(timezone.utc).timestamp()
+        if len(_RATE) > 10000:  # drop stale buckets, bound memory
+            for key in [k for k, v in _RATE.items()
+                        if not v or now_ts - v[-1] >= 60]:
+                _RATE.pop(key, None)
+        bucket = _RATE.setdefault((chat_id, "group_flood"), [])
+        bucket[:] = [t for t in bucket if now_ts - t < 60]
+        bucket.append(now_ts)
+        if len(bucket) > group_flood_limit(ch):
+            try:
+                await context.bot.delete_message(chat_id,
+                                                 msg.message_id)
+            except TelegramError:
+                pass
+            return True
     # Member age/message count for quarantine and raid mode.
     if uid:
         member_id = f"{ch['id']}_{uid}"
@@ -4304,34 +4562,29 @@ async def on_group_message(B, update, context):
         member["messages"] = ch["_member_messages"] + 1
         member["last_seen"] = _now()
         B.store.put("protection_members", member_id, member)
-    # Admin impersonation: name matches staff/channel, not staff.
+    # Admin impersonation: name/username copies staff/channel
+    # (emoji suffix or a _support username does not hide it).
     if ch.get("impersonation_watch") and uid and update.effective_user:
         author = update.effective_user
         if channel_rank(B, ch, uid) not in (
                 "owner", "admin", "manager", "supervisor"):
-            def _fold(value):
-                folded = unicodedata.normalize(
-                    "NFKC", str(value or "")).strip().lower()
-                folded = "".join(_HOMOGLYPHS.get(c, c)
-                                 for c in folded)
-                return re.sub(
-                    r"[\u064b-\u0652\u0640\u200b-\u200f]", "",
-                    folded)
-            name = _fold(" ".join(filter(None, [
-                getattr(author, "first_name", ""),
-                getattr(author, "last_name", "")])))
-            staff_names = {_fold(e.get("name"))
-                           for e in staff_of(ch)}
-            staff_names.add(_fold(ch.get("title")))
-            if name and name in staff_names:
+            hit = impersonation_hit(ch, author)
+            if hit:
+                name = _fold_name(" ".join(filter(None, [
+                    getattr(author, "first_name", ""),
+                    getattr(author, "last_name", "")])))
                 alert_id = f"{ch['id']}_{uid}_{_today_key()}"
                 if not B.store.get("impersonation_alerts", alert_id):
                     B.store.put("impersonation_alerts", alert_id,
                                 {"id": alert_id, "at": _now()})
                     note = (f"تنبيه تقليد محتمل في نقاش "
-                            f"{ch.get('title')}: العضو {uid} اسمه "
-                            f"يطابق اسم مشرف أو القناة ({name}). "
-                            "راجع بنفسك قبل أي إجراء.")
+                            f"{ch.get('title')}: العضو {uid} "
+                            f"({'يوزره' if hit == 'username' else 'اسمه'}"
+                            f" يشبه مشرفًا أو القناة: {name}"
+                            + (f" @{author.username}"
+                               if getattr(author, "username", None)
+                               else "")
+                            + "). راجع بنفسك قبل أي إجراء.")
                     sent = await notify_control(
                         B, context.bot, ch.get("added_by"), note)
                     if not sent:
@@ -4380,12 +4633,12 @@ async def on_group_message(B, update, context):
                 pass
             log_protection(B, ch, uid, "delete", "new_hourly_limit")
             return True
-    # Reposting a previously deleted message.
+    # Reposting a previously deleted message (extra emoji,
+    # punctuation or spacing does not change the fingerprint).
     if ch.get("repost_lock") and text and uid:
-        import hashlib
-        digest = hashlib.sha256(
-            _norm_word_text(text).encode()).hexdigest()
-        if B.store.get("deleted_hashes", f"{ch['id']}_{digest}"):
+        if any(B.store.get("deleted_hashes",
+                           f"{ch['id']}_{digest}")
+               for digest in _repost_digests(text)):
             try:
                 await context.bot.delete_message(chat_id,
                                                  msg.message_id)
@@ -4466,9 +4719,7 @@ async def on_group_message(B, update, context):
                 except TelegramError:
                     pass
         if text:
-            import hashlib
-            digest = hashlib.sha256(
-                _norm_word_text(text).encode()).hexdigest()
+            digest = _repost_store_digest(text)
             B.store.put("deleted_hashes", f"{ch['id']}_{digest}",
                         {"id": f"{ch['id']}_{digest}",
                          "channel_doc": ch["id"], "at": _now()})
@@ -5287,7 +5538,8 @@ COPYABLE_SETTINGS = (
     "quarantine_mode", "image_ad_mode", "daily_summary",
     "trusted_members", "penalty_warn", "penalty_restrict",
     "penalty_ban", "penalty_restrict_after", "penalty_ban_after",
-    "penalty_restrict_hours", "signature", "default_time")
+    "penalty_restrict_hours", "signature", "default_time",
+    "group_rate_limit_per_minute")
 
 
 def channel_posts(B, ch):
@@ -6004,7 +6256,8 @@ PROTECTION_FIELDS = (
     "penalty_mode", "penalty_warn", "penalty_restrict",
     "penalty_ban", "penalty_restrict_after", "penalty_ban_after",
     "penalty_restrict_hours", "profile_watch", "new_account_watch",
-    "rate_limit_per_minute", "auto_replies",
+    "rate_limit_per_minute", "group_rate_limit_per_minute",
+    "auto_replies",
     "periodic_welcome_days", "protection_on",
     "bot_display_name")
 
@@ -6620,10 +6873,14 @@ async def on_callback_extra(B, update, context, data):
         ch = canonical_channel(B, arg)
         cycles = {"mass_mention_threshold": [3, 5, 10, 20],
                   "new_hourly_value": [3, 5, 10, 20],
-                  "image_scan_cap": [5, 10, 20, 50]}
+                  "image_scan_cap": [5, 10, 20, 50],
+                  "group_rate_limit_per_minute":
+                      list(GROUP_FLOOD_CYCLE)}
         if _moderate_ok(B, ch, uid) and arg2 in cycles:
             values = cycles[arg2]
-            current = _penalty_int(ch.get(arg2), values[1], 1, 200)
+            current = group_flood_limit(ch) \
+                if arg2 == "group_rate_limit_per_minute" \
+                else _penalty_int(ch.get(arg2), values[1], 1, 200)
             nxt = values[(values.index(current) + 1) % len(values)] \
                 if current in values else values[1]
             ch[arg2] = nxt
@@ -7560,17 +7817,29 @@ async def on_callback_extra(B, update, context, data):
             return True
         await _apply_penalty_change(B, update, context, ch, cfg)
     elif head == "rate_limit":
-        if not _moderate_ok(B, canonical_channel(B, arg), uid):
+        ch = canonical_channel(B, arg)
+        if not _moderate_ok(B, ch, uid):
             await show_hub(B, update, context)
             return True
         context.user_data.update({"state": "jb_rate_limit",
                                   "jb_channel": arg})
+        group_now = group_flood_limit(ch)
         await B.render(update, context, _t(
             B, lang,
             "اكتب حد رسائل العضو بالدقيقة ضد الإغراق، مثل 5. "
-            "اكتب 0 للإلغاء.",
+            "اكتب 0 للإلغاء.\n"
+            "ولضبط حد المجموعة كلها بالدقيقة ضد الإغراق الموزع "
+            "اكتب الرقمين معًا: حد العضو ثم حد المجموعة، "
+            f"مثل 5 60. حد المجموعة الحالي: "
+            f"{group_now if group_now else 'معطّل'}، "
+            "و0 في الرقم الثاني يعطّله.",
             "Write the per-member messages-per-minute flood "
-            "limit, e.g. 5. Write 0 to disable."),
+            "limit, e.g. 5. Write 0 to disable.\n"
+            "To also set the whole-group per-minute limit "
+            "against distributed flooding, write both numbers: "
+            "member limit then group limit, e.g. 5 60. Current "
+            f"group limit: {group_now if group_now else 'off'}; "
+            "0 as the second number turns it off."),
             reply_markup=InlineKeyboardMarkup(
                 [_back(B, lang, f"jb:protect:{arg}")]))
     elif head == "auto_replies":
@@ -7671,14 +7940,20 @@ async def on_state_extra(B, update, context, state, text):
         ch_id = context.user_data.pop("jb_channel", "")
         context.user_data.pop("state", None)
         ch = canonical_channel(B, ch_id)
-        if _moderate_ok(B, ch, uid) and text.isdigit():
+        # One number: per-member limit (old behaviour).  Two
+        # numbers: per-member then whole-group limit.
+        numbers = text.split()
+        if _moderate_ok(B, ch, uid) and 1 <= len(numbers) <= 2 \
+                and all(n.isdigit() for n in numbers):
             ok, gate_msg = protection_gate(
                 B, ch.get("added_by"), "rate_limit", ch)
-            if not ok and int(text):
+            if not ok and any(int(n) for n in numbers):
                 await show_protect(B, update, context, ch_id,
                                    notice=gate_msg)
                 return True
-            ch["rate_limit_per_minute"] = int(text)
+            ch["rate_limit_per_minute"] = int(numbers[0])
+            if len(numbers) == 2:
+                ch["group_rate_limit_per_minute"] = int(numbers[1])
             ch["protection_on"] = True
             B.store.put("channels", ch["id"], ch)
         await show_protect(B, update, context, ch_id)

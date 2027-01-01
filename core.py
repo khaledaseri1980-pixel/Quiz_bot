@@ -6,8 +6,11 @@ Firebase installed. bot.py and store.py build on top of this.
 from __future__ import annotations
 
 import csv
+import functools
+import gzip
 import hashlib
 import io
+import json
 import hmac
 import ipaddress
 import os
@@ -957,61 +960,217 @@ def due_posts(posts: list[dict], base: datetime | None = None) -> list[dict]:
 
 BACKUP_COLLECTIONS = ("channels", "templates", "posts", "media", "roles")
 
+# Restore caps, sized from the largest plan (agency: 60 channels,
+# 1,000 templates, 15,000 scheduled posts, 50,000 media items) with
+# headroom because one backup covers every user, not one account.
+# The byte caps are the hard anti-zip-bomb bound: a file Telegram can
+# hand back (20 MB) may expand to at most 128 MB, checked while
+# decompressing, never after loading it whole.
+BACKUP_COLLECTION_LIMITS = {"channels": 10_000, "templates": 20_000,
+                            "posts": 100_000, "media": 100_000,
+                            "roles": 10_000}
+BACKUP_MAX_DOCUMENTS = 200_000
+BACKUP_MAX_COMPRESSED_BYTES = 20_000_000
+BACKUP_MAX_DECOMPRESSED_BYTES = 128_000_000
+_BACKUP_MAX_NODES = 12_000_000
+_BACKUP_MAX_STRING = 100_000
+
+_BACKUP_SECRET_KEY_RE = re.compile(
+    r"token|secret|password|passwd|pwd|api_?key|gemini_?key"
+    r"|credential|auth|private_?key|session|cookie|bearer|^key$",
+    re.IGNORECASE)
+_BACKUP_SECRET_VALUE_RE = re.compile(
+    r"AIza[0-9A-Za-z_-]{20,}|\bsk-[0-9A-Za-z_-]{16,}"
+    r"|\b\d{6,}:[A-Za-z0-9_-]{30,}\b")
+_BACKUP_LABELLED_SECRET_RE = re.compile(
+    r"\b(password|passwd|pwd|api[_-]?key|secret|token|key)"
+    r"(\s*[:=]\s*)\S+", re.IGNORECASE)
+_BACKUP_AR_LABELLED_SECRET_RE = re.compile(
+    r"(كلمة\s+(?:المرور|السر))(\s*[:=]\s*)\S+")
+_BACKUP_BEARER_RE = re.compile(
+    r"\b(Bearer)(\s+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
+_BACKUP_DROP = object()
+
+
+@functools.lru_cache(maxsize=8192)
+def _backup_key_is_secret(key: str) -> bool:
+    # Field names repeat across tens of thousands of documents, so
+    # the verdict is cached instead of re-running the regex per doc.
+    return bool(_BACKUP_SECRET_KEY_RE.search(key))
+
+
+def _clean_backup_string(value: str):
+    """Scrub a backup string, or _BACKUP_DROP if it is secret-shaped.
+
+    One pass replaces the old export+restore double strip (core regex
+    per key/value, then bot.py scrubbing every string again), which
+    dominated backup time at Teams scale (20k media docs).
+    """
+    if ("AIza" in value or "sk-" in value or ":" in value) \
+            and _BACKUP_SECRET_VALUE_RE.search(value):
+        return _BACKUP_DROP
+    if ":" in value or "=" in value:
+        value = _BACKUP_LABELLED_SECRET_RE.sub(r"\1\2***", value)
+        if "كلمة" in value:
+            value = _BACKUP_AR_LABELLED_SECRET_RE.sub(
+                r"\1\2***", value)
+    if "earer" in value or "EARER" in value:
+        value = _BACKUP_BEARER_RE.sub(r"\1\2***", value)
+    return value
+
+
+def _strip_backup_value(value, depth, strict, counter):
+    if depth > 30:
+        if strict:
+            raise ValueError("النسخة متداخلة بعمق غير آمن")
+        return None
+    if counter is not None:
+        counter[0] += 1
+        if counter[0] > _BACKUP_MAX_NODES:
+            raise ValueError("النسخة كبيرة جدًا")
+    if isinstance(value, dict):
+        if strict and len(value) > 500:
+            raise ValueError("مستند في النسخة كبير جدًا")
+        out = {}
+        for key, item in value.items():
+            if _backup_key_is_secret(str(key)):
+                continue
+            cleaned = _strip_backup_value(
+                item, depth + 1, strict, counter)
+            if cleaned is not _BACKUP_DROP:
+                out[key] = cleaned
+        return out
+    if isinstance(value, list):
+        if strict and len(value) > 5000:
+            raise ValueError("قائمة في النسخة كبيرة جدًا")
+        out = []
+        for item in value:
+            cleaned = _strip_backup_value(
+                item, depth + 1, strict, counter)
+            out.append("***" if cleaned is _BACKUP_DROP else cleaned)
+        return out
+    if isinstance(value, str):
+        if strict and len(value) > _BACKUP_MAX_STRING:
+            raise ValueError("نص في النسخة كبير جدًا")
+        return _clean_backup_string(value)
+    return value
+
 
 def make_backup(data: dict, exported_at: datetime | None = None) -> dict:
+    # Export strips secrets in the same single pass as restore, but
+    # enforces no size caps: a legitimately large store must still
+    # produce a backup file instead of collapsing at export time.
+    # Roles are never exported/restored (see validate_backup).
+    clean = {}
+    for name in BACKUP_COLLECTIONS:
+        if name == "roles":
+            clean[name] = []
+            continue
+        items = data.get(name) or []
+        clean[name] = [
+            _strip_backup_value(item, 0, False, None)
+            for item in items if isinstance(item, dict)]
     return {
         "app": "telegram-automation-bot",
         "version": 1,
         "exported_at": iso(exported_at or datetime.now(timezone.utc)),
-        "data": validate_backup({"app": "telegram-automation-bot",
-                                 "data": {name: list(data.get(name, []))
-                                          for name in BACKUP_COLLECTIONS}}),
+        "data": clean,
     }
 
 
 def validate_backup(payload) -> dict:
-    if not isinstance(payload, dict) or payload.get("app") != "telegram-automation-bot":
+    if not isinstance(payload, dict) \
+            or payload.get("app") != "telegram-automation-bot":
         raise ValueError("ملف النسخة الاحتياطية غير صالح")
     data = payload.get("data")
     if not isinstance(data, dict):
         raise ValueError("ملف النسخة الاحتياطية ناقص")
     clean = {}
+    total = 0
+    counter = [0]
     for name in BACKUP_COLLECTIONS:
         items = data.get(name, [])
-        if not isinstance(items, list) or not all(
-                isinstance(i, dict) for i in items):
+        if not isinstance(items, list):
             raise ValueError(f"قسم {name} في النسخة غير صالح")
-        # never restore secrets even if present in the file, at any
-        # nesting depth (a nested api_key survived before, sim 12:58)
-        if len(items) > 20000:
+        if len(items) > BACKUP_COLLECTION_LIMITS[name]:
             raise ValueError(f"قسم {name} في النسخة كبير جدًا")
-        def _strip(value, depth=0):
-            if depth > 30:
-                raise ValueError("النسخة متداخلة بعمق غير آمن")
-            if isinstance(value, dict):
-                if len(value) > 500:
-                    raise ValueError("مستند في النسخة كبير جدًا")
-                return {k: _strip(v, depth + 1)
-                        for k, v in value.items()
-                        if not re.search(
-                            r"token|secret|password|passwd|api_?key"
-                            r"|credential|auth|private_?key|session"
-                            r"|cookie|bearer|gemini_?key|^key$|^pwd$",
-                            str(k), re.I)
-                        and not (isinstance(v, str) and re.search(
-                            r"AIza[0-9A-Za-z_-]{20,}|\bsk-[0-9A-Za-z_-]{16,}"
-                            r"|\b\d{6,}:[A-Za-z0-9_-]{30,}\b", v))}
-            if isinstance(value, list):
-                if len(value) > 5000:
-                    raise ValueError("قائمة في النسخة كبيرة جدًا")
-                return [_strip(v, depth + 1) for v in value]
-            return value
-        clean[name] = [_strip(i) for i in items]
-    # Roles are never restored: a crafted backup must not mint an
-    # admin/owner (security audit 2027-01-01). Re-grant from the
-    # roles screen after a restore.
-    clean["roles"] = []
+        total += len(items)
+        if total > BACKUP_MAX_DOCUMENTS:
+            raise ValueError("النسخة كبيرة جدًا")
+        if name == "roles":
+            # Roles are never restored: a crafted backup must not
+            # mint an admin/owner (security audit 2027-01-01).
+            # Re-grant from the roles screen after a restore. The
+            # items are not even stripped: they are discarded.
+            clean[name] = []
+            continue
+        docs = []
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError(f"قسم {name} في النسخة غير صالح")
+            # Never restore secrets even if present in the file, at
+            # any nesting depth (a nested api_key survived before).
+            docs.append(_strip_backup_value(item, 0, True, counter))
+        clean[name] = docs
     return clean
+
+
+def encode_backup(payload: dict, scrub_values=()) -> bytes:
+    """Compact JSON, gzip-compressed: a Teams-scale backup that was
+    ~32 MB indented ships in a few MB and stays restorable.
+
+    scrub_values are exact live secrets (the bot's own API keys):
+    one C-speed replace over the serialized text, instead of
+    scrubbing every string in the tree a second time.
+    """
+    text = json.dumps(payload, ensure_ascii=False,
+                      separators=(",", ":"))
+    for secret in scrub_values:
+        if secret:
+            text = text.replace(secret, "***")
+    return gzip.compress(text.encode("utf-8"),
+                         compresslevel=6, mtime=0)
+
+
+def parse_backup_bytes(raw, scrub_values=()) -> dict:
+    """Decode a backup file (gzip or legacy plain JSON) and validate.
+
+    Both byte caps are enforced before/without trusting the file:
+    compressed size first, then the decompressed stream is read in
+    chunks and aborted past the cap (zip-bomb bound).
+    """
+    if not isinstance(raw, (bytes, bytearray)):
+        raise ValueError("ملف النسخة الاحتياطية غير صالح")
+    if len(raw) > BACKUP_MAX_COMPRESSED_BYTES:
+        raise ValueError("ملف النسخة أكبر من 20 ميجا.")
+    if raw[:2] == b"\x1f\x8b":
+        chunks, size = [], 0
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(bytes(raw))) as fh:
+                while True:
+                    chunk = fh.read(1_000_000)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > BACKUP_MAX_DECOMPRESSED_BYTES:
+                        raise ValueError(
+                            "النسخة بعد فك الضغط أكبر من الحد الآمن "
+                            "(128 ميجا).")
+                    chunks.append(chunk)
+        except ValueError:
+            raise
+        except (OSError, EOFError) as exc:
+            raise ValueError("ملف النسخة المضغوط تالف.") from exc
+        raw = b"".join(chunks)
+    try:
+        text = bytes(raw).decode("utf-8")
+        for secret in scrub_values:
+            if secret:
+                text = text.replace(secret, "***")
+        payload = json.loads(text)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError("ملف النسخة الاحتياطية غير صالح") from exc
+    return validate_backup(payload)
 
 
 def format_dt(value, tz_name: str = DEFAULT_TZ, lang: str = "ar") -> str:
