@@ -23,7 +23,7 @@ import re
 
 import word_nav
 
-CONSTRUCTIONS = 968
+CONSTRUCTIONS = 970
 
 # label -> tuple of callbacks (or url:/wordcmd: pseudo targets)
 STATIC = {
@@ -86,7 +86,7 @@ STATIC = {
     'Active and frozen channels': ('freeze',),
     'Active batch cycles': ('batch_cycles_list',),
     'Add-on packs': ('addons',),
-    'Back': ('ai', 'back:batch', 'batch', 'channels', 'help', 'home', 'log', 'pending', 'schedule', 'settings', 'templates'),
+    'Back': ('ai', 'back:batch', 'batch', 'channels', 'help', 'home', 'log', 'nav:back', 'pending', 'schedule', 'settings', 'templates'),
     'Back to categories': ('features',),
     'Back to packs': ('addons',),
     'Back to plan comparison': ('plans',),
@@ -270,7 +270,7 @@ STATIC = {
     'الخصوصية': ('legal_privacy',),
     'الخطط والمكافآت': ('features:plans',),
     'الدعم والبلاغات': ('jb:support',),
-    'الرجوع': ('ai', 'back:batch', 'back:recurrence', 'back:when', 'batch', 'batch_done', 'btn:edit', 'channels', 'dtp:cancel', 'help', 'home', 'log', 'owner_codes', 'owner_dash', 'owner_group:system', 'owner_users:0', 'pending', 'plans', 'roles', 'schedule', 'settings', 'templates', 'tpl_add'),
+    'الرجوع': ('ai', 'back:batch', 'back:recurrence', 'back:when', 'batch', 'batch_done', 'btn:edit', 'channels', 'dtp:cancel', 'help', 'home', 'log', 'nav:back', 'owner_codes', 'owner_dash', 'owner_group:system', 'owner_users:0', 'pending', 'plans', 'roles', 'schedule', 'settings', 'templates', 'tpl_add'),
     'الرجوع لاختيار الأزرار': ('btn:edit',),
     'الرجوع لاختيار الرابط': ('btn:edit',),
     'الرجوع لاختيار الساعة': ('dtp:back_hour',),

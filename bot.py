@@ -159,7 +159,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-sim-fixes-9"
+BUILD_ID = "2027-01-01-back-to-previous"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -900,6 +900,200 @@ def back_markup(target: str = "home", label: str = "الرجوع"):
         [[InlineKeyboardButton(label, callback_data=target)]])
 
 
+
+# ------------------------------------------------------ back to previous
+# Khaled 2027-01-01: «لما ادخل على فرع لفرع ما يكون فيه زر رجوع
+# للسابق يكون موجود العودة للرئيسية فقط».  A coded back target is a
+# fixed parent, but many screens are reachable from several doors, so
+# the fixed parent is often not where the user actually came from.
+# Keep a small per-user stack of the screens actually visited; a
+# trailing «الرجوع» button then returns to the real previous screen,
+# and where home was the only way out a «القائمة الرئيسية» button
+# stays beside it.  Only known screen callbacks enter the stack, so
+# going back can never replay an action (toggle, delete, payment).
+_NAV_SCREEN_EXACT = frozenset({
+    "channels", "schedule", "batch", "batch_cycles_list",
+    "batch_media", "batch_tpl", "batch_interval_ask", "media",
+    "media_search", "media_search_type", "templates", "tpl_add",
+    "tpl_example", "tpl_build", "pending", "pending_search",
+    "pending_select", "trash", "stats", "log", "log_channels",
+    "plans", "addons", "help", "help_guide", "help_terms",
+    "help_privacy", "features", "legal", "legal_terms",
+    "legal_privacy", "language", "appearance", "settings", "ai",
+    "ai_captions", "ai_ask", "ai_photo", "roles", "role_add",
+    "ch_add", "grp_add", "ch_pick", "grp_pick", "freeze",
+    "loyalty", "contact", "ads", "updates", "diagnose", "tour",
+    "service_status", "guide_search", "dev", "owner_dash",
+    "owner_codes", "owner_code_new", "owner_broadcast",
+    "owner_plans", "owner_plan_stats", "owner_stats",
+    "owner_payments", "owner_marketers", "owner_export_menu",
+    "owner_alerts", "owner_search", "owner_ref_new",
+    "setup_service", "gift_redeem", "discount_enter", "backup",
+    "sched_media", "media_add", "back:when", "back:recurrence",
+    "back:batch", "btn:edit", "dtp:back_day", "dtp:back_hour",
+    "dtp:back_min",
+})
+_NAV_SCREEN_PREFIXES = (
+    "features:", "settings:sec:", "plan_detail:", "addon_detail:",
+    "ch_stats:", "ch_stats_sec:", "ch_stats_sections:",
+    "ch_stats_more:", "ch_views:", "owner_group:", "owner_user:",
+    "owner_code:", "ownl:", "log_page:", "log_filter:",
+    "log_channel:", "media_page:", "media_filter:",
+    "library_picker_page:", "pending_select_page:", "invite:",
+    "churn:", "copy_ch:", "copy_to:", "copy_when:",
+    "freeze_ch:", "batch_cycles:", "batch_interval:",
+    "sched_ch:", "batch_ch:", "ai_ch:", "ai_cap_ch:",
+    "ai_link_ch:", "ai_photo_ch:", "media_ch:", "media_sched:",
+    "media_preview:", "tpl:", "owner_bc_aud:",
+)
+_JB_NAV_HEADS = frozenset({
+    "hub", "protection", "protect", "protect_pick", "protect_sec",
+    "protect_adv", "dashboard", "dashboard_pick", "door_publish",
+    "door_protect", "door_manage", "audience", "ads_market",
+    "ads_browse", "ads_offer", "ad_exchange", "giveaway",
+    "public_page", "competitor_set", "blacklist", "rules",
+    "rules_pick", "ranks", "staff_board", "tasks", "unified",
+    "multi", "drafts", "index", "support", "support_type",
+    "security", "owner_security", "owner_tickets", "words",
+    "trusted", "auto_replies", "archive", "publish_plus",
+    "botname", "inspect", "inspect_pick", "stafflog",
+    "stafflog_pick", "control", "control_pick", "calendar",
+    "compare_channels", "best_time", "smart_repost",
+    "comment_analysis", "satisfaction", "seasonal_templates",
+    "penalty", "list", "image_ad", "prot_log", "link_check",
+    "auto_translate", "periodic_welcome", "welcome_preview",
+    "preview_post", "copy_settings", "copy_preview",
+    "monthly_goal", "rate_limit", "emergency_channel",
+    "emergency_user", "ticket", "join_rank", "staff_add",
+    "staff_rank", "task_add", "ban_add", "words_add",
+    "trusted_add", "auto_reply_add", "draft_add", "list_add",
+    "seasonal_add", "index_publish_pick", "botname_pick",
+    "botname_edit", "rules_edit", "welcome_edit",
+})
+_NAV_MAX = 30
+_NAV_TTL = 1800
+
+
+def _is_nav_screen(data: str) -> bool:
+    if not data or len(data) > 128:
+        return False
+    if data in _NAV_SCREEN_EXACT:
+        return True
+    if data.startswith("jb:"):
+        return data.split(":")[1] in _JB_NAV_HEADS \
+            if len(data.split(":")) > 1 else False
+    if data.startswith(("ch:", "post:")):
+        return len(data.split(":")) == 2
+    if data.startswith("settings:"):
+        return not data.endswith(("_confirm", ":export"))
+    if data.startswith("owner_users"):
+        return True
+    return data.startswith(_NAV_SCREEN_PREFIXES)
+
+
+def _nav_stack(context) -> list:
+    """Sanitised visited-screen stack; stale stacks start over."""
+    raw = context.user_data.get("_nav_stack")
+    try:
+        at = float(context.user_data.get("_nav_at") or 0)
+    except (TypeError, ValueError):
+        at = 0
+    if not isinstance(raw, list) or time.time() - at > _NAV_TTL:
+        raw = []
+    stack = [x for x in raw[-100:] if isinstance(x, str)
+             and _is_nav_screen(x)][-_NAV_MAX:]
+    context.user_data["_nav_stack"] = stack
+    return stack
+
+
+def _nav_touch(context):
+    context.user_data["_nav_at"] = time.time()
+
+
+def _nav_push(context, data: str, back_press: bool = False):
+    stack = _nav_stack(context)
+    if data in stack:
+        # Returning to an ancestor (coded back or a shortcut up):
+        # everything above it is history now.
+        del stack[stack.index(data) + 1:]
+    elif back_press:
+        # A coded back to a screen outside the visited path (deep
+        # entry, expired stack): that screen becomes the new root,
+        # never a loop back into the branch just left.
+        stack[:] = [data]
+    else:
+        stack.append(data)
+        del stack[:-_NAV_MAX]
+    _nav_touch(context)
+
+
+def _nav_reset(context, root: str = ""):
+    context.user_data["_nav_stack"] = \
+        [root] if root and _is_nav_screen(root) else []
+    _nav_touch(context)
+
+
+def _nav_current(context) -> str:
+    stack = _nav_stack(context)
+    return stack[-1] if stack else "home"
+
+
+def _nav_back_target(context) -> str:
+    """Pop the current screen; return the real previous one."""
+    stack = _nav_stack(context)
+    if len(stack) >= 2:
+        stack.pop()
+        _nav_touch(context)
+        return stack[-1]
+    _nav_reset(context)
+    return "home"
+
+
+def _nav_rewrite_markup(context, markup, lang: str):
+    """Point «الرجوع» at the previous screen actually visited.
+
+    Only when that differs from the coded target; where home was
+    the only way out, «القائمة الرئيسية» stays beside it so the
+    main menu is never lost.
+    """
+    if markup is None:
+        return markup
+    stack = _nav_stack(context)
+    if len(stack) < 2:
+        return markup
+    previous = stack[-2]
+    rows = [list(row) for row in markup.inline_keyboard]
+    if any(getattr(b, "callback_data", None) == previous
+           and b.text not in ("الرجوع", "Back")
+           for row in rows for b in row):
+        return markup  # already a named button to the previous
+    for row in rows:
+        for index, button in enumerate(row):
+            if button.text not in ("الرجوع", "Back"):
+                continue
+            coded = getattr(button, "callback_data", None)
+            if not coded or coded == previous or coded == stack[-1]:
+                # Already back to the previous, or this is a child
+                # prompt of the stack top (not itself a stack screen):
+                # its coded back to that top is the correct previous.
+                return markup
+            row[index] = InlineKeyboardButton(
+                tr(lang, "الرجوع", "Back"),
+                callback_data="nav:back")
+            if coded == "home" and not any(
+                    getattr(b, "callback_data", None) == "home"
+                    for r in rows for b in r):
+                home_btn = InlineKeyboardButton(
+                    tr(lang, "القائمة الرئيسية", "Main menu"),
+                    callback_data="home")
+                if len(row) == 1:
+                    row.append(home_btn)
+                else:
+                    rows.append([home_btn])
+            return InlineKeyboardMarkup(rows)
+    return markup
+
+
 def _cancel_panel_task(context):
     task = context.user_data.pop("_panel_task", None)
     if task is not None and not task.done():
@@ -942,7 +1136,8 @@ def clear_state(context):
                        "ai_reply_lang",
                        "_tracked_user", "_tracked_at", "_ui_update_id",
                        "_word_buttons", "_word_buttons_at",
-                       "_forced_ok_until", "ai_turn")}
+                       "_forced_ok_until", "ai_turn", "_nav_stack",
+                       "_nav_at")}
     context.user_data.clear()
     context.user_data.update({k: v for k, v in panel.items() if v})
 
@@ -1022,6 +1217,10 @@ async def render(update: Update, context, text: str,
         shown = 4096 - len(note.format(4096))
         text = text[:shown].rstrip() + note.format(shown)
     reply_markup = localize_markup(reply_markup, lang or "ar")
+    _rewrite_once = context.user_data.pop("_nav_rewrite_once", False)
+    if update.callback_query is not None or _rewrite_once:
+        reply_markup = _nav_rewrite_markup(
+            context, reply_markup, lang or "ar")
     # Every button by words: remember the visible keyboard so typing
     # any label presses that very button (word_all / try_word_all).
     try:
@@ -11912,6 +12111,16 @@ _WORD_NAV_ACTIONS = {"channels": "view", "schedule": "schedule",
 
 async def open_screen_by_word(update, context, key: str):
     uid = update.effective_user.id
+    _canonical = {"home": "", "protection": "jb:protection",
+                  "owner": "owner_dash", "devtools": "dev",
+                  "terms": "legal_terms",
+                  "privacy": "legal_privacy",
+                  "ads_market": ""}.get(key, key)
+    if _canonical:
+        _nav_push(context, _canonical)
+        context.user_data["_nav_rewrite_once"] = True
+    elif key == "home":
+        _nav_reset(context)
     if key in ("owner", "devtools") and user_role(uid) != "owner":
         await deny(update, context)
         return
@@ -12029,7 +12238,8 @@ async def try_word_navigation(update, context, text: str) -> bool:
                word_nav.SCREENS[k][1]),
             callback_data=f"wordnav:{k}")] for k in visible_keys]
         rows.append([InlineKeyboardButton(
-            tr(lang, "الرجوع", "Back"), callback_data="home")])
+            tr(lang, "الرجوع", "Back"),
+            callback_data=_nav_current(context))])
         await render(update, context, tr(
             lang, "تقصد أي وحدة؟ اختر بزر:",
             "Which one do you mean? Pick one:"),
@@ -12093,7 +12303,8 @@ class _WordQuery:
         # A button alert spoken instead of tapped: show it as text.
         if text:
             await render(self._update, self._context, text,
-                         reply_markup=back_markup("home"))
+                         reply_markup=back_markup(
+                             _nav_current(self._context)))
 
     async def edit_message_text(self, text, reply_markup=None, **kw):
         return await self.message.edit_text(
@@ -12188,7 +12399,8 @@ async def try_word_all(update, context, text: str,
                 callback_data=b["callback_data"])]
                 for b in hits if b.get("callback_data")]
             rows.append([InlineKeyboardButton(
-                tr(lang, "الرجوع", "Back"), callback_data="home")])
+                tr(lang, "الرجوع", "Back"),
+                callback_data=_nav_current(context))])
             await render(update, context, tr(
                 lang, "تقصد أي وحدة؟ اختر بزر:",
                 "Which one do you mean? Pick one:"),
@@ -19514,6 +19726,20 @@ async def _on_callback_inner(update: Update,
         and data[8:] in _DELETE_CONFIRMS
     if second_yes:
         data = data[8:]
+    if data == "nav:back":
+        # Back to the previous screen actually visited; the target
+        # then passes exactly the same checks as its own button.
+        data = _nav_back_target(context)
+    if data == "home":
+        _nav_reset(context)
+    elif _is_nav_screen(data):
+        _pressed = [b for b in
+                    (context.user_data.get("_word_buttons") or [])
+                    if isinstance(b, dict)
+                    and b.get("callback_data") == data]
+        _nav_push(context, data, back_press=any(
+            b.get("text") in ("الرجوع", "Back", "إلغاء", "Cancel")
+            for b in _pressed))
     action_map = {"channels": "view", "schedule": "schedule",
                   "batch": "schedule", "media": "view",
                   "templates": "view", "pending": "view", "stats": "view",
@@ -22968,6 +23194,21 @@ def _current_command(handler):
             # Any command abandons a half-finished button flow (e.g.
             # add-channel) instead of being read as its text input.
             clear_state(context)
+            _cmd_text = ((getattr(update, "message", None).text or "")
+                         if getattr(update, "message", None) else "")
+            _cmd_name = _cmd_text.split()[0].split("@")[0] \
+                .lstrip("/").lower() if _cmd_text.startswith("/") \
+                else ""
+            _nav_reset(context, {
+                "protection": "jb:protection",
+                "control": "jb:control", "features": "features",
+                "help": "help", "settings": "settings",
+                "language": "language", "terms": "legal_terms",
+                "privacy": "legal_privacy", "log": "log",
+                "stats": "stats", "plans": "plans",
+                "devtools": "dev", "owner": "owner_dash",
+                "backup": "backup",
+            }.get(_cmd_name, ""))
             user = getattr(update, "effective_user", None)
             if user is not None:
                 text0 = ((getattr(update, "message", None).text or "")
