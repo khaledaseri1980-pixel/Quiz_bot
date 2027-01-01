@@ -74,7 +74,7 @@ def test_new_user_sees_simple_intro_before_forced_join_and_once(
     assert "2. ارفع نصًا أو صورة أو مقطعًا" in text
     assert "3. اختر وقت النشر" in text
     assert "\n\n" in text
-    assert labels(markup) == ["ابدأ الآن", "شرح الاستخدام"]
+    assert labels(markup) == ["ابدأ الآن", "شرح الاستخدام", "قناة الشرح"]
     assert callbacks(markup) == ["welcome_start", "help_guide"]
     assert all(core.strip_emojis(x) == x for x in labels(markup))
     assert fresh.get("users", str(UID))["welcomed"] is True
@@ -146,4 +146,4 @@ def test_welcome_intro_english_text_and_buttons(tmp_path, monkeypatch):
     assert "2. Upload text, a photo, or a video" in text
     assert "3. Choose a publish time" in text
     assert labels(bot.localize_markup(markup, "en")) == [
-        "Start now", "How to use"]
+        "Start now", "How to use", "Guide channel"]

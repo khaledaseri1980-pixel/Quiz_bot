@@ -20,6 +20,22 @@ import threading
 import time
 from copy import deepcopy
 
+def safe_doc_id(doc_id) -> str:
+    """Reject path separators instead of rewriting (no collisions)."""
+    value = str(doc_id)
+    if not value or "/" in value or value in (".", "..") \
+            or len(value.encode("utf-8")) > 1500:
+        raise ValueError(f"unsafe document id: {value[:80]!r}")
+    return value
+
+
+def safe_collection(collection) -> str:
+    value = str(collection)
+    if value not in COLLECTIONS:
+        raise ValueError(f"unknown collection: {value[:80]!r}")
+    return value
+
+
 COLLECTIONS = ("channels", "templates", "posts", "media", "roles", "logs",
                "settings", "subscriptions", "payments", "users",
                "discount_codes", "ai_usage", "addons", "trash",
@@ -28,7 +44,7 @@ COLLECTIONS = ("channels", "templates", "posts", "media", "roles", "logs",
                "channel_join_requests", "blacklist", "staff_log",
                "support_tickets", "bot_updates", "staff_tasks",
                "protection_backups", "protection_strikes",
-               "weekly_checks", "owner_log", "limit_queue")
+               "weekly_checks", "owner_log", "limit_queue", "invite_claims")
 
 
 class JsonStore:
@@ -57,33 +73,67 @@ class JsonStore:
         os.replace(tmp, self.path)
 
     def put(self, collection: str, doc_id: str, doc: dict) -> dict:
+        collection, doc_id = safe_collection(collection), safe_doc_id(doc_id)
         with self._lock:
-            self._data[collection][str(doc_id)] = deepcopy(doc)
+            self._data.setdefault(collection, {})[doc_id] = deepcopy(doc)
             self.versions[collection] = self.versions.get(collection, 0) + 1
             self._save()
         return doc
 
     def get(self, collection: str, doc_id: str) -> dict | None:
-        doc = self._data[collection].get(str(doc_id))
+        try:
+            collection, doc_id = safe_collection(collection), safe_doc_id(doc_id)
+        except ValueError:
+            return None
+        doc = self._data.get(collection, {}).get(doc_id)
         return deepcopy(doc) if doc else None
 
     def delete(self, collection: str, doc_id: str) -> bool:
+        try:
+            collection, doc_id = safe_collection(collection), safe_doc_id(doc_id)
+        except ValueError:
+            return False
         with self._lock:
-            existed = self._data[collection].pop(str(doc_id), None) is not None
+            existed = self._data.get(collection, {}).pop(doc_id, None) is not None
             self.versions[collection] = self.versions.get(collection, 0) + 1
             self._save()
         return existed
 
     def list(self, collection: str) -> list[dict]:
-        return [deepcopy(d) for d in self._data[collection].values()]
+        collection = safe_collection(collection)
+        return [deepcopy(d) for d in self._data.get(collection, {}).values()]
+
+    def transact_docs(self, keys, fn):
+        """Atomic read-modify-write over [(collection, doc_id)].
+
+        fn({key: doc_or_None}) -> (updates, result); updates maps
+        key -> doc to write or None to delete. Nothing written if
+        fn raises.
+        """
+        keys = [(safe_collection(c), safe_doc_id(i)) for c, i in keys]
+        with self._lock:
+            current = {k: deepcopy(self._data.get(k[0], {}).get(k[1]))
+                       for k in keys}
+            updates, result = fn(current)
+            for (collection, doc_id), doc in (updates or {}).items():
+                collection, doc_id = safe_collection(collection), safe_doc_id(doc_id)
+                if doc is None:
+                    self._data.get(collection, {}).pop(doc_id, None)
+                else:
+                    self._data.setdefault(collection, {})[doc_id] = deepcopy(doc)
+                self.versions[collection] = self.versions.get(collection, 0) + 1
+            if updates:
+                self._save()
+            return result
 
     def put_many(self, collection: str, docs: list[dict]) -> int:
+        collection = safe_collection(collection)
         with self._lock:
             self.versions[collection] = self.versions.get(collection, 0) + 1
             for doc in docs:
                 doc_id = doc.get("id") or doc.get("user_id")
                 if doc_id is not None:
-                    self._data[collection][str(doc_id)] = deepcopy(doc)
+                    self._data.setdefault(collection, {})[safe_doc_id(doc_id)] = deepcopy(doc)
             self._save()
         return len(docs)
 
@@ -101,7 +151,10 @@ class JsonStore:
         with self._lock:
             self.versions[collection] = self.versions.get(collection, 0) + 1
             for doc_id in doc_ids:
-                self._data[collection].pop(str(doc_id), None)
+                try:
+                    self._data.get(collection, {}).pop(safe_doc_id(doc_id), None)
+                except ValueError:
+                    pass
             self._save()
         return len(doc_ids)
 
@@ -113,21 +166,53 @@ class FirestoreStore:
         self.db = db
 
     def put(self, collection: str, doc_id: str, doc: dict) -> dict:
-        self.db.collection(collection).document(str(doc_id)).set(doc)
+        collection, doc_id = safe_collection(collection), safe_doc_id(doc_id)
+        self.db.collection(collection).document(doc_id).set(doc)
         return doc
 
     def get(self, collection: str, doc_id: str) -> dict | None:
-        snap = self.db.collection(collection).document(str(doc_id)).get()
+        try:
+            collection, doc_id = safe_collection(collection), safe_doc_id(doc_id)
+        except ValueError:
+            return None
+        snap = self.db.collection(collection).document(doc_id).get()
         return snap.to_dict() if snap.exists else None
 
     def delete(self, collection: str, doc_id: str) -> bool:
-        # One write, no pre-read: Firestore delete is idempotent.
-        self.db.collection(collection).document(str(doc_id)).delete()
+        try:
+            collection, doc_id = safe_collection(collection), safe_doc_id(doc_id)
+        except ValueError:
+            return False
+        self.db.collection(collection).document(doc_id).delete()
         return True
 
     def list(self, collection: str) -> list[dict]:
+        collection = safe_collection(collection)
         return [snap.to_dict() for snap in
                 self.db.collection(collection).stream()]
+
+    def transact_docs(self, keys, fn):
+        """Firestore transaction; see JsonStore.transact_docs."""
+        from firebase_admin import firestore
+        keys = [(safe_collection(c), safe_doc_id(i)) for c, i in keys]
+        refs = {k: self.db.collection(k[0]).document(k[1]) for k in keys}
+
+        @firestore.transactional
+        def _run(transaction):
+            current = {}
+            for key, ref in refs.items():
+                snap = ref.get(transaction=transaction)
+                current[key] = snap.to_dict() if snap.exists else None
+            updates, result = fn(current)
+            for (collection, doc_id), doc in (updates or {}).items():
+                ref = self.db.collection(safe_collection(collection)).document(safe_doc_id(doc_id))
+                if doc is None:
+                    transaction.delete(ref)
+                else:
+                    transaction.set(ref, doc)
+            return result
+
+        return _run(self.db.transaction())
 
     def put_many(self, collection: str, docs: list[dict]) -> int:
         col = self.db.collection(collection)
@@ -136,7 +221,7 @@ class FirestoreStore:
             for doc in docs[start:start + 500]:
                 doc_id = doc.get("id") or doc.get("user_id")
                 if doc_id is not None:
-                    batch.set(col.document(str(doc_id)), doc)
+                    batch.set(col.document(safe_doc_id(doc_id)), doc)
             batch.commit()
         return len(docs)
 
@@ -152,7 +237,7 @@ class FirestoreStore:
         for start in range(0, len(doc_ids), 500):
             batch = self.db.batch()
             for doc_id in doc_ids[start:start + 500]:
-                batch.delete(col.document(str(doc_id)))
+                batch.delete(col.document(safe_doc_id(doc_id)))
             batch.commit()
         return len(doc_ids)
 
@@ -327,6 +412,7 @@ class CachedStore:
         self.versions[collection] = self.versions.get(collection, 0) + 1
 
     def put(self, collection: str, doc_id: str, doc: dict) -> dict:
+        collection, doc_id = safe_collection(collection), safe_doc_id(doc_id)
         self._bump(collection)
         result = self.inner.put(collection, doc_id, doc)
         self._cache_put(collection, doc, doc_id)
@@ -346,6 +432,10 @@ class CachedStore:
         return count
 
     def delete(self, collection: str, doc_id: str) -> bool:
+        try:
+            collection, doc_id = safe_collection(collection), safe_doc_id(doc_id)
+        except ValueError:
+            return False
         self._bump(collection)
         result = self.inner.delete(collection, doc_id)
         self._cache_delete(collection, [doc_id])
@@ -372,6 +462,37 @@ class CachedStore:
             docs = [d for d in entry[1]
                     if str(d.get("id") or d.get("user_id")) not in ids]
             self._lists[collection] = (expiry, docs)
+
+    def transact_docs(self, keys, fn):
+        """Atomic inner transaction; reads fresh state, never TTL
+        cache (money/quota), then cache updated with committed."""
+        keys = [(safe_collection(c), safe_doc_id(i)) for c, i in keys]
+        committed = {}
+        def _fn(current):
+            updates, result = fn(current)
+            committed.update(updates or {})
+            return updates, result
+        if hasattr(self.inner, "transact_docs"):
+            result = self.inner.transact_docs(keys, _fn)
+        else:
+            with self._key_lock("transact"):
+                current = {k: self.inner.get(k[0], k[1]) for k in keys}
+                updates, result = _fn(current)
+                for (collection, doc_id), doc in (updates or {}).items():
+                    if doc is None:
+                        self.inner.delete(collection, doc_id)
+                    else:
+                        self.inner.put(collection, doc_id, doc)
+        for (collection, doc_id), doc in committed.items():
+            self._bump(collection)
+            if doc is None:
+                self._cache_delete(collection, [doc_id])
+            else:
+                self._cache_put(collection, doc, doc_id)
+        return result
+
+    async def atransact_docs(self, keys, fn):
+        return await asyncio.to_thread(self.transact_docs, keys, fn)
 
     def invalidate(self, collection: str | None = None):
         if collection is None:
@@ -507,11 +628,21 @@ def _firebase_app():
 def make_store() -> tuple[object, MediaStorage]:
     """Return (store, media_storage). Falls back to JSON when Firebase
     is not configured, so the bot still runs locally for testing."""
+    production = bool(os.environ.get("RENDER")
+                      or os.environ.get("AUTOMATION_PRODUCTION"))
     try:
         app = _firebase_app()
-    except Exception as exc:  # bad credentials etc. -> loud fallback
+    except Exception as exc:
+        if production:
+            raise RuntimeError(
+                "Firebase init failed in production; refusing local "
+                f"JSON fallback that would lose data: {exc}") from exc
         print(f"[store] Firebase init failed ({exc}); using local JSON")
         app = None
+    if app is None and production:
+        raise RuntimeError(
+            "Firebase not configured in production "
+            "(FIREBASE_CREDENTIALS_JSON missing); refusing local JSON.")
     if app is None:
         path = os.environ.get("AUTOMATION_DATA_PATH", "data.json")
         return CachedStore(JsonStore(path)), MediaStorage()

@@ -8,7 +8,9 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import hmac
 import ipaddress
+import os
 import re
 import uuid
 from urllib.parse import urlparse
@@ -37,7 +39,7 @@ _ACTION_MIN = {
     "manage_templates": "editor",
     "manage_channels": "manager",
     "manage_roles": "owner",
-    "backup": "manager",
+    "backup": "owner",
     "restore": "owner",
     "delete_post": "editor",
     "moderate": "supervisor",
@@ -605,10 +607,38 @@ ADDONS = {
 }
 
 
+def _invoice_secret() -> str:
+    return (os.environ.get("AUTOMATION_INVOICE_SECRET")
+            or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+
+
+def sign_invoice_payload(payload: str) -> str:
+    secret = _invoice_secret()
+    if not secret:
+        return payload
+    sig = hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest()[:24]
+    return f"{payload}#{sig}"
+
+
+def _unsigned_invoice_payload(payload: str):
+    payload = payload or ""
+    secret = _invoice_secret()
+    if "#" in payload:
+        body, _, sig = payload.rpartition("#")
+        if not secret:
+            return None
+        expected = hmac.new(secret.encode(), body.encode(), hashlib.sha256).hexdigest()[:24]
+        return body if hmac.compare_digest(sig, expected) else None
+    return None if secret else payload
+
+
 def parse_addon_payload(payload: str) -> dict | None:
+    payload = _unsigned_invoice_payload(payload)
+    if payload is None:
+        return None
     m = re.fullmatch(
         r"addon:(channel1|posts100|posts500|ai100|ai500):(\d+)"
-        r"(?::([A-Z0-9_-]{2,32}):(\d+))?", payload or "")
+        r"(?::([A-Z0-9_-]{2,32}):(\d+))?", payload)
     if not m:
         return None
     return {"addon": m.group(1), "user_id": int(m.group(2)),
@@ -616,14 +646,23 @@ def parse_addon_payload(payload: str) -> dict | None:
             "amount": int(m.group(4)) if m.group(4) else None}
 
 
+PLAN_RANK = {"free": 0, "basic": 1, "pro": 2, "teams": 3}
+
+
 def effective_plan(sub: dict | None,
                    base: datetime | None = None) -> str:
     """Paid plan key while unexpired, otherwise free."""
-    if not sub or sub.get("plan") not in PLANS or sub.get("plan") == "free":
+    if not sub:
         return "free"
-    expiry = parse_iso(sub.get("expires_at"))
     base = base or datetime.now(timezone.utc)
-    return sub["plan"] if expiry and expiry > base else "free"
+    expiry = parse_iso(sub.get("expires_at"))
+    if sub.get("plan") in PLANS and sub.get("plan") != "free" \
+            and expiry and expiry > base:
+        return sub["plan"]
+    queued, q_expiry = sub.get("queued_plan"), parse_iso(sub.get("queued_expires_at"))
+    if queued in PLANS and queued != "free" and q_expiry and q_expiry > base:
+        return queued
+    return "free"
 
 
 def plan_limits(plan_key: str) -> dict:
@@ -648,8 +687,21 @@ def apply_payment(sub: dict | None, plan_key: str, charge_id: str,
     if plan_key not in PLANS or plan_key == "free":
         raise ValueError("خطة مدفوعة غير معروفة")
     base = base or datetime.now(timezone.utc)
-    return {"plan": plan_key, "expires_at": iso(renewed_expiry(sub, base)),
-            "last_charge_id": charge_id, "updated_at": iso(base)}
+    current = effective_plan(sub, base)
+    if PLAN_RANK.get(current, 0) > PLAN_RANK[plan_key]:
+        expiry = parse_iso((sub or {}).get("expires_at")) or base
+        q = parse_iso((sub or {}).get("queued_expires_at"))
+        q_start = q if q and q > expiry else expiry
+        return {**(sub or {}), "plan": current, "expires_at": iso(expiry),
+                "queued_plan": plan_key,
+                "queued_expires_at": iso(q_start + timedelta(days=SUBSCRIPTION_DAYS)),
+                "last_charge_id": charge_id, "updated_at": iso(base)}
+    result = {"plan": plan_key, "expires_at": iso(renewed_expiry(sub, base)),
+              "last_charge_id": charge_id, "updated_at": iso(base)}
+    if (sub or {}).get("queued_plan") and PLAN_RANK.get(sub["queued_plan"], 0) < PLAN_RANK[plan_key]:
+        result["queued_plan"] = sub["queued_plan"]
+        result["queued_expires_at"] = sub.get("queued_expires_at")
+    return result
 
 
 def parse_invoice_payload(payload: str) -> tuple[str, int] | None:
@@ -660,7 +712,7 @@ def parse_invoice_payload(payload: str) -> tuple[str, int] | None:
 def parse_invoice_payload_full(payload: str) -> dict | None:
     m = re.fullmatch(
         r"sub:(basic|pro|teams):(\d+)(?::([A-Z0-9_-]{2,32}):(\d+))?",
-        payload or "")
+        _unsigned_invoice_payload(payload) or "")
     if not m:
         return None
     return {"plan": m.group(1), "user_id": int(m.group(2)),
@@ -716,6 +768,12 @@ class RateLimiter:
               base: datetime | None = None) -> bool:
         base = base or datetime.now(timezone.utc)
         cutoff = base - timedelta(seconds=window_seconds)
+        if len(self._events) > 10000:
+            for k in [k for k, ev in self._events.items()
+                      if not ev or ev[-1] <= base - timedelta(hours=1)]:
+                self._events.pop(k, None)
+            while len(self._events) > 10000:
+                self._events.pop(next(iter(self._events)), None)
         events = [t for t in self._events.get(key, []) if t > cutoff]
         if len(events) >= limit:
             self._events[key] = events
@@ -879,11 +937,24 @@ def owner_dashboard(users, subscriptions, payments, channels, posts,
     }
 
 
+def csv_safe_cell(value):
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
+class _SafeCsvWriter:
+    def __init__(self, writer):
+        self._writer = writer
+    def writerow(self, row):
+        return self._writer.writerow([csv_safe_cell(v) for v in row])
+
+
 def stats_export_csv(dashboard: dict, payments, users=None,
                      codes=None) -> str:
     """Owner stats export: summary, plans, users, then payments."""
     out = io.StringIO()
-    writer = csv.writer(out, lineterminator="\n")
+    writer = _SafeCsvWriter(csv.writer(out, lineterminator="\n"))
     writer.writerow(["section", "key", "value"])
     for key in ("total_users", "new_users_7d", "new_users_30d",
                 "active_today", "active_7d", "active_30d",
@@ -998,6 +1069,14 @@ def grant_subscription(sub: dict | None, plan_key: str, days: int,
         raise ValueError("المدة لازم تكون موجبة")
     base = base or datetime.now(timezone.utc)
     expiry = parse_iso((sub or {}).get("expires_at"))
+    current = effective_plan(sub, base)
+    if PLAN_RANK.get(current, 0) > PLAN_RANK[plan_key] and expiry:
+        q = parse_iso((sub or {}).get("queued_expires_at"))
+        q_start = q if q and q > expiry else expiry
+        return {**(sub or {}), "plan": current, "expires_at": iso(expiry),
+                "queued_plan": plan_key,
+                "queued_expires_at": iso(q_start + timedelta(days=days)),
+                "manual": True, "updated_at": iso(base)}
     start = expiry if (sub and sub.get("plan") == plan_key
                        and expiry and expiry > base) else base
     return {"plan": plan_key,
@@ -1099,7 +1178,7 @@ def is_refund_payment(payment: dict) -> bool:
 
 def users_export_csv(rows) -> str:
     out = io.StringIO()
-    writer = csv.writer(out, lineterminator="\n")
+    writer = _SafeCsvWriter(csv.writer(out, lineterminator="\n"))
     writer.writerow(["id", "username", "first_name", "plan",
                      "expires_at", "first_seen", "last_seen",
                      "channels_count", "posts_pending",
@@ -1123,7 +1202,7 @@ def normalize_discount_code(value: str) -> str:
 
 
 def valid_discount_code(value: str) -> bool:
-    return bool(re.fullmatch(r"[A-Z0-9_-]{2,32}",
+    return bool(re.fullmatch(r"[A-Z0-9_-]{4,32}",
                              normalize_discount_code(value)))
 
 
@@ -1231,7 +1310,7 @@ def compute_commission(code: dict, amount: int) -> int:
     if code.get("commission_type") == "percent":
         return int(amount * min(100, value) / 100 + 0.5)
     if code.get("commission_type") == "fixed":
-        return value
+        return min(value, amount)  # never owe more than was paid
     return 0
 
 
@@ -1255,8 +1334,10 @@ def record_referral_sale(code: dict, user_id: int, username: str,
     this from the bot, amount<=0 is rejected here too, and the affiliate
     cannot earn from their own purchase when identified by id/username.
     """
+    identified = bool(str(code.get("affiliate_user_id") or "").strip()
+                      or str(code.get("affiliate_username") or "").strip())
     if not is_referral_code(code) or int(amount or 0) <= 0 \
-            or _same_affiliate(code, user_id, username):
+            or not identified or _same_affiliate(code, user_id, username):
         return code, None
     sales = list(code.get("referral_sales") or [])
     if any(s.get("charge_id") == charge_id for s in sales):

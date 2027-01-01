@@ -1146,7 +1146,7 @@ def fetch_telegram_post(url: str, opener=None) -> dict:
     open_fn = opener or urllib.request.urlopen
     try:
         with open_fn(req, timeout=20) as resp:
-            html = resp.read().decode("utf-8", "replace")
+            html = resp.read(600_000).decode("utf-8", "replace")
     except Exception as exc:
         raise ValueError("link_unavailable") from exc
     text = ""
@@ -1163,7 +1163,15 @@ def fetch_telegram_post(url: str, opener=None) -> dict:
         r"tgme_widget_message_photo_wrap[^>]*"
         r"background-image:url\('([^']+)'\)", html)
     if m:
-        photo = m.group(1)
+        candidate = m.group(1)
+        from urllib.parse import urlparse as _up
+        host = (_up(candidate).hostname or "").lower()
+        if _up(candidate).scheme == "https" and (
+                host == "t.me" or host.endswith(".t.me")
+                or host.endswith(".telegram.org")
+                or host.endswith(".cdn-telegram.org")
+                or host.endswith(".telesco.pe")):
+            photo = candidate
     if not text and not photo:
         raise ValueError("link_unavailable")
     return {"text": text[:3500], "photo_url": photo,

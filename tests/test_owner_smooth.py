@@ -211,6 +211,7 @@ def test_add_channel_success_and_save_failure(tmp_path, monkeypatch):
         raise RuntimeError("firestore down")
 
     monkeypatch.setattr(bot.store, "put", boom)
+    monkeypatch.setattr(bot.store, "transact_docs", boom)
     context2 = _channel_ctx()
     # Must not raise into the global error handler.
     asyncio.run(bot.add_channel(make_update(OWNER), context2, "@mychan"))

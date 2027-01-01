@@ -10,7 +10,7 @@ def test_every_addon_pack_payload_parses():
     # ai500 was missing from the payload regex, so its Stars payment
     # could never validate.
     for key in core.ADDONS:
-        parsed = core.parse_addon_payload(f"addon:{key}:12345")
+        parsed = core.parse_addon_payload(core.sign_invoice_payload(f"addon:{key}:12345"))
         assert parsed and parsed["addon"] == key
 
 

@@ -66,8 +66,34 @@ MAX_ATTEMPTS = 3
 HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
+
+# One global send pacer for publishing, broadcasts, and alerts:
+# ~20 messages/second overall (under Telegram's ~30/s), at most
+# one per second to the same chat.  RetryAfter is honoured by
+# callers with its exact duration.
+_SEND_LOCK = asyncio.Lock()
+_SEND_STATE = {"next_global": 0.0, "per_chat": {}}
+
+
+async def send_pace(chat_id=None):
+    async with _SEND_LOCK:
+        now = time.monotonic()
+        wait = max(0.0, _SEND_STATE["next_global"] - now)
+        if chat_id is not None:
+            wait = max(wait, _SEND_STATE["per_chat"].get(
+                chat_id, 0.0) - now)
+        start = now + wait
+        _SEND_STATE["next_global"] = start + 0.05
+        if chat_id is not None:
+            if len(_SEND_STATE["per_chat"]) > 10000:
+                _SEND_STATE["per_chat"] = {
+                    k: v for k, v in
+                    _SEND_STATE["per_chat"].items() if v > now}
+            _SEND_STATE["per_chat"][chat_id] = start + 1.0
+    if wait > 0:
+        await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-limit-overflow"
+BUILD_ID = "2027-01-01-security-spam-fixes"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -1173,12 +1199,8 @@ async def _reserve(kind: str, uid: int, amount: int,
     if amount <= 0:
         return True
     async with _LIMIT_LOCK:
-        # Compute availability inside the lock: a value computed
-        # by the caller before the lock is stale under parallel
-        # requests and would let every racer through.
-        if callable(available):
-            available = available()
-        if available is not None and amount > available:
+        avail = available() if callable(available) else available
+        if avail is not None and amount > avail:
             return False
         _RESERVED[kind][uid] = _reserved(kind, uid) + amount
         return True
@@ -1922,7 +1944,7 @@ async def buy_plan(update: Update, context, plan_key: str):
                        f"{info['posts']} منشور مجدول.",
                        f"30 days: {info['channels']} channels and "
                        f"{info['posts']} scheduled posts."),
-        payload=payload,
+        payload=core.sign_invoice_payload(payload),
         provider_token="", currency="XTR",
         prices=[LabeledPrice(tr(lang, f"اشتراك {plan_name}",
                                 f"{plan_name} subscription"),
@@ -1933,6 +1955,122 @@ async def buy_plan(update: Update, context, plan_key: str):
                     "The invoice is above. Your plan activates right "
                     "after payment."),
                  reply_markup=back_markup("plans"), fresh=True)
+
+
+def _process_payment(uid, username, charge, amount, code_name,
+                     discount_plan, base_price, grant_kind, grant_key):
+    """One atomic transaction: payment record + code consumption
+    + grant. A crash or duplicate notification can never grant
+    twice, and a discount code at its limit is consumed by
+    exactly one payer. Banned/code-invalid payments are recorded
+    as refund_pending with no grant."""
+    ctx = discount_context(uid, username)
+    keys = [("payments", charge), ("users", str(uid)),
+            ("subscriptions" if grant_kind == "plan" else "addons",
+             str(uid))]
+    if code_name:
+        keys.append(("discount_codes", code_name))
+
+    def fn(current):
+        if current[("payments", charge)]:
+            return {}, {"status": "duplicate"}
+        user = current[("users", str(uid))] or {}
+        payment_doc = {"id": charge, "user_id": uid,
+                       "stars": amount,
+                       "paid_at": core.iso(datetime.now(timezone.utc))}
+        if amount == 0:
+            payment_doc["manual"] = True
+            payment_doc["type"] = "discount_free"
+        if grant_kind == "plan":
+            payment_doc["plan"] = grant_key
+        else:
+            payment_doc["addon"] = grant_key
+        if user.get("banned"):
+            payment_doc["status"] = "refund_pending"
+            payment_doc["reason"] = "banned"
+            return {("payments", charge): payment_doc}, \
+                {"status": "refund_pending", "reason": "banned"}
+        updates = {}
+        referral_sale = None
+        code_doc = None
+        if code_name:
+            code_doc = current[("discount_codes", code_name)]
+            used = core.discount_used_by_user(code_doc, uid) \
+                if code_doc else 0
+            ok, _err, final = core.validate_discount(
+                code_doc, discount_plan, uid,
+                username=ctx["username"], used_by_user=used,
+                is_new=ctx["is_new"],
+                is_first_paid=ctx["is_first_paid"],
+                base_price=base_price)
+            if not ok or final != amount:
+                payment_doc["status"] = "refund_pending"
+                payment_doc["reason"] = "discount_invalid"
+                payment_doc["discount_code"] = code_name
+                return {("payments", charge): payment_doc}, \
+                    {"status": "refund_pending",
+                     "reason": "discount_invalid"}
+            updated, consumed = core.redeem_discount(
+                code_doc, uid, discount_plan, base_price, amount,
+                charge)
+            if not consumed:
+                return {}, {"status": "duplicate"}
+            updated, referral_sale = core.record_referral_sale(
+                updated, uid, username, discount_plan, amount, charge)
+            code_doc = updated
+            updates[("discount_codes", code_name)] = updated
+            payment_doc["discount_code"] = code_name
+            payment_doc["price_before"] = base_price
+            if referral_sale:
+                payment_doc["referral_code"] = code_name
+                payment_doc["affiliate_name"] = \
+                    updated.get("affiliate_name") or ""
+                payment_doc["commission_stars"] = \
+                    referral_sale["commission"]
+        if grant_kind == "plan":
+            previous = current[("subscriptions", str(uid))]
+            sub = core.apply_payment(previous, grant_key, charge)
+            sub["user_id"] = uid
+            updates[("subscriptions", str(uid))] = sub
+            result_doc = sub
+        else:
+            info = core.ADDONS[grant_key]
+            doc = current[("addons", str(uid))] or {
+                "id": str(uid), "user_id": uid,
+                "extra_channels": 0, "posts_balance": 0,
+                "ai_balance": 0, "purchases": []}
+            if any(x.get("charge_id") == charge
+                   for x in doc.get("purchases") or []):
+                return {}, {"status": "duplicate"}
+            field = {"channels": "extra_channels",
+                     "posts": "posts_balance",
+                     "ai": "ai_balance"}[info["kind"]]
+            doc[field] = int(doc.get(field) or 0) + info["amount"]
+            doc["purchases"] = list(doc.get("purchases") or []) + [{
+                "addon": grant_key, "charge_id": charge,
+                "at": core.iso(datetime.now(timezone.utc))}]
+            updates[("addons", str(uid))] = doc
+            result_doc = doc
+        updates[("payments", charge)] = payment_doc
+        return updates, {"status": "granted", "doc": result_doc,
+                         "referral_sale": referral_sale,
+                         "code_doc": code_doc}
+
+    return store.transact_docs(keys, fn)
+
+
+async def _refund_pending(context, uid, charge):
+    refund = getattr(context.bot, "refund_star_payment", None)
+    if refund is None:
+        return False
+    try:
+        await refund(uid, charge)
+    except Exception:
+        return False
+    doc = store.get("payments", charge) or {}
+    doc["status"] = "refunded"
+    store.put("payments", charge, doc)
+    return True
 
 
 async def on_pre_checkout(update: Update, context):
@@ -1991,43 +2129,427 @@ async def on_successful_payment(update: Update, context):
                      reply_markup=BACK, fresh=True)
         return
     charge = payment.telegram_payment_charge_id
-    if store.get("payments", charge):  # idempotent: never double-extend
-        await show_plans(update, context)
-        return
     plan_key = parsed["plan"]
     previous = subscription(uid)
     was_paid = core.effective_plan(previous) != "free"
-    sub = core.apply_payment(previous, plan_key, charge)
-    sub["user_id"] = uid
-    store.put("subscriptions", str(uid), sub)
-    payment_doc = {"id": charge, "user_id": uid, "plan": plan_key,
-                   "stars": payment.total_amount,
-                   "paid_at": core.iso(datetime.now(timezone.utc))}
-    referral_sale = None
-    referral_code_doc = None
-    if parsed["code"]:
-        code_doc = get_discount_code(parsed["code"])
-        if code_doc:
-            updated, _consumed = core.redeem_discount(
-                code_doc, uid, plan_key,
-                core.PLANS[plan_key]["stars"],
-                payment.total_amount, charge)
-            if _consumed:
-                updated, referral_sale = core.record_referral_sale(
-                    updated, uid,
-                    getattr(update.effective_user, "username", "") or "",
-                    plan_key, payment.total_amount, charge)
-                referral_code_doc = updated
-            store.put("discount_codes", code_doc["code"], updated)
-        payment_doc["discount_code"] = parsed["code"]
-        payment_doc["price_before"] = core.PLANS[plan_key]["stars"]
-        if referral_sale:
-            payment_doc["referral_code"] = parsed["code"]
-            payment_doc["affiliate_name"] = (
-                referral_code_doc.get("affiliate_name") or "")
-            payment_doc["commission_stars"] = referral_sale["commission"]
+    result = _process_payment(
+        uid, getattr(update.effective_user, "username", "") or "",
+        charge, payment.total_amount, parsed["code"], plan_key,
+        core.PLANS[plan_key]["stars"], "plan", plan_key)
+    if result["status"] == "duplicate":
+        await show_plans(update, context)
+        return
+    if result["status"] == "refund_pending":
+        refunded = await _refund_pending(context, uid, charge)
+        await notify_owners(context.bot,
+            f"دفع بلا منح ({result.get('reason')}): {uid} | "
+            f"{payment.total_amount} نجمة | "
+            f"{'تم الاسترداد' if refunded else 'الاسترداد يحتاج مراجعة'}",
+            "owner_notify_payment", exclude_uid=uid)
+        await render(update, context,
+                     "ما تم تفعيل الاشتراك، و"
+                     + ("تم استرداد نجومك." if refunded else
+                        "سجلنا الدفع للمراجعة والاسترداد."),
+                     reply_markup=BACK, fresh=True)
+        return
+    sub = result["doc"]
+    referral_sale = result.get("referral_sale")
+    referral_code_doc = result.get("code_doc")
+    context.user_data.pop("discount", None)
+    tg = update.effective_user
+    handle = f" @{tg.username}" if getattr(tg, "username", "") else ""
+    await notify_owners(
+        context.bot,
+        f"{'تجديد' if was_paid else 'شراء'} اشتراك: "
+        f"{getattr(tg, 'first_name', '') or 'بدون اسم'}{handle} "
+        f"({uid})\nالخطة: {core.PLANS[plan_key]['name']} | "
+        f"{payment.total_amount} نجمة\n"
+        f"ينتهي: {_fmt_date(sub['expires_at'])}"
+        + (f"\nكود الخصم: {parsed['code']}" if parsed["code"] else ""),
+        "owner_notify_payment", exclude_uid=uid)
+    if referral_sale:
+        await notify_owners(
+            context.bot,
+            f"عملية إحالة جديدة بالكود {parsed['code']}\n"
+            f"المسوّق: {referral_code_doc.get('affiliate_name') or '-'} | "
+            f"المشتري: {uid}\n"
+            f"الخطة: {core.PLANS[plan_key]['name']} | "
+            f"الدفع: {payment.total_amount} نجمة | "
+            f"العمولة المستحقة: {referral_sale['commission']} نجمة",
+            "owner_notify_referral", exclude_uid=uid)
+    await render(update, context,
+        f"تم تفعيل اشتراك {core.PLANS[plan_key]['name']}.\n"
+        f"ينتهي: {core.format_dt(sub['expires_at'], user_timezone(uid))}",
+        reply_markup=main_menu_for(uid), fresh=True)
+
+
+
+# ------------------------------------------------- add-on packs
+def addon_balance_lines(uid: int, lang: str = "ar") -> list[str]:
+    addons = user_addons(uid)
+    if lang == "en":
+        return [f"Extra permanent channels: {addons['extra_channels']}",
+                f"Extra scheduled-post capacity: {addons['posts_balance']}",
+                f"Extra smart-request balance: {addons['ai_balance']}"]
+    return [f"قنوات إضافية دائمة: {addons['extra_channels']}",
+            f"سعة منشورات مجدولة إضافية: {addons['posts_balance']}",
+            f"رصيد طلبات ذكية إضافي: {addons['ai_balance']}"]
+
+
+def addon_rows(lang: str = "ar"):
+    def btn(key):
+        info = core.ADDONS[key]
+        name = info["name_en"] if lang == "en" else info["name"]
+        unit = "Stars" if lang == "en" else "نجمة"
+        return InlineKeyboardButton(
+            core.strip_emojis(f"{name} - {info['stars']} {unit}"),
+            callback_data=f"addon_detail:{key}")
+    return [[btn("channel1"), btn("ai100")],
+            [btn("posts100"), btn("posts500")]]
+
+
+ADDON_SECTIONS = (
+    ("قنوات إضافية", "Extra channels", ("channel1",)),
+    ("منشورات مجدولة إضافية", "Extra scheduled posts",
+     ("posts100", "posts500")),
+    ("طلبات ذكية إضافية", "Extra smart requests",
+     ("ai100", "ai500")),
+)
+
+
+async def show_addons(update, context):
+    """Organized add-on packs: balance on top, clear sections, one
+    explained pack per block, one buy button each."""
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    lines = [tr(lang, "الباقات الإضافية", "Add-on packs"), "",
+             tr(lang,
+                "باقات تُشترى مرة وحدة بالنجوم وتنضاف فوق خطتك "
+                "الحالية، حتى لو مجانية، وما تنتهي بنهاية الشهر.",
+                "One-time Stars packs added on top of your current "
+                "plan, even free. They never expire at month end."),
+             "", tr(lang, "رصيدك الحالي", "Your current balance"), ""]
+    lines += addon_balance_lines(uid, lang)
+    rows = []
+    for title_ar, title_en, keys in ADDON_SECTIONS:
+        lines += ["", tr(lang, title_ar, title_en), ""]
+        for key in keys:
+            info = core.ADDONS[key]
+            name = info["name_en"] if lang == "en" else info["name"]
+            desc = info.get("desc_en") if lang == "en" \
+                else info.get("desc")
+            unit = "Stars" if lang == "en" else "نجمة"
+            lines.append(f"{name} - {info['stars']} {unit}")
+            lines.append(desc or "")
+            lines.append("")
+            rows.append([InlineKeyboardButton(
+                core.strip_emojis(tr(
+                    lang, f"شراء: {name} - {info['stars']} نجمة",
+                    f"Buy: {name} - {info['stars']} Stars")),
+                callback_data=f"addon_detail:{key}")])
+    rows.append([InlineKeyboardButton(
+        tr(lang, "الرجوع للاشتراك", "Back to subscription"),
+        callback_data="plans")])
+    await render(update, context, "\n".join(lines).strip(),
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_addon_detail(update, context, addon_key: str):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    info = core.ADDONS.get(addon_key)
+    if not info:
+        await show_plans(update, context)
+        return
+    name = info["name_en"] if lang == "en" else info["name"]
+    applied = applied_discount(context, uid, f"addon:{addon_key}")
+    price = applied[1] if applied else info["stars"]
+    lines = [name, "",
+             (info.get("desc_en") if lang == "en"
+              else info.get("desc")) or "",
+             "",
+             tr(lang,
+                "باقة تُشترى مرة وحدة بالنجوم وتنضاف فوق خطتك "
+                "الحالية، حتى لو مجانية. ما تنتهي بنهاية الشهر.",
+                "One-time Stars pack added on top of your current "
+                "plan, even free. It does not expire at month end."),
+             "",
+             tr(lang, f"السعر: {price} نجمة",
+                f"Price: {price} Stars")]
+    if applied:
+        lines.append(tr(
+            lang,
+            f"كود الخصم {applied[0]['code']}: قبل {info['stars']} "
+            f"نجمة، بعد {price} نجمة",
+            f"Discount {applied[0]['code']}: {info['stars']} -> "
+            f"{price} Stars"))
+    lines += ["", tr(lang, "رصيدك الحالي:", "Your current balance:")]
+    lines += addon_balance_lines(uid, lang)
+    rows = []
+    if not is_unlimited(uid):
+        rows.append([InlineKeyboardButton(
+            core.strip_emojis(tr(
+                lang, f"اشترِ الآن - {price} نجمة",
+                f"Buy now - {price} Stars")),
+            callback_data=f"addon_buy:{addon_key}")])
+        rows.append([InlineKeyboardButton(
+            tr(lang, "عندي كود خصم", "I have a discount code"),
+            callback_data=f"discount_enter:addon:{addon_key}")])
+        if applied:
+            rows.append([InlineKeyboardButton(
+                tr(lang, "إلغاء الكود", "Remove code"),
+                callback_data=f"discount_clear:addon:{addon_key}")])
+    rows.append([InlineKeyboardButton(
+        tr(lang, "الرجوع للباقات", "Back to packs"),
+        callback_data="addons")])
+    await render(update, context, "\n".join(lines),
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def buy_addon(update, context, addon_key: str):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    info = core.ADDONS.get(addon_key)
+    if not info or is_unlimited(uid):
+        await show_plans(update, context)
+        return
+    applied = applied_discount(context, uid, f"addon:{addon_key}")
+    if applied and applied[1] == 0:
+        charge = context.user_data.setdefault(
+            "free_addon_charge:" + addon_key, core.new_id("codefree_"))
+        code = applied[0]
+        result = _process_payment(
+            uid, getattr(update.effective_user, "username", "") or "",
+            charge, 0, code["code"], f"addon:{addon_key}",
+            info["stars"], "addon", addon_key)
         context.user_data.pop("discount", None)
-    store.put("payments", charge, payment_doc)
+        context.user_data.pop("free_addon_charge:" + addon_key, None)
+        await show_plans(update, context)
+        return
+    amount = applied[1] if applied else info["stars"]
+    payload = f"sub:{plan_key}:{uid}" + (
+        f":{applied[0]['code']}:{amount}" if applied else "")
+    await context.bot.send_invoice(
+        chat_id=update.effective_chat.id,
+        title=tr(lang, f"اشتراك {plan_name}، بوت أتمتة القنوات",
+                 f"{plan_name} subscription, Channel Automation Bot"),
+        description=tr(lang,
+                       f"30 يوم: {info['channels']} قنوات و"
+                       f"{info['posts']} منشور مجدول.",
+                       f"30 days: {info['channels']} channels and "
+                       f"{info['posts']} scheduled posts."),
+        payload=core.sign_invoice_payload(payload),
+        provider_token="", currency="XTR",
+        prices=[LabeledPrice(tr(lang, f"اشتراك {plan_name}",
+                                f"{plan_name} subscription"),
+                             amount)],
+        start_parameter=f"sub-{plan_key}")
+    await render(update, context,
+                 tr(lang, "الفاتورة فوق. بعد الدفع يتفعل اشتراكك مباشرة.",
+                    "The invoice is above. Your plan activates right "
+                    "after payment."),
+                 reply_markup=back_markup("plans"), fresh=True)
+
+
+def _process_payment(uid, username, charge, amount, code_name,
+                     discount_plan, base_price, grant_kind, grant_key):
+    """One atomic transaction: payment record + code consumption
+    + grant. A crash or duplicate notification can never grant
+    twice, and a discount code at its limit is consumed by
+    exactly one payer. Banned/code-invalid payments are recorded
+    as refund_pending with no grant."""
+    ctx = discount_context(uid, username)
+    keys = [("payments", charge), ("users", str(uid)),
+            ("subscriptions" if grant_kind == "plan" else "addons",
+             str(uid))]
+    if code_name:
+        keys.append(("discount_codes", code_name))
+
+    def fn(current):
+        if current[("payments", charge)]:
+            return {}, {"status": "duplicate"}
+        user = current[("users", str(uid))] or {}
+        payment_doc = {"id": charge, "user_id": uid,
+                       "stars": amount,
+                       "paid_at": core.iso(datetime.now(timezone.utc))}
+        if amount == 0:
+            payment_doc["manual"] = True
+            payment_doc["type"] = "discount_free"
+        if grant_kind == "plan":
+            payment_doc["plan"] = grant_key
+        else:
+            payment_doc["addon"] = grant_key
+        if user.get("banned"):
+            payment_doc["status"] = "refund_pending"
+            payment_doc["reason"] = "banned"
+            return {("payments", charge): payment_doc}, \
+                {"status": "refund_pending", "reason": "banned"}
+        updates = {}
+        referral_sale = None
+        code_doc = None
+        if code_name:
+            code_doc = current[("discount_codes", code_name)]
+            used = core.discount_used_by_user(code_doc, uid) \
+                if code_doc else 0
+            ok, _err, final = core.validate_discount(
+                code_doc, discount_plan, uid,
+                username=ctx["username"], used_by_user=used,
+                is_new=ctx["is_new"],
+                is_first_paid=ctx["is_first_paid"],
+                base_price=base_price)
+            if not ok or final != amount:
+                payment_doc["status"] = "refund_pending"
+                payment_doc["reason"] = "discount_invalid"
+                payment_doc["discount_code"] = code_name
+                return {("payments", charge): payment_doc}, \
+                    {"status": "refund_pending",
+                     "reason": "discount_invalid"}
+            updated, consumed = core.redeem_discount(
+                code_doc, uid, discount_plan, base_price, amount,
+                charge)
+            if not consumed:
+                return {}, {"status": "duplicate"}
+            updated, referral_sale = core.record_referral_sale(
+                updated, uid, username, discount_plan, amount, charge)
+            code_doc = updated
+            updates[("discount_codes", code_name)] = updated
+            payment_doc["discount_code"] = code_name
+            payment_doc["price_before"] = base_price
+            if referral_sale:
+                payment_doc["referral_code"] = code_name
+                payment_doc["affiliate_name"] = \
+                    updated.get("affiliate_name") or ""
+                payment_doc["commission_stars"] = \
+                    referral_sale["commission"]
+        if grant_kind == "plan":
+            previous = current[("subscriptions", str(uid))]
+            sub = core.apply_payment(previous, grant_key, charge)
+            sub["user_id"] = uid
+            updates[("subscriptions", str(uid))] = sub
+            result_doc = sub
+        else:
+            info = core.ADDONS[grant_key]
+            doc = current[("addons", str(uid))] or {
+                "id": str(uid), "user_id": uid,
+                "extra_channels": 0, "posts_balance": 0,
+                "ai_balance": 0, "purchases": []}
+            if any(x.get("charge_id") == charge
+                   for x in doc.get("purchases") or []):
+                return {}, {"status": "duplicate"}
+            field = {"channels": "extra_channels",
+                     "posts": "posts_balance",
+                     "ai": "ai_balance"}[info["kind"]]
+            doc[field] = int(doc.get(field) or 0) + info["amount"]
+            doc["purchases"] = list(doc.get("purchases") or []) + [{
+                "addon": grant_key, "charge_id": charge,
+                "at": core.iso(datetime.now(timezone.utc))}]
+            updates[("addons", str(uid))] = doc
+            result_doc = doc
+        updates[("payments", charge)] = payment_doc
+        return updates, {"status": "granted", "doc": result_doc,
+                         "referral_sale": referral_sale,
+                         "code_doc": code_doc}
+
+    return store.transact_docs(keys, fn)
+
+
+async def _refund_pending(context, uid, charge):
+    refund = getattr(context.bot, "refund_star_payment", None)
+    if refund is None:
+        return False
+    try:
+        await refund(uid, charge)
+    except Exception:
+        return False
+    doc = store.get("payments", charge) or {}
+    doc["status"] = "refunded"
+    store.put("payments", charge, doc)
+    return True
+
+
+async def on_pre_checkout(update: Update, context):
+    query = update.pre_checkout_query
+    addon = core.parse_addon_payload(query.invoice_payload)
+    if addon:
+        ok = bool(addon["user_id"] == query.from_user.id
+                  and not is_banned(query.from_user.id)
+                  and query.currency == "XTR")
+        if ok and addon["code"]:
+            valid, _e, final, _c = check_discount(
+                addon["code"], f"addon:{addon['addon']}",
+                query.from_user.id,
+                getattr(query.from_user, "username", "") or "")
+            ok = bool(valid and final == addon["amount"]
+                      and query.total_amount == final and final > 0)
+        elif ok:
+            ok = query.total_amount == \
+                core.ADDONS[addon["addon"]]["stars"]
+        await query.answer(
+            ok=ok, error_message=None if ok else
+            "فاتورة غير صالحة، حاول من زر الاشتراك.")
+        return
+    parsed = core.parse_invoice_payload_full(query.invoice_payload)
+    ok = bool(parsed and parsed["user_id"] == query.from_user.id
+              and not is_banned(query.from_user.id)
+              and query.currency == "XTR")
+    if ok and parsed["code"]:
+        valid, _e, final, _c = check_discount(
+            parsed["code"], parsed["plan"], query.from_user.id,
+            getattr(query.from_user, "username", "") or "")
+        ok = bool(valid and final == parsed["amount"]
+                  and query.total_amount == final and final > 0)
+    elif ok:
+        ok = query.total_amount == core.PLANS[parsed["plan"]]["stars"]
+    await query.answer(ok=ok,
+                       error_message=None if ok else "فاتورة غير صالحة، حاول من زر الاشتراك.")
+
+
+async def on_successful_payment(update: Update, context):
+    payment = update.message.successful_payment
+    addon = core.parse_addon_payload(payment.invoice_payload)
+    if addon:
+        await on_addon_payment(update, context, addon, payment)
+        return
+    parsed = core.parse_invoice_payload_full(payment.invoice_payload)
+    uid = update.effective_user.id
+    expected = (parsed["amount"] if parsed and parsed["code"]
+                else core.PLANS[parsed["plan"]]["stars"]
+                if parsed else None)
+    if not parsed or parsed["user_id"] != uid \
+            or payment.currency != "XTR" \
+            or payment.total_amount != expected:
+        await render(update, context,
+                     "استلمت الدفع لكن ما قدرت أتحقق منه. تواصل معنا من المساعدة.",
+                     reply_markup=BACK, fresh=True)
+        return
+    charge = payment.telegram_payment_charge_id
+    plan_key = parsed["plan"]
+    previous = subscription(uid)
+    was_paid = core.effective_plan(previous) != "free"
+    result = _process_payment(
+        uid, getattr(update.effective_user, "username", "") or "",
+        charge, payment.total_amount, parsed["code"], plan_key,
+        core.PLANS[plan_key]["stars"], "plan", plan_key)
+    if result["status"] == "duplicate":
+        await show_plans(update, context)
+        return
+    if result["status"] == "refund_pending":
+        refunded = await _refund_pending(context, uid, charge)
+        await notify_owners(context.bot,
+            f"دفع بلا منح ({result.get('reason')}): {uid} | "
+            f"{payment.total_amount} نجمة | "
+            f"{'تم الاسترداد' if refunded else 'الاسترداد يحتاج مراجعة'}",
+            "owner_notify_payment", exclude_uid=uid)
+        await render(update, context,
+                     "ما تم تفعيل الاشتراك، و"
+                     + ("تم استرداد نجومك." if refunded else
+                        "سجلنا الدفع للمراجعة والاسترداد."),
+                     reply_markup=BACK, fresh=True)
+        return
+    sub = result["doc"]
+    referral_sale = result.get("referral_sale")
+    referral_code_doc = result.get("code_doc")
+    context.user_data.pop("discount", None)
     tg = update.effective_user
     handle = f" @{tg.username}" if getattr(tg, "username", "") else ""
     await notify_owners(
@@ -2218,7 +2740,7 @@ async def buy_addon(update, context, addon_key: str):
                        "بنهاية الشهر.",
                        "One-time pack on top of your plan; does not "
                        "expire at month end."),
-        payload=payload,
+        payload=core.sign_invoice_payload(payload),
         provider_token="",
         currency="XTR",
         prices=[LabeledPrice(name, amount)],
@@ -2240,38 +2762,28 @@ async def on_addon_payment(update, context, parsed, payment):
                      reply_markup=BACK, fresh=True)
         return
     charge = payment.telegram_payment_charge_id
-    if store.get("payments", charge):
+    result = _process_payment(
+        uid, getattr(update.effective_user, "username", "") or "",
+        charge, payment.total_amount, parsed["code"],
+        f"addon:{parsed['addon']}", info["stars"], "addon",
+        parsed["addon"])
+    if result["status"] == "duplicate":
         await show_plans(update, context)
         return
-    if not grant_addon(uid, parsed["addon"], charge):
-        await show_plans(update, context)
+    if result["status"] == "refund_pending":
+        refunded = await _refund_pending(context, uid, charge)
+        await notify_owners(context.bot,
+            f"دفع باقة بلا منح ({result.get('reason')}): {uid} | "
+            f"{payment.total_amount} نجمة | "
+            f"{'تم الاسترداد' if refunded else 'الاسترداد يحتاج مراجعة'}",
+            "owner_notify_payment", exclude_uid=uid)
+        await render(update, context,
+                     "ما تمت إضافة الباقة، و"
+                     + ("تم استرداد نجومك." if refunded else
+                        "سجلنا الدفع للمراجعة والاسترداد."),
+                     reply_markup=BACK, fresh=True)
         return
-    payment_doc = {"id": charge, "user_id": uid,
-                   "addon": parsed["addon"],
-                   "stars": payment.total_amount,
-                   "paid_at": core.iso(datetime.now(timezone.utc))}
-    if parsed["code"]:
-        code_doc = get_discount_code(parsed["code"])
-        if code_doc:
-            updated, consumed = core.redeem_discount(
-                code_doc, uid, f"addon:{parsed['addon']}",
-                info["stars"], payment.total_amount, charge)
-            referral_sale = None
-            if consumed:
-                updated, referral_sale = core.record_referral_sale(
-                    updated, uid,
-                    getattr(update.effective_user, "username", "")
-                    or "", f"addon:{parsed['addon']}",
-                    payment.total_amount, charge)
-            store.put("discount_codes", code_doc["code"], updated)
-            payment_doc["discount_code"] = parsed["code"]
-            payment_doc["price_before"] = info["stars"]
-            if referral_sale:
-                payment_doc["referral_code"] = parsed["code"]
-                payment_doc["commission_stars"] = \
-                    referral_sale["commission"]
-        context.user_data.pop("discount", None)
-    store.put("payments", charge, payment_doc)
+    context.user_data.pop("discount", None)
     tg = update.effective_user
     handle = f" @{tg.username}" if getattr(tg, "username", "") else ""
     await notify_owners(
@@ -2563,7 +3075,8 @@ async def show_welcome(update, context):
                                   callback_data="help_guide")]]
     if GUIDE_CHANNEL:
         rows.append([InlineKeyboardButton(
-            "قناة الشرح", url=f"https://t.me/{GUIDE_CHANNEL}")])
+            tr(lang, "قناة الشرح", "Guide channel"),
+            url=f"https://t.me/{GUIDE_CHANNEL}")])
     await render(update, context, text,
         reply_markup=InlineKeyboardMarkup(rows),
         fresh=update.callback_query is None)
@@ -3316,6 +3829,7 @@ async def do_owner_broadcast(update, context):
         owner_users_data(), audience, OWNER_IDS)
     sent = failed = 0
     for uid in recipients:
+        await send_pace(uid)
         try:
             await context.bot.send_message(uid, text)
             sent += 1
@@ -3328,7 +3842,6 @@ async def do_owner_broadcast(update, context):
                 failed += 1
         except TelegramError:
             failed += 1
-        await asyncio.sleep(0.05)
     context.user_data.pop("owner_bc_text", None)
     context.user_data.pop("owner_bc_audience", None)
     await render(update, context,
@@ -3389,8 +3902,15 @@ async def notify_owners(bot, text: str, kind: str,
             continue
         if kind and not settings.get(kind, True):
             continue
+        await send_pace(uid)
         try:
             await bot.send_message(uid, text)
+        except RetryAfter as exc:
+            await asyncio.sleep(float(exc.retry_after) + 1)
+            try:
+                await bot.send_message(uid, text)
+            except TelegramError:
+                pass
         except TelegramError:
             pass
 
@@ -3406,6 +3926,33 @@ async def track_and_notify(update, context=None):
     if doc.get("owner_notified_new") is False and uid not in OWNER_IDS:
         doc["owner_notified_new"] = True
         store.put("users", str(uid), doc)
+        agg = store.get("settings", "new_user_agg") or {
+            "id": "new_user_agg", "hour": "", "count": 0,
+            "pending": 0, "last_summary": ""}
+        hour = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")
+        if agg.get("hour") != hour:
+            agg.update({"hour": hour, "count": 0})
+        agg["count"] = int(agg.get("count") or 0) + 1
+        if agg["count"] > 5:
+            agg["pending"] = int(agg.get("pending") or 0) + 1
+            last = core.parse_iso(agg.get("last_summary"))
+            store.put("settings", "new_user_agg", agg)
+            if last and datetime.now(timezone.utc) - last \
+                    < timedelta(hours=1):
+                return doc, _is_new
+            pending = agg["pending"]
+            agg["pending"] = 0
+            agg["last_summary"] = core.iso(
+                datetime.now(timezone.utc))
+            store.put("settings", "new_user_agg", agg)
+            if context is not None and getattr(context, "bot", None):
+                await notify_owners(
+                    context.bot,
+                    f"مستخدمون جدد: {pending} مستخدم جديد "
+                    "إضافي في الساعة الأخيرة (تجميع).",
+                    "owner_notify_new_user", exclude_uid=uid)
+            return doc, _is_new
+        store.put("settings", "new_user_agg", agg)
         if context is not None and getattr(context, "bot", None):
             handle = (f" @{doc['username']}"
                       if doc.get("username") else "")
@@ -3450,16 +3997,16 @@ async def export_owner_users(update, context):
 
 # ---------------------------------------------------------- discount codes
 DISCOUNT_ERRORS = {
-    "not_found": "الكود غير موجود. تأكد من كتابته وحاول مرة ثانية.",
-    "inactive": "الكود غير مفعّل حاليًا.",
-    "not_started": "الكود ما بدأ بعد.",
+    "not_found": "الكود غير صالح لهذا الشراء.",
+    "inactive": "الكود غير صالح لهذا الشراء.",
+    "not_started": "الكود غير صالح لهذا الشراء.",
     "expired": "الكود منتهي.",
     "plan_not_included": "الكود ما يشمل هذي الخطة.",
     "exhausted": "الكود استنفد حد الاستخدام.",
     "already_used": "استخدمت هذا الكود من قبل ووصلت حدك.",
     "new_only": "الكود مخصص للمستخدمين الجدد فقط.",
     "first_only": "الكود مخصص لأول اشتراك فقط.",
-    "specific_only": "الكود مخصص لمستخدم محدد.",
+    "specific_only": "الكود غير صالح لهذا الشراء.",
 }
 
 
@@ -3539,8 +4086,11 @@ async def discount_code_received(update, context, text: str):
     # Brute-force guard (attack simulation 2027-01-01): this state
     # is handled before the general anti-spam check, so cap code
     # guesses directly -- 5 attempts per 10 minutes per user.
-    if not is_unlimited(uid) and not RATE_LIMITER.allow(
-            f"discount:{uid}", 5, window_seconds=600):
+    if not is_unlimited(uid) and (
+            not RATE_LIMITER.allow(f"discount:{uid}", 5,
+                                   window_seconds=600)
+            or not RATE_LIMITER.allow("discount:global", 60,
+                                      window_seconds=600)):
         await render(update, context,
                      "محاولات كثيرة لأكواد الخصم. انتظر عشر دقائق "
                      "ثم حاول مرة ثانية.",
@@ -3622,22 +4172,16 @@ async def do_free_discount(update, context, plan_key: str):
     if not applied or applied[1] != 0:
         return await show_plan_detail(update, context, plan_key)
     code = applied[0]
-    charge = core.new_id("codefree_")
-    updated, consumed = core.redeem_discount(
-        code, uid, plan_key, core.PLANS[plan_key]["stars"], 0, charge)
-    if not consumed:
+    charge = context.user_data.setdefault(
+        "free_plan_charge:" + plan_key, core.new_id("codefree_"))
+    result = _process_payment(
+        uid, getattr(update.effective_user, "username", "") or "",
+        charge, 0, code["code"], plan_key,
+        core.PLANS[plan_key]["stars"], "plan", plan_key)
+    context.user_data.pop("free_plan_charge:" + plan_key, None)
+    if result["status"] != "granted":
         return await show_plans(update, context)
-    store.put("discount_codes", code["code"], updated)
-    previous = subscription(uid)
-    sub = core.apply_payment(previous, plan_key, charge)
-    sub["user_id"] = uid
-    store.put("subscriptions", str(uid), sub)
-    store.put("payments", charge, {
-        "id": charge, "user_id": uid, "plan": plan_key, "stars": 0,
-        "manual": True, "type": "discount_free",
-        "discount_code": code["code"],
-        "price_before": core.PLANS[plan_key]["stars"],
-        "paid_at": core.iso(datetime.now(timezone.utc))})
+    sub = result["doc"]
     context.user_data.pop("discount", None)
     tg = update.effective_user
     handle = f" @{tg.username}" if getattr(tg, "username", "") else ""
@@ -4822,7 +5366,8 @@ def help_menu(lang: str = "ar",
                                   callback_data="help_guide")]]
     if GUIDE_CHANNEL:
         rows.append([InlineKeyboardButton(
-            "قناة الشرح", url=f"https://t.me/{GUIDE_CHANNEL}")])
+            tr(lang, "قناة الشرح", "Guide channel"),
+            url=f"https://t.me/{GUIDE_CHANNEL}")])
     rows.append([
         InlineKeyboardButton("فهرس الشرح", callback_data="jb:index"),
         InlineKeyboardButton("الدعم والبلاغات",
@@ -6134,22 +6679,63 @@ async def show_delete_data(update, context):
 async def delete_my_data(update, context):
     uid = update.effective_user.id
     lang = user_language(uid)
-    for collection, field in (("channels", "added_by"),
-                              ("posts", "created_by"),
-                              ("templates", "added_by"),
-                              ("media", "added_by")):
+    own_channels = [c["id"] for c in store.list("channels")
+                    if c.get("added_by") == uid]
+    # Staff membership in other users' channels, and control link.
+    for ch in store.list("channels"):
+        changed = False
+        staff = [e for e in (ch.get("staff") or [])
+                 if int(e.get("user_id") or 0) != uid]
+        if len(staff) != len(ch.get("staff") or []):
+            ch["staff"] = staff
+            changed = True
+        if ch.get("control_owner") == uid:
+            ch.pop("control_group_id", None)
+            ch.pop("control_owner", None)
+            changed = True
+        if changed and ch.get("added_by") != uid:
+            store.put("channels", ch["id"], ch)
+    fields = {
+        "channels": ("added_by",), "posts": ("created_by",),
+        "templates": ("added_by",), "media": ("added_by",),
+        "roles": ("user_id",), "addons": ("user_id",),
+        "ai_usage": ("user_id",), "trash": ("created_by", "user_id"),
+        "logs": ("created_by",), "reactions": ("user_id",),
+        "comments": ("user_id",), "reminders": ("user_id",),
+        "conditional_posts": ("user_id", "created_by"),
+        "milestones": ("user_id", "created_by"),
+        "contests": ("user_id", "created_by"),
+        "channel_join_requests": ("user_id",),
+        "blacklist": ("owner_id", "added_by"),
+        "staff_log": ("user_id", "actor_id"),
+        "support_tickets": ("user_id",),
+        "staff_tasks": ("created_by", "assignee_id"),
+        "protection_backups": ("owner_id", "user_id"),
+        "protection_strikes": ("user_id",),
+        "weekly_checks": ("user_id",),
+        "limit_queue": ("user_id",),
+        "invite_claims": ("invitee_id",),
+    }
+    for collection, names in fields.items():
         for doc in store.list(collection):
-            if doc.get(field) == uid:
+            if any(doc.get(name) == uid for name in names) or \
+                    doc.get("channel_doc") in own_channels and \
+                    collection in ("logs", "staff_log",
+                                   "protection_backups",
+                                   "protection_strikes"):
                 if collection == "media":
                     media_storage.delete(doc.get("storage_path", ""))
-                store.delete(collection, doc["id"])
+                store.delete(collection, doc.get("id") or str(uid))
+    store.delete("settings", f"media_count_{uid}")
     store.delete("subscriptions", str(uid))
     store.delete("users", str(uid))
     clear_state(context)
     context.user_data["_language"] = lang
     await render(update, context, tr(
-        lang, "حذفت بياناتك من البوت. إذا ضغطت /start بتبدأ من جديد.",
-        "Your bot data was deleted. Tap /start to begin again."),
+        lang, "حذفت بياناتك من البوت. سجلات دفع النجوم فقط "
+              "تبقى للمحاسبة. إذا ضغطت /start بتبدأ من جديد.",
+        "Your bot data was deleted. Only Stars payment records "
+        "remain for accounting. Tap /start to begin again."),
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("القائمة الرئيسية",
                                   callback_data="home")]]))
@@ -6215,30 +6801,40 @@ async def channel_detail(update: Update, context, ch_id: str):
             f"الحالة: {'موقوفة مؤقتًا' if ch.get('paused') else 'شغالة'}\n"
             f"مجدول: {stats['pending']} • منشور: {stats['published']} • "
             f"فاشل: {stats['failed']}")
-    rows = [
-        [InlineKeyboardButton("إيقاف مؤقت" if not ch.get("paused")
-                              else "تشغيل",
-                              callback_data=f"ch_pause:{ch_id}"),
-         InlineKeyboardButton("جدولة فيها",
-                              callback_data=f"sched_ch:{ch_id}")],
-        [InlineKeyboardButton("دفعة وسائط لها",
-                              callback_data=f"batch_ch:{ch_id}"),
-         InlineKeyboardButton("إحصائيات القناة",
-                              callback_data=f"ch_stats:{ch_id}")],
-        [InlineKeyboardButton("رتب الطاقم",
-                              callback_data=f"jb:ranks:{ch_id}"),
-         InlineKeyboardButton("حماية النقاش",
-                              callback_data=f"jb:protect:{ch_id}")],
-        [InlineKeyboardButton("قوانين القناة",
-                              callback_data=f"jb:rules:{ch_id}"),
-         InlineKeyboardButton("سجل الطاقم",
-                              callback_data=f"jb:stafflog:{ch_id}")],
-        [InlineKeyboardButton("إعادة فحص الإشرافية",
-                              callback_data=f"jb:recheck:{ch_id}")],
-        [InlineKeyboardButton("حذف القناة",
-                              callback_data=f"ch_del:{ch_id}")],
-        [InlineKeyboardButton("الرجوع", callback_data="channels")],
-    ]
+    uid = update.effective_user.id
+    can = lambda a: jabal_actions.channel_can(
+        bot_module(), ch, uid, a)
+    rows = []
+    if can("manage_channels"):
+        rows.append([InlineKeyboardButton(
+            "إيقاف مؤقت" if not ch.get("paused") else "تشغيل",
+            callback_data=f"ch_pause:{ch_id}")])
+    if can("schedule_post"):
+        rows.append([InlineKeyboardButton(
+            "جدولة فيها", callback_data=f"sched_ch:{ch_id}"),
+            InlineKeyboardButton(
+                "دفعة وسائط لها",
+                callback_data=f"batch_ch:{ch_id}")])
+    rows.append([InlineKeyboardButton(
+        "إحصائيات القناة", callback_data=f"ch_stats:{ch_id}")])
+    if can("manage_roles"):
+        rows.append([InlineKeyboardButton(
+            "رتب الطاقم", callback_data=f"jb:ranks:{ch_id}")])
+    if can("moderate"):
+        rows.append([InlineKeyboardButton(
+            "حماية النقاش", callback_data=f"jb:protect:{ch_id}"),
+            InlineKeyboardButton(
+                "قوانين القناة", callback_data=f"jb:rules:{ch_id}")])
+        rows.append([InlineKeyboardButton(
+            "سجل الطاقم", callback_data=f"jb:stafflog:{ch_id}")])
+    rows.append([InlineKeyboardButton(
+        "إعادة فحص الإشرافية",
+        callback_data=f"jb:recheck:{ch_id}")])
+    if can("manage_channels"):
+        rows.append([InlineKeyboardButton(
+            "حذف القناة", callback_data=f"ch_del:{ch_id}")])
+    rows.append([InlineKeyboardButton("الرجوع",
+                                      callback_data="channels")])
     await render(update, context,
         text, reply_markup=InlineKeyboardMarkup(rows))
 
@@ -6271,6 +6867,12 @@ async def add_channel(update: Update, context, ref: str):
                      f"تعذر التحقق من صلاحية البوت: {exc}",
                      reply_markup=back_markup("channels"))
         return
+    if getattr(chat, "type", "channel") != "channel":
+        await render(update, context,
+                     "هذا مو قناة (مجموعة أو محادثة). أضف قناة "
+                     "تلجرام فقط.",
+                     reply_markup=back_markup("channels"))
+        return
     uid = update.effective_user.id
     # Security (Khaled 2027-01-01): nobody adds a channel that is
     # not theirs; verify with Telegram that the adder is a real
@@ -6299,8 +6901,30 @@ async def add_channel(update: Update, context, ref: str):
     canonical = [c for c in jabal_actions.canonical_channels(
         bot_module()) if c["chat_id"] == chat.id]
     if canonical and canonical[0].get("added_by") != uid:
+        record = canonical[0]
+        # Creator recovery: recorded owner lost adminship and the
+        # real Telegram creator re-adds the channel.  Only the
+        # creator can reclaim; an ordinary admin still joins by
+        # approval, so staff cannot seize the record.
+        if record.get("owner_access_ok") is False and \
+                await jabal_actions.is_creator(bot, chat.id, uid):
+            old_owner = record.get("added_by")
+            record["added_by"] = uid
+            record["owner_access_ok"] = True
+            record["bot_access_ok"] = True
+            record["staff"] = [
+                e for e in (record.get("staff") or [])
+                if int(e.get("user_id") or 0) not in (uid, old_owner)]
+            record["recovered_at"] = core.iso(
+                datetime.now(timezone.utc))
+            store.put("channels", record["id"], record)
+            await render(update, context,
+                         f"استعدت قناتك: {record.get('title')}. "
+                         "صرت مالكها في البوت من جديد.",
+                         reply_markup=main_menu_for(uid))
+            return
         await jabal_actions.request_join(bot_module(), update,
-                                         context, canonical[0])
+                                         context, record)
         return
     if any(c.get("chat_id") == chat.id and c.get("added_by") == uid
            for c in existing):
@@ -6310,14 +6934,24 @@ async def add_channel(update: Update, context, ref: str):
     if await limit_hit(update, context, "channels"):
         return
     doc = {
-        "id": core.new_id("ch_"), "chat_id": chat.id,
+        "id": f"ch_{chat.id}", "chat_id": chat.id,
         "title": chat.title or str(chat.id),
         "username": f"@{chat.username}" if chat.username else "",
         "paused": False, "created_at": core.iso(datetime.now(timezone.utc)),
         "added_by": update.effective_user.id,
     }
     try:
-        await _store_put("channels", doc["id"], doc)
+        def _claim(cur):
+            if cur[("channels", doc["id"])]:
+                return {}, False
+            return {("channels", doc["id"]): doc}, True
+        claimed = store.transact_docs(
+            [("channels", doc["id"])], _claim)
+        if not claimed:
+            await render(update, context,
+                         "هذي القناة مضافة من قبل.",
+                         reply_markup=back_markup("channels"))
+            return
     except Exception as exc:
         print(f"[bot] add_channel save failed: {exc!r}")
         await render(update, context,
@@ -6343,7 +6977,9 @@ def channel_picker(prefix: str, user_id: int,
     rows = [[InlineKeyboardButton(
         core.strip_emojis(ch.get("title") or "قناة") or "قناة",
         callback_data=f"{prefix}:{ch['id']}")]
-        for ch in channels_for(user_id) if not ch.get("paused")]
+        for ch in channels_for(user_id) if not ch.get("paused")
+        and jabal_actions.channel_can(
+            bot_module(), ch, user_id, "schedule_post")]
     rows.append([InlineKeyboardButton("الرجوع", callback_data=back_target)])
     return InlineKeyboardMarkup(rows)
 
@@ -6377,7 +7013,20 @@ def make_post(channel: dict, content: dict, when: datetime,
     }
 
 
+MEDIA_MAX_BYTES = {"photo": 10 * 1024 * 1024,
+                   "video": 50 * 1024 * 1024,
+                   "animation": 50 * 1024 * 1024,
+                   "document": 50 * 1024 * 1024}
+
+
 def extract_content(message) -> dict | None:
+    for kind in ("photo", "video", "document", "animation"):
+        obj = getattr(message, kind, None)
+        if obj:
+            item = obj[-1] if kind == "photo" else obj
+            size = int(getattr(item, "file_size", 0) or 0)
+            if size > MEDIA_MAX_BYTES[kind]:
+                return None
     if message.photo:
         photo = message.photo[-1]
         return {"type": "photo", "file_id": photo.file_id,
@@ -6410,8 +7059,10 @@ async def start_schedule(update: Update, context, ch_id: str | None = None):
         await render(update, context,
             "اختر القناة:", reply_markup=channel_picker("sched_ch", update.effective_user.id))
         return
-    ch = store.get("channels", ch_id)
-    if not ch or not visible(ch, update.effective_user.id, "added_by"):
+    ch = jabal_actions.canonical_channel(bot_module(), ch_id)
+    if not ch or not jabal_actions.channel_can(
+            bot_module(), ch, update.effective_user.id,
+            "schedule_post"):
         await show_channels(update, context)
         return
     context.user_data.update({"state": "sched_content", "channel": ch})
@@ -6806,8 +7457,10 @@ async def start_batch(update: Update, context, ch_id: str | None = None):
         await render(update, context,
             "دفعة وسائط لأي قناة؟", reply_markup=channel_picker("batch_ch", update.effective_user.id))
         return
-    ch = store.get("channels", ch_id)
-    if not ch or not visible(ch, update.effective_user.id, "added_by"):
+    ch = jabal_actions.canonical_channel(bot_module(), ch_id)
+    if not ch or not jabal_actions.channel_can(
+            bot_module(), ch, update.effective_user.id,
+            "schedule_post"):
         await show_channels(update, context)
         return
     context.user_data.update({"state": "batch_collect", "channel": ch,
@@ -6845,6 +7498,15 @@ async def batch_item_received(update: Update, context):
         return
     content["caption"] = update.message.caption or ""
     items = context.user_data.setdefault("batch_items", [])
+    if len(items) >= 100:
+        await render(update, context,
+                     "الدفعة حدها 100 عنصر. اضغط «تم» لجدولة "
+                     "اللي أرسلته، ثم ابدأ دفعة جديدة.",
+                     reply_markup=InlineKeyboardMarkup([[
+                         InlineKeyboardButton(
+                             f"تم ({len(items)}) وجدّلها",
+                             callback_data="batch_done")]]))
+        return
     items.append(content)
     await render(update, context,
         f"استلمت {len(items)}. أرسل الباقي، أو اضغط زر «تم» تحت آخر رسالة.",
@@ -6949,7 +7611,10 @@ def _batch_posts(uid, ch, items, start, interval,
             ch, item, when, caption, template_id=template_id,
             batch_id=batch_id, batch_index=index_offset + i,
             batch_total=total, created_by=uid))
-        save_media_item(item, caption, uid)
+        try:
+            save_media_item(item, caption, uid)
+        except ValueError:
+            pass  # library full: scheduling still proceeds
     return posts, times
 
 
@@ -6987,7 +7652,7 @@ async def batch_create(update: Update, context, text: str = ""):
     if not await schedule_rate_ok(update, context, adding=len(items)):
         return
     if not await _reserve("posts", uid, len(items),
-                          lambda: posts_capacity_left(uid)):
+                          posts_capacity_left(uid)):
         # A parallel request took the capacity first: re-show
         # the split instead of exceeding the limit.
         await batch_create(update, context)
@@ -7026,8 +7691,7 @@ async def overflow_batch_confirm(update, context):
     start = core.parse_iso(pending["start"]) or default_when(uid)
     interval = int(pending.get("interval") or 1)
     if now_count and not await _reserve(
-            "posts", uid, now_count,
-            lambda: posts_capacity_left(uid)):
+            "posts", uid, now_count, posts_capacity_left(uid)):
         now_count, waiting = 0, len(items)
     if now_count:
         try:
@@ -7108,7 +7772,7 @@ async def promote_limit_queue(app) -> int:
                 if not already:
                     if not await _reserve(
                             "posts", uid, now_count,
-                            lambda: posts_capacity_left(uid)):
+                            posts_capacity_left(uid)):
                         continue
                     try:
                         posts, _ = _batch_posts(
@@ -7192,7 +7856,7 @@ async def promote_limit_queue(app) -> int:
                 else:
                     if not await _reserve(
                             "ai", uid, now_count,
-                            lambda: ai_credits_remaining(uid)):
+                            ai_credits_remaining(uid)):
                         continue
                     try:
                         images = []
@@ -7369,19 +8033,47 @@ async def template_detail(update: Update, context, tpl_id: str):
 
 
 # ---------------------------------------------------------------- media lib
+MEDIA_LIBRARY_CAPS = {"free": 100, "basic": 1000,
+                      "pro": 5000, "teams": 20000}
+
+
 def save_media_item(content: dict, caption: str, user_id: int) -> dict:
+    """Hash-indexed dedup (deterministic id, no full scan) with a
+    per-plan library cap, in one transaction."""
+    import hashlib
     digest = core.content_hash(content.get("type", ""),
                                content.get("file_unique_id", ""), "", "")
-    for existing in store.list("media"):
-        if existing.get("content_hash") == digest \
-                and existing.get("added_by") == user_id:
-            return existing  # dedup library
-    doc = {"id": core.new_id("media_"), "content": content,
-           "caption": caption, "content_hash": digest,
-           "storage_path": "", "added_by": user_id,
-           "created_at": core.iso(datetime.now(timezone.utc))}
-    store.put("media", doc["id"], doc)
-    return doc
+    doc_id = "media_" + hashlib.sha256(
+        f"{user_id}:{digest}".encode()).hexdigest()[:32]
+    existing = store.get("media", doc_id)
+    if existing:
+        return existing
+    cap = (None if is_unlimited(user_id)
+           else MEDIA_LIBRARY_CAPS.get(user_plan(user_id), 100))
+    count_id = f"media_count_{user_id}"
+    legacy = None
+    if store.get("settings", count_id) is None:
+        legacy = sum(1 for m in store.list("media")
+                     if m.get("added_by") == user_id)
+    def fn(cur):
+        if cur[("media", doc_id)]:
+            return {}, cur[("media", doc_id)]
+        count_doc = cur[("settings", count_id)] or {
+            "id": count_id, "count": legacy or 0}
+        if cap is not None and int(count_doc.get("count") or 0) >= cap:
+            return {}, None
+        doc = {"id": doc_id, "content": content,
+               "caption": caption, "content_hash": digest,
+               "storage_path": "", "added_by": user_id,
+               "created_at": core.iso(datetime.now(timezone.utc))}
+        count_doc["count"] = int(count_doc.get("count") or 0) + 1
+        return {("media", doc_id): doc,
+                ("settings", count_id): count_doc}, doc
+    result = store.transact_docs(
+        [("media", doc_id), ("settings", count_id)], fn)
+    if result is None:
+        raise ValueError("media_library_full")
+    return result
 
 
 async def upload_to_storage(context, doc: dict):
@@ -7907,42 +8599,79 @@ def ai_usage_today(user_id: int) -> int:
     return int(doc.get("count") or 0)
 
 
+def _ai_usage_keys(user_id):
+    now = core.now_tz(user_timezone(user_id))
+    return [ai_assistant.usage_doc_id(user_id, now.strftime("%Y-%m-%d")),
+            ai_assistant.usage_doc_id(user_id, now.strftime("%Y-%m"))]
+
+
+def ai_record_attempt(user_id: int, feature: str = "request",
+                      outcome: str = "failed") -> None:
+    """Record every Gemini invocation outcome (failure / paid
+    gate) for cost accounting, without deducting user balance."""
+    day_id, month_id = _ai_usage_keys(user_id)
+    def fn(cur):
+        updates = {}
+        for doc_id in (day_id, month_id):
+            doc = cur[("ai_usage", doc_id)] or {
+                "id": doc_id, "user_id": user_id,
+                "day": doc_id.rsplit("_", 1)[-1],
+                "count": 0, "credits": 0}
+            doc["attempts"] = int(doc.get("attempts") or 0) + 1
+            outcomes = doc.get("outcomes") or {}
+            key = f"{feature}:{outcome}"
+            outcomes[key] = int(outcomes.get(key) or 0) + 1
+            doc["outcomes"] = outcomes
+            doc["updated_at"] = core.iso(datetime.now(timezone.utc))
+            updates[("ai_usage", doc_id)] = doc
+        return updates, None
+    store.transact_docs([("ai_usage", day_id),
+                         ("ai_usage", month_id)], fn)
+
+
 def ai_record_request(user_id: int, credits: int = 1,
                       feature: str = "request") -> int:
-    """Charge credits only after a successful Gemini result.
+    """Charge credits atomically after a successful Gemini result.
 
-    Failed requests never reach here, so they never deduct. Both a
-    daily doc (requests) and a monthly doc (cost-weighted credits)
-    are kept for the owner panel; no request content is stored.
-    """
-    # Purchased AI balance is consumed only after the monthly plan
-    # allowance runs out, and never expires.
+    Daily doc, monthly doc, and add-on overflow are written in one
+    transaction, so parallel requests cannot double-spend or lose
+    an update. Failed requests never reach here (they are recorded
+    by ai_record_attempt), so they never deduct."""
     month_limit = ai_assistant.monthly_limit(
         user_plan(user_id), unlimited=is_unlimited(user_id))
-    if month_limit is not None:
-        overflow = (ai_credits_used_month(user_id) + credits
-                    - month_limit)
-        if overflow > 0:
-            doc = store.get("addons", str(user_id)) or {}
-            doc["ai_balance"] = max(
-                0, int(doc.get("ai_balance") or 0) - overflow)
-            doc.setdefault("id", str(user_id))
-            doc.setdefault("user_id", user_id)
-            store.put("addons", str(user_id), doc)
-    now = core.now_tz(user_timezone(user_id))
-    for period in (now.strftime("%Y-%m-%d"), now.strftime("%Y-%m")):
-        doc_id = ai_assistant.usage_doc_id(user_id, period)
-        doc = store.get("ai_usage", doc_id) or {
-            "id": doc_id, "user_id": user_id, "day": period,
-            "count": 0, "credits": 0}
-        doc["count"] = int(doc.get("count") or 0) + 1
-        doc["credits"] = int(doc.get("credits") or 0) + credits
-        features = doc.get("features") or {}
-        features[feature] = int(features.get(feature) or 0) + 1
-        doc["features"] = features
-        doc["updated_at"] = core.iso(datetime.now(timezone.utc))
-        store.put("ai_usage", doc_id, doc)
-    return ai_credits_used_month(user_id)
+    day_id, month_id = _ai_usage_keys(user_id)
+    keys = [("ai_usage", day_id), ("ai_usage", month_id),
+            ("addons", str(user_id))]
+    def fn(cur):
+        updates = {}
+        month_doc = cur[("ai_usage", month_id)] or {
+            "id": month_id, "user_id": user_id, "count": 0,
+            "credits": 0}
+        if month_limit is not None:
+            overflow = (int(month_doc.get("credits") or 0) + credits
+                        - month_limit)
+            if overflow > 0:
+                doc = cur[("addons", str(user_id))] or {
+                    "id": str(user_id), "user_id": user_id}
+                doc["ai_balance"] = max(
+                    0, int(doc.get("ai_balance") or 0) - overflow)
+                updates[("addons", str(user_id))] = doc
+        for doc_id in (day_id, month_id):
+            doc = cur[("ai_usage", doc_id)] or {
+                "id": doc_id, "user_id": user_id, "count": 0,
+                "credits": 0}
+            doc["day"] = doc_id.rsplit("_", 1)[-1]
+            doc["count"] = int(doc.get("count") or 0) + 1
+            doc["credits"] = int(doc.get("credits") or 0) + credits
+            doc["attempts"] = int(doc.get("attempts") or 0) + 1
+            features = doc.get("features") or {}
+            features[feature] = int(features.get(feature) or 0) + 1
+            doc["features"] = features
+            doc["updated_at"] = core.iso(datetime.now(timezone.utc))
+            updates[("ai_usage", doc_id)] = doc
+        return updates, int(updates[("ai_usage", month_id)]
+                            .get("credits") or 0)
+    return store.transact_docs(keys, fn)
 
 
 def ai_credits_used_month(user_id: int) -> int:
@@ -8059,12 +8788,17 @@ async def ai_link_summary_received(update, context, request_text):
             "publish it."))
         return
     channels = ai_own_channels(uid)
+    if not await _reserve("ai", uid, 1, ai_credits_remaining(uid)):
+        await show_exhausted(update, context, lang)
+        return
     try:
         result = await asyncio.to_thread(
             word_actions.call_gemini_link_summary, page,
             request_text,
             [c.get("title") or "" for c in channels])
     except Exception:
+        _release("ai", uid, 1)
+        ai_record_attempt(uid, "link_summary", "failed")
         await show_ai(update, context, notice=tr(
             lang,
             "قرأت الرابط بس المساعد ما رد للتلخيص. ما خصمت "
@@ -8079,6 +8813,8 @@ async def ai_link_summary_received(update, context, request_text):
             "all_channels": bool(result.get("all_channels")),
             "new_time": "", "immediate": True, "times": {}}
     if not word_actions.resolve_targets(bot_module(), uid, plan):
+        _release("ai", uid, 1)
+        ai_record_attempt(uid, "link_summary", "unresolved")
         await show_ai(update, context, notice=tr(
             lang,
             "لخصت الرابط، بس ما تعرفت على القناة المقصودة من "
@@ -8086,6 +8822,7 @@ async def ai_link_summary_received(update, context, request_text):
             "Summarized, but I could not match the channel. "
             "Repeat the request naming your channel exactly."))
         return
+    _release("ai", uid, 1)
     ai_record_request(uid, credits=1, feature="link_summary")
     context.user_data["ai_plan"] = plan
     summary = word_actions.summarize(plan, lang, user_timezone(uid))
@@ -8096,10 +8833,17 @@ async def ai_link_summary_received(update, context, request_text):
               "Here is what I understood:\n\n" + summary +
               "\n\nNothing has run yet. Tap confirm to execute, "
               "or cancel to back out.")
+    # Full plan, never a truncated tail: overflow goes in
+    # preceding messages so confirm covers exactly what is shown.
+    chunks = [body[i:i + 3400] for i in range(0, len(body), 3400)]
+    for chunk in chunks[:-1]:
+        await send_pace(update.effective_chat.id)
+        await context.bot.send_message(update.effective_chat.id,
+                                       chunk)
     await render(update, context,
                  styled_text(tr(lang, "تأكيد طلب المساعد",
                                 "Confirm assistant request"),
-                             body[:3500], get_user_settings(uid)),
+                             chunks[-1], get_user_settings(uid)),
                  reply_markup=InlineKeyboardMarkup([
                      [InlineKeyboardButton(
                          tr(lang, "تأكيد", "Confirm"),
@@ -8694,6 +9438,9 @@ async def ai_request_received(update, context, text: str):
         return
     posts = ai_own_pending(uid)
     published = ai_own_published(uid)
+    if not await _reserve("ai", uid, 1, ai_credits_remaining(uid)):
+        await show_exhausted(update, context, lang)
+        return
     try:
         action = await asyncio.to_thread(
             ai_assistant.call_gemini, request_text, posts,
@@ -8708,6 +9455,8 @@ async def ai_request_received(update, context, text: str):
         if _kind and not ai_assistant.feature_allowed(
                 user_plan(uid), _kind,
                 unlimited=is_unlimited(uid)):
+            _release("ai", uid, 1)
+            ai_record_attempt(uid, _kind, "paid_gate")
             await ai_gate(update, context, _kind)
             return
         plan = ai_assistant.validate_content_action(
@@ -8821,12 +9570,16 @@ async def ai_request_received(update, context, text: str):
                 except Exception:
                     pass  # keep Gemini's text caption
     except ValueError as exc:
+        _release("ai", uid, 1)
+        ai_record_attempt(uid, "request", "failed")
         # Failed request: no credit deducted.
         ar, en = _AI_ERRORS.get(str(exc),
                                 _AI_ERRORS["gemini_unavailable"])
         await show_ai(update, context, notice=tr(lang, ar, en))
         return
     except Exception:
+        _release("ai", uid, 1)
+        ai_record_attempt(uid, "request", "failed")
         traceback.print_exc()
         await show_ai(update, context, notice=tr(
             lang,
@@ -8835,9 +9588,11 @@ async def ai_request_received(update, context, text: str):
             "I did not understand or the assistant did not "
             "respond. Nothing ran and nothing was charged."))
         return
+    _release("ai", uid, 1)
     if not ai_assistant.feature_allowed(
             user_plan(uid), plan["action"],
             unlimited=is_unlimited(uid)):
+        ai_record_attempt(uid, plan["action"], "paid_gate")
         await ai_gate(update, context, plan["action"])
         return
     cost = (milestone_actions.plan_cost(plan)
@@ -8864,7 +9619,7 @@ async def ai_request_received(update, context, text: str):
             reply_markup=overflow_markup(lang, "overflow_plan"))
         return
     if cost and not await _reserve(
-            "ai", uid, cost, lambda: ai_credits_remaining(uid)):
+            "ai", uid, cost, ai_credits_remaining(uid)):
         # A parallel request took the balance first.
         await show_exhausted(update, context, lang)
         return
@@ -9009,7 +9764,7 @@ async def overflow_plan_confirm(update, context):
         plan = dict(plan)
         plan[key] = posts_list[:now_count]
         if not await _reserve("ai", uid, now_count,
-                              lambda: ai_credits_remaining(uid)):
+                              ai_credits_remaining(uid)):
             await show_exhausted(update, context, lang)
             return
         ai_record_request(uid, credits=now_count,
@@ -9073,7 +9828,7 @@ async def overflow_resume(update, context, queue_id: str):
                     callback_data="home")]]))
         return
     if not await _reserve("ai", uid, cost,
-                          lambda: ai_credits_remaining(uid)):
+                          ai_credits_remaining(uid)):
         await show_exhausted(update, context, lang)
         return
     store.delete("limit_queue", queue_id)
@@ -9168,10 +9923,17 @@ async def ai_plan_preview(update, context, plan, lang):
               "Here is what I understood:\n\n" + summary +
               "\n\nNothing has run yet. Tap confirm to execute, or "
               "cancel to back out.")
+    # Full plan, never a truncated tail: overflow goes in
+    # preceding messages so confirm covers exactly what is shown.
+    chunks = [body[i:i + 3400] for i in range(0, len(body), 3400)]
+    for chunk in chunks[:-1]:
+        await send_pace(update.effective_chat.id)
+        await context.bot.send_message(update.effective_chat.id,
+                                       chunk)
     await render(update, context,
                  styled_text(tr(lang, "تأكيد طلب المساعد",
                                 "Confirm assistant request"),
-                             body[:3500], get_user_settings(uid)),
+                             chunks[-1], get_user_settings(uid)),
                  reply_markup=InlineKeyboardMarkup([
                      [InlineKeyboardButton(
                          tr(lang, "تأكيد", "Confirm"),
@@ -10112,6 +10874,9 @@ async def ai_photo_received(update, context, content: dict,
         await show_exhausted(update, context, lang)
         return
     channels = ai_own_channels(uid)
+    if not await _reserve("ai", uid, 1, ai_credits_remaining(uid)):
+        await show_exhausted(update, context, lang)
+        return
     try:
         image = await _download_photo(
             context, content["file_id"], content.get("type", "photo"))
@@ -10120,12 +10885,15 @@ async def ai_photo_received(update, context, content: dict,
             request_text, [c.get("title") or "" for c in channels],
             user_timezone(uid), core.now_tz(user_timezone(uid)))
     except Exception:
+        _release("ai", uid, 1)
+        ai_record_attempt(uid, "photo_publish", "failed")
         await show_ai(update, context, notice=tr(
             lang, "ما قدرت أقرأ الصورة أو المساعد ما رد. ما خصمت "
                   "شيئًا، جرّب مرة ثانية.",
             "Could not read the photo or the assistant did not "
             "respond. Nothing was charged; try again."))
         return
+    _release("ai", uid, 1)
     if result.get("clarify"):
         # Clarifying: no credit, but counts toward the daily cap.
         ai_record_request(uid, credits=0, feature="clarify")
@@ -10446,7 +11214,7 @@ async def ai_captions_generate(update, context):
             reply_markup=overflow_markup(lang, "overflow_captions"))
         return
     if not await _reserve("ai", uid, len(items),
-                          lambda: ai_credits_remaining(uid)):
+                          ai_credits_remaining(uid)):
         await ai_captions_generate(update, context)
         return
     try:
@@ -10456,6 +11224,7 @@ async def ai_captions_generate(update, context):
             ai_assistant.call_gemini_captions, images, lang)
     except Exception:
         _release("ai", uid, len(items))
+        ai_record_attempt(uid, "batch_captions", "failed")
         await show_ai(update, context, notice=tr(
             lang, "المساعد ما رد أو ما قدرت أقرأ صورة. ما خصمت "
                   "شيئًا، جرّب مرة ثانية.",
@@ -10489,7 +11258,7 @@ async def overflow_captions_confirm(update, context):
         await show_exhausted(update, context, lang)
         return
     if not await _reserve("ai", uid, now_count,
-                          lambda: ai_credits_remaining(uid)):
+                          ai_credits_remaining(uid)):
         queue_limit_overflow(uid, "captions", {
             "items": items[:now_count], "lang": lang})
         await show_exhausted(update, context, lang)
@@ -10501,6 +11270,7 @@ async def overflow_captions_confirm(update, context):
             ai_assistant.call_gemini_captions, images, lang)
     except Exception:
         _release("ai", uid, now_count)
+        ai_record_attempt(uid, "batch_captions", "failed")
         # Nothing charged; the whole batch stays queued.
         queue_limit_overflow(uid, "captions", {
             "items": items[:now_count], "lang": lang})
@@ -11190,7 +11960,8 @@ async def export_channel_stats(update, context, ch_id: str):
                  ["goal_target", ch["stats_goal"].get("target")]]
     import csv as _csv
     buffer = io.StringIO()
-    _csv.writer(buffer).writerows(rows)
+    _csv.writer(buffer).writerows(
+        [[core.csv_safe_cell(v) for v in row] for row in rows])
     data = ("﻿" + buffer.getvalue()).encode("utf-8")
     await context.bot.send_document(
         update.effective_chat.id, document=io.BytesIO(data),
@@ -12785,10 +13556,20 @@ def buttons_markup(post: dict) -> InlineKeyboardMarkup | None:
 
 async def publish_post(app: Application, post: dict) -> bool:
     ch = store.get("channels", post.get("channel_doc", ""))
-    if ch and ch.get("paused"):
+    if not ch:
+        return False  # channel record gone: never publish blind
+    if ch.get("paused") or ch.get("emergency_stopped"):
         return False  # stays pending until resumed
-    if ch and jabal_actions.access_blocked(ch):
+    if jabal_actions.access_blocked(ch):
         return False  # adminship revoked: stays pending, no post
+    creator = post.get("created_by")
+    if creator and is_banned(int(creator)):
+        return False
+    if creator and int(creator) != ch.get("added_by") and \
+            user_role(int(creator)) not in ("owner", "admin") and \
+            not jabal_actions.channel_can(
+                bot_module(), ch, int(creator), "schedule_post"):
+        return False  # staff removed/restricted: post waits
     content, caption = word_actions.apply_signature(
         ch, post["content"], post.get("caption") or None)
     markup = buttons_markup(post)
@@ -12809,6 +13590,7 @@ async def publish_post(app: Application, post: dict) -> bool:
             f"({post.get('channel_title')}).",
             kind="notify_failure")
         return False
+    await send_pace(post["channel_id"])
     try:
         kind = content["type"]
         if kind == "poll":
@@ -12835,6 +13617,12 @@ async def publish_post(app: Application, post: dict) -> bool:
             msg = await app.bot.send_document(
                 post["channel_id"], content["file_id"], caption=caption,
                 reply_markup=markup)
+    except RetryAfter as exc:
+        post["next_retry_at"] = core.iso(
+            datetime.now(timezone.utc)
+            + timedelta(seconds=float(exc.retry_after) + 1))
+        store.put("posts", post["id"], post)
+        return False
     except TelegramError as exc:
         post["attempts"] = int(post.get("attempts", 0)) + 1
         if post["attempts"] >= MAX_ATTEMPTS:
@@ -13389,7 +14177,15 @@ MEDIA_CAPTION_CHOICES = ["درس", "إعلان", "منتج", "صورة قناة"
 
 
 async def save_uploaded_media(update, context, content, caption):
-    doc = save_media_item(content, caption, update.effective_user.id)
+    try:
+        doc = save_media_item(content, caption,
+                              update.effective_user.id)
+    except ValueError:
+        await render(update, context,
+                     "مكتبة الوسائط ممتلئة لخطتك. احذف عناصر "
+                     "قديمة أو رقّ خطتك.",
+                     reply_markup=back_markup("media"))
+        return
     await upload_to_storage(context, doc)
     clear_state(context)
     context.user_data.update({"media_filter": "all", "media_query": "",
@@ -13703,6 +14499,20 @@ async def _on_callback_inner(update: Update,
               "discount_free_do")
     if head.startswith("owner_"):
         exempt = exempt + (head,)
+    if head == "join_check" and not is_unlimited(uid) and \
+            not RATE_LIMITER.allow(f"join:{uid}", 5):
+        await query.answer(tr(user_language(uid),
+                              "هدّي شوي وحاول بعد دقيقة.",
+                              "Slow down and try in a minute."),
+                           show_alert=True)
+        return
+    if head in exempt and not is_unlimited(uid) and \
+            not RATE_LIMITER.allow(f"exempt:{uid}", 60):
+        await query.answer(tr(user_language(uid),
+                              "هدّي شوي وحاول بعد دقيقة.",
+                              "Slow down and try in a minute."),
+                           show_alert=True)
+        return
     if head not in exempt:
         if not await anti_spam_ok(update, context):
             return
@@ -14581,16 +15391,22 @@ async def _on_callback_inner(update: Update,
     elif data.startswith("ch_pause:"):
         if not allowed(uid, "manage_channels"):
             return await deny(update, context)
-        ch = store.get("channels", data.split(":", 1)[1])
-        if ch and visible(ch, uid, "added_by"):
+        ch = jabal_actions.canonical_channel(
+            bot_module(), data.split(":", 1)[1])
+        ok, ch = await jabal_actions.ensure_channel_access(
+            bot_module(), context.bot, ch, uid, "manage_channels")
+        if ok and ch:
             ch["paused"] = not ch.get("paused")
             store.put("channels", ch["id"], ch)
             await channel_detail(update, context, ch["id"])
     elif data.startswith("ch_del:"):
         if not allowed(uid, "manage_channels"):
             return await deny(update, context)
-        ch = store.get("channels", data.split(":", 1)[1])
-        if ch and visible(ch, uid, "added_by"):
+        ch = jabal_actions.canonical_channel(
+            bot_module(), data.split(":", 1)[1])
+        ok, ch = await jabal_actions.ensure_channel_access(
+            bot_module(), context.bot, ch, uid, "manage_channels")
+        if ok and ch:
             store.delete("channels", ch["id"])
         await show_channels(update, context)
     elif data.startswith("ch:"):
@@ -15013,7 +15829,7 @@ async def _on_callback_inner(update: Update,
             context.user_data.pop("template_id", None)
         else:
             t = store.get("templates", tpl_id)
-            if t:
+            if t and visible(t, uid, "added_by"):
                 context.user_data.update({"template_body": t["body"],
                                           "template_id": tpl_id})
         await show_when(update, context)
@@ -15828,6 +16644,17 @@ def _current_command(handler):
                 if is_banned(user.id) and command not in (
                         "/help", "/terms", "/privacy"):
                     await show_banned(update, context)
+                    return
+                if not is_unlimited(user.id) and \
+                        not RATE_LIMITER.allow(
+                            f"cmd:{user.id}", 20):
+                    await render(update, context, tr(
+                        user_language(user.id),
+                        "هدّي شوي: حد الأوامر 20 بالدقيقة. "
+                        "حاول بعد دقيقة.",
+                        "Slow down: command limit is 20/minute. "
+                        "Try again in a minute."),
+                        reply_markup=back_markup())
                     return
             await handler(update, context)
     return wrapped

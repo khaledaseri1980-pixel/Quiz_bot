@@ -18,7 +18,7 @@ or deleting. Honest limits are stated on each screen.
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 from telegram import (ChatPermissions, InlineKeyboardButton,
@@ -134,6 +134,12 @@ def channel_rank(B, ch, uid):
 
 
 def channel_can(B, ch, uid, action):
+    if not ch:
+        return False
+    if ch.get("owner_access_ok") is False \
+            and action not in ("view", "recheck") \
+            and B.user_role(uid) not in ("owner", "admin"):
+        return False  # revoked: view/recheck only
     entry = next((e for e in staff_of(ch)
                   if int(e.get("user_id") or 0) == int(uid)), None)
     if entry is not None and staff_restricted(entry) \
@@ -145,6 +151,17 @@ def channel_can(B, ch, uid, action):
     if rank == "owner":
         return True
     return core.role_can(rank, action)
+
+
+async def ensure_channel_access(B, bot, ch, uid, action):
+    """Sensitive actions re-verify Telegram adminship live."""
+    if not ch or not channel_can(B, ch, uid, action):
+        return False, ch
+    rank = channel_rank(B, ch, uid)
+    if rank in TELEGRAM_ADMIN_RANKS and B.user_role(uid) not in ("owner", "admin"):
+        fresh = await recheck_channel_access(B, bot, ch)
+        return channel_can(B, fresh, uid, action), fresh
+    return True, ch
 
 
 def accessible_channels(B, uid):
@@ -174,6 +191,14 @@ async def verify_member(bot, chat_id, user_id):
     if getattr(member, "can_post_messages", None) is False:
         return False, "أنت مشرف لكن بدون صلاحية نشر الرسائل."
     return True, ""
+
+
+async def is_creator(bot, chat_id, user_id):
+    try:
+        member = await bot.get_chat_member(chat_id, user_id)
+    except TelegramError:
+        return False
+    return getattr(member, "status", "") == "creator"
 
 
 async def verify_bot_member(bot, chat_id):
@@ -242,13 +267,27 @@ async def recheck_all_access(B, app):
 async def _send(B, bot, chat_id, text, reply_markup=None):
     if not chat_id:
         return None
+    pace = getattr(B, "send_pace", None)
+    if pace is not None:
+        await pace(chat_id)
     try:
         if reply_markup is not None:
             return await bot.send_message(chat_id, text,
                                           reply_markup=reply_markup)
         return await bot.send_message(chat_id, text)
-    except TelegramError:
-        return None
+    except Exception as exc:
+        retry = getattr(exc, "retry_after", None)
+        if retry is None:
+            return None
+        import asyncio as _a
+        await _a.sleep(float(retry) + 1)
+        try:
+            if reply_markup is not None:
+                return await bot.send_message(
+                    chat_id, text, reply_markup=reply_markup)
+            return await bot.send_message(chat_id, text)
+        except TelegramError:
+            return None
 
 
 def access_blocked(ch):
@@ -441,7 +480,9 @@ def log_staff(B, ch, actor_id, action, detail=""):
 async def log_staff_notify(B, bot, ch, actor_id, action, detail=""):
     doc = log_staff(B, ch, actor_id, action, detail)
     group = control_group_of(B, (ch or {}).get("added_by"))
-    if group and doc:
+    limiter = getattr(B, "RATE_LIMITER", None)
+    if group and doc and (limiter is None or limiter.allow(
+            f"slog:{doc['channel_doc']}", 10)):
         await _send(B, bot, group,
                     f"سجل الطاقم | {doc['channel_title']}\n"
                     f"{action} | بواسطة {actor_id}"
@@ -633,6 +674,11 @@ async def show_staff_add(B, update, context, ch_id):
 async def send_staff_picker(B, update, context, ch_id, rank):
     uid = update.effective_user.id
     lang = _lang(B, uid)
+    ch = canonical_channel(B, ch_id)
+    if not ch or ch.get("added_by") != uid or rank not in RANKS \
+            or not channel_can(B, ch, uid, "manage_roles"):
+        await show_hub(B, update, context)
+        return
     context.user_data.update({"state": "jb_staff_pick",
                               "jb_channel": ch_id, "jb_rank": rank})
     markup = ReplyKeyboardMarkup(
@@ -664,7 +710,8 @@ async def staff_person_shared(B, update, context, shared):
         update.effective_chat.id,
         _t(B, lang, "تم اختيار الشخص.", "Person picked."),
         reply_markup=ReplyKeyboardRemove())
-    if not ch or ch.get("added_by") != uid:
+    if not ch or ch.get("added_by") != uid or rank not in RANKS \
+            or not channel_can(B, ch, uid, "manage_roles"):
         await show_hub(B, update, context)
         return
     target = int(shared.user_id)
@@ -726,6 +773,15 @@ async def request_join(B, update, context, ch):
         return
     req_id = f"{ch['id']}_{uid}"
     existing = B.store.get("channel_join_requests", req_id)
+    if existing and existing.get("status") == "rejected":
+        rejected_at = core.parse_iso(existing.get("rejected_at") or existing.get("at"))
+        if rejected_at and rejected_at > datetime.now(timezone.utc) - timedelta(days=7):
+            await B.render(update, context, _t(
+                B, lang,
+                "طلب انضمامك انرفض قريبًا. تقدر تعيد الطلب بعد أسبوع.",
+                "Rejected recently; ask again a week after rejection."),
+                reply_markup=InlineKeyboardMarkup([_back(B, lang, "home")]))
+            return
     if not existing or existing.get("status") != "pending":
         user = update.effective_user
         B.store.put("channel_join_requests", req_id, {
@@ -767,7 +823,8 @@ async def approve_join(B, update, context, req_id, rank):
         await show_hub(B, update, context)
         return
     ch = canonical_channel(B, req.get("channel_doc"))
-    if not ch or ch.get("added_by") != uid:
+    if not ch or ch.get("added_by") != uid or rank not in RANKS \
+            or not channel_can(B, ch, uid, "manage_roles"):
         await B.deny(update, context)
         return
     target = int(req["user_id"])
@@ -950,8 +1007,12 @@ def blacklist_entries(B, uid):
             if d.get("owner_id") == uid]
 
 
-def is_blacklisted(B, owner_id, target_id, username=""):
+def is_blacklisted(B, owner_id, target_id, username="",
+                   channel_doc=None):
     for entry in blacklist_entries(B, owner_id):
+        if entry.get("channel_doc") and \
+                entry["channel_doc"] != channel_doc:
+            continue  # report-scoped ban: this channel only
         if target_id and int(entry.get("target_id") or 0) == int(
                 target_id):
             return True
@@ -1027,6 +1088,10 @@ async def do_global_ban(B, update, context, target_id=None,
         username = pending.get("username") or ""
     if not target_id and not username:
         await show_blacklist(B, update, context)
+        return []
+    if target_id and int(target_id) == uid:
+        await show_blacklist(B, update, context, notice=_t(
+            B, lang, "ما تقدر تحظر نفسك.", "You cannot ban yourself."))
         return []
     entry_id = f"{uid}_{target_id or username.lstrip('@').lower()}"
     B.store.put("blacklist", entry_id, {
@@ -1126,12 +1191,16 @@ def moderation_verdict(B, ch, msg):
     if not ch:
         return False, ""
     author = getattr(msg, "from_user", None)
+    if author is not None and channel_rank(
+            B, ch, getattr(author, "id", 0)) in (
+            "owner", "admin", "manager", "supervisor"):
+        return False, ""  # never moderate owner/senior staff
     username = ("@" + author.username
                 if author is not None
                 and getattr(author, "username", None) else "")
     if author is not None and is_blacklisted(
             B, ch.get("added_by"), getattr(author, "id", None),
-            username):
+            username, channel_doc=ch.get("id")):
         return True, "blacklist"
     origin = getattr(msg, "forward_origin", None)
     origin_chat = getattr(origin, "chat", None) \
@@ -1153,8 +1222,12 @@ def moderation_verdict(B, ch, msg):
             return True, "forward_not_allowed"
     text = getattr(msg, "text", None) or getattr(msg, "caption", "") \
         or ""
-    is_staff = author is not None and channel_rank(
-        B, ch, getattr(author, "id", 0)) is not None
+    author_rank = channel_rank(B, ch, getattr(author, "id", 0)) \
+        if author is not None else None
+    # Only supervisor-and-above are exempt; viewer/vip/editor staff
+    # are moderated like anyone else. Owner is never moderated.
+    is_staff = author_rank in ("owner", "admin", "manager",
+                               "supervisor")
     if not is_staff:
         if ch.get("lock_comments"):
             return True, "lock_comments"
@@ -1201,6 +1274,10 @@ def moderation_verdict(B, ch, msg):
         if ch.get("link_strict"):
             return True, "link_not_allowed"
     return False, ""
+
+
+def _moderate_ok(B, ch, uid):
+    return bool(ch) and channel_can(B, ch, uid, "moderate")
 
 
 async def show_protect(B, update, context, ch_id=None, notice=""):
@@ -1568,6 +1645,9 @@ async def owner_announce_send(B, update, context):
         B.owner_users_data(), "all", B.OWNER_IDS)
     sent = failed = 0
     for target in recipients:
+        pace = getattr(B, "send_pace", None)
+        if pace is not None:
+            await pace(target)
         if await _send(B, context.bot, target,
                        f"{title}\n\n{text}"):
             sent += 1
@@ -1823,6 +1903,7 @@ async def on_callback(B, update, context, data):
             ch = canonical_channel(B, req.get("channel_doc"))
             if ch and ch.get("added_by") == uid:
                 req["status"] = "rejected"
+                req["rejected_at"] = _now()
                 B.store.put("channel_join_requests", arg, req)
                 await _send(B, context.bot, req.get("user_id"), _t(
                     B, lang,
@@ -1842,6 +1923,9 @@ async def on_callback(B, update, context, data):
     elif head == "rules_do":
         await publish_rules(B, update, context, arg)
     elif head == "rules_edit":
+        if not _moderate_ok(B, canonical_channel(B, arg), uid):
+            await show_hub(B, update, context)
+            return
         context.user_data.update({"state": "jb_rules_text",
                                   "jb_channel": arg})
         await B.render(update, context, _t(
@@ -1917,6 +2001,9 @@ async def on_callback(B, update, context, data):
     elif head == "list":
         await show_list(B, update, context, arg, arg2)
     elif head == "list_add":
+        if not _moderate_ok(B, canonical_channel(B, arg), uid):
+            await show_hub(B, update, context)
+            return
         context.user_data.update({"state": "jb_list_add",
                                   "jb_channel": arg,
                                   "jb_field": arg2})
@@ -1950,6 +2037,9 @@ async def on_callback(B, update, context, data):
         else:
             await show_hub(B, update, context)
     elif head == "welcome_edit":
+        if not _moderate_ok(B, canonical_channel(B, arg), uid):
+            await show_hub(B, update, context)
+            return
         context.user_data.update({"state": "jb_welcome_text",
                                   "jb_channel": arg})
         await B.render(update, context, _t(
@@ -2125,7 +2215,7 @@ async def on_callback(B, update, context, data):
             await B.render(update, context, _t(
                 B, lang,
                 f"معاينة حظر {target} من مجموعة نقاش "
-                f"{ch.get('title')} وقنواتك كلها؟",
+                f"{ch.get('title')} وقناتها فقط؟",
                 f"Ban preview for {target} from the discussion "
                 f"of {ch.get('title')} and all your channels?"),
                 reply_markup=InlineKeyboardMarkup(rows))
@@ -2135,13 +2225,22 @@ async def on_callback(B, update, context, data):
         if ch and channel_can(B, ch, uid, "moderate"):
             context.user_data["jb_ban_target"] = {
                 "target_id": target, "username": ""}
-            # Ban as the channel owner scope, whoever confirms.
+            if target == ch.get("added_by") or channel_rank(
+                    B, ch, target) in ("owner", "admin", "manager",
+                                       "supervisor"):
+                await show_hub(B, update, context, notice=_t(
+                    B, lang, "ما ينحظر المالك أو الطاقم المشرف.",
+                    "Owner/senior staff cannot be banned."))
+                return
+            # Report ban is scoped to THIS channel only, not all
+            # of the owner's channels.
             owner = ch.get("added_by")
-            entry_id = f"{owner}_{target}"
+            entry_id = f"{owner}_{ch['id']}_{target}"
             B.store.put("blacklist", entry_id, {
                 "id": entry_id, "owner_id": owner,
+                "channel_doc": ch["id"],
                 "target_id": target, "username": "", "at": _now()})
-            for own in own_channels(B, owner):
+            for own in [ch]:
                 for chat in [own["chat_id"],
                              own.get("discussion_group_id")]:
                     if chat:
@@ -2197,7 +2296,7 @@ async def on_state(B, update, context, state, text):
         ch_id = context.user_data.pop("jb_channel", "")
         context.user_data.pop("state", None)
         ch = canonical_channel(B, ch_id)
-        if ch and text:
+        if _moderate_ok(B, ch, uid) and text:
             ch["rules_text"] = text[:3500]
             B.store.put("channels", ch["id"], ch)
         await show_rules(B, update, context, ch_id)
@@ -2205,7 +2304,7 @@ async def on_state(B, update, context, state, text):
         ch_id = context.user_data.pop("jb_channel", "")
         context.user_data.pop("state", None)
         ch = canonical_channel(B, ch_id)
-        if ch and text:
+        if _moderate_ok(B, ch, uid) and text:
             ch["welcome_text"] = text[:1000]
             ch["welcome_enabled"] = True
             B.store.put("channels", ch["id"], ch)
@@ -2462,7 +2561,8 @@ async def on_group_message(B, update, context):
         if user.get("control_group_id") == chat_id:
             control_owner = user.get("user_id")
             break
-    if control_owner is not None and uid == control_owner and text:
+    if control_owner is not None and uid == control_owner and text \
+            and not B.is_banned(uid):
         low = text.lower()
         if low in ("إحصائيات", "احصائيات", "stats", "/stats"):
             mine = own_channels(B, uid)
@@ -2594,17 +2694,30 @@ async def on_group_message(B, update, context):
                     await _send(B, context.bot,
                                 ch.get("added_by"), note)
     if new_members and ch.get("welcome_enabled"):
-        for member in new_members:
-            if getattr(member, "is_bot", False):
-                continue
+        names = [getattr(m, "first_name", "") or ""
+                 for m in new_members
+                 if not getattr(m, "is_bot", False)]
+        limiter = getattr(B, "RATE_LIMITER", None)
+        if names and (limiter is None or limiter.allow(
+                f"welcome:{chat_id}", 5)):
             await _send(B, context.bot, chat_id, welcome_text(
-                ch, getattr(member, "first_name", "") or "",
+                ch, "، ".join(names[:10]),
                 B.user_language(ch.get("added_by"))))
         return True
     # Report by replying to the violating message.
     reply = getattr(msg, "reply_to_message", None)
     if reply is not None and text.lower() in (
             "بلاغ", "!بلاغ", "/report", "report"):
+        limiter = getattr(B, "RATE_LIMITER", None)
+        if limiter is not None and (
+                not limiter.allow(f"report:{uid}", 10,
+                                  window_seconds=3600)
+                or not limiter.allow(
+                    f"reportmsg:{chat_id}:{reply.message_id}", 1,
+                    window_seconds=3600)):
+            await _send(B, context.bot, chat_id,
+                        "بلاغك وصل من قبل أو وصلت حد البلاغات.")
+            return True
         author = getattr(reply, "from_user", None)
         excerpt = (getattr(reply, "text", None)
                    or getattr(reply, "caption", "") or "")[:300]
@@ -2632,6 +2745,10 @@ async def on_group_message(B, update, context):
         return True
     # Rate limit against flooding (per user, per group, minute).
     limit = int(ch.get("rate_limit_per_minute") or 0)
+    if not limit and any(ch.get(k) for k in (
+            "lock_links", "moderation_links", "banned_words",
+            "welcome_enabled", "auto_replies")):
+        limit = 20  # reasonable default once protection is on
     if limit and uid:
         now_ts = datetime.now(timezone.utc).timestamp()
         bucket = _RATE.setdefault((chat_id, uid), [])
@@ -2644,14 +2761,6 @@ async def on_group_message(B, update, context):
             except TelegramError:
                 pass
             return True
-    # Keyword auto-replies in the discussion group.
-    if text:
-        for rule in ch.get("auto_replies") or []:
-            if rule.get("keyword") and rule["keyword"].lower() \
-                    in text.lower():
-                await _send(B, context.bot, chat_id,
-                            rule.get("reply") or "")
-                break
     # Moderation: blacklist, blocked links/forwards, suspicious.
     delete, reason = moderation_verdict(B, ch, msg)
     if delete:
@@ -2669,14 +2778,21 @@ async def on_group_message(B, update, context):
             strike_id = f"{ch['id']}_{uid}"
             strike = B.store.get("protection_strikes", strike_id) \
                 or {"id": strike_id, "count": 0}
+            last = core.parse_iso(strike.get("at"))
+            if last and last < datetime.now(timezone.utc) - timedelta(days=30):
+                strike["count"] = 0  # strikes expire after 30 days
             strike["count"] = int(strike.get("count") or 0) + 1
             strike["at"] = _now()
             B.store.put("protection_strikes", strike_id, strike)
             count = strike["count"]
             if count == 1 or mode == "warn":
-                await _send(B, context.bot, chat_id,
-                            "حذفت رسالتك لمخالفة حماية النقاش. "
-                            "التكرار يعرضك للتقييد ثم الحظر.")
+                limiter = getattr(B, "RATE_LIMITER", None)
+                if limiter is None or limiter.allow(
+                        f"warn:{chat_id}:{uid}", 1,
+                        window_seconds=600):
+                    await _send(B, context.bot, chat_id,
+                                "حذفت رسالتك لمخالفة حماية النقاش. "
+                                "التكرار يعرضك للتقييد ثم الحظر.")
             elif count == 2 or mode == "restrict":
                 try:
                     await context.bot.restrict_chat_member(
@@ -2698,6 +2814,19 @@ async def on_group_message(B, update, context):
             B, context.bot, ch, uid, "حماية النقاش",
             f"حذف تعليق ({reason}) من {uid}")
         return True
+    # Keyword auto-replies only after protection passes, with a
+    # per-group/per-keyword cooldown so a repeated word cannot
+    # make the bot spam the group.
+    if text:
+        limiter = getattr(B, "RATE_LIMITER", None)
+        for rule in ch.get("auto_replies") or []:
+            keyword = (rule.get("keyword") or "").lower()
+            if keyword and keyword in text.lower():
+                if limiter is None or limiter.allow(
+                        f"autoreply:{chat_id}:{keyword}", 1):
+                    await _send(B, context.bot, chat_id,
+                                rule.get("reply") or "")
+                break
     return False
 
 
@@ -2708,6 +2837,16 @@ async def cmd_control(B, update, context):
     chat_type = getattr(getattr(msg, "chat", None), "type", "")
     if chat_type not in ("group", "supergroup"):
         await show_control(B, update, context)
+        return
+    if B.is_banned(uid):
+        return
+    ok, _reason = await verify_member(context.bot, msg.chat.id, uid)
+    # verify_member requires posting permission semantics for
+    # channels; in a group administrator/creator is enough, which
+    # verify_member already accepts (can_post may be None).
+    if not ok:
+        await _send(B, context.bot, msg.chat.id,
+                    "ربط مجموعة التحكم يحتاج تكون مشرفًا فيها.")
         return
     link_control_group(B, uid, msg.chat.id)
     await _send(B, context.bot, msg.chat.id,
@@ -2887,9 +3026,11 @@ async def restrict_staff(B, update, context, ch_id, target, hours):
     uid = update.effective_user.id
     lang = _lang(B, uid)
     ch = canonical_channel(B, ch_id)
-    if not ch or ch.get("added_by") != uid:
+    if not ch or ch.get("added_by") != uid \
+            or not channel_can(B, ch, uid, "manage_roles"):
         await show_hub(B, update, context)
         return
+    hours = max(1, min(int(hours or 24), 24 * 30))
     until = datetime.now(timezone.utc) + timedelta(hours=hours)
     for entry in staff_of(ch):
         if int(entry.get("user_id") or 0) == int(target):
@@ -2938,7 +3079,10 @@ async def bulk_delete_person_do(B, update, context):
     uid = update.effective_user.id
     lang = _lang(B, uid)
     ids = context.user_data.pop("jb_bulk_delete", []) or []
-    posts = [p for p in B.store.list("posts") if p["id"] in ids]
+    mine = {c["id"] for c in own_channels(B, uid)}
+    posts = [p for p in B.store.list("posts") if p["id"] in ids
+             and p.get("channel_doc") in mine
+             and p.get("status") == "pending"]
     count = B.trash_posts(posts, uid)
     for ch in own_channels(B, uid):
         await log_staff_notify(B, context.bot, ch, uid,
@@ -3214,7 +3358,7 @@ async def on_callback_extra(B, update, context, data):
         await bulk_delete_person_do(B, update, context)
     elif head == "words":
         ch = canonical_channel(B, arg)
-        if not ch or arg2 not in ("banned_words",
+        if not _moderate_ok(B, ch, uid) or arg2 not in ("banned_words",
                                   "competitor_usernames"):
             await show_hub(B, update, context)
             return True
@@ -3243,6 +3387,9 @@ async def on_callback_extra(B, update, context, data):
                             "the bot is a group admin."),
                        reply_markup=InlineKeyboardMarkup(rows))
     elif head == "words_add":
+        if not _moderate_ok(B, canonical_channel(B, arg), uid):
+            await show_hub(B, update, context)
+            return True
         context.user_data.update({"state": "jb_words_add",
                                   "jb_channel": arg,
                                   "jb_field": arg2})
@@ -3255,7 +3402,7 @@ async def on_callback_extra(B, update, context, data):
         ch = canonical_channel(B, arg)
         index = int(parts[4]) if len(parts) > 4 \
             and parts[4].isdigit() else -1
-        if ch and arg2 in ("banned_words", "competitor_usernames"):
+        if _moderate_ok(B, ch, uid) and arg2 in ("banned_words", "competitor_usernames"):
             entries = list(ch.get(arg2) or [])
             if 0 <= index < len(entries):
                 entries.pop(index)
@@ -3265,7 +3412,7 @@ async def on_callback_extra(B, update, context, data):
                                 f"jb:words:{arg}:{arg2}")
     elif head == "penalty":
         ch = canonical_channel(B, arg)
-        if not ch:
+        if not _moderate_ok(B, ch, uid):
             await show_hub(B, update, context)
             return True
         rows = [[_btn(_t(B, lang, label_ar, label_en),
@@ -3301,6 +3448,9 @@ async def on_callback_extra(B, update, context, data):
             B.store.put("channels", ch["id"], ch)
         await show_protect(B, update, context, arg)
     elif head == "rate_limit":
+        if not _moderate_ok(B, canonical_channel(B, arg), uid):
+            await show_hub(B, update, context)
+            return True
         context.user_data.update({"state": "jb_rate_limit",
                                   "jb_channel": arg})
         await B.render(update, context, _t(
@@ -3313,6 +3463,9 @@ async def on_callback_extra(B, update, context, data):
                 [_back(B, lang, f"jb:protect:{arg}")]))
     elif head == "auto_replies":
         ch = canonical_channel(B, arg)
+        if not _moderate_ok(B, ch, uid):
+            await show_hub(B, update, context)
+            return True
         rules = (ch or {}).get("auto_replies") or []
         rows = [[_btn(_t(B, lang, "إضافة رد تلقائي",
                          "Add auto reply"),
@@ -3326,6 +3479,9 @@ async def on_callback_extra(B, update, context, data):
                or _t(B, lang, "ما فيه ردود.", "None yet.")),
             reply_markup=InlineKeyboardMarkup(rows))
     elif head == "auto_reply_add":
+        if not _moderate_ok(B, canonical_channel(B, arg), uid):
+            await show_hub(B, update, context)
+            return True
         context.user_data.update({"state": "jb_auto_reply",
                                   "jb_channel": arg})
         await B.render(update, context, _t(
@@ -3336,6 +3492,9 @@ async def on_callback_extra(B, update, context, data):
             reply_markup=InlineKeyboardMarkup(
                 [_back(B, lang, f"jb:auto_replies:{arg}")]))
     elif head == "periodic_welcome":
+        if not _moderate_ok(B, canonical_channel(B, arg), uid):
+            await show_hub(B, update, context)
+            return True
         context.user_data.update({"state": "jb_periodic_welcome",
                                   "jb_channel": arg})
         await B.render(update, context, _t(
@@ -3372,7 +3531,7 @@ async def on_state_extra(B, update, context, state, text):
         field = context.user_data.pop("jb_field", "")
         context.user_data.pop("state", None)
         ch = canonical_channel(B, ch_id)
-        if ch and field in ("banned_words",
+        if _moderate_ok(B, ch, uid) and field in ("banned_words",
                             "competitor_usernames"):
             ok, gate_msg = protection_gate(
                 B, ch.get("added_by"),
@@ -3400,7 +3559,7 @@ async def on_state_extra(B, update, context, state, text):
         ch_id = context.user_data.pop("jb_channel", "")
         context.user_data.pop("state", None)
         ch = canonical_channel(B, ch_id)
-        if ch and text.isdigit():
+        if _moderate_ok(B, ch, uid) and text.isdigit():
             ok, gate_msg = protection_gate(
                 B, ch.get("added_by"), "rate_limit", ch)
             if not ok and int(text):
@@ -3416,7 +3575,7 @@ async def on_state_extra(B, update, context, state, text):
         ch_id = context.user_data.pop("jb_channel", "")
         context.user_data.pop("state", None)
         ch = canonical_channel(B, ch_id)
-        if ch and "|" in text:
+        if _moderate_ok(B, ch, uid) and "|" in text:
             keyword, reply = [x.strip() for x in text.split("|", 1)]
             rules = list(ch.get("auto_replies") or [])
             rules.append({"keyword": keyword[:80],
@@ -3430,7 +3589,7 @@ async def on_state_extra(B, update, context, state, text):
         ch_id = context.user_data.pop("jb_channel", "")
         context.user_data.pop("state", None)
         ch = canonical_channel(B, ch_id)
-        if ch and text.isdigit():
+        if _moderate_ok(B, ch, uid) and text.isdigit():
             ch["periodic_welcome_days"] = int(text)
             B.store.put("channels", ch["id"], ch)
         await show_protect(B, update, context, ch_id)
@@ -3438,8 +3597,21 @@ async def on_state_extra(B, update, context, state, text):
     if state == "jb_task_add":
         context.user_data.pop("state", None)
         parts = [x.strip() for x in text.split("|")]
+        staff_ids = {uid} | {int(e.get("user_id") or 0)
+                             for c in own_channels(B, uid)
+                             for e in staff_of(c)}
+        open_tasks = [t for t in B.store.list("staff_tasks")
+                      if t.get("status") == "open"]
+        sender_open = sum(1 for t in open_tasks
+                          if t.get("owner_id") == uid)
+        assignee_open = sum(
+            1 for t in open_tasks
+            if len(parts) > 1 and parts[1].isdigit()
+            and t.get("assignee") == int(parts[1]))
         if len(parts) == 3 and parts[1].isdigit() \
-                and parts[2].isdigit():
+                and parts[2].isdigit() \
+                and int(parts[1]) in staff_ids \
+                and sender_open < 20 and assignee_open < 20:
             task_id = core.new_id("task_")
             due = datetime.now(timezone.utc) + timedelta(
                 days=int(parts[2]))
@@ -3448,9 +3620,13 @@ async def on_state_extra(B, update, context, state, text):
                 "title": parts[0][:120],
                 "assignee": int(parts[1]), "due_at": core.iso(due),
                 "status": "open", "at": _now()})
-            await _send(B, context.bot, int(parts[1]),
-                        f"مهمة جديدة من طاقم قناتك: {parts[0]} "
-                        f"| موعدها {core.iso(due)[:16]}")
+            limiter = getattr(B, "RATE_LIMITER", None)
+            if limiter is None or limiter.allow(
+                    f"tasknotify:{parts[1]}", 5,
+                    window_seconds=3600):
+                await _send(B, context.bot, int(parts[1]),
+                            f"مهمة جديدة من طاقم قناتك: {parts[0]} "
+                            f"| موعدها {core.iso(due)[:16]}")
         await show_tasks(B, update, context)
         return True
     return False

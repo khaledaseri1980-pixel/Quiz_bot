@@ -180,7 +180,7 @@ def test_referral_paid_payment_records_commission_once_and_alerts(
     context.user_data["discount"] = {"code": "AHMED20", "plan": "pro"}
     asyncio.run(bot.buy_plan(make_update(777, "ali"), context, "pro"))
     invoice = fake.invoices[0]
-    assert invoice["payload"] == "sub:pro:777:AHMED20:320"
+    assert core.parse_invoice_payload_full(invoice["payload"])["code"] == "AHMED20"
     assert bot.get_discount_code("AHMED20")["referral_sales"] == []
 
     for _ in range(2):

@@ -178,7 +178,9 @@ def test_grant_and_cancel_core():
     sub = core.grant_subscription(active, "pro", 30, NOW)
     assert core.parse_iso(sub["expires_at"]) == NOW + timedelta(days=40)
     sub = core.grant_subscription(active, "basic", 7, NOW)
-    assert core.parse_iso(sub["expires_at"]) == NOW + timedelta(days=7)
+    # Lower grant queues after the higher plan, never downgrades.
+    assert core.parse_iso(sub["expires_at"]) == NOW + timedelta(days=10)
+    assert sub["queued_plan"] == "basic"
     assert core.effective_plan(core.cancel_subscription(NOW), NOW) == "free"
 
 
@@ -444,7 +446,7 @@ def test_paid_discount_invoice_precheckout_and_consumption(
     context.user_data["discount"] = {"code": "SAVE10", "plan": "pro"}
     asyncio.run(bot.buy_plan(make_update(777), context, "pro"))
     invoice = fake.invoices[0]
-    assert invoice["payload"] == "sub:pro:777:SAVE10:360"
+    assert core.parse_invoice_payload_full(invoice["payload"])["code"] == "SAVE10"
     assert invoice["prices"][0].amount == 360
     # not consumed at invoice time
     assert bot.get_discount_code("SAVE10")["used_count"] == 0

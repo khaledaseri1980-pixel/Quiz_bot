@@ -51,8 +51,8 @@ def test_limits_and_owner_unlimited():
 
 
 def test_invoice_payload_and_stars_wiring():
-    assert core.parse_invoice_payload("sub:pro:123") == ("pro", 123)
-    assert core.parse_invoice_payload("sub:free:123") is None
+    assert core.parse_invoice_payload(core.sign_invoice_payload("sub:pro:123")) == ("pro", 123)
+    assert core.parse_invoice_payload(core.sign_invoice_payload("sub:free:123")) is None
     assert core.parse_invoice_payload("junk") is None
     src = open(os.path.join(os.path.dirname(__file__), "..", "bot.py"),
                encoding="utf-8").read()

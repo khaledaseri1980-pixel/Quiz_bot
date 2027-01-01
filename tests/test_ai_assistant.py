@@ -318,7 +318,7 @@ def test_entry_points_direct_button_on_start(tmp_path, monkeypatch):
     assert "ai" not in [c for c, _ in bot.BOT_COMMANDS["ar"]]
     # Back from the assistant screen returns home.
     assert bot.ai_menu("ar").inline_keyboard[-1][0].callback_data == "home"
-    assert bot.BUILD_ID == "2027-01-01-guide-channel-default"
+    assert bot.BUILD_ID == "2027-01-01-security-spam-fixes"
     assert bot.BUILD_ID in bot.dev_status_text()
 
 
@@ -794,7 +794,7 @@ def test_addon_payment_idempotent_and_discount(tmp_path, monkeypatch):
     monkeypatch.setattr(bot, "notify_owners",
                         lambda *a, **k: _async_none())
     payment = SimpleNamespace(
-        invoice_payload=f"addon:posts500:{UID}", currency="XTR",
+        invoice_payload=core.sign_invoice_payload(f"addon:posts500:{UID}"), currency="XTR",
         total_amount=200, telegram_payment_charge_id="charge_x")
     update = make_update()
     update.message = SimpleNamespace(successful_payment=payment)
@@ -813,7 +813,7 @@ def test_addon_payment_idempotent_and_discount(tmp_path, monkeypatch):
         "SAVE10", "addon:channel1", UID)
     assert ok and final == 90
     assert core.parse_addon_payload(
-        f"addon:ai100:{UID}:SAVE10:45")["amount"] == 45
+        core.sign_invoice_payload(f"addon:ai100:{UID}:SAVE10:45"))["amount"] == 45
 
 
 async def _async_none():
@@ -842,7 +842,7 @@ def test_trash_restore_and_purge(tmp_path, monkeypatch):
 def test_link_fetch_parse_and_failure():
     html = ('<div class="tgme_widget_message_text">مرحبا<br>بالعالم</div>'
             '<a class="tgme_widget_message_photo_wrap" '
-            'style="background-image:url(\'https://cdn.example/p.jpg\')">')
+            'style="background-image:url(\'https://cdn4.telesco.pe/p.jpg\')">')
     import io as _io
 
     class FakeResponse(_io.BytesIO):
@@ -857,7 +857,7 @@ def test_link_fetch_parse_and_failure():
         opener=lambda req, timeout=None: FakeResponse(
             html.encode("utf-8")))
     assert result["text"] == "مرحبا\nبالعالم"
-    assert result["photo_url"] == "https://cdn.example/p.jpg"
+    assert result["photo_url"] == "https://cdn4.telesco.pe/p.jpg"
     try:
         ai_assistant.fetch_telegram_post(
             "https://t.me/Kahrabidia/999",
