@@ -62,7 +62,7 @@ SCREENS = {
         "خصائص البوت", "الخصائص", "المزايا", "مزايا البوت",
         "features", "bot features")),
     "settings": ("الإعدادات", "Settings", (
-        "الإعدادات", "اعداداتي", "settings", "my settings")),
+        "الإعدادات", "اعدادات", "اعداداتي", "settings", "my settings")),
     "language": ("اللغة", "Language", (
         "اللغة", "تغيير اللغة", "language")),
     "terms": ("الشروط والأحكام", "Terms and Conditions", (
@@ -70,11 +70,11 @@ SCREENS = {
     "privacy": ("سياسة الخصوصية", "Privacy Policy", (
         "الخصوصية", "سياسة الخصوصية", "privacy")),
     "stats": ("الإحصائيات", "Statistics", (
-        "الإحصائيات", "احصائياتي", "statistics", "stats")),
+        "الإحصائيات", "احصائيات", "احصائياتي", "statistics", "stats")),
     "log": ("سجل النشر", "Publishing log", (
         "السجل", "سجل النشر", "سجلي", "log", "publishing log")),
     "protection": ("الحماية", "Protection", (
-        "الحماية", "حماية القناة", "حماية النقاش",
+        "الحماية", "حماية", "حماية القناة", "حماية النقاش",
         "protection")),
     "invite": ("رابط دعوتي", "My invite link", (
         "رابط دعوتي", "الدعوة", "دعوتي", "invite", "my invite")),
@@ -92,6 +92,9 @@ AMBIGUOUS = {
     "الإعلانات": ("ads", "ads_market"),
     "اعلانات": ("ads", "ads_market"),
     "ads": ("ads", "ads_market"),
+    "اعلان": ("ads", "ads_market"),
+    "الإعلان": ("ads", "ads_market"),
+    "الاعلان": ("ads", "ads_market"),
     "advertising": ("ads", "ads_market"),
 }
 
@@ -113,6 +116,8 @@ def normalize(text: str) -> str:
     """Fold Arabic spelling variants so «الإحصائيات»/«الاحصائيات»
     and «المساعدة»/«المساعده» match the same alias."""
     text = unicodedata.normalize("NFKC", text or "")
+    text = "".join(ch for ch in text
+                   if unicodedata.category(ch)[0] not in ("C", "S"))
     text = _DIACRITICS.sub("", text)
     text = (text.replace("إ", "ا").replace("أ", "ا")
             .replace("آ", "ا").replace("ة", "ه")
@@ -154,7 +159,13 @@ def match(text: str):
     raw = (text or "").strip()
     if not raw or len(raw) > 60:
         return None, []
-    norm = _strip_verb(normalize(raw))
+    full = normalize(raw)
+    # Negated navigation («الجدولة لا», «لا تفتح المساعدة») is not
+    # navigation at all; never let the close-name fallback guess.
+    if set(full.split()) & {"لا", "ما", "مو", "مش", "ابدا", "never",
+                            "not", "no", "dont", "don"}:
+        return None, []
+    norm = _strip_verb(full)
     # «إلى/لـ» left over after a verb: «ودني للمساعدة» -> «المساعدة»,
     # «روح إلى الحماية» -> «الحماية».
     if norm.startswith("لل") and len(norm) > 2:

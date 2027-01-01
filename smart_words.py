@@ -87,8 +87,22 @@ def natural_time(text: str, now: datetime | None = None,
     low = " " + (text or "").strip().lower() + " "
     tz = ZoneInfo(tz_name)
     now = (now or datetime.now(tz)).astimezone(tz)
+
+    def _is_topic(phrase):
+        """«منشور عن صلاة المغرب» / «العصر الحجري» name a topic,
+        not a time: the phrase is a topic when عن/صلاة/موضوع
+        introduces it or a qualifier like الحجري follows it."""
+        idx = low.find(phrase)
+        if idx < 0:
+            return True
+        before = low[max(0, idx - 24):idx]
+        after = low[idx + len(phrase):idx + len(phrase) + 12]
+        if any(w in before for w in (" عن ", "صلاة", "صلاه", "موضوع")):
+            return True
+        return after.strip().startswith(("الحجري", "الحجريه"))
+
     for phrases, (hour, minute), weekday in _NATURAL:
-        if not any(p in low for p in phrases):
+        if not any(p in low and not _is_topic(p) for p in phrases):
             continue
         if weekday is not None:
             delta = (weekday - now.weekday()) % 7
@@ -171,7 +185,9 @@ def clean_options(raw, channel_titles: list[str]) -> list[str]:
         return []
     options = []
     for item in raw[:4]:
-        text = str(item or "").strip()[:60]
+        if not isinstance(item, str):
+            continue
+        text = item.strip()[:60]
         if text and text not in options:
             options.append(text)
     return options if len(options) >= 2 else []
@@ -204,9 +220,10 @@ def suggestions(plan: dict, lang: str = "ar") -> list[tuple[str, str]]:
 
 
 def is_undo_request(text: str) -> bool:
+    cleaned = re.sub(r"[\s.!؟?،,؛:…]+$", "", (text or "").strip())
     return bool(re.fullmatch(
         r"\s*(تراجع|ارجع|رجّع|رجع|undo|الغ آخر إجراء|ألغ آخر إجراء)\s*",
-        (text or "").strip(), re.IGNORECASE))
+        cleaned, re.IGNORECASE))
 
 
 def archive_query(text: str):
@@ -239,6 +256,9 @@ def apply_shortcuts(text: str, shortcuts: dict | None) -> str:
 
 
 _NUMBER_WORDS = {"واحدة": 1, "واحد": 1, "اثنتين": 2, "ثنتين": 2,
+                 "الثانية": 2, "ثمنية": 8, "ثمانيه": 8, "ثمنيه": 8,
+                 "الحادية عشرة": 11, "اثنتي عشرة": 12,
+                 "الثانية عشرة": 12,
                  "ثلاثة": 3, "ثلاث": 3, "أربعة": 4, "اربعة": 4,
                  "خمسة": 5, "خمس": 5, "ستة": 6, "ست": 6,
                  "سبعة": 7, "سبع": 7, "ثمانية": 8, "ثمان": 8,
@@ -251,14 +271,23 @@ def numbers_in_words(text: str) -> str:
     out = text or ""
     for word, num in sorted(_NUMBER_WORDS.items(),
                             key=lambda kv: -len(kv[0])):
-        out = re.sub(r"(الساعة|ساعة)\s+" + re.escape(word) +
+        out = re.sub(r"(الساعة|الساعه|ساعة|ساعه)\s+" + re.escape(word) +
                      r"(?![\w])", rf"\1 {num}", out)
     return out
 
 
 def is_negated_publish(text: str) -> bool:
+    value = (text or "").strip()
+    if re.match(r"(لا|ما|مو|مش)\s+(تنشر|تجدول|تحذف|ترسل|تمسح)\b",
+                value):
+        return True
+    # Egyptian negation: «ما تنشرش», «متحذفش», «اوعى تنشر».
+    if re.match(r"(اوعى|إياك|اياك|حاسب)\s+\S+", value):
+        return True
+    if re.match(r"ما\s+\S+ش(\s|$)", value):
+        return True
     return bool(re.match(
-        r"\s*(لا|ما|مو)\s+(تنشر|تجدول|تحذف|ترسل)\b", text or ""))
+        r"م(تنشر|تجدول|تحذف|ترسل|تمسح|تكتب)ش(\s|$)", value))
 
 
 def descriptive_match(name: str, titles: list[str]):
@@ -285,9 +314,16 @@ def descriptive_match(name: str, titles: list[str]):
 
 def relative_time(text: str, now=None, tz_name="Asia/Riyadh"):
     """«بعد ساعتين/نص ساعة/ربع ساعة/3 ساعات» exact local time."""
-    low = text or ""
+    low = (text or "").translate(
+        str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
     minutes = None
-    if "ربع ساعة" in low:
+    if re.search(r"بعد\s+ساعتين\s+ونص", low):
+        minutes = 150
+    elif re.search(r"بعد\s+ساعة\s+ونص", low):
+        minutes = 90
+    elif re.search(r"بعد\s+ساعة\s+وربع", low):
+        minutes = 75
+    elif "ربع ساعة" in low:
         minutes = 15
     elif "نص ساعة" in low or "نصف ساعة" in low:
         minutes = 30

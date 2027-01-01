@@ -155,6 +155,10 @@ def effective_protection(channel, owner_rank, first_protected=True):
         return ch
     for field in ADVANCED_PROTECTION_FIELDS:
         ch[field] = False if field != "penalty_mode" else "warn"
+    # Staff group commands are a paid protection feature; the free
+    # plan keeps link lock, banned words, welcome and reports.
+    ch["group_cmd_mode"] = "off"
+    ch["group_commands_on"] = False
     ch["image_ad_mode"] = "off"  # default-alert must not run free
     ch["quarantine_mode"] = "off"
     ch["sticker_lock"] = "off"

@@ -52,7 +52,7 @@ COLLECTIONS = ("channels", "templates", "posts", "media", "roles", "logs",
                "protection_members", "deleted_hashes",
                "image_decisions", "impersonation_alerts",
                "smart_alert_marks", "group_cmd_pending",
-               "group_warnings")
+               "group_warnings", "pending_welcomes")
 
 
 class JsonStore:

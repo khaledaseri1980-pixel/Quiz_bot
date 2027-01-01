@@ -7,18 +7,34 @@ advertiser proportionally through Telegram's star refund. Every
 state change is timestamped in the deal record.
 """
 import re
+import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
 
 FEE_PERCENT = 10
 BANNED_PATTERNS = [
-    r"ربح\s*مضمون|guaranteed\s*profit|double\s*your\s*(money|crypto)",
-    r"استثمار\s*مضمون|عائد\s*يومي\s*مضمون",
-    r"كلمة\s*المرور|password|seed\s*phrase|عبارة\s*الاسترداد",
+    r"ربح\s*مضمون|guaranteed\s*(profit|returns?)|double\s*your\s*(money|crypto|stars)",
+    r"استثمار\s*مضمون|عائد\s*(يومي\s*)?مضمون|عائد\s*ثابت",
+    r"بدون\s*(اي\s*)?(مخاطره|خساره|مخاطر)|no[\s-]?risk|risk[\s-]?free\s*(profit|returns?|investment)",
+    r"كلمه\s*(المرور|السر)|password|seed\s*phrase|عباره\s*(الاسترداد|البذره)",
     r"تحقق\s*من\s*حسابك|verify\s*your\s*account",
-    r"bit\.ly|tinyurl|cutt\.ly|t\.co/|shorturl",
-    r"قرض\s*فوري|بطاقة\s*ائتمان\s*مجانية",
+    r"(سجل|تسجيل)\s*دخولك?\s*(من|عبر|في)\s*الرابط|login\s*(to|via)\s*(claim|receive|get)",
+    r"يضاعف\s*(نجومك|رصيدك|اموالك)|مضاعفه\s*(النجوم|الرصيد)",
+    r"bit\s*\.\s*ly|tinyurl|cutt\s*\.\s*ly|t\s*\.\s*co/|shorturl",
+    r"قرض\s*فوري|بطاقه\s*ائتمان\s*مجانيه",
 ]
+
+
+def _normalize(text):
+    """Strip tatweel/diacritics/zero-width and unify Arabic letters so
+    'مضمـــون' and 'مُضْمُون' cannot slip past the scam patterns."""
+    value = unicodedata.normalize("NFKC", str(text or ""))
+    value = re.sub(r"[\u064b-\u0652\u0670\u0640\u200b-\u200f\ufeff]", "",
+                   value)
+    value = value.translate(str.maketrans(
+        {"أ": "ا", "إ": "ا", "آ": "ا", "ى": "ي", "ة": "ه", "ؤ": "و",
+         "ئ": "ي"}))
+    return value
 
 
 def now_iso():
@@ -27,7 +43,7 @@ def now_iso():
 
 def ad_text_safe(text):
     """Return (ok, reason). Blocks scam patterns and shorteners."""
-    value = str(text or "")
+    value = _normalize(text)
     if len(value.strip()) < 10:
         return False, "نص الإعلان قصير جدًا"
     if len(value) > 2000:
@@ -35,7 +51,10 @@ def ad_text_safe(text):
     for pattern in BANNED_PATTERNS:
         if re.search(pattern, value, re.I):
             return False, "النص يحتوي نمطًا محظورًا للاحتيال"
-    links = re.findall(r"https?://[^\s]+|t\.me/[^\s]+", value, re.I)
+    links = re.findall(
+        r"https?://[^\s]+|t\s*\.\s*me/[^\s]+|"
+        r"\b[a-z0-9-]+\.(?:com|net|org|io|co|me|xyz|top|site|online|"
+        r"info|biz|app|dev|link|click)\b[^\s]*", value, re.I)
     if len(links) > 3:
         return False, "روابط كثيرة في الإعلان"
     return True, ""
@@ -56,6 +75,8 @@ def new_deal(channel_doc, channel_title, channel_owner, advertiser,
         raise ValueError("المبلغ خارج النطاق المسموح")
     if int(days) < 1 or int(days) > 30:
         raise ValueError("المدة خارج النطاق المسموح")
+    if int(advertiser) <= 0 or int(channel_owner) <= 0:
+        raise ValueError("معرّف مستخدم غير صالح")
     if int(advertiser) == int(channel_owner):
         raise ValueError("لا تشتري إعلانًا في قناتك")
     deal = {
@@ -89,7 +110,9 @@ def owner_decide(deal, owner_id, approve):
 
 def mark_paid(deal, advertiser, amount, charge_id):
     """Idempotent: same charge never credits twice."""
-    if deal.get("charge_id") == charge_id and charge_id:
+    if not str(charge_id or "").strip():
+        raise ValueError("معرّف دفع فارغ")
+    if deal.get("charge_id") == charge_id:
         return deal, False
     if deal["status"] != "awaiting_payment":
         raise ValueError("الصفقة ليست بانتظار الدفع")
@@ -117,18 +140,28 @@ def verify_outcome(deal, still_visible, at=None):
     if deal["status"] != "live":
         return deal, "noop"
     at = at or datetime.now(timezone.utc)
-    ends = datetime.fromisoformat(deal["ends_at"])
-    published = datetime.fromisoformat(deal["published_at"])
+    ends = datetime.fromisoformat(str(deal["ends_at"]))
+    published = datetime.fromisoformat(str(deal["published_at"]))
+    if ends.tzinfo is None:
+        ends = ends.replace(tzinfo=timezone.utc)
+    if published.tzinfo is None:
+        published = published.replace(tzinfo=timezone.utc)
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    if at >= ends:
+        # The full period elapsed: deletion after the end does not
+        # claw back the owner's earned share.
+        deal["owner_credited"] = int(deal.get("owner_share") or 0)
+        return transition(deal, "completed",
+                          "full period verified"), "credit_owner"
     if not still_visible:
         total = max((ends - published).total_seconds(), 1)
         elapsed = max(min((at - published).total_seconds(), total), 0)
-        refund = int(round(deal["amount"] * (1 - elapsed / total)))
+        refund = int(round(int(deal["amount"]) * (1 - elapsed / total)))
         deal["refund_amount"] = refund
+        earned = max(0, int(deal["amount"]) - refund)
+        deal["owner_credited"] = earned - earned * FEE_PERCENT // 100
         return transition(deal, "refunded_early_delete",
                           f"refund {refund}"), "refund"
-    if at >= ends:
-        deal["owner_credited"] = deal["owner_share"]
-        return transition(deal, "completed",
-                          "full period verified"), "credit_owner"
     deal["last_verified_at"] = at.isoformat()
     return deal, "still_live"

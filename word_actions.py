@@ -100,7 +100,7 @@ def _names(action):
         if name and name.lower() not in seen:
             seen.add(name.lower())
             names.append(name)
-    return names, bool(action.get("all_channels"))
+    return names, core.safe_bool(action.get("all_channels"))
 
 
 def _when(action, tz_name, required=False):
@@ -163,7 +163,7 @@ def validate(action, posts, published, tz_name):
             names = []  # unnamed: bot resolves the only channel
         return {"action": kind, "channel_names": names,
                 "all_channels": all_channels,
-                "pin": bool(action.get("pin", True))}
+                "pin": core.safe_bool(action.get("pin", True), True)}
     if kind == "create_poll":
         question = _clean(action.get("question"), 300)
         raw = action.get("options")

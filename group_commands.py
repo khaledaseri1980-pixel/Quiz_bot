@@ -82,7 +82,8 @@ def _jb():
 
 def commands_mode(ch):
     """slash (lightest default) | both | off. Owner-controlled."""
-    if (ch or {}).get("group_commands_on") is False:
+    if "group_commands_on" in (ch or {}) and not core.safe_bool(
+            (ch or {}).get("group_commands_on"), True):
         return "off"
     mode = (ch or {}).get("group_cmd_mode")
     return mode if mode in ("slash", "both", "off") else "slash"
@@ -129,6 +130,15 @@ def parse_group_command(text):
     return action, rest, slashed
 
 
+def command_mention(text):
+    """@BotName in a slashed command head, or ''."""
+    raw = (text or "").strip()
+    if not raw.startswith("/"):
+        return ""
+    head = raw[1:].split(None, 1)[0]
+    return head.split("@", 1)[1].lower() if "@" in head else ""
+
+
 _DURATION_UNITS = {
     "دقيقة": 60, "دقائق": 60, "دقيقه": 60, "minute": 60,
     "minutes": 60, "min": 60, "m": 60,
@@ -147,6 +157,12 @@ def parse_duration(rest, default_seconds):
     Telegram treats <30s or >366d ban/restrict as permanent, so
     temporary durations are clamped into [60s, 365d]."""
     text = (rest or "").strip().translate(_AR_DIGITS)
+    # «مو دائم، يوم واحد»: a negated permanent is a temporary ban,
+    # never permanent. Drop the negated phrase, keep the duration.
+    text = re.sub(
+        r"(مو|مش|غير|لا|ما|not|non)[\s\-]*(دائمًا|دائما|دائم|"
+        r"permanent|forever|perm)\b", " ", text, flags=re.I)
+    text = " ".join(text.split())
     low = text.lower()
     for word in ("دائم", "دائما", "للأبد", "permanent", "forever",
                  "perm"):
@@ -156,22 +172,58 @@ def parse_duration(rest, default_seconds):
             return None, _clean_reason(reason)
     seconds, reason = None, text
     match = re.search(
-        r"(\d+)\s*(دقيقة|دقائق|دقيقه|ساعة|ساعات|ساعه|يوم|أيام|ايام|"
+        r"(-?\d+(?:\.\d+)?)\s*(دقيقة|دقائق|دقيقه|ساعة|ساعات|ساعه|يوم|أيام|ايام|"
         r"أسبوع|اسبوع|أسابيع|minutes?|min|hours?|days?|weeks?|"
         r"[mhdw])\b", low)
-    if match:
-        seconds = int(match.group(1)) * _DURATION_UNITS[
-            match.group(2)]
+    if match and len(match.group(1).replace(".", "").lstrip("-")) > 7:
+        # Absurd digit runs cap at the maximum, never overflow/crash.
+        seconds = 365 * 86400
+        reason = (text[:match.start()] + text[match.end():]).strip()
+    elif match and float(match.group(1)) > 0:
+        seconds = int(float(match.group(1)) * _DURATION_UNITS[
+            match.group(2)])
+        reason = (text[:match.start()] + text[match.end():]).strip()
+    elif match:
+        # Negative/zero duration is a typo, never its absolute value.
+        seconds = default_seconds
         reason = (text[:match.start()] + text[match.end():]).strip()
     else:
-        for word, unit in (("ساعتين", 7200), ("يومين", 172800),
-                           ("أسبوعين", 1209600),
-                           ("ساعة", 3600), ("يوم", 86400),
-                           ("أسبوع", 604800), ("اسبوع", 604800)):
-            if word in low:
-                seconds = unit
-                reason = text.replace(word, "", 1).strip()
-                break
+        word_match = re.search(
+            r"(واحدة|واحد|اثنتين|اثنين|تنين|ثلاثة|ثلاث|أربعة|اربعة|"
+            r"أربع|اربع|خمسة|خمس|ستة|ست|سبعة|سبع|ثمانية|ثماني|"
+            r"تسعة|تسع|عشرة|عشر)\s+"
+            r"(دقائق|دقيقة|ساعات|ساعة|أيام|ايام|يوم|أسابيع|أسبوع|اسبوع)",
+            low)
+        if word_match:
+            numbers = {"واحد": 1, "واحدة": 1, "اثنين": 2,
+                       "اثنتين": 2, "تنين": 2, "ثلاث": 3,
+                       "ثلاثة": 3, "أربع": 4, "اربع": 4,
+                       "أربعة": 4, "اربعة": 4, "خمس": 5,
+                       "خمسة": 5, "ست": 6, "ستة": 6, "سبع": 7,
+                       "سبعة": 7, "ثماني": 8, "ثمانية": 8,
+                       "تسع": 9, "تسعة": 9, "عشر": 10, "عشرة": 10}
+            units = {"دقيقة": 60, "دقائق": 60, "ساعة": 3600,
+                     "ساعات": 3600, "يوم": 86400, "أيام": 86400,
+                     "ايام": 86400, "أسبوع": 604800,
+                     "اسبوع": 604800, "أسابيع": 604800}
+            seconds = numbers[word_match.group(1)] *                 units[word_match.group(2)]
+            reason = (text[:word_match.start()] +
+                      text[word_match.end():]).strip()
+        else:
+            for word, unit in (("نص ساعة", 1800),
+                               ("نصف ساعة", 1800),
+                               ("ربع ساعة", 900),
+                               ("ساعتين ونص", 9000),
+                               ("ساعة ونص", 5400),
+                               ("ساعة وربع", 4500),
+                               ("ساعتين", 7200), ("يومين", 172800),
+                               ("أسبوعين", 1209600),
+                               ("ساعة", 3600), ("يوم", 86400),
+                               ("أسبوع", 604800), ("اسبوع", 604800)):
+                if word in low:
+                    seconds = unit
+                    reason = text.replace(word, "", 1).strip()
+                    break
     if seconds is None:
         seconds = default_seconds
     seconds = max(60, min(seconds, 365 * 86400))
@@ -189,6 +241,8 @@ def parse_count(rest, default=10, cap=100):
     match = re.search(r"\d+", text)
     if not match:
         return default
+    if len(match.group()) > 6:  # absurd digit run: cap, never crash
+        return cap
     return max(1, min(int(match.group()), cap))
 
 
@@ -220,11 +274,21 @@ async def _guard(B, ch, actor_id, action, target_id, bot, chat_id):
     actor_rank = jb.channel_rank(B, ch, actor_id)
     if action == "rules" and min_rank(ch, action) == "viewer":
         return True, ""  # anyone may read the rules
+    if actor_rank not in ("owner", "admin"):
+        if ch.get("owner_access_ok") is False or \
+                not core.safe_bool(ch.get("owner_access_ok", True), True):
+            return False, "صلاحية صاحب المجموعة موقوفة حاليًا."
+        entry = next((e for e in jb.staff_of(ch)
+                      if core.safe_int(e.get("user_id"))
+                      == core.safe_int(actor_id)), None)
+        if entry is not None and jb.staff_restricted(entry):
+            return False, "رتبتك مقيدة مؤقتًا من صاحب المجموعة."
     if actor_rank is None or not rank_at_least(
             actor_rank, min_rank(ch, action)):
         return False, (f"أمر «{ACTIONS[action][0]}» يحتاج رتبة "
                        f"{jb.rank_label(min_rank(ch, action))} وفوق.")
-    if target_id:
+    if target_id and action not in ("pin", "unpin", "info",
+                                    "welcome", "rules"):
         if target_id == actor_id:
             return False, "ما تقدر تنفذ الأمر على نفسك."
         if core.safe_int(ch.get("added_by")) == target_id:
@@ -353,12 +417,22 @@ async def _run_undo(B, context, ch, pending):
 async def handle(B, update, context, ch):
     """Run a group command if the message is one. True = handled."""
     jb = _jb()
-    msg = update.message
+    msg = update.message or getattr(update, "edited_message", None)
+    if msg is None:
+        return False
+    if not ch.get("id"):
+        ch = dict(ch)
+        ch["id"] = f"chat{msg.chat.id}"
     text = (getattr(msg, "text", None) or "").strip()
     parsed = parse_group_command(text)
     if not parsed:
         return False
     action, rest, slashed = parsed
+    mention = command_mention(text)
+    if mention:
+        own = str(getattr(context.bot, "username", "") or "").lower()
+        if mention != own:
+            return False  # command addressed to another bot
     reply = getattr(msg, "reply_to_message", None)
     if not slashed and reply is None:
         return False  # bare words only count as a reply command
@@ -369,14 +443,18 @@ async def handle(B, update, context, ch):
     actor_id = update.effective_user.id
     target = getattr(reply, "from_user", None) if reply else None
     target_id = getattr(target, "id", None)
+    staff = jb.channel_rank(B, ch, actor_id) is not None
     if action in NEEDS_REPLY and not target_id:
-        await jb._send(B, context.bot, chat_id,
-                       f"أمر «{ACTIONS[action][0]}» يكون بالرد على "
-                       "رسالة العضو.")
+        if staff:  # ordinary members spamming commands get silence
+            await jb._send(B, context.bot, chat_id,
+                           f"أمر «{ACTIONS[action][0]}» يكون بالرد على "
+                           "رسالة العضو.")
         return True
-    if getattr(target, "is_bot", False):
-        await jb._send(B, context.bot, chat_id,
-                       "ما ينفذ الأمر على بوت.")
+    if getattr(target, "is_bot", False) and action not in (
+            "pin", "unpin", "info", "welcome"):
+        if staff:
+            await jb._send(B, context.bot, chat_id,
+                           "ما ينفذ الأمر على بوت.")
         return True
     ok, refusal = await _guard(B, ch, actor_id, action,
                                target_id, context.bot, chat_id)
@@ -513,9 +591,17 @@ async def handle(B, update, context, ch):
                     can_invite_users=True))
             note = "فتحت كلام الأعضاء."
         elif action == "slow":
-            seconds, _r = parse_duration(rest, 60)
-            if re.search(r"إيقاف|ايقاف|off|0", rest or "", re.I) \
-                    and not re.search(r"[1-9]", rest or ""):
+            # Slow-mode values are plain seconds (10/30/60...),
+            # not durations clamped to a minute.
+            plain = re.search(r"(\d+)\s*(ثانية|ثواني|seconds?|s)?\s*$",
+                              (rest or "").strip().translate(_AR_DIGITS),
+                              re.I)
+            if plain and not re.search(
+                    r"دقيقة|ساعة|يوم|minute|hour", rest or "", re.I):
+                seconds = int(plain.group(1))
+            else:
+                seconds, _r = parse_duration(rest, 60)
+            if re.search(r"إيقاف|ايقاف|off", rest or "", re.I):
                 seconds = 0
             delay = min(SLOW_ALLOWED,
                         key=lambda v: abs(v - (seconds or 0)))
@@ -737,8 +823,7 @@ async def on_callback(B, update, context, data):
             return True
         cfg = dict(ch.get("group_cmd_ranks") or {}) \
             if isinstance(ch.get("group_cmd_ranks"), dict) else {}
-        cycle = ("supervisor", "manager", "editor", "vip",
-                 "viewer", "owner")
+        cycle = RANK_ORDER
         current = min_rank(ch, arg2)
         cfg[arg2] = cycle[(cycle.index(current) + 1) % len(cycle)] \
             if current in cycle else "supervisor"

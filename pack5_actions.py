@@ -91,7 +91,7 @@ def _names(action):
         if name and name.lower() not in seen:
             seen.add(name.lower())
             names.append(name)
-    return names, bool(action.get("all_channels"))
+    return names, core.safe_bool(action.get("all_channels"))
 
 
 def _when(action, tz_name):

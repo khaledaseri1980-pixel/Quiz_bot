@@ -133,7 +133,7 @@ def staff_rank(ch, uid):
     for entry in staff_of(ch):
         if core.safe_int(entry.get("user_id")) == core.safe_int(uid) \
                 and core.safe_int(uid):
-            if entry.get("access_ok", True) is False:
+            if not core.safe_bool(entry.get("access_ok", True), True):
                 return None
             expires = core.parse_iso(entry.get("expires_at"))
             if expires and expires <= datetime.now(timezone.utc):
@@ -387,10 +387,12 @@ def ranks_explanation(lang="ar"):
 # says so plainly.
 BOT_NAME_MAX = 32
 _BOT_NAME_FORBIDDEN = (
-    "telegram", "تلجرام", "تليجرام", "botfather", "support",
+    "telegram", "تلجرام", "تليجرام", "تلغرام", "تيليغرام",
+    "تيليجرام", "botfather", "support",
     "دعم", "admin", "administrator", "مشرف", "owner", "مالك",
     "official", "رسمي", "verified", "موثق", "موثّق",
-    "إدارة", "ادارة", "management", "security", "أمني", "امني")
+    "إدارة", "ادارة", "إداره", "اداره", "management", "security",
+    "أمني", "امني")
 
 
 def clean_bot_display_name(raw):
@@ -412,7 +414,9 @@ def clean_bot_display_name(raw):
     if extract_urls(name) or "http" in name.lower() \
             or "www" in name.lower():
         return "", "الاسم بلا روابط."
-    low = name.lower()
+    # Tatweel/diacritics must not disguise a forbidden word
+    # («مشــرف», «دعْم»).
+    low = re.sub(r"[\u0640\u064b-\u0652]", "", name.lower())
     if any(w in low for w in _BOT_NAME_FORBIDDEN):
         return "", ("الاسم يوحي بانتحال جهة رسمية أو مشرف، "
                     "اختر اسمًا آخر.")
@@ -1573,8 +1577,6 @@ def _norm_entry(value):
         return ""
     raw = value.strip().lower()
     raw = re.sub(r"^https?://", "", raw)
-    raw = raw.split("/")[0] if "." in raw.split("/")[0] \
-        and not raw.startswith("@") else raw
     return raw.rstrip("/")
 
 
@@ -1590,8 +1592,10 @@ def _entry_matches(entry, url):
     if entry.startswith("@"):
         return host in ("t.me", "telegram.me") and \
             parsed.path.lower().strip("/") == entry[1:]
-    if "/" in entry:  # host/path entry
-        return (host + parsed.path.lower()).startswith(entry)
+    if "/" in entry:  # host/path entry: exact path or below it,
+        # never a prefix sibling (example.com/allowed-evil)
+        full = host + parsed.path.lower().rstrip("/")
+        return full == entry or full.startswith(entry + "/")
     return entry == host or host.endswith("." + entry)
 
 
@@ -1647,6 +1651,7 @@ def _desquash(text):
                  ".", out)
     out = re.sub(r"\s+dot\s+", ".", out, flags=re.I)
     out = re.sub(r"\s*\.\s*", ".", out)
+    out = re.sub(r"\s*/\s*", "/", out)
     out = re.sub(r"(https?)\s*:\s*/\s*/", r"\1://", out, flags=re.I)
     return out
 
@@ -1760,17 +1765,30 @@ def banned_word_hit(words, text):
             run = ""
     if run:
         joined.append(run)
+    # Separator disguises: ك_ل_ب / ك1ل1ب collapse to كلب.
+    stripped = [re.sub(r"[^\u0600-\u06ff]", "", t)
+                if re.search(r"[\u0600-\u06ff]", t)
+                else re.sub(r"[^a-z]", "", t) for t in tokens]
+    stripped = [re.sub(r"(.)\1+", r"\1", t) for t in stripped]
     for word in _entries(words):
         if not isinstance(word, str) or not word.strip():
             continue
-        w = _norm_word_text(word)
-        if w in norm:
-            return True
+        w = _norm_word_text(word).strip()
         w_squashed = re.sub(r"(.)\1+", r"\1", re.sub(
             r"[^\w]", "", w, flags=re.UNICODE))
         if len(w_squashed) < 3:
             continue
-        if any(w_squashed in t for t in squashed_tokens + joined):
+        if " " in w:
+            if w in norm:
+                return True
+        elif w.isascii():
+            # Latin single word: exact token only, so "stupidity"
+            # does not trip a "stupid" ban.
+            if w_squashed in squashed_tokens + stripped:
+                return True
+            continue
+        if any(w_squashed in t
+               for t in squashed_tokens + joined + stripped):
             return True
         # A banned phrase may be split across words; a single banned
         # word may not fuse across a space (checked above per token).
@@ -1875,10 +1893,10 @@ def moderation_verdict(B, ch, msg):
     if not ch:
         return False, ""
     author = getattr(msg, "from_user", None)
-    if author is not None and channel_rank(
-            B, ch, getattr(author, "id", 0)) in (
-            "owner", "admin", "manager", "supervisor"):
-        return False, ""  # never moderate owner/senior staff
+    _rank = channel_rank(B, ch, getattr(author, "id", 0)) \
+        if author is not None else None
+    if _rank in ("owner", "admin"):
+        return False, ""  # never moderate owner/global admin
     username = ("@" + author.username
                 if author is not None
                 and getattr(author, "username", None) else "")
@@ -1886,7 +1904,11 @@ def moderation_verdict(B, ch, msg):
             and author is not None and is_blacklisted(
             B, ch.get("added_by"), getattr(author, "id", None),
             username, channel_doc=ch.get("id")):
+        # A blacklisted supervisor is still blacklisted: the
+        # owner put them there explicitly.
         return True, "blacklist"
+    if _rank in ("manager", "supervisor"):
+        return False, ""
     origin = getattr(msg, "forward_origin", None)
     origin_chat = getattr(origin, "chat", None) \
         or getattr(msg, "forward_from_chat", None)
@@ -1936,29 +1958,33 @@ def moderation_verdict(B, ch, msg):
                 has_media or member_is_new(ch)
                 or extract_urls(text) or disguised_urls(text)):
             return True, "raid_mode"
-        if ch.get("lock_comments"):
+        if ch.get("lock_comments") and not trusted:
             return True, "lock_comments"
-        if ch.get("lock_media") and any(
+        if quarantine_blocks(ch) and has_media and not trusted:
+            return True, "quarantine"
+        if ch.get("lock_media") and not trusted and any(
                 getattr(msg, kind, None) for kind in (
                     "photo", "video", "animation", "document",
                     "sticker", "voice", "video_note")):
             return True, "lock_media"
-        if ch.get("lock_forwards") and (
+        if ch.get("lock_forwards") and not trusted and (
                 getattr(msg, "forward_origin", None) is not None
                 or getattr(msg, "forward_from_chat", None)
                 is not None
                 or getattr(msg, "forward_from", None) is not None):
             return True, "lock_forwards"
         low_text = text.lower()
-        if banned_word_hit(ch.get("banned_words"), text):
+        if banned_word_hit(
+                ch.get("banned_words"), text):
             return True, "banned_word"
-        if ch.get("sticker_lock") and getattr(msg, "sticker", None):
+        if ch.get("sticker_lock") and not trusted and getattr(
+                msg, "sticker", None):
             packs = [str(x).lower() for x in _safe_list(
                 ch.get("banned_sticker_packs"))]
             pack = (getattr(msg.sticker, "set_name", "") or "").lower()
             if ch.get("sticker_lock") == "all" or pack in packs:
                 return True, "sticker_lock"
-        if ch.get("lock_animated") and getattr(
+        if ch.get("lock_animated") and not trusted and getattr(
                 msg, "animation", None):
             return True, "lock_animated"
         media_until = core.parse_iso(ch.get("media_lock_until"))
@@ -1988,7 +2014,10 @@ def moderation_verdict(B, ch, msg):
                 return True, "long_repeat"
         for competitor in _entries(ch.get("competitor_usernames")):
             if isinstance(competitor, str) and competitor.strip() \
-                    and competitor.lower() in low_text:
+                    and re.search(
+                        r"(?<![\w@])" + re.escape(
+                            competitor.strip().lower())
+                        + r"(?![\w])", low_text):
                 return True, "competitor"
         if ch.get("ad_detection") and re.search(
                 r"(اشترك|خصم|عرض خاص|رابط التسجيل|subscribe|"
@@ -2090,19 +2119,19 @@ async def show_protect(B, update, context, ch_id=None, notice=""):
            "وضع الهجوم يقفل الروابط والوسائط والحسابات الجديدة "
            "مؤقتًا. الصور المشتبهة افتراضيًا تنبيه لك بلا حذف، "
            "والحذف التلقائي خيارك وحدك بعد تحذير. فحص الصور "
-           f"اليوم: {int(ch.get('image_scans_today') or 0)} من "
+           f"اليوم: {core.safe_int(ch.get('image_scans_today'))} من "
            f"{IMAGE_AD_DAILY_CAP}، وكل فحص طلب ذكي واحد.",
            "Raid mode temporarily blocks links, media and new "
            "accounts. Suspected photos alert you without deletion "
            "by default; auto-delete is your opt-in after a "
            "warning. Photo scans today: "
-           f"{int(ch.get('image_scans_today') or 0)} of "
+           f"{core.safe_int(ch.get('image_scans_today'))} of "
            f"{IMAGE_AD_DAILY_CAP}, one smart request each."),
         _t(B, lang,
            f"تعليقات انحذفت بالحماية: "
-           f"{int(ch.get('moderated_count') or 0)}",
+           f"{core.safe_int(ch.get('moderated_count'))}",
            f"Comments deleted by protection: "
-           f"{int(ch.get('moderated_count') or 0)}"),
+           f"{core.safe_int(ch.get('moderated_count'))}"),
     ]
     for field, (ar, en) in LIST_FIELDS.items():
         entries = ch.get(field) or []
@@ -2413,10 +2442,17 @@ async def support_send(B, update, context):
         context.bot,
         f"بلاغ إساءة جديد {ticket_id}\nمن {uid}: {text}",
         "owner_alerts")
+    _hour = core.now_tz(getattr(B, "TZ_NAME", "Asia/Riyadh")).hour
+    _hours = "" if 9 <= _hour < 23 else _t(
+        B, lang,
+        "\nساعات الدعم من 9 صباحًا إلى 11 مساءً بتوقيت السعودية، "
+        "وبيوصلك الرد في أول وقت دعم.",
+        "\nSupport hours are 9am-11pm Saudi time; you will get a "
+        "reply in the next support window.")
     await show_support(B, update, context, notice=_t(
         B, lang,
         f"وصل بلاغك إلى المالك. رقم التذكرة: {ticket_id}",
-        f"Report sent to the owner. Ticket: {ticket_id}"))
+        f"Report sent to the owner. Ticket: {ticket_id}") + _hours)
 
 
 async def show_owner_tickets(B, update, context):
@@ -3480,6 +3516,20 @@ async def on_state(B, update, context, state, text):
         context.user_data.pop("state", None)
         ch = canonical_channel(B, ch_id)
         offer = (ch or {}).get("ad_offer") or {}
+        if not ch or not core.safe_bool(offer.get("enabled")):
+            await _send(B, context.bot, update.effective_chat.id,
+                        "عرض الإعلانات في هذه القناة متوقف حاليًا.")
+            return
+        pending_mine = [d for d in B.store.list("ad_deals")
+                        if d.get("advertiser") == uid
+                        and d.get("channel_doc") == ch_id
+                        and d.get("status") in (
+                            "pending_owner", "awaiting_payment")]
+        if len(pending_mine) >= 3:
+            await _send(B, context.bot, update.effective_chat.id,
+                        "عندك 3 طلبات إعلان معلقة في هذه القناة. "
+                        "انتظر رد صاحبها قبل طلب جديد.")
+            return
         import ads_market
         try:
             deal = ads_market.new_deal(
@@ -3780,12 +3830,28 @@ async def _apply_list_entry(B, update, context, ch, field, entry):
 
 
 # --------------------------------------------------------- group side
+async def process_pending_welcomes(B, bot):
+    """Send due scheduled welcomes; drop each after one attempt."""
+    now = datetime.now(timezone.utc)
+    for doc in B.store.list("pending_welcomes"):
+        if not isinstance(doc, dict):
+            continue
+        due = core.parse_iso(doc.get("due_at"))
+        if due is None or due > now:
+            continue
+        B.store.delete("pending_welcomes", doc.get("id"))
+        ch = canonical_channel(B, doc.get("channel_doc")) or {}
+        await _send(B, bot, doc.get("chat_id"),
+                    signed_text(ch, str(doc.get("text") or ""))
+                    if ch else str(doc.get("text") or ""))
+
+
 async def on_group_message(B, update, context):
     """Discussion moderation, welcome, report, control commands.
 
     Returns True when handled. Discussion comments are still
     counted by bot.record_discussion_comment in the caller."""
-    msg = update.message
+    msg = update.message or getattr(update, "edited_message", None)
     if msg is None:
         return False
     chat_id = msg.chat.id
@@ -3907,6 +3973,21 @@ async def on_group_message(B, update, context):
     # itself deleted as a violation; rank checks live inside.
     if text and await group_commands.handle(B, update, context, ch):
         return True
+    # Event keyword: publish the configured text in the group.
+    trigger = ch.get("event_trigger")
+    if text and isinstance(trigger, dict) \
+            and trigger.get("keyword") and trigger.get("text") \
+            and str(trigger["keyword"]).lower() in text.lower() \
+            and not getattr(update.effective_user, "is_bot", False):
+        limiter = getattr(B, "RATE_LIMITER", None)
+        if limiter is None or limiter.allow(
+                f"event:{chat_id}:{ch['id']}", 1,
+                window_seconds=60):
+            await _send(B, context.bot, chat_id,
+                        signed_text(ch, str(trigger["text"])[:3500]))
+            log_protection(B, ch, uid, "event_trigger",
+                           str(trigger["keyword"])[:80])
+        return True
     # Welcome new discussion members.
     new_members = getattr(msg, "new_chat_members", None) or []
     if new_members and (ch.get("profile_watch")
@@ -3920,8 +4001,9 @@ async def on_group_message(B, update, context):
                 getattr(member, "last_name", "")]))
             if extract_urls(name) or "@" in name:
                 signals.append("اسمه فيه رابط أو يوزر")
-            for word in ch.get("banned_words") or []:
-                if word and word.lower() in name.lower():
+            for word in _entries(ch.get("banned_words")):
+                if isinstance(word, str) and word \
+                        and word.lower() in name.lower():
                     signals.append(f"اسمه فيه كلمة ممنوعة: {word}")
             if not getattr(member, "username", None):
                 signals.append("بدون يوزر")
@@ -3933,8 +4015,9 @@ async def on_group_message(B, update, context):
                 bio = ""
             if bio and (extract_urls(bio) or "@" in bio):
                 signals.append("بايوه فيه رابط أو يوزر")
-            for word in ch.get("banned_words") or []:
-                if word and word.lower() in bio.lower():
+            for word in _entries(ch.get("banned_words")):
+                if isinstance(word, str) and word \
+                        and word.lower() in bio.lower():
                     signals.append(f"بايوه فيه كلمة ممنوعة: {word}")
             if ch.get("new_account_watch"):
                 try:
@@ -4028,6 +4111,23 @@ async def on_group_message(B, update, context):
         names = [getattr(m, "first_name", "") or ""
                  for m in new_members
                  if not getattr(m, "is_bot", False)]
+        delay = core.safe_int(ch.get("welcome_delay_hours"))
+        if names and delay > 0:
+            # Scheduled welcome: queue it; the scheduler sends it
+            # when due (process_pending_welcomes).
+            import uuid as _uuid
+            doc_id = _uuid.uuid4().hex
+            B.store.put("pending_welcomes", doc_id, {
+                "id": doc_id, "channel_doc": ch["id"],
+                "chat_id": chat_id,
+                "text": welcome_text(
+                    ch, "، ".join(names[:10]),
+                    B.user_language(ch.get("added_by"))),
+                "due_at": core.iso(
+                    datetime.now(timezone.utc)
+                    + timedelta(hours=min(delay, 24 * 30))),
+                "at": _now()})
+            return True
         limiter = getattr(B, "RATE_LIMITER", None)
         if names and (limiter is None or limiter.allow(
                 f"welcome:{chat_id}", 5)):
@@ -4075,14 +4175,15 @@ async def on_group_message(B, update, context):
                     signed_text(ch, "وصل بلاغك لطاقم القناة."))
         return True
     # Rate limit against flooding (per user, per group, minute).
-    limit = int(ch.get("rate_limit_per_minute") or 0) \
-        if int(ch.get("_protection_rank", 1)) >= 1 else 0
-    if not limit and int(ch.get("_protection_rank", 1)) >= 1 \
+    limit = core.safe_int(ch.get("rate_limit_per_minute")) \
+        if core.safe_int(ch.get("_protection_rank"), 1) >= 1 else 0
+    if not limit and core.safe_int(ch.get("_protection_rank"), 1) >= 1 \
             and any(ch.get(k) for k in (
             "lock_links", "moderation_links", "banned_words",
             "welcome_enabled", "auto_replies")):
         limit = 20  # reasonable default once protection is on
-    if limit and uid:
+    if limit and uid and channel_rank(B, ch, uid) not in (
+            "owner", "admin", "manager", "supervisor"):
         now_ts = datetime.now(timezone.utc).timestamp()
         if len(_RATE) > 10000:  # drop stale buckets, bound memory
             for key in [k for k, v in _RATE.items()
@@ -4117,12 +4218,20 @@ async def on_group_message(B, update, context):
         author = update.effective_user
         if channel_rank(B, ch, uid) not in (
                 "owner", "admin", "manager", "supervisor"):
-            name = " ".join(filter(None, [
+            def _fold(value):
+                folded = unicodedata.normalize(
+                    "NFKC", str(value or "")).strip().lower()
+                folded = "".join(_HOMOGLYPHS.get(c, c)
+                                 for c in folded)
+                return re.sub(
+                    r"[\u064b-\u0652\u0640\u200b-\u200f]", "",
+                    folded)
+            name = _fold(" ".join(filter(None, [
                 getattr(author, "first_name", ""),
-                getattr(author, "last_name", "")])).strip().lower()
-            staff_names = {str(e.get("name") or "").strip().lower()
+                getattr(author, "last_name", "")])))
+            staff_names = {_fold(e.get("name"))
                            for e in staff_of(ch)}
-            staff_names.add(str(ch.get("title") or "").strip().lower())
+            staff_names.add(_fold(ch.get("title")))
             if name and name in staff_names:
                 alert_id = f"{ch['id']}_{uid}_{_today_key()}"
                 if not B.store.get("impersonation_alerts", alert_id):
@@ -4210,8 +4319,8 @@ async def on_group_message(B, update, context):
             await context.bot.delete_message(chat_id, msg.message_id)
         except TelegramError:
             return False
-        ch["moderated_count"] = int(
-            ch.get("moderated_count") or 0) + 1
+        ch["moderated_count"] = core.safe_int(
+            ch.get("moderated_count")) + 1
         _stored = B.store.get("channels", ch["id"]) or dict(ch)
         _stored["moderated_count"] = ch["moderated_count"]
         _bump_day_counter(_stored, "prot_deleted_today")
@@ -4285,8 +4394,10 @@ async def on_group_message(B, update, context):
     # make the bot spam the group.
     if text:
         limiter = getattr(B, "RATE_LIMITER", None)
-        for rule in ch.get("auto_replies") or []:
-            keyword = (rule.get("keyword") or "").lower()
+        for rule in _entries(ch.get("auto_replies")):
+            if not isinstance(rule, dict):
+                continue
+            keyword = str(rule.get("keyword") or "").lower()
             if keyword and keyword in text.lower():
                 if limiter is None or limiter.allow(
                         f"autoreply:{chat_id}:{keyword}", 1):
@@ -4660,8 +4771,8 @@ async def scan_suspected_ad_photo(B, update, context, ch, msg):
             "owner", "admin", "manager", "supervisor"):
         return False
     stored = B.store.get("channels", ch["id"]) or dict(ch)
-    if stored.get("prot_day") == _today_key() and int(
-            stored.get("image_scans_today") or 0) \
+    if stored.get("prot_day") == _today_key() and core.safe_int(
+            stored.get("image_scans_today")) \
             >= _penalty_int(ch.get("image_scan_cap"),
                             IMAGE_AD_DAILY_CAP, 1, 200):
         return False
@@ -4694,8 +4805,9 @@ async def scan_suspected_ad_photo(B, update, context, ch, msg):
         confidence = int(result.get("confidence"))
     except (TypeError, ValueError):
         return False
-    if verdict != "ad" or confidence < IMAGE_AD_MIN_CONFIDENCE:
-        return False
+    if verdict != "ad" or not (
+            IMAGE_AD_MIN_CONFIDENCE <= confidence <= 100):
+        return False  # >100 is a broken classifier, never auto
     reason = str(result.get("reason") or "")[:300]
     doc_id = _image_decision_id(ch["id"], msg.chat.id, msg.message_id)
     if B.store.get("image_decisions", doc_id):
@@ -4717,8 +4829,8 @@ async def scan_suspected_ad_photo(B, update, context, ch, msg):
         B.store.put("channels", ch["id"], stored)
         return doc["decision"] == "auto_deleted"
     # Alert mode (and auto below high confidence): owner decides.
-    if stored.get("prot_day") == _today_key() and int(
-            stored.get("image_alerts_today") or 0) \
+    if stored.get("prot_day") == _today_key() and core.safe_int(
+            stored.get("image_alerts_today")) \
             >= IMAGE_AD_ALERT_CAP:
         doc["decision"] = "alert_capped"
         B.store.put("image_decisions", doc_id, doc)
@@ -5095,10 +5207,10 @@ async def show_dashboard(B, update, context, ch_id=None, notice=""):
            f"Scheduled: {pending} | Published: {published}"),
         _t(B, lang,
            f"الحماية: {'مفعّلة' if ch.get('protection_on') else 'معطّلة'}"
-           f" | محذوف بالحماية: {int(ch.get('moderated_count') or 0)}",
+           f" | محذوف بالحماية: {core.safe_int(ch.get('moderated_count'))}",
            f"Protection: {'on' if ch.get('protection_on') else 'off'}"
            f" | deleted by protection: "
-           f"{int(ch.get('moderated_count') or 0)}"),
+           f"{core.safe_int(ch.get('moderated_count'))}"),
         _t(B, lang, f"الطاقم: {len(staff_of(ch))} عضوًا",
            f"Staff: {len(staff_of(ch))} members"),
         _t(B, lang,
@@ -5735,7 +5847,7 @@ async def weekly_meeting_report(B, app, uid):
                       and p.get("status") == "pending")
         lines.append(f"- {ch.get('title')}: منشور {published} | "
                      f"مجدول {pending} | محذوف بالحماية "
-                     f"{int(ch.get('moderated_count') or 0)}")
+                     f"{core.safe_int(ch.get('moderated_count'))}")
     open_tasks = [t for t in B.store.list("staff_tasks")
                   if t.get("owner_id") == uid
                   and t.get("status") == "open"]
@@ -6387,8 +6499,9 @@ async def on_callback_extra(B, update, context, data):
     elif head == "pub_toggle":
         ch = canonical_channel(B, arg)
         if ch and channel_can(B, ch, uid, "manage_channels") \
-                and arg2 in ("pin_on_publish",):
-            ch[arg2] = not ch.get(arg2)
+                and arg2 in ("pin_on_publish", "paused",
+                             "approval_before_publish"):
+            ch[arg2] = not core.safe_bool(ch.get(arg2))
             B.store.put("channels", ch["id"], ch)
             await show_publish_plus(B, update, context, arg)
         else:
@@ -6406,13 +6519,124 @@ async def on_callback_extra(B, update, context, data):
                 and arg2 in cycles:
             values = cycles[arg2]
             current = ch.get(arg2)
-            nxt = values[(values.index(current) + 1) % len(values)] \
-                if current in values else None
+            if current not in values:
+                # Unset approval/reminder displays as 60: cycle
+                # from there instead of staying unset forever.
+                current = 60 if arg2 in (
+                    "approval_minutes", "reminder_minutes") \
+                    else values[0]
+            nxt = values[(values.index(current) + 1) % len(values)]
             ch[arg2] = nxt
             B.store.put("channels", ch["id"], ch)
             await show_publish_plus(B, update, context, arg)
         else:
             await show_hub(B, update, context)
+    elif head == "approval_default":
+        ch = canonical_channel(B, arg)
+        if ch and channel_can(B, ch, uid, "manage_channels"):
+            ch["approval_default"] = (
+                "hold" if ch.get("approval_default") == "publish"
+                else "publish")
+            B.store.put("channels", ch["id"], ch)
+            await show_publish_plus(B, update, context, arg)
+        else:
+            await show_hub(B, update, context)
+    elif head == "event_trigger":
+        ch = canonical_channel(B, arg)
+        if ch and channel_can(B, ch, uid, "manage_channels"):
+            context.user_data.update(
+                {"state": "jb_event_trigger", "jb_channel": arg})
+            current = ch.get("event_trigger") or {}
+            await B.render(update, context, _t(
+                B, lang,
+                "اكتب كلمة الحدث ونص النشر بصيغة: الكلمة | النص. "
+                "إذا قالها عضو في مجموعة النقاش ينشر النص هناك. "
+                "اكتب إيقاف للإلغاء."
+                + (f"\nالحالي: {current.get('keyword')}"
+                   if isinstance(current, dict)
+                   and current.get("keyword") else ""),
+                "Send: keyword | text to publish in the "
+                "discussion group when a member says the keyword. "
+                "Send off to cancel."),
+                reply_markup=InlineKeyboardMarkup(
+                    [_back(B, lang, f"jb:publish_plus:{arg}")]))
+        else:
+            await show_hub(B, update, context)
+    elif head == "stagger_copy":
+        ch = canonical_channel(B, arg)
+        if not ch or not channel_can(
+                B, ch, uid, "manage_channels"):
+            await show_hub(B, update, context)
+            return
+        pending = [p for p in channel_posts(B, ch)
+                   if p.get("status") == "pending"]
+        pending.sort(key=lambda p: p.get("scheduled_at") or "")
+        targets = [c for c in own_channels(
+            B, ch.get("added_by")) if c["id"] != arg
+            and channel_can(B, c, uid, "manage_channels")]
+        if not pending or not targets:
+            await show_publish_plus(
+                B, update, context, arg, notice=_t(
+                    B, lang,
+                    "لا منشور مجدول أو لا قناة ثانية للنسخ إليها.",
+                    "No scheduled post or no other channel."))
+            return
+        import copy as _copy
+        import uuid as _uuid
+        source = pending[-1]
+        base_when = core.parse_iso(source.get("scheduled_at")) \
+            or datetime.now(timezone.utc)
+        stagger = core.safe_int(ch.get("stagger_minutes"), 30) or 30
+        made = 0
+        for i, target in enumerate(targets, start=1):
+            doc = _copy.deepcopy(source)
+            doc.update({
+                "id": _uuid.uuid4().hex,
+                "channel_doc": target["id"],
+                "channel_id": target.get("chat_id"),
+                "channel_title": target.get("title") or "",
+                "status": "pending", "approved": False,
+                "approval_sent": False,
+                "scheduled_at": core.iso(
+                    base_when + timedelta(minutes=stagger * i)),
+                "created_by": uid, "created_at": _now(),
+                "attempts": 0})
+            doc.pop("message_id", None)
+            doc.pop("published_at", None)
+            B.store.put("posts", doc["id"], doc)
+            made += 1
+        await show_publish_plus(
+            B, update, context, arg, notice=_t(
+                B, lang,
+                f"نسخت أحدث مجدول إلى {made} قناة بفارق "
+                f"{stagger} دقيقة بين كل قناة.",
+                f"Copied the latest scheduled post to {made} "
+                f"channels, {stagger} minutes apart."))
+    elif head in ("approve_post", "hold_post"):
+        post = B.store.get("posts", arg)
+        ch = canonical_channel(
+            B, (post or {}).get("channel_doc")) if post else None
+        if not post or not ch or channel_rank(B, ch, uid) not in (
+                "owner", "admin", "manager"):
+            await show_hub(B, update, context)
+            return
+        if head == "approve_post":
+            post["approved"] = True
+            if post.get("status") == "held":
+                post["status"] = "pending"
+            note = _t(B, lang, "اعتمدت المنشور، بينشر في موعده.",
+                      "Post approved; it will publish on time.")
+        else:
+            post["approved"] = False
+            post["status"] = "held"
+            note = _t(B, lang,
+                      "أوقفت المنشور، ما بينشر حتى تعتمده.",
+                      "Post held; it will not publish until "
+                      "approved.")
+        B.store.put("posts", post["id"], post)
+        await B.render(update, context, note,
+                       reply_markup=InlineKeyboardMarkup(
+                           [_back(B, lang)]))
     elif head == "preview_post":
         ch = canonical_channel(B, arg)
         if not ch or channel_rank(B, ch, uid) is None:
@@ -6541,7 +6765,7 @@ async def on_callback_extra(B, update, context, data):
             f"وحصة صاحب القناة 90%. رفض صاحب القناة قبل الدفع "
             f"بلا أي خصم. حذف مبكر يعني ردًا نسبيًا تلقائيًا. "
             f"لا دفع خارج النجوم. رصيدك داخل البوت: {balance} "
-            "نجمة.",
+            "نجمة، ويطلب سحبه من الدعم.",
             f"Guaranteed ad marketplace: Stars are held by the "
             f"bot and reach the channel owner only after the "
             f"full period with visibility verified. Bot fee "
@@ -6634,8 +6858,9 @@ async def on_callback_extra(B, update, context, data):
                             f"{deal['days']} أيام. نسبة البوت "
                             "10% والمبلغ محجوز حتى إتمام المدة "
                             "والتحقق.",
-                payload=f"admarket:{deal['id']}:"
-                        f"{deal['advertiser']}:{deal['amount']}",
+                payload=core.sign_invoice_payload(
+                    f"admarket:{deal['id']}:"
+                    f"{deal['advertiser']}:{deal['amount']}"),
                 currency="XTR",
                 prices=[LabeledPrice("إعلان مضمون",
                                      int(deal["amount"]))])
@@ -6725,7 +6950,18 @@ async def on_callback_extra(B, update, context, data):
                 [_back(B, lang, f"jb:audience:{arg}")]))
     elif head == "giveaway_join":
         doc = B.store.get("giveaways", arg)
-        if doc and doc.get("status") == "open":
+        started = core.parse_iso((doc or {}).get("at"))
+        expired = bool(started and datetime.now(timezone.utc)
+                       > started + timedelta(
+                           days=core.safe_int(
+                               (doc or {}).get("days"), 1) or 1))
+        if doc and doc.get("status") == "open" and expired:
+            doc["status"] = "closed"
+            B.store.put("giveaways", arg, doc)
+            await _send(B, context.bot, update.effective_chat.id,
+                        _t(B, lang, "انتهت مدة المشاركة في الهدية.",
+                           "Giveaway entry has ended."))
+        elif doc and doc.get("status") == "open":
             people = list(doc.get("participants") or [])
             if uid not in people:
                 people.append(uid)
@@ -6740,6 +6976,12 @@ async def on_callback_extra(B, update, context, data):
             else None
         if not doc or not ch or ch.get("added_by") != uid:
             await show_hub(B, update, context)
+            return
+        if doc.get("status") != "open":
+            await show_audience(B, update, context, ch["id"],
+                                notice=_t(
+                B, lang, "سُحبت هذه الهدية من قبل، ولا إعادة سحب.",
+                "This giveaway was already drawn."))
             return
         people = list(doc.get("participants") or [])
         if not people:
@@ -7010,14 +7252,24 @@ async def on_callback_extra(B, update, context, data):
         # arg = channel id, arg2 = user id who must tap themselves
         ch = canonical_channel(B, arg)
         if ch and str(uid) == str(arg2):
+            target_chat = ch.get("discussion_group_id") or (
+                ch.get("chat_id") if ch.get("chat_type") in (
+                    "group", "supergroup") else None)
             try:
                 await context.bot.restrict_chat_member(
-                    ch.get("discussion_group_id"), uid,
+                    target_chat, uid,
                     permissions=ChatPermissions(
                         can_send_messages=True,
-                        can_send_media_messages=True,
+                        can_send_audios=True,
+                        can_send_documents=True,
+                        can_send_photos=True,
+                        can_send_videos=True,
+                        can_send_video_notes=True,
+                        can_send_voice_notes=True,
+                        can_send_polls=True,
                         can_send_other_messages=True,
-                        can_add_web_page_previews=True))
+                        can_add_web_page_previews=True,
+                        can_invite_users=True))
             except TelegramError:
                 pass
             await _send(B, context.bot, update.effective_chat.id,

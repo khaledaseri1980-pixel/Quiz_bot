@@ -318,7 +318,7 @@ def test_entry_points_direct_button_on_start(tmp_path, monkeypatch):
     assert "ai" not in [c for c, _ in bot.BOT_COMMANDS["ar"]]
     # Back from the assistant screen returns home.
     assert bot.ai_menu("ar").inline_keyboard[-1][0].callback_data == "home"
-    assert bot.BUILD_ID == "2027-01-01-bot-name-by-words"
+    assert bot.BUILD_ID.startswith("2027-01-01-")
     assert bot.BUILD_ID in bot.dev_status_text()
 
 
@@ -411,8 +411,10 @@ def test_monthly_credits_weighted_and_no_charge_on_failure(
     ctx = make_context()
     asyncio.run(bot.ai_request_received(
         make_update(), ctx, "خطة محتوى ثلاثة أيام"))
-    assert bot.ai_credits_used_month(UID) == 3
+    # Charge on confirm, not before: preview is free to cancel.
+    assert bot.ai_credits_used_month(UID) == 0
     assert ctx.user_data["ai_plan"]["action"] == "create_posts"
+    assert ctx.user_data["ai_plan_cost"] == 3
 
 
 def test_monthly_cap_blocks_with_upgrade_message(
@@ -745,8 +747,9 @@ def test_translate_channel_same_times_after_confirm(
         make_update(), ctx, "ترجم مجدولاتي لقناة Kahrabidia EN"))
     assert "ترجمة 2 منشور" in seen[-1][0]
     assert len(fresh.list("posts")) == 2  # before confirm
-    assert bot.ai_credits_used_month(UID) == 2  # per post
+    assert bot.ai_credits_used_month(UID) == 0  # not yet charged
     asyncio.run(bot.ai_execute(make_update(), ctx))
+    assert bot.ai_credits_used_month(UID) == 2  # per post, on confirm
     translated = [p for p in fresh.list("posts")
                   if p["channel_title"] == "Kahrabidia EN"]
     assert len(translated) == 2

@@ -73,6 +73,31 @@ def safe_int(value, default: int = 0) -> int:
         return default
 
 
+def safe_bool(value, default: bool = False) -> bool:
+    """Bool from stored junk: the string 'false' is False, not True."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("true", "1", "yes", "on", "نعم"):
+            return True
+        if v in ("false", "0", "no", "off", "", "لا"):
+            return False
+    return default
+
+
+def safe_float(value, default: float = 0.0) -> float:
+    if isinstance(value, bool):
+        return default
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return default
+    return out if out == out and out not in (float("inf"), float("-inf")) else default
+
+
 def tz(name: str = DEFAULT_TZ) -> ZoneInfo:
     try:
         return ZoneInfo(name or DEFAULT_TZ)
@@ -862,11 +887,14 @@ FAIR_LIMITS = {
     "basic": {"actions_per_minute": 60, "schedules_per_hour": 120},
     "pro": {"actions_per_minute": 90, "schedules_per_hour": 400},
     "teams": {"actions_per_minute": 120, "schedules_per_hour": 1000},
+    "agency": {"actions_per_minute": 180, "schedules_per_hour": 2000},
 }
 
 
 def fair_limit(plan_key: str, kind: str) -> int:
-    return FAIR_LIMITS.get(plan_key, FAIR_LIMITS["free"])[kind]
+    return FAIR_LIMITS.get(str(plan_key or "").lower(),
+                           FAIR_LIMITS["free"]).get(
+        kind, FAIR_LIMITS["free"].get(kind, 0))
 
 
 class RateLimiter:
@@ -904,12 +932,23 @@ class RateLimiter:
 
 
 # ------------------------------------------------- owner dashboard
-def _doc_user_id(doc: dict):
+def _doc_user_id(doc):
+    if not isinstance(doc, dict):
+        return None
     for field in ("user_id", "created_by", "added_by", "id"):
         value = doc.get(field)
-        if value is not None and str(value).isdigit():
-            return int(value)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int) and value > 0:
+            return value
+        if isinstance(value, str) and value.strip().isdigit() \
+                and int(value.strip()) > 0:
+            return int(value.strip())
     return None
+
+
+def _dicts(docs):
+    return [d for d in (docs or []) if isinstance(d, dict)]
 
 
 def owner_users(users, subscriptions, channels, posts,
@@ -930,7 +969,7 @@ def owner_users(users, subscriptions, channels, posts,
             "channels_count": 0, "posts_pending": 0, "banned": False,
             "posts_published": 0})
 
-    for doc in users or []:
+    for doc in _dicts(users):
         uid = _doc_user_id(doc)
         if not uid:
             continue
@@ -939,8 +978,8 @@ def owner_users(users, subscriptions, channels, posts,
         r["first_name"] = str(doc.get("first_name") or "")
         r["first_seen"] = str(doc.get("first_seen") or "")
         r["last_seen"] = str(doc.get("last_seen") or "")
-        r["banned"] = bool(doc.get("banned"))
-    for sub in subscriptions or []:
+        r["banned"] = safe_bool(doc.get("banned"))
+    for sub in _dicts(subscriptions):
         uid = _doc_user_id(sub)
         if not uid:
             continue
@@ -952,11 +991,11 @@ def owner_users(users, subscriptions, channels, posts,
             r["plan"] = plan
             r["expires_at"] = (str(sub.get("expires_at") or "")
                                if plan != "free" else "")
-    for ch in channels or []:
+    for ch in _dicts(channels):
         uid = ch.get("added_by")
         if uid is not None and str(uid).isdigit():
             row(int(uid))["channels_count"] += 1
-    for post in posts or []:
+    for post in _dicts(posts):
         uid = post.get("created_by")
         if uid is None or not str(uid).isdigit():
             continue
@@ -987,27 +1026,37 @@ def owner_dashboard(users, subscriptions, payments, channels, posts,
         if uid:
             user_ids.add(uid)
     by_plan = {key: 0 for key in PLANS}
-    active_paid = 0
-    expiring_7d = 0
-    for sub in subscriptions or []:
+    # One user counts once, under their strongest active plan, even if
+    # duplicate subscription docs exist (conversion must stay <=100).
+    best: dict = {}
+    for sub in _dicts(subscriptions):
+        uid = _doc_user_id(sub)
         plan = effective_plan(sub, base)
-        if plan != "free":
-            by_plan[plan] += 1
-            active_paid += 1
-            expiry = parse_iso(sub.get("expires_at"))
-            if expiry and expiry <= base + timedelta(days=7):
-                expiring_7d += 1
+        if not uid or plan == "free":
+            continue
+        if uid not in best or PLAN_RANK.get(plan, 0) > PLAN_RANK.get(
+                best[uid][0], 0):
+            best[uid] = (plan, sub)
+    active_paid = len(best)
+    expiring_7d = 0
+    for plan, sub in best.values():
+        by_plan[plan] += 1
+        expiry = parse_iso(sub.get("expires_at"))
+        if expiry and expiry <= base + timedelta(days=7):
+            expiring_7d += 1
     by_plan["free"] = max(0, len(user_ids) - active_paid)
     total = len(user_ids)
-    revenue_total = sum(int(p.get("stars") or 0) for p in payments or []
-                        if not p.get("manual"))
+    payments = _dicts(payments)
+    revenue_total = sum(safe_int(p.get("stars")) for p in payments
+                        if not safe_bool(p.get("manual")))
     revenue_30d = sum(
-        int(p.get("stars") or 0) for p in payments or []
-        if not p.get("manual")
-        and (parse_iso(p.get("paid_at")) or base) >= base - timedelta(days=30))
+        safe_int(p.get("stars")) for p in payments
+        if not safe_bool(p.get("manual"))
+        and parse_iso(p.get("paid_at"))
+        and parse_iso(p.get("paid_at")) >= base - timedelta(days=30))
 
     def _count(field, cutoff):
-        return sum(1 for u in users or []
+        return sum(1 for u in _dicts(users)
                    if (parse_iso(u.get(field)) or cutoff - timedelta(days=1))
                    >= cutoff)
 
@@ -1016,7 +1065,7 @@ def owner_dashboard(users, subscriptions, payments, channels, posts,
     today_start = datetime(local_base.year, local_base.month,
                            local_base.day, tzinfo=zone)
     status_counts = {"pending": 0, "published": 0, "failed": 0}
-    for post in posts or []:
+    for post in _dicts(posts):
         if post.get("status") in status_counts:
             status_counts[post["status"]] += 1
     return {
@@ -1034,16 +1083,16 @@ def owner_dashboard(users, subscriptions, payments, channels, posts,
             key: round(count * 100 / total, 1) if total else 0.0
             for key, count in by_plan.items()},
         "avg_channels_per_user": (
-            round(len(channels or []) / total, 2) if total else 0.0),
+            round(len(_dicts(channels)) / total, 2) if total else 0.0),
         "revenue_stars_total": revenue_total,
         "revenue_stars_30d": revenue_30d,
-        "payments_count": sum(1 for p in payments or []
-                                  if not p.get("manual")),
-        "channels": len(channels or []),
+        "payments_count": sum(1 for p in payments
+                                  if not safe_bool(p.get("manual"))),
+        "channels": len(_dicts(channels)),
         "posts": status_counts,
-        "published_logs": sum(1 for log in logs or []
+        "published_logs": sum(1 for log in _dicts(logs)
                               if log.get("status") == "published"),
-        "failed_logs": sum(1 for log in logs or []
+        "failed_logs": sum(1 for log in _dicts(logs)
                            if log.get("status") == "failed"),
     }
 
@@ -1157,16 +1206,27 @@ def search_owner_users(rows, query: str) -> list[dict]:
 
 
 def broadcast_audience(rows, audience: str, owner_ids=()) -> list[int]:
-    """Recipient ids for a broadcast; owners and banned excluded."""
-    owners = {int(x) for x in owner_ids or ()}
-    out = []
-    for r in rows or []:
-        uid = int(r["id"])
-        if uid in owners or r.get("banned"):
+    """Recipient ids for a broadcast; owners and banned excluded.
+
+    Stored junk never crashes it and never widens the audience: rows
+    without a positive integer id are skipped, duplicates collapse,
+    an unknown plan is NOT paid, and banned='false' is not banned.
+    """
+    owners = {safe_int(x) for x in owner_ids or ()}
+    audience = str(audience or "").strip().lower()
+    out, seen = [], set()
+    for r in _dicts(rows):
+        uid = _doc_user_id({"id": r.get("id")})
+        if not uid or uid in owners or uid in seen:
             continue
-        plan = r.get("plan") or "free"
+        if safe_bool(r.get("banned")):
+            continue
+        plan = str(r.get("plan") or "free").strip().lower()
+        if plan not in PLANS:
+            plan = "free"
         if audience == "all" or plan == audience or (
                 audience == "paid" and plan != "free"):
+            seen.add(uid)
             out.append(uid)
     return out
 
@@ -1211,24 +1271,24 @@ def period_stats(users, payments, posts, logs,
         cutoff = base - timedelta(days=days)
         out[days] = {
             "new_users": sum(
-                1 for u in users or []
+                1 for u in _dicts(users)
                 if (parse_iso(u.get("first_seen")) or cutoff) >= cutoff
                 and parse_iso(u.get("first_seen"))),
             "revenue_stars": sum(
-                int(p.get("stars") or 0) for p in payments or []
+                safe_int(p.get("stars")) for p in _dicts(payments)
                 if not p.get("manual")
                 and parse_iso(p.get("paid_at"))
                 and parse_iso(p.get("paid_at")) >= cutoff),
             "payments": sum(
-                1 for p in payments or []
-                if not p.get("manual") and parse_iso(p.get("paid_at"))
+                1 for p in _dicts(payments)
+                if not safe_bool(p.get("manual")) and parse_iso(p.get("paid_at"))
                 and parse_iso(p.get("paid_at")) >= cutoff),
             "posts_created": sum(
-                1 for p in posts or []
+                1 for p in _dicts(posts)
                 if parse_iso(p.get("created_at"))
                 and parse_iso(p.get("created_at")) >= cutoff),
             "posts_published": sum(
-                1 for log in logs or []
+                1 for log in _dicts(logs)
                 if log.get("status") == "published"
                 and parse_iso(log.get("published_at"))
                 and parse_iso(log.get("published_at")) >= cutoff),
@@ -1238,7 +1298,7 @@ def period_stats(users, payments, posts, logs,
 
 def top_channels(channels, posts, limit: int = 5) -> list[dict]:
     counts: dict = {}
-    for post in posts or []:
+    for post in _dicts(posts):
         if post.get("status") == "published":
             key = post.get("channel_id")
             counts[key] = counts.get(key, 0) + 1
@@ -1246,7 +1306,7 @@ def top_channels(channels, posts, limit: int = 5) -> list[dict]:
              "username": ch.get("username") or "",
              "published": counts.get(ch.get("chat_id"), 0),
              "added_by": ch.get("added_by")}
-            for ch in channels or []]
+            for ch in _dicts(channels)]
     rows.sort(key=lambda r: r["published"], reverse=True)
     return rows[:limit]
 
@@ -1261,9 +1321,10 @@ def subscription_expiry_lists(subscriptions, rows,
                               base: datetime | None = None) -> dict:
     """Expiring within 7 days + expired within the last 30 days."""
     base = base or datetime.now(timezone.utc)
-    by_id = {int(r["id"]): r for r in rows or []}
+    by_id = {_doc_user_id({"id": r.get("id")}): r for r in _dicts(rows)
+             if _doc_user_id({"id": r.get("id")})}
     expiring, expired = [], []
-    for sub in subscriptions or []:
+    for sub in _dicts(subscriptions):
         uid = _doc_user_id(sub)
         expiry = parse_iso(sub.get("expires_at"))
         if not uid or not expiry or sub.get("plan") not in PLANS \
@@ -1281,10 +1342,12 @@ def subscription_expiry_lists(subscriptions, rows,
     return {"expiring": expiring, "expired": expired}
 
 
-def is_refund_payment(payment: dict) -> bool:
+def is_refund_payment(payment) -> bool:
+    if not isinstance(payment, dict):
+        return False
     return (str(payment.get("type") or "").lower() == "refund"
             or str(payment.get("status") or "").lower() == "refunded"
-            or int(payment.get("stars") or 0) < 0)
+            or safe_int(payment.get("stars")) < 0)
 
 
 def users_export_csv(rows) -> str:
@@ -1435,7 +1498,7 @@ def compute_commission(code: dict, amount: int) -> int:
 def _same_affiliate(code: dict, user_id: int, username: str = "") -> bool:
     affiliate_id = code.get("affiliate_user_id")
     if affiliate_id not in (None, "") and str(affiliate_id).isdigit() \
-            and int(affiliate_id) == int(user_id):
+            and int(affiliate_id) == safe_int(user_id):
         return True
     affiliate_username = str(
         code.get("affiliate_username") or "").strip().lstrip("@").lower()
@@ -1452,27 +1515,30 @@ def record_referral_sale(code: dict, user_id: int, username: str,
     this from the bot, amount<=0 is rejected here too, and the affiliate
     cannot earn from their own purchase when identified by id/username.
     """
+    if not isinstance(code, dict):
+        return code, None
     identified = bool(str(code.get("affiliate_user_id") or "").strip()
                       or str(code.get("affiliate_username") or "").strip())
-    if not is_referral_code(code) or int(amount or 0) <= 0 \
+    if not is_referral_code(code) or safe_int(amount) <= 0 \
             or not identified or _same_affiliate(code, user_id, username):
         return code, None
-    sales = list(code.get("referral_sales") or [])
+    sales = _dicts(code.get("referral_sales")
+                   if isinstance(code.get("referral_sales"), list) else [])
     if any(s.get("charge_id") == charge_id for s in sales):
         return code, None
     base = base or datetime.now(timezone.utc)
     first = [parse_iso(s.get("at")) for s in sales
-             if int(s.get("user_id") or 0) == int(user_id)]
+             if safe_int(s.get("user_id")) == safe_int(user_id)]
     first = [f for f in first if f]
     if first and base > min(first) + timedelta(days=90):
         return code, None  # partner commission: first 3 months only
-    commission = compute_commission(code, int(amount))
+    commission = compute_commission(code, safe_int(amount))
     sale = {
-        "charge_id": charge_id, "user_id": int(user_id),
+        "charge_id": charge_id, "user_id": safe_int(user_id),
         "username": (username or "").lstrip("@"), "plan": plan_key,
-        "amount": int(amount), "commission": commission,
+        "amount": safe_int(amount), "commission": commission,
         "commission_type": code.get("commission_type") or "",
-        "commission_value": int(code.get("commission_value") or 0),
+        "commission_value": safe_int(code.get("commission_value")),
         "affiliate_name": code.get("affiliate_name") or "",
         "at": iso(base)}
     sales.append(sale)
@@ -1480,16 +1546,21 @@ def record_referral_sale(code: dict, user_id: int, username: str,
     return updated, sale
 
 
-def referral_stats(code: dict) -> dict:
-    sales = list(code.get("referral_sales") or [])
-    payouts = list(code.get("commission_payouts") or [])
-    total = sum(int(s.get("commission") or 0) for s in sales)
-    paid = sum(int(p.get("amount") or 0) for p in payouts)
+def referral_stats(code) -> dict:
+    if not isinstance(code, dict):
+        code = {}
+    sales = _dicts(code.get("referral_sales")
+                   if isinstance(code.get("referral_sales"), list) else [])
+    payouts = _dicts(code.get("commission_payouts")
+                     if isinstance(code.get("commission_payouts"), list)
+                     else [])
+    total = sum(safe_int(s.get("commission")) for s in sales)
+    paid = sum(safe_int(p.get("amount")) for p in payouts)
     return {
-        "paying_users": len({int(s.get("user_id") or 0)
-                             for s in sales if s.get("user_id")}),
+        "paying_users": len({safe_int(s.get("user_id"))
+                             for s in sales if safe_int(s.get("user_id"))}),
         "sales_count": len(sales),
-        "gross_stars": sum(int(s.get("amount") or 0) for s in sales),
+        "gross_stars": sum(safe_int(s.get("amount")) for s in sales),
         "commission_total": total,
         "commission_paid": paid,
         "commission_remaining": max(0, total - paid),
@@ -1499,10 +1570,14 @@ def referral_stats(code: dict) -> dict:
 def record_commission_payout(code: dict, amount: int, payout_id: str,
                              base: datetime | None = None):
     """Record a full/partial payout once; never above the remaining due."""
-    payouts = list(code.get("commission_payouts") or [])
+    if not isinstance(code, dict):
+        return code, None
+    payouts = _dicts(code.get("commission_payouts")
+                     if isinstance(code.get("commission_payouts"), list)
+                     else [])
     if any(p.get("id") == payout_id for p in payouts):
         return code, None
-    amount = int(amount or 0)
+    amount = safe_int(amount)
     if amount <= 0 or amount > referral_stats(code)["commission_remaining"]:
         return code, None
     base = base or datetime.now(timezone.utc)
@@ -1531,7 +1606,15 @@ def prorated_upgrade(sub, target_plan, base=None):
     remaining_days = max(1, math.ceil(
         (expiry - base).total_seconds() / 86400))
     diff = PLANS[target_plan]["stars"] - PLANS[current]["stars"]
-    amount = max(1, math.ceil(diff * remaining_days / 30))
+    yearly_diff = YEARLY_STARS[target_plan] - YEARLY_STARS[current]
+    if remaining_days > 30:
+        # A yearly (or stacked) subscription: prorate the yearly
+        # difference over a year, never charging more in total than
+        # buying the target plan yearly outright.
+        amount = math.ceil(yearly_diff * min(remaining_days, 365) / 365)
+    else:
+        amount = math.ceil(diff * remaining_days / 30)
+    amount = max(1, min(amount, yearly_diff))
     return {"from": current, "to": target_plan,
             "remaining_days": remaining_days, "amount": amount,
             "expiry": iso(expiry)}
