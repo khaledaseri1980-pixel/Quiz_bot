@@ -136,3 +136,102 @@ def test_name_screen_states_telegram_name_unchanged():
               for b in row]
     assert "الرجوع للافتراضي" in labels
     assert "الرجوع" in labels
+
+
+def test_parse_bot_name_word_request_scenarios():
+    parse = jb.parse_bot_name_word_request
+    assert parse("غير اسمك في مجموعة النقاش إلى حارس المجموعة") == {
+        "action": "set", "name": "حارس المجموعة",
+        "kind": "group", "target": "النقاش"}
+    assert parse("سم نفسك حارس في قناتي")["kind"] == "channel"
+    assert parse("ارجع لاسمك الافتراضي في المجموعة") == {
+        "action": "reset", "name": "", "kind": "group",
+        "target": ""}
+    assert parse("call yourself Guard in my channel")["name"] \
+        == "Guard"
+    # Joke, negation, question and publish requests never run.
+    for raw in ("لا تغير اسمك في مجموعتي إلى حارس",
+                "ودي أغير اسمك هههه", "تقدر تغير اسمك؟",
+                "انشر في قناتي غير اسمك",
+                "يا جماعة غير اسمك في المجموعة إلى حارس هههه"):
+        assert parse(raw) is None, raw
+
+
+def test_word_request_owner_group_preview_then_save():
+    store = FakeStore()
+    ch = channel(store, owner=10, title="مجموعة النقاش",
+                 chat_type="supergroup")
+    B = make_B(store)
+    seen = _render_capture(B)
+    ctx = _ctx()
+    handled = asyncio.run(jb.word_request(
+        B, _upd(10), ctx,
+        "غير اسمك في مجموعة النقاش إلى حارس المجموعة"))
+    assert handled
+    assert "معاينة قبل الحفظ" in seen["text"]
+    assert not ch.get("bot_display_name")  # preview only
+    asyncio.run(jb.on_callback(B, _upd(10), ctx,
+                               "jb:botname_do:ch1"))
+    assert ch["bot_display_name"] == "حارس المجموعة"
+    # Reset by words also previews before clearing.
+    handled = asyncio.run(jb.word_request(
+        B, _upd(10), ctx, "ارجع لاسمك الافتراضي في المجموعة"))
+    assert handled and "ما تغير شيء بعد" in seen["text"]
+    assert ch["bot_display_name"] == "حارس المجموعة"
+    asyncio.run(jb.on_callback(B, _upd(10), ctx,
+                               "jb:botname_clear:ch1"))
+    assert not ch.get("bot_display_name")
+
+
+def test_word_request_staff_stranger_and_impersonation():
+    store = FakeStore()
+    ch = channel(store, owner=10, title="مجموعة النقاش",
+                 chat_type="supergroup",
+                 staff=[{"user_id": 20, "rank": "manager"}])
+    B = make_B(store)
+    seen = _render_capture(B)
+    for uid in (20, 99):
+        handled = asyncio.run(jb.word_request(
+            B, _upd(uid), _ctx(),
+            "غير اسمك في مجموعة النقاش إلى حارس المجموعة"))
+        assert handled
+        assert "لصاحب القناة أو المجموعة فقط" in seen["text"]
+        assert not ch.get("bot_display_name")
+    handled = asyncio.run(jb.word_request(
+        B, _upd(10), _ctx(),
+        "غير اسمك في مجموعتي إلى دعم تلجرام"))
+    assert handled and "انتحال" in seen["text"]
+    assert not ch.get("bot_display_name")
+    handled = asyncio.run(jb.word_request(
+        B, _upd(10), _ctx(),
+        "غير اسمك في مجموعتي إلى @evilbot"))
+    assert handled and not ch.get("bot_display_name")
+
+
+def test_word_request_multiple_targets_picker_owner_only():
+    store = FakeStore()
+    first = channel(store, doc_id="ch1", chat_id=-1001, owner=10,
+                    title="مجموعة أولى", chat_type="supergroup")
+    second = channel(store, doc_id="ch2", chat_id=-1002, owner=10,
+                     title="مجموعة ثانية", chat_type="supergroup")
+    B = make_B(store)
+    seen = _render_capture(B)
+    ctx = _ctx()
+    handled = asyncio.run(jb.word_request(
+        B, _upd(10), ctx, "غير اسمك في مجموعتي إلى حارس"))
+    assert handled and "في أي وحدة؟" in seen["text"]
+    # A stranger pressing the picker button gets nowhere.
+    asyncio.run(jb.on_callback(B, _upd(99), ctx,
+                               "jb:botname_pick:ch2"))
+    assert not second.get("bot_display_name")
+    # Pending was dropped by the stranger attempt; ask again.
+    ctx = _ctx()
+    asyncio.run(jb.word_request(
+        B, _upd(10), ctx, "غير اسمك في مجموعتي إلى حارس"))
+    asyncio.run(jb.on_callback(B, _upd(10), ctx,
+                               "jb:botname_pick:ch2"))
+    assert "معاينة قبل الحفظ" in seen["text"]
+    asyncio.run(jb.on_callback(B, _upd(10), ctx,
+                               "jb:botname_cancel:ch2"))
+    assert not first.get("bot_display_name")
+    assert not second.get("bot_display_name")

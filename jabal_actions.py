@@ -466,6 +466,13 @@ async def show_bot_name(B, update, context, ch_id, notice=""):
            "warnings and protection actions. The bot's real "
            "Telegram name does not change, nor in the member "
            "list."),
+        _t(B, lang,
+           "تقدر تغيره بالكلام أيضًا: «غير اسمك في مجموعتي "
+           "إلى حارس المجموعة» أو «ارجع لاسمك الافتراضي في "
+           "المجموعة»، وتظهر لك معاينة قبل الحفظ.",
+           "You can also say: \"call yourself Group Guard in "
+           "my group\" or \"reset your name in my group\"; "
+           "you preview before saving."),
         _t(B, lang, f"الحالي: {current}", f"Current: {current}"),
     ]
     if name:
@@ -485,6 +492,245 @@ async def show_bot_name(B, update, context, ch_id, notice=""):
                    + "\n\n".join(lines),
                    reply_markup=InlineKeyboardMarkup(rows))
 
+
+# Changing that name by words (Khaled 2027-01-01: «واقدر اخليه
+# يغير اسمه في المجموعة بالكلام؟»). Anchored imperative only, so
+# a joke or a negated sentence mid-chat never runs; the target is
+# resolved among the requester's OWN channels/groups only, and
+# the same preview + confirmation + cleaning as the button flow
+# applies before anything is saved.
+_BOT_NAME_VERB = (r"(?:غيّ?ر|بدّ?ل|خلّ?ي?|سمّ?ي?|اجعل)")
+_BOT_NAME_OBJ = r"(?:اسمك|اسم البوت|نفسك)"
+_BOT_NAME_TARGET = (
+    r"في\s+(?P<kind>مجموعتي|قناتي|المجموعة|القناة|"
+    r"مجموعة|مجموعه|قناة|قناه)"
+    r"(?:\s+(?P<target>.+?))?")
+_BOT_NAME_PATTERNS = (
+    # غير اسمك في مجموعة كذا إلى حارس المجموعة
+    re.compile(r"^" + _BOT_NAME_VERB + r"\s+" + _BOT_NAME_OBJ
+               + r"\s+" + _BOT_NAME_TARGET
+               + r"\s+(?:إلى|الى)\s+(?P<name>.+)$"),
+    # غير اسمك إلى حارس المجموعة في قناتي
+    re.compile(r"^" + _BOT_NAME_VERB + r"\s+" + _BOT_NAME_OBJ
+               + r"\s+(?:إلى|الى)\s+(?P<name>.+?)\s+"
+               + _BOT_NAME_TARGET + r"$"),
+    # سم نفسك حارس المجموعة في قناتي
+    re.compile(r"^سمّ?ي?\s+نفسك\s+(?P<name>.+?)\s+"
+               + _BOT_NAME_TARGET + r"$"),
+    # غير اسمك إلى حارس المجموعة (no target named)
+    re.compile(r"^" + _BOT_NAME_VERB + r"\s+" + _BOT_NAME_OBJ
+               + r"\s+(?:إلى|الى)\s+(?P<name>.+)$"),
+    re.compile(r"^سمّ?ي?\s+نفسك\s+(?P<name>.+)$"),
+    # English: rename yourself in my channel to X /
+    # call yourself X in group Y / change your name to X
+    re.compile(r"^(?:rename|change)\s+(?:yourself|your name|"
+               r"the bot name)\s+in\s+(?:my\s+)?"
+               r"(?P<kind>group|channel)"
+               r"(?:\s+(?P<target>.+?))?\s+to\s+(?P<name>.+)$",
+               re.I),
+    re.compile(r"^call\s+yourself\s+(?P<name>.+?)\s+in\s+"
+               r"(?:my\s+)?(?P<kind>group|channel)"
+               r"(?:\s+(?P<target>.+))?$", re.I),
+    re.compile(r"^(?:rename|change)\s+(?:yourself|your name|"
+               r"the bot name)\s+to\s+(?P<name>.+)$", re.I),
+    re.compile(r"^call\s+yourself\s+(?P<name>.+)$", re.I),
+)
+_BOT_NAME_RESET_PATTERNS = (
+    re.compile(r"^(?:ارجع|رجّ?ع)\s+(?:ل)?(?:اسمك|الاسم)\s+"
+               r"الافتراضي(?:\s+" + _BOT_NAME_TARGET + r")?$"),
+    re.compile(r"^(?:ارجع|رجّ?ع)\s+" + _BOT_NAME_TARGET
+               + r"\s+(?:ل)?(?:اسمك|الاسم)\s+الافتراضي$"),
+    re.compile(r"^reset\s+(?:your name|the bot name)"
+               r"(?:\s+in\s+(?:my\s+)?"
+               r"(?P<kind>group|channel)"
+               r"(?:\s+(?P<target>.+))?)?$", re.I),
+)
+
+
+def _bot_name_kind(word):
+    word = (word or "").strip().lower()
+    if word in ("مجموعتي", "المجموعة", "مجموعة", "مجموعه",
+                "group"):
+        return "group"
+    if word in ("قناتي", "القناة", "قناة", "قناه", "channel"):
+        return "channel"
+    return None
+
+
+def parse_bot_name_word_request(text):
+    """{action, name, kind, target} or None. Pure and anchored:
+    «لا تغير اسمك…» and «ودي أغير اسمك هههه» never match."""
+    raw = " ".join(str(text or "").split()).strip()
+    raw = re.sub(r"^(?:يا\s*بوت|يابوت)[،,]?\s+", "", raw)
+    raw = raw.rstrip(".").strip()
+    if not raw or len(raw) > 300:
+        return None
+    for pattern in _BOT_NAME_RESET_PATTERNS:
+        match = pattern.match(raw)
+        if match:
+            groups = match.groupdict()
+            return {"action": "reset", "name": "",
+                    "kind": _bot_name_kind(groups.get("kind")),
+                    "target": (groups.get("target") or "").strip()}
+    for pattern in _BOT_NAME_PATTERNS:
+        match = pattern.match(raw)
+        if match:
+            groups = match.groupdict()
+            name = (groups.get("name") or "").strip()
+            name = name.strip("«»\"'").strip()
+            target = (groups.get("target") or "").strip()
+            # «في قناتي» generic: a captured target that is only
+            # the possessive tail is not a channel name.
+            if target in ("ي", "تي"):
+                target = ""
+            if not name:
+                return None
+            return {"action": "set", "name": name,
+                    "kind": _bot_name_kind(groups.get("kind")),
+                    "target": target}
+    return None
+
+
+def _bot_name_norm(value):
+    value = str(value or "").strip().lstrip("@").lower()
+    value = re.sub(r"[إأآ]", "ا", value)
+    value = value.replace("ة", "ه").replace("ى", "ي")
+    return " ".join(value.split())
+
+
+def _bot_name_targets(B, uid, kind, target):
+    """Owned records only — staff and strangers resolve to none,
+    and other people's channels are never named or leaked."""
+    mine = [c for c in canonical_channels(B)
+            if _bot_name_owner_ok(c, uid)]
+    if kind == "group":
+        mine = [c for c in mine if is_group_doc(c)]
+    elif kind == "channel":
+        mine = [c for c in mine if not is_group_doc(c)]
+    wanted = _bot_name_norm(target)
+    if not wanted:
+        return mine
+    exact = [c for c in mine if wanted in (
+        _bot_name_norm(c.get("title")),
+        _bot_name_norm(c.get("username")))]
+    if exact:
+        return exact
+    return [c for c in mine
+            if wanted in _bot_name_norm(c.get("title"))
+            or _bot_name_norm(c.get("title")) in wanted
+            or wanted in _bot_name_norm(c.get("username"))]
+
+
+async def show_bot_name_preview(B, update, context, ch, name):
+    """Same preview the button flow shows; nothing saved yet."""
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    context.user_data["jb_bot_name_pending"] = name
+    preview_ch = dict(ch, bot_display_name=name)
+    rows = [[_btn(_t(B, lang, "اعتماد الاسم", "Use this name"),
+                  f"jb:botname_do:{ch['id']}"),
+             _btn(_t(B, lang, "إلغاء", "Cancel"),
+                  f"jb:botname_cancel:{ch['id']}")]]
+    await B.render(update, context, _t(
+        B, lang,
+        f"معاينة قبل الحفظ في {ch.get('title')}:\n\n"
+        + signed_text(preview_ch, welcome_text(
+            preview_ch, "عضو جديد", lang))
+        + "\n\n" + signed_text(
+            preview_ch, "حذفت رسالتك لمخالفة حماية النقاش.")
+        + "\n\nاسم البوت الأصلي في تلجرام ما يتغير، "
+        "وما انحفظ شيء بعد.",
+        f"Preview before saving in {ch.get('title')}:\n\n"
+        + signed_text(preview_ch, welcome_text(
+            preview_ch, "new member", lang))
+        + "\n\n" + signed_text(
+            preview_ch,
+            "Your message was deleted for breaking "
+            "discussion protection.")
+        + "\n\nThe bot's real Telegram name does not "
+          "change, and nothing is saved yet."),
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_bot_name_reset_preview(B, update, context, ch):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    current = bot_display_name(ch) or _t(
+        B, lang, "الافتراضي أصلًا", "already the default")
+    rows = [[_btn(_t(B, lang, "تأكيد الرجوع للافتراضي",
+                     "Confirm back to default"),
+                  f"jb:botname_clear:{ch['id']}"),
+             _btn(_t(B, lang, "إلغاء", "Cancel"),
+                  f"jb:botname_cancel:{ch['id']}")]]
+    await B.render(update, context, _t(
+        B, lang,
+        f"في {ch.get('title')} الاسم الحالي: {current}.\n"
+        "أرجعه للافتراضي؟ ما تغير شيء بعد.",
+        f"In {ch.get('title')} the current name is: "
+        f"{current}.\nBack to default? Nothing changed yet."),
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def bot_name_word_request(B, update, context, text):
+    """True when the words were a bot-name request (handled)."""
+    parsed = parse_bot_name_word_request(text)
+    if not parsed:
+        return False
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    name = ""
+    if parsed["action"] == "set":
+        name, err = clean_bot_display_name(parsed["name"])
+        if err:
+            await B.render(update, context, err + _t(
+                B, lang,
+                "\nجرّب: «غير اسمك في مجموعتي إلى حارس "
+                "المجموعة».",
+                "\nTry: \"call yourself Group Guard in my "
+                "group\"."),
+                reply_markup=InlineKeyboardMarkup(
+                    [_back(B, lang)]))
+            return True
+    targets = _bot_name_targets(B, uid, parsed["kind"],
+                                 parsed["target"])
+    noun = {"group": _t(B, lang, "مجموعة", "group"),
+            "channel": _t(B, lang, "قناة", "channel")}.get(
+                parsed["kind"],
+                _t(B, lang, "قناة أو مجموعة", "channel or group"))
+    if not targets:
+        await B.render(update, context, _t(
+            B, lang,
+            f"ما لقيت {noun} باسم «{parsed['target']}» من "
+            "اللي أنت صاحبها في البوت. تغيير اسم البوت "
+            "لصاحب القناة أو المجموعة فقط، لا الطاقم."
+            if parsed["target"] else
+            f"ما عندك {noun} أنت صاحبها في البوت بعد. "
+            "تغيير اسم البوت لصاحب القناة أو المجموعة فقط.",
+            "No matching owned channel or group. Only its "
+            "owner can change the bot name, not staff."),
+            reply_markup=InlineKeyboardMarkup([_back(B, lang)]))
+        return True
+    pending = {"action": parsed["action"], "name": name}
+    if len(targets) > 1:
+        context.user_data["jb_bot_name_word"] = pending
+        rows = [[_btn(
+            (core.strip_emojis(c.get("title") or noun) or noun)
+            + (" [مجموعة]" if is_group_doc(c) else ""),
+            f"jb:botname_pick:{c['id']}")] for c in targets]
+        rows.append(_back(B, lang))
+        await B.render(update, context, _t(
+            B, lang, "في أي وحدة؟ اختر بزر:",
+            "In which one? Pick one:"),
+            reply_markup=InlineKeyboardMarkup(rows))
+        return True
+    context.user_data["jb_bot_name_word"] = pending
+    if parsed["action"] == "reset":
+        await show_bot_name_reset_preview(
+            B, update, context, targets[0])
+    else:
+        await show_bot_name_preview(
+            B, update, context, targets[0], name)
+    return True
 
 
 def rules_text(ch, lang="ar"):
@@ -2668,8 +2914,31 @@ async def on_callback(B, update, context, data):
             "changes."),
             reply_markup=InlineKeyboardMarkup(
                 [_back(B, lang, f"jb:botname:{arg}")]))
+    elif head == "botname_pick":
+        # Word request with several owned targets: the picker
+        # only continues the pending preview, owner re-checked.
+        ch = canonical_channel(B, arg)
+        pending = context.user_data.get("jb_bot_name_word")
+        if not _bot_name_owner_ok(ch, uid) \
+                or not isinstance(pending, dict):
+            context.user_data.pop("jb_bot_name_word", None)
+            await show_hub(B, update, context)
+            return
+        if pending.get("action") == "reset":
+            await show_bot_name_reset_preview(
+                B, update, context, ch)
+        else:
+            name, err = clean_bot_display_name(
+                pending.get("name"))
+            if err:
+                await show_bot_name(B, update, context, arg,
+                                    notice=err)
+            else:
+                await show_bot_name_preview(
+                    B, update, context, ch, name)
     elif head == "botname_do":
         ch = canonical_channel(B, arg)
+        context.user_data.pop("jb_bot_name_word", None)
         pending = context.user_data.pop("jb_bot_name_pending", "")
         name, err = clean_bot_display_name(pending)
         if _bot_name_owner_ok(ch, uid) and name and not err:
@@ -2686,10 +2955,13 @@ async def on_callback(B, update, context, data):
                                     B, lang, "ما انحفظ الاسم.",
                                     "Name was not saved."))
     elif head == "botname_cancel":
+        context.user_data.pop("jb_bot_name_word", None)
         context.user_data.pop("jb_bot_name_pending", None)
         await show_bot_name(B, update, context, arg, notice=_t(
             B, lang, "ألغيت التغيير.", "Change cancelled."))
     elif head == "botname_clear":
+        context.user_data.pop("jb_bot_name_word", None)
+        context.user_data.pop("jb_bot_name_pending", None)
         ch = canonical_channel(B, arg)
         if _bot_name_owner_ok(ch, uid):
             ch.pop("bot_display_name", None)
@@ -2991,30 +3263,7 @@ async def on_state(B, update, context, state, text):
             await show_bot_name(B, update, context, ch_id,
                                 notice=err)
             return
-        context.user_data["jb_bot_name_pending"] = name
-        preview_ch = dict(ch, bot_display_name=name)
-        rows = [[_btn(_t(B, lang, "اعتماد الاسم", "Use this name"),
-                      f"jb:botname_do:{ch_id}"),
-                 _btn(_t(B, lang, "إلغاء", "Cancel"),
-                      f"jb:botname_cancel:{ch_id}")]]
-        await B.render(update, context, _t(
-            B, lang,
-            "معاينة قبل الحفظ:\n\n"
-            + signed_text(preview_ch, welcome_text(
-                preview_ch, "عضو جديد", lang))
-            + "\n\n" + signed_text(
-                preview_ch, "حذفت رسالتك لمخالفة حماية النقاش.")
-            + "\n\nاسم البوت الأصلي في تلجرام ما يتغير.",
-            "Preview before saving:\n\n"
-            + signed_text(preview_ch, welcome_text(
-                preview_ch, "new member", lang))
-            + "\n\n" + signed_text(
-                preview_ch,
-                "Your message was deleted for breaking "
-                "discussion protection.")
-            + "\n\nThe bot's real Telegram name does not "
-              "change."),
-            reply_markup=InlineKeyboardMarkup(rows))
+        await show_bot_name_preview(B, update, context, ch, name)
     elif state == "jb_welcome_text":
         ch_id = context.user_data.pop("jb_channel", "")
         context.user_data.pop("state", None)
@@ -3396,6 +3645,10 @@ async def word_request(B, update, context, text):
     low = raw.lower()
     if not raw:
         return False
+    # Bot display name by words, before any looser phrase match
+    # can steal it («غير اسمك في مجموعتي إلى…»).
+    if await bot_name_word_request(B, update, context, raw):
+        return True
     def has(*words):
         return any(w in low for w in words)
     # Link check with a pasted link.
