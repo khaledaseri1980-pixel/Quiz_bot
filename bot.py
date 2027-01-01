@@ -941,7 +941,7 @@ def clear_state(context):
                        "ai_reply_lang",
                        "_tracked_user", "_tracked_at", "_ui_update_id",
                        "_word_buttons", "_word_buttons_at",
-                       "_forced_ok_until")}
+                       "_forced_ok_until", "ai_turn")}
     context.user_data.clear()
     context.user_data.update({k: v for k, v in panel.items() if v})
 
@@ -12342,6 +12342,37 @@ async def show_stats_by_words(update, context, text: str,
         reply_markup=InlineKeyboardMarkup(rows))
 
 
+AI_TURN_SECONDS = 600
+_CORRECTION_STARTS = ("لا ", "لا،", "لا,", "مو ", "مش ", "قصدي", "اقصد",
+                      "أقصد", "خليه", "خليها", "خلها", "خله", "بدل",
+                      "بدال", "غيره", "غيرها", "no ", "no,", "make it",
+                      "actually", "instead")
+
+
+def ai_previous_turn(context, text: str) -> dict | None:
+    """The earlier turn to send along: for the answer to a clarifying
+    question, or for a correction of what was just understood."""
+    turn = context.user_data.get("ai_turn")
+    if not turn or time.time() - turn.get("at", 0) > AI_TURN_SECONDS:
+        context.user_data.pop("ai_turn", None)
+        return None
+    if turn.get("question") \
+            or text.strip().lower().startswith(_CORRECTION_STARTS):
+        return turn
+    return None
+
+
+def ai_drop_waiting_plan(uid: int, context):
+    """«لا، ...» withdraws the plan still waiting for confirmation, so
+    its old button cannot run it."""
+    receipt = context.user_data.pop("ai_charge_receipt", None)
+    if receipt:
+        ai_refund_request(uid, receipt)
+    for key in ("ai_plan", "ai_plan_at", "ai_plan_cost",
+                "ai_plan_feature", "ai_photo_plan", "bulk_delete_ok"):
+        context.user_data.pop(key, None)
+
+
 async def ai_request_received(update, context, text: str):
     if await jabal_actions.word_request(bot_module(), update,
                                         context, text):
@@ -12396,6 +12427,16 @@ async def ai_request_received(update, context, text: str):
                 lang, "ما فيه إجراء قابل للتراجع الحين.",
                 "Nothing to undo right now."))
         return
+    if request_text.lower().startswith(_CORRECTION_STARTS) \
+            or smart_words.is_negated_publish(request_text):
+        ai_drop_waiting_plan(uid, context)
+    # «لا تحذف الأول، احذف الثاني»: local rules see only the part to
+    # do; Gemini gets the whole sentence.
+    _full_text = None
+    _kept = smart_words.corrected_command(request_text)
+    if _kept:
+        ai_drop_waiting_plan(uid, context)
+        _full_text, request_text = request_text, _kept
     if smart_words.is_negated_publish(request_text):
         await show_ai(update, context, notice=tr(
             lang, "فهمت إنك ما تبغى أنفذ. ما نفذت شيئًا؛ "
@@ -12761,14 +12802,17 @@ async def ai_request_received(update, context, text: str):
             "renews tomorrow. Nothing was charged; try a "
             "simpler request or the buttons."))
         return
+    _previous = ai_previous_turn(context, _full_text or request_text)
     try:
         action = await asyncio.to_thread(
             lambda: ai_assistant.call_gemini(
-                request_text, posts, user_timezone(uid), None,
+                _full_text or request_text, posts,
+                user_timezone(uid), None,
                 None, published, ai_own_stats_text(uid),
                 [c.get("title") or ""
                  for c in ai_own_channels(uid)],
-                strong=_strong))
+                strong=_strong,
+                **({"previous": _previous} if _previous else {})))
         # Plan gate before validation (day simulation 2027-01-01):
         # a paid feature with a malformed payload must answer with
         # the upgrade gate, not a confusing validation error.
@@ -13074,6 +13118,10 @@ async def ai_request_received(update, context, text: str):
         return
     if plan.get("message"):
         plan["message"] = ai_assistant.scrub_secrets(plan["message"])
+    context.user_data["ai_turn"] = {
+        "request": request_text, "at": time.time(),
+        "question": plan.get("message", "")
+        if plan["action"] == "clarify" else ""}
     if plan["action"] == "clarify":
         context.user_data["ai_last_failed"] = \
             ai_assistant._normalize_request(request_text)
@@ -13097,7 +13145,14 @@ async def ai_request_received(update, context, text: str):
                 + plan["message"],
                 reply_markup=InlineKeyboardMarkup(_rows))
         else:
-            await show_ai(update, context, notice=plan["message"])
+            await render(update, context, plan["message"],
+                         reply_markup=InlineKeyboardMarkup([
+                             [InlineKeyboardButton(
+                                 tr(lang, "اعرض المجدولة",
+                                    "Show scheduled"),
+                                 callback_data="pending")],
+                             [InlineKeyboardButton(
+                                 "الرجوع", callback_data="ai")]]))
         return
     if plan["action"] == "channel_stats":
         _release("ai", uid, cost)

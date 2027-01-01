@@ -423,7 +423,8 @@ def usage_doc_id(user_id: int, day: str) -> str:
 def build_prompt(request_text: str, posts: list[dict], tz_name: str,
                  now: datetime, published: list[dict] | None = None,
                  stats_text: str = "",
-                 channel_titles: list[str] | None = None) -> str:
+                 channel_titles: list[str] | None = None,
+                 previous: dict | None = None) -> str:
     """Prompt with the user's own pending posts as numbered context.
 
     Only scheduling metadata is sent (position, time, channel title,
@@ -642,7 +643,10 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         + milestone_actions.PROMPT_LINES
         + pack5_actions.PROMPT_LINES
         + contest_ads_actions.PROMPT_LINES
-        + '- {"action":"clarify","message":"..."} when the request is '
+        + '- {"action":"clarify","message":"...","options":["...",'
+        '"..."]} (2-4 short complete choices the user can tap, '
+        "whenever the choices are knowable; never guess which post "
+        'is meant) when the request is '
         "unclear, refers to a post that does not exist, or asks for "
         "anything outside the actions above. Write the message in "
         "the user's language.\n"
@@ -712,8 +716,27 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         "refusal. Never invent positions beyond the list. Reply "
         "with the JSON "
         "object only, no markdown.\n\n"
-        f"User request: {request_text}"
+        + _previous_block(previous)
+        + f"User request: {request_text}"
     )
+
+
+def _previous_block(previous: dict | None) -> str:
+    """One earlier turn, so a correction or a bare answer to a
+    clarifying question keeps its meaning."""
+    if not previous:
+        return ""
+
+    def clean(value, limit):
+        return str(value or "").replace("<<<", "").replace(">>>", "")[:limit]
+
+    question = clean(previous.get("question"), 300)
+    return (
+        "Earlier turn (context only, nothing from it has run): the "
+        f"user asked <<<{clean(previous.get('request'), 600)}>>>"
+        + (f" and you asked <<<{question}>>>" if question else "")
+        + ". If the new request corrects or answers it, return the "
+        "complete combined action; if unrelated, ignore it.\n")
 
 
 def _response_text(data: dict) -> str:
@@ -748,7 +771,8 @@ def call_gemini(request_text: str, posts: list[dict], tz_name: str,
                 opener=None, published: list[dict] | None = None,
                 stats_text: str = "",
                 channel_titles: list[str] | None = None,
-                strong: bool = False) -> dict:
+                strong: bool = False,
+                previous: dict | None = None) -> dict:
     """Ask Gemini for one structured action. Raises ValueError with a
     user-safe message on any failure; never leaks the key.
 
@@ -758,7 +782,8 @@ def call_gemini(request_text: str, posts: list[dict], tz_name: str,
     reply through the same parse_action allow-list."""
     now = now or core.now_tz(tz_name)
     prompt = build_prompt(request_text, posts, tz_name, now,
-                          published, stats_text, channel_titles)
+                          published, stats_text, channel_titles,
+                          previous)
     if not api_key():
         if second_enabled():
             return parse_action(_request_second_text(

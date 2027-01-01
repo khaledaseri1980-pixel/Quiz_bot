@@ -27,6 +27,7 @@ CONSTRUCTIONS = 968
 
 # label -> tuple of callbacks (or url:/wordcmd: pseudo targets)
 STATIC = {
+    'اعرض المجدولة': ('pending',),
     'عام': ('settings:sec:general',),
     'General': ('settings:sec:general',),
     'النشر': ('settings:sec:publishing',),

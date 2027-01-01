@@ -320,7 +320,29 @@ def numbers_in_words(text: str) -> str:
     return out
 
 
+_COMMAND_START = re.compile(
+    r"^(?:و|بس |لكن |بل )?(احذف|امسح|انشر|جدول|قدم|قدّم|أخر|اخر|أجل|اجل|"
+    r"ارسل|أرسل|عدل|عدّل|غير|غيّر|ثبت|ثبّت|خل|اعرض)")
+
+
+def corrected_command(text: str) -> str | None:
+    """«لا تحذف الأول، احذف الثاني» -> «احذف الثاني»: what remains
+    when a negated clause is followed by a real command."""
+    parts = [p.strip() for p in re.split(
+        r"[،,.؛;\n]|\s(?=(?:بس|لكن|بل)\s)", str(text or "")) if p.strip()]
+    if len(parts) < 2 or not _is_negation(parts[0]):
+        return None
+    for index, part in enumerate(parts[1:], 1):
+        if _COMMAND_START.match(part):
+            return "، ".join(parts[index:])
+    return None
+
+
 def is_negated_publish(text: str) -> bool:
+    return corrected_command(text) is None and _is_negation(text)
+
+
+def _is_negation(text: str) -> bool:
     value = (text or "").strip()
     value = re.sub(r"^(أبدًا|ابدا|أبدا)\s+", "", value)
     if re.match(r"(لا|ما|مو|مش)\s+(تنشر|تجدول|تحذف|ترسل|تمسح|"
