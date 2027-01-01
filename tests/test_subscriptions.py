@@ -179,8 +179,13 @@ def test_owner_and_admin_all_features_unlimited(monkeypatch):
         assert bot.user_plan(uid) == "owner"
         assert bot.plan_limit(uid, "channels") is None
         assert bot.plan_limit(uid, "posts") is None
-        assert all(bot.allowed(uid, action) for action in actions)
         assert all(core.role_can(roles[uid], action) for action in actions)
+    assert all(bot.allowed(1, action) for action in actions)
+    # Security audit 2027-01-01: full backup, restore, and global
+    # role management are owner-only; admin keeps everything else.
+    owner_only = ("manage_roles", "backup", "restore")
+    assert all(bot.allowed(2, a) for a in actions if a not in owner_only)
+    assert not any(bot.allowed(2, a) for a in owner_only)
     assert not bot.is_unlimited(3)
     assert not bot.allowed(3, "manage_roles")
     assert not bot.allowed(4, "schedule")

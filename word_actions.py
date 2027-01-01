@@ -14,6 +14,7 @@ from __future__ import annotations
 import html as html_module
 import ipaddress
 import re
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -353,6 +354,12 @@ def wants_link_summary(text):
         "publish this link", "post this link"))
 
 
+def _ip_blocked(ip) -> bool:
+    return (ip.is_private or ip.is_loopback or ip.is_reserved
+            or ip.is_link_local or ip.is_multicast
+            or ip.is_unspecified)
+
+
 def _host_blocked(host):
     host = (host or "").strip().lower().strip("[]")
     if not host or host in ("localhost",) \
@@ -362,20 +369,63 @@ def _host_blocked(host):
         ip = ipaddress.ip_address(host)
     except ValueError:
         return False
-    return (ip.is_private or ip.is_loopback or ip.is_reserved
-            or ip.is_link_local or ip.is_multicast)
+    return _ip_blocked(ip)
+
+
+def _url_blocked(url) -> bool:
+    """SSRF guard: scheme, literal host, and every DNS answer must
+    be public. A domain resolving to a private/metadata address is
+    blocked, not just a literal private IP in the URL."""
+    parsed = urllib.parse.urlparse(url or "")
+    if parsed.scheme not in ("http", "https") \
+            or _host_blocked(parsed.hostname):
+        return True
+    host = (parsed.hostname or "").strip("[]")
+    try:
+        ipaddress.ip_address(host)
+        return False  # literal already checked above
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return True
+    if not infos:
+        return True
+    for info in infos:
+        try:
+            if _ip_blocked(ipaddress.ip_address(info[4][0])):
+                return True
+        except ValueError:
+            return True
+    return False
+
+
+class _GuardedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validate every redirect hop; a public URL must not bounce
+    the fetch into a private address."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if _url_blocked(newurl):
+            raise ValueError("link_unavailable")
+        return super().redirect_request(
+            req, fp, code, msg, headers, newurl)
 
 
 def fetch_link_text(url, opener=None):
     """Readable text of a public web page. Raises
     ValueError('link_unavailable') when it cannot be read."""
-    parsed = urllib.parse.urlparse(url or "")
-    if parsed.scheme not in ("http", "https") \
-            or _host_blocked(parsed.hostname):
+    if opener is None and _url_blocked(url):
         raise ValueError("link_unavailable")
+    if opener is not None:
+        parsed = urllib.parse.urlparse(url or "")
+        if parsed.scheme not in ("http", "https") \
+                or _host_blocked(parsed.hostname):
+            raise ValueError("link_unavailable")
     req = urllib.request.Request(
         url, headers={"User-Agent": "Mozilla/5.0"})
-    open_fn = opener or urllib.request.urlopen
+    open_fn = opener or urllib.request.build_opener(
+        _GuardedRedirectHandler()).open
     try:
         with open_fn(req, timeout=20) as resp:
             raw = resp.read(600_000)

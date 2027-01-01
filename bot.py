@@ -66,7 +66,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-guide-channel-default"
+BUILD_ID = "2027-01-01-security-audit-fixes"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -918,6 +918,14 @@ async def render(update: Update, context, text: str,
 
 
 # ---------------------------------------------------------------- roles
+# Global roles that may be stored in the roles collection. "owner" is
+# deliberately absent: owner status comes only from the environment
+# (AUTOMATION_OWNER_IDS), never from a database document, a restored
+# backup, or a crafted callback (security audit 2027-01-01).
+STORED_ROLES = ("admin", "manager", "supervisor", "editor", "vip",
+                "viewer")
+
+
 def user_role(user_id: int) -> str | None:
     if user_id in OWNER_IDS:
         return "owner"
@@ -928,6 +936,8 @@ def user_role(user_id: int) -> str | None:
             return entry[1]
     doc = _tap_get("roles", user_id)
     role = doc.get("role") if doc else None
+    if role not in STORED_ROLES:
+        role = None  # stored "owner"/unknown values grant nothing
     if cache is not None:
         cache["role"][user_id] = (_store_version("roles"), role)
     return role
@@ -935,12 +945,12 @@ def user_role(user_id: int) -> str | None:
 
 def allowed(user_id: int, action: str) -> bool:
     role = user_role(user_id)
+    # Full backup (every user's data), restore, and global role
+    # management are owner-only; admin does not inherit them.
+    if action in ("restore", "manage_roles", "backup"):
+        return role == "owner"
     if role in ("owner", "admin"):
-        return True  # all features, unlimited
-    if action in ("restore", "manage_roles"):
-        return False
-    if action == "backup":
-        return core.role_can(role, action)
+        return True  # all other features, unlimited
     if role:
         return core.role_can(role, action)
     # Any Telegram user gets the free plan in their own scoped workspace.
@@ -1015,8 +1025,12 @@ def plan_limit(user_id: int, kind: str):
 
 
 def visible(doc: dict, user_id: int, field: str) -> bool:
-    # Own docs first: no role read per listed item.
-    return doc.get(field) == user_id or is_team(user_id)
+    # Own docs first: no role read per listed item. Only the owner
+    # and bot operator see other users' documents; a stored global
+    # rank (manager/editor/viewer...) never opens everyone's data.
+    # Channel staff reach shared posts via channel rank instead.
+    return doc.get(field) == user_id or user_role(user_id) in (
+        "owner", "admin")
 
 
 def channels_for(user_id: int) -> list[dict]:
@@ -12160,13 +12174,27 @@ async def send_backup(update: Update, context,
 
 
 async def restore_backup(update: Update, context):
+    # Owner-only, rechecked here (not just at the button): a restore
+    # writes over every user's documents.
+    if not allowed(update.effective_user.id, "restore"):
+        clear_state(context)
+        await deny(update, context)
+        return
     doc = update.message.document
     if not doc:
         await render(update, context, "أرسل ملف النسخة الاحتياطية JSON.",
                      reply_markup=BACK)
         return
+    if (doc.file_size or 0) > 20_000_000:
+        await render(update, context, "ملف النسخة أكبر من 20 ميجا.",
+                     reply_markup=BACK)
+        return
     tg_file = await doc.get_file()
-    raw = bytes(await tg_file.download_as_bytearray())
+    raw = bytes(await tg_file.download_as_bytearray())[:20_000_001]
+    if len(raw) > 20_000_000:
+        await render(update, context, "ملف النسخة أكبر من 20 ميجا.",
+                     reply_markup=BACK)
+        return
     try:
         clean = core.validate_backup(json.loads(raw.decode("utf-8")))
     except (ValueError, UnicodeDecodeError) as exc:
@@ -13218,10 +13246,18 @@ async def _on_callback_inner(update: Update,
             "لازم البوت يكون أدمن فيها بصلاحية نشر.",
             reply_markup=back_markup("ch_add"))
     elif data.startswith("role_pick:"):
-        await send_user_picker(update, context, data.split(":", 1)[1])
+        role = data.split(":", 1)[1]
+        if not allowed(uid, "manage_roles") or role not in STORED_ROLES:
+            await deny(update, context)
+            return
+        await send_user_picker(update, context, role)
     elif data.startswith("role_type:"):
+        role = data.split(":", 1)[1]
+        if not allowed(uid, "manage_roles") or role not in STORED_ROLES:
+            await deny(update, context)
+            return
         context.user_data.update({"state": "role_type",
-                                  "role_choice": data.split(":", 1)[1]})
+                                  "role_choice": role})
         await render(update, context,
             "اكتب رقم المستخدم بنفسك (اختياري).",
             reply_markup=back_markup("role_add"))
@@ -14562,7 +14598,18 @@ async def _on_message_inner(update: Update,
             await jabal_actions.staff_person_shared(
                 bot_module(), update, context, shared)
             return
-        role = context.user_data.get("role_choice", "viewer")
+        # A stale "choose person" button must never grant a global
+        # role: only the owner's live role_pick state may, with a
+        # whitelisted stored role (security audit 2027-01-01).
+        role = context.user_data.get("role_choice")
+        if state != "role_pick" or not allowed(uid, "manage_roles") \
+                or role not in STORED_ROLES:
+            clear_state(context)
+            await context.bot.send_message(
+                update.effective_chat.id,
+                "انتهت خطوة اختيار الشخص. ابدأ من شاشة الرتب.",
+                reply_markup=ReplyKeyboardRemove())
+            return
         store.put("roles", str(shared.user_id),
                   {"user_id": shared.user_id, "role": role})
         clear_state(context)
@@ -14863,7 +14910,12 @@ async def _on_message_inner(update: Update,
                              "اكتب رقم المستخدم بس، أو ارجع واختر الشخص بزر.",
                              reply_markup=back_markup("role_add"))
                 return
-            role = context.user_data.get("role_choice", "viewer")
+            role = context.user_data.get("role_choice")
+            if not allowed(uid, "manage_roles") \
+                    or role not in STORED_ROLES:
+                clear_state(context)
+                await deny(update, context)
+                return
             store.put("roles", raw, {"user_id": int(raw), "role": role})
             clear_state(context)
             label = dict(ROLE_CHOICES).get(role, role)
@@ -14871,6 +14923,10 @@ async def _on_message_inner(update: Update,
                              notice=f"أضفت {raw} بصلاحية {label}")
         elif state == "role_add":
             parts = (msg.text or "").split()
+            if not allowed(uid, "manage_roles"):
+                clear_state(context)
+                await deny(update, context)
+                return
             if len(parts) != 2 or not parts[0].isdigit() \
                     or parts[1] not in ("admin", "editor", "viewer"):
                 await render(update, context, "الصيغة: 123456789 editor",

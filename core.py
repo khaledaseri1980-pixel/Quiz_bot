@@ -415,6 +415,10 @@ def validate_backup(payload) -> dict:
         clean[name] = [{k: v for k, v in i.items()
                         if not re.search(r"token|secret|password|api_key",
                                          k, re.I)} for i in items]
+    # Roles are never restored: a crafted backup must not mint an
+    # admin/owner (security audit 2027-01-01). Re-grant from the
+    # roles screen after a restore.
+    clean["roles"] = []
     return clean
 
 
