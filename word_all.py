@@ -479,6 +479,8 @@ STATIC = {
 # (label template, callback template) for item buttons whose
 # exact label/callback exist only on their screen (in-context).
 DYNAMIC_TEMPLATES = (
+    ('نعم، احذفها كلها', 'bulkyes:{}'),
+    ('Yes, delete them all', 'bulkyes:{}'),
     ('{}/{}', 'library_picker_page:{}:{}'),
     ('Next', 'library_picker_page:{}:{}'),
     ('التالي', 'library_picker_page:{}:{}'),

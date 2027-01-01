@@ -19290,6 +19290,81 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _TAP_CACHE.reset(token)
 
 
+# Deleting this many posts at once, or everything scheduled, needs a
+# second confirmation.
+BIG_DELETE = 5
+_DELETE_CONFIRMS = ("ai_confirm", "smart_bulk_cancel",
+                    "pending_bulk_confirm")
+
+
+def posts_about_to_be_deleted(update, context, data: str) -> list[dict]:
+    uid = update.effective_user.id
+    if data == "pending_bulk_confirm":
+        if context.user_data.get("pending_bulk_action") != "cancel":
+            return []
+        mode = context.user_data.get("pending_bulk_mode")
+        return [p for p in (pending_chosen(update, context, mode)
+                            if mode else [])
+                if visible(p, uid, "created_by")]
+    ids: set = set()
+    if data == "smart_bulk_cancel":
+        ids.update(context.user_data.get("smart_bulk_cancel") or [])
+    else:
+        plan = context.user_data.get("ai_plan") or {}
+        for step in [plan, *(plan.get("steps") or [])]:
+            action = step.get("action")
+            if action == "delete_posts":
+                ids.update(step.get("post_ids") or [])
+            elif action == "delete_matching":
+                ids.update(step.get("target_ids")
+                           or step.get("post_ids") or [])
+            elif action == "review_all":
+                ids.update(i["post_id"] for i in step.get("issues") or []
+                           if i.get("kind") == "duplicate")
+    return [p for p in ai_own_pending(uid) if p["id"] in ids] \
+        if ids else []
+
+
+async def ask_second_delete_confirm(update, context, data: str,
+                                    approved: bool) -> bool:
+    """True when the warning was shown and nothing must run yet."""
+    uid = update.effective_user.id
+    posts = posts_about_to_be_deleted(update, context, data)
+    everything = len(posts) > 1 and {p["id"] for p in ai_own_pending(uid)} \
+        <= {p["id"] for p in posts}
+    if len(posts) < BIG_DELETE and not everything:
+        return False
+    ids = sorted(p["id"] for p in posts)
+    if approved and context.user_data.pop("bulk_delete_ok", None) == ids:
+        return False
+    context.user_data["bulk_delete_ok"] = ids
+    lang = user_language(uid)
+    per_channel: dict = {}
+    for post in posts:
+        name = str(post.get("channel_title") or "-")
+        per_channel[name] = per_channel.get(name, 0) + 1
+    where = "\n".join(f"- {name}: {count}"
+                      for name, count in sorted(per_channel.items()))
+    text = tr(
+        lang,
+        f"تأكيد ثانٍ: راح تحذف {len(posts)} منشور مجدول"
+        + (" (كل المجدول)" if everything else "")
+        + f" من:\n{where}\n\nتبقى في سلة المحذوفات 7 أيام.",
+        f"Second confirmation: {len(posts)} scheduled post(s)"
+        + (" (everything)" if everything else "")
+        + f" will be deleted from:\n{where}\n\n"
+        "They stay in the trash for 7 days.")
+    await render(update, context, text, reply_markup=InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            tr(lang, "نعم، احذفها كلها", "Yes, delete them all"),
+            callback_data=f"bulkyes:{data}")],
+        [InlineKeyboardButton(
+            tr(lang, "إلغاء", "Cancel"),
+            callback_data="ai_cancel" if data != "pending_bulk_confirm"
+            else "pending")]]))
+    return True
+
+
 async def _on_callback_inner(update: Update,
                              context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -19302,6 +19377,12 @@ async def _on_callback_inner(update: Update,
         # (Already acked by on_callback.)
         return
     # Ack already sent by on_callback before prefetch/handling.
+    # A second confirmation runs the original action, so it passes the
+    # same permission checks below.
+    second_yes = data.startswith("bulkyes:") \
+        and data[8:] in _DELETE_CONFIRMS
+    if second_yes:
+        data = data[8:]
     action_map = {"channels": "view", "schedule": "schedule",
                   "batch": "schedule", "media": "view",
                   "templates": "view", "pending": "view", "stats": "view",
@@ -19363,6 +19444,10 @@ async def _on_callback_inner(update: Update,
             return
         if not await ensure_access(update, context):
             return
+    if data in _DELETE_CONFIRMS and await ask_second_delete_confirm(
+            update, context, data, second_yes):
+        return
+
     if data == "join_check":
         context.user_data.pop("_forced_ok_until", None)
         doc = store.get("users", str(uid)) or {}
