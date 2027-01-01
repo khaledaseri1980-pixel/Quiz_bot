@@ -17,7 +17,9 @@ or deleting. Honest limits are stated on each screen.
 """
 from __future__ import annotations
 
+import asyncio
 import re
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
@@ -543,6 +545,10 @@ async def show_hub(B, update, context, notice=""):
               "jb:protection"),
          _btn(_t(B, lang, "كشف القناة", "Inspect channel"),
               "jb:inspect_pick")],
+        [_btn(_t(B, lang, "لوحة القناة", "Channel dashboard"),
+              "jb:dashboard_pick"),
+         _btn(_t(B, lang, "مسودات الطاقم", "Staff drafts"),
+              "jb:drafts")],
         [_btn(_t(B, lang, "لوحة الطاقم", "Staff board"),
               "jb:staff_board"),
          _btn(_t(B, lang, "الجدول الموحد", "Unified schedule"),
@@ -1206,6 +1212,263 @@ def _entry_matches(entry, url):
     return entry == host or host.endswith("." + entry)
 
 
+# ------------------------------------------- protection plus (2027-01-01)
+# Khaled approved: raid mode, new-member quarantine, disguised-link
+# detection, link allow-list, forward lock, daily summary, trusted
+# members, and suspected-ad photo ALERTS.  Photo rule corrected by
+# Khaled: never auto-delete a photo at any confidence -- alert the
+# group owner (or their control/support group) with delete/keep
+# buttons and let the owner decide.
+IMAGE_AD_DAILY_CAP = 20       # scans per channel per day
+IMAGE_AD_ALERT_CAP = 10       # alerts per channel per day
+IMAGE_AD_MIN_CONFIDENCE = 55  # below this: leave the photo alone
+IMAGE_AD_AUTO_CONFIDENCE = 85  # auto-delete only at/above this
+QUARANTINE_MODES = ("off", "hours", "messages", "both")
+
+
+def _safe_list(value, cap=100):
+    if not isinstance(value, list):
+        return []
+    return [str(v)[:100] for v in value[:cap]
+            if isinstance(v, (str, int)) and str(v).strip()]
+
+
+def trusted_members(ch):
+    return [v.lower().lstrip("@")
+            for v in _safe_list((ch or {}).get("trusted_members"))]
+
+
+def is_trusted(ch, author):
+    if author is None:
+        return False
+    trusted = trusted_members(ch)
+    uid = str(getattr(author, "id", "") or "")
+    username = (getattr(author, "username", "") or "").lower()
+    return bool((uid and uid in trusted)
+                or (username and username in trusted))
+
+
+_ZERO_WIDTH = dict.fromkeys(map(ord, "\u200b\u200c\u200d\ufeff\u00ad"), None)
+_HOMOGLYPHS = {"а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
+               "у": "y", "х": "x", "і": "i", "ј": "j", "ѕ": "s",
+               "һ": "h", "ԁ": "d", "ɡ": "g", "ⅼ": "l", "ο": "o"}
+
+
+def _desquash(text):
+    """Undo common link disguises for detection only."""
+    out = unicodedata.normalize("NFKC", text or "")
+    out = out.translate(_ZERO_WIDTH)
+    out = "".join(_HOMOGLYPHS.get(c, c) for c in out)
+    out = re.sub(r"h\s*x\s*x\s*p", "http", out, flags=re.I)
+    out = re.sub(r"\[\s*\.\s*\]|\(\s*\.\s*\)|\{\s*\.\s*\}",
+                 ".", out)
+    out = re.sub(r"\s+dot\s+", ".", out, flags=re.I)
+    out = re.sub(r"\s*\.\s*", ".", out)
+    out = re.sub(r"(https?)\s*:\s*/\s*/", r"\1://", out, flags=re.I)
+    return out
+
+
+def disguised_urls(text):
+    """URLs hidden by spacing, [.] , hxxp, zero-width or homoglyphs,
+    plus bare shortener domains with a path (bit.ly/abc)."""
+    cleaned = _desquash(text)
+    urls = extract_urls(cleaned)
+    for match in re.findall(
+            r"\b(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s<>\"']*)?",
+            cleaned, flags=re.I):
+        host = match.split("/")[0].lower()
+        if "/" in match and (host in core._SHORTENER_HOSTS
+                             or "." in match.split("/")[0]):
+            urls.append("https://" + match.rstrip(").,،؛"))
+    seen, out = set(), []
+    for url in urls:
+        if url.lower() not in seen:
+            seen.add(url.lower()); out.append(url)
+    return out
+
+
+def quarantine_mode(ch):
+    mode = (ch or {}).get("quarantine_mode")
+    return mode if mode in QUARANTINE_MODES else "off"
+
+
+def member_is_new(ch, now=None):
+    """Injected member state: _member_first_seen / _member_messages."""
+    now = now or datetime.now(timezone.utc)
+    first = core.parse_iso((ch or {}).get("_member_first_seen"))
+    if first is None:
+        return True
+    if first.tzinfo is None:
+        first = first.replace(tzinfo=timezone.utc)
+    return now - first < timedelta(hours=24)
+
+
+def quarantine_blocks(ch, now=None):
+    mode = quarantine_mode(ch)
+    if mode == "off":
+        return False
+    try:
+        messages = int((ch or {}).get("_member_messages") or 0)
+    except (TypeError, ValueError):
+        messages = 0
+    if mode in ("hours", "both") and member_is_new(ch, now):
+        return True
+    if mode in ("messages", "both") and messages < 5:
+        return True
+    return False
+
+
+def image_ad_mode(ch):
+    """'off' / 'alert' (default) / 'auto'.  Auto-delete is opt-in
+    by the group owner after an explicit warning and confirmation
+    (Khaled 2027-01-01); it only fires at high confidence."""
+    mode = (ch or {}).get("image_ad_mode")
+    return mode if mode in ("off", "alert", "auto") else "alert"
+
+
+def _today_key(now=None):
+    return (now or datetime.now(timezone.utc)).strftime("%Y-%m-%d")
+
+
+def _bump_day_counter(stored, field, now=None):
+    today = _today_key(now)
+    if stored.get("prot_day") != today:
+        stored["prot_day"] = today
+        for key in ("prot_deleted_today", "prot_penalized_today",
+                    "image_scans_today", "image_alerts_today"):
+            stored[key] = 0
+    try:
+        stored[field] = int(stored.get(field) or 0) + 1
+    except (TypeError, ValueError):
+        stored[field] = 1
+    return stored[field]
+
+
+# --------------------------------- protection list 2 (Khaled: all)
+_RECENT_LONG = {}  # (chat_id, hash) -> timestamp, bounded below
+
+
+def _norm_word_text(text):
+    """Banned-word matching across disguises: diacritics, tatweel,
+    stretched letters, spaced letters, common leet swaps."""
+    out = unicodedata.normalize("NFKC", text or "").lower()
+    out = re.sub(r"[\u064b-\u0652\u0640\u200b-\u200f]", "", out)
+    out = out.translate(str.maketrans(
+        {"أ": "ا", "إ": "ا", "آ": "ا", "ة": "ه", "ى": "ي",
+         "0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+         "7": "t", "@": "a", "$": "s"}))
+    out = re.sub(r"(.)\1{2,}", r"\1\1", out)
+    return out
+
+
+def banned_word_hit(words, text):
+    norm = _norm_word_text(text)
+    squashed = re.sub(r"(.)\1+", r"\1", re.sub(
+        r"[^\w]", "", norm, flags=re.UNICODE))
+    for word in words or []:
+        if not isinstance(word, str) or not word.strip():
+            continue
+        w = _norm_word_text(word)
+        if w in norm:
+            return True
+        w_squashed = re.sub(r"(.)\1+", r"\1", re.sub(
+            r"[^\w]", "", w, flags=re.UNICODE))
+        if len(w_squashed) >= 3 and w_squashed in squashed:
+            return True
+    return False
+
+
+def temp_exempt(ch, author, now=None):
+    if author is None:
+        return False
+    until_map = (ch or {}).get("temp_exemptions")
+    if not isinstance(until_map, dict):
+        return False
+    until = core.parse_iso(until_map.get(
+        str(getattr(author, "id", "") or "")))
+    if until is None:
+        return False
+    if until.tzinfo is None:
+        until = until.replace(tzinfo=timezone.utc)
+    return until > (now or datetime.now(timezone.utc))
+
+
+def fake_account_signals(member, bio="", has_photo=True):
+    signals = []
+    name = " ".join(filter(None, [
+        getattr(member, "first_name", ""),
+        getattr(member, "last_name", "")])).strip()
+    if not has_photo:
+        signals.append("بلا صورة")
+    if not getattr(member, "username", None):
+        signals.append("بلا يوزر")
+    if re.fullmatch(r"[A-Za-z]{1,3}\d{4,}|\d{5,}|[a-z]{8,}",
+                    name.replace(" ", "")):
+        signals.append("اسم عشوائي")
+    if extract_urls(name) or "@" in name:
+        signals.append("اسمه فيه رابط أو يوزر")
+    if bio and (extract_urls(bio) or "@" in bio):
+        signals.append("بايوه فيه رابط أو يوزر")
+    return signals
+
+
+def log_protection(B, ch, user_id, action, reason=""):
+    import uuid
+    doc = {"id": uuid.uuid4().hex, "channel_doc": ch["id"],
+           "user_id": user_id, "action": action,
+           "reason": str(reason)[:200], "at": _now()}
+    B.store.put("protection_log", doc["id"], doc)
+    return doc
+
+
+WORD_PACKS = {
+    "spam": ("سبام", "Spam", ["اشترك الآن", "رابط التسجيل",
+             "اربح", "دخل يومي", "بدون رأس مال", "subscribe now",
+             "free money", "earn daily"]),
+    "scam": ("احتيال", "Scam", ["رمز التحقق", "كلمة المرور",
+             "حسابك سيُغلق", "تحقق من حسابك", "verification code",
+             "your account will be closed", "send your password"]),
+    "profanity": ("ألفاظ", "Profanity", ["غبي", "حمار", "كلب",
+                  "idiot", "stupid", "shut up"]),
+}
+_JOIN_BURST = {}  # channel id -> [timestamps]
+
+
+def is_invite_link(url):
+    return bool(re.search(
+        r"(t\.me|telegram\.me)/(\+|joinchat/)", url or "", re.I))
+
+
+def hidden_urls(msg):
+    urls = []
+    for ent in list(getattr(msg, "entities", None) or []) + list(
+            getattr(msg, "caption_entities", None) or []):
+        if getattr(ent, "url", None):
+            urls.append(ent.url)
+    markup = getattr(msg, "reply_markup", None)
+    for row in getattr(markup, "inline_keyboard", None) or []:
+        for btn in row:
+            if getattr(btn, "url", None):
+                urls.append(btn.url)
+    return urls
+
+
+def readonly_now(ch, now=None):
+    window = (ch or {}).get("readonly_window")
+    if not isinstance(window, (list, tuple)) or len(window) != 2:
+        return False
+    try:
+        start, end = int(window[0]) % 24, int(window[1]) % 24
+    except (TypeError, ValueError):
+        return False
+    if start == end:
+        return False
+    now = now or datetime.now(timezone.utc)
+    hour = (now.hour + 3) % 24  # Saudi time
+    return start <= hour < end if start < end else \
+        hour >= start or hour < end
+
+
 def moderation_verdict(B, ch, msg):
     """(delete, reason) for a discussion-group message."""
     if not ch:
@@ -1249,7 +1512,25 @@ def moderation_verdict(B, ch, msg):
     # are moderated like anyone else. Owner is never moderated.
     is_staff = author_rank in ("owner", "admin", "manager",
                                "supervisor")
+    trusted = is_trusted(ch, author) or temp_exempt(ch, author)
+    has_media = any(getattr(msg, kind, None) for kind in (
+        "photo", "video", "animation", "document", "sticker",
+        "voice", "video_note"))
     if not is_staff:
+        if readonly_now(ch) and not trusted:
+            return True, "readonly_window"
+        if ch.get("invite_lock") and not trusted and any(
+                is_invite_link(u) for u in
+                extract_urls(text) + disguised_urls(text)
+                + hidden_urls(msg)):
+            return True, "invite_link"
+        if ch.get("hidden_link_lock") and not trusted and \
+                hidden_urls(msg):
+            return True, "hidden_link"
+        if ch.get("raid_mode") and not trusted and (
+                has_media or member_is_new(ch)
+                or extract_urls(text) or disguised_urls(text)):
+            return True, "raid_mode"
         if ch.get("lock_comments"):
             return True, "lock_comments"
         if ch.get("lock_media") and any(
@@ -1260,12 +1541,46 @@ def moderation_verdict(B, ch, msg):
         if ch.get("lock_forwards") and (
                 getattr(msg, "forward_origin", None) is not None
                 or getattr(msg, "forward_from_chat", None)
-                is not None):
+                is not None
+                or getattr(msg, "forward_from", None) is not None):
             return True, "lock_forwards"
         low_text = text.lower()
-        for word in ch.get("banned_words") or []:
-            if word and word.lower() in low_text:
-                return True, "banned_word"
+        if banned_word_hit(ch.get("banned_words"), text):
+            return True, "banned_word"
+        if ch.get("sticker_lock") and getattr(msg, "sticker", None):
+            packs = [str(x).lower() for x in _safe_list(
+                ch.get("banned_sticker_packs"))]
+            pack = (getattr(msg.sticker, "set_name", "") or "").lower()
+            if ch.get("sticker_lock") == "all" or pack in packs:
+                return True, "sticker_lock"
+        if ch.get("lock_animated") and getattr(
+                msg, "animation", None):
+            return True, "lock_animated"
+        media_until = core.parse_iso(ch.get("media_lock_until"))
+        if media_until is not None:
+            if media_until.tzinfo is None:
+                media_until = media_until.replace(
+                    tzinfo=timezone.utc)
+            if media_until > datetime.now(timezone.utc) \
+                    and has_media and not trusted:
+                return True, "media_lock_timed"
+        if ch.get("mass_mention_lock") and not trusted:
+            mentions = len(re.findall(r"@[A-Za-z0-9_]{4,}", text))
+            entities = list(getattr(msg, "entities", None) or [])
+            mentions = max(mentions, sum(
+                1 for e in entities
+                if getattr(e, "type", "") in
+                ("mention", "text_mention")))
+            threshold = _penalty_int(
+                ch.get("mass_mention_threshold"), 5, 2, 50)
+            if mentions > threshold:
+                return True, "mass_mention"
+        if ch.get("long_repeat_lock") and len(text) > 500 \
+                and not trusted:
+            lines = [ln.strip() for ln in text.splitlines()
+                     if ln.strip()]
+            if lines and len(set(lines)) <= max(1, len(lines) // 3):
+                return True, "long_repeat"
         for competitor in ch.get("competitor_usernames") or []:
             if competitor and competitor.lower() in low_text:
                 return True, "competitor"
@@ -1276,7 +1591,13 @@ def moderation_verdict(B, ch, msg):
             return True, "advertisement"
     entities = list(getattr(msg, "entities", None) or []) + list(
         getattr(msg, "caption_entities", None) or [])
-    for url in extract_urls(text, entities):
+    urls = extract_urls(text, entities)
+    disguised = []
+    if ch.get("disguised_links") or ch.get("lock_links") \
+            or ch.get("raid_mode"):
+        disguised = [u for u in disguised_urls(text)
+                     if u.lower() not in [x.lower() for x in urls]]
+    for url in urls + disguised:
         if any(_entry_matches(e, url)
                for e in ch.get("link_block") or []):
             return True, "link_block"
@@ -1287,7 +1608,14 @@ def moderation_verdict(B, ch, msg):
         if own and url.lower().rstrip("/").endswith(
                 "t.me/" + own):
             continue
-        if ch.get("lock_links"):
+        if ch.get("disguised_links") and not trusted and (
+                url in disguised
+                or (urlparse(url).hostname or "").lower()
+                in core._SHORTENER_HOSTS):
+            return True, "disguised_link"
+        if quarantine_blocks(ch) and not trusted and not is_staff:
+            return True, "quarantine"
+        if ch.get("lock_links") and not trusted:
             return True, "lock_links"
         if ch.get("moderation_links") and \
                 core.suspicious_link_reasons(url):
@@ -1348,6 +1676,18 @@ async def show_protect(B, update, context, ch_id=None, notice=""):
            f"الترحيب التلقائي: {state('welcome_enabled')}",
            f"Automatic welcome: {state('welcome_enabled')}"),
         _t(B, lang,
+           "وضع الهجوم يقفل الروابط والوسائط والحسابات الجديدة "
+           "مؤقتًا. الصور المشتبهة افتراضيًا تنبيه لك بلا حذف، "
+           "والحذف التلقائي خيارك وحدك بعد تحذير. فحص الصور "
+           f"اليوم: {int(ch.get('image_scans_today') or 0)} من "
+           f"{IMAGE_AD_DAILY_CAP}، وكل فحص طلب ذكي واحد.",
+           "Raid mode temporarily blocks links, media and new "
+           "accounts. Suspected photos alert you without deletion "
+           "by default; auto-delete is your opt-in after a "
+           "warning. Photo scans today: "
+           f"{int(ch.get('image_scans_today') or 0)} of "
+           f"{IMAGE_AD_DAILY_CAP}, one smart request each."),
+        _t(B, lang,
            f"تعليقات انحذفت بالحماية: "
            f"{int(ch.get('moderated_count') or 0)}",
            f"Comments deleted by protection: "
@@ -1358,7 +1698,37 @@ async def show_protect(B, update, context, ch_id=None, notice=""):
         lines.append(f"{en if lang == 'en' else ar}: "
                      + (", ".join(entries) if entries
                         else _t(B, lang, "فاضية", "empty")))
+    q_labels = {"off": ("معطّل", "Off"),
+                "hours": ("أول 24 ساعة", "First 24 hours"),
+                "messages": ("أول 5 رسائل", "First 5 messages"),
+                "both": ("24 ساعة و5 رسائل", "24h and 5 messages")}
+    img_labels = {"off": ("معطّل", "Off"),
+                  "alert": ("تنبيه فقط", "Alert only"),
+                  "auto": ("حذف تلقائي", "Auto-delete")}
     rows = [
+        [_btn(_t(B, lang, "وضع الهجوم: ", "Raid mode: ")
+              + state("raid_mode"),
+              f"jb:protect_toggle:{ch['id']}:raid_mode")],
+        [_btn(_t(B, lang, "حجر الجدد: ", "New-member quarantine: ")
+              + _t(B, lang, *q_labels[quarantine_mode(ch)]),
+              f"jb:quarantine_cycle:{ch['id']}"),
+         _btn(_t(B, lang, "روابط مموّهة: ", "Disguised links: ")
+              + state("disguised_links"),
+              f"jb:protect_toggle:{ch['id']}:disguised_links")],
+        [_btn(_t(B, lang, "صور إعلانية مشتبهة: ",
+                 "Suspected ad photos: ")
+              + _t(B, lang, *img_labels[image_ad_mode(ch)]),
+              f"jb:image_ad:{ch['id']}"),
+         _btn(_t(B, lang, "ملخص يومي: ", "Daily summary: ")
+              + state("daily_summary"),
+              f"jb:protect_toggle:{ch['id']}:daily_summary")],
+        [_btn(_t(B, lang, "حماية متقدمة", "Advanced protection"),
+              f"jb:protect_adv:{ch['id']}")],
+        [_btn(_t(B, lang, "أعضاء موثوقون", "Trusted members"),
+              f"jb:trusted:{ch['id']}"),
+         _btn(_t(B, lang, "سجل قرارات الصور",
+                 "Photo decision log"),
+              f"jb:image_log:{ch['id']}")],
         [_btn(_t(B, lang, "حذف المشبوه: ", "Suspicious deletion: ")
               + state("moderation_links"),
               f"jb:protect_toggle:{ch['id']}:moderation_links"),
@@ -2028,7 +2398,15 @@ async def on_callback(B, update, context, data):
                              "lock_links", "lock_forwards",
                              "lock_media", "lock_comments",
                              "ad_detection", "profile_watch",
-                             "new_account_watch"):
+                             "new_account_watch", "raid_mode",
+                             "disguised_links", "daily_summary",
+                             "lock_animated", "mass_mention_lock",
+                             "long_repeat_lock", "fake_watch",
+                             "verify_on_join",
+                             "impersonation_watch", "invite_lock",
+                             "hidden_link_lock",
+                             "new_hourly_limit", "mass_join_alert",
+                             "repost_lock", "suspicious_warn"):
             if not ch.get(arg2):
                 ok, gate_msg = protection_gate(
                     B, ch.get("added_by"), arg2, ch)
@@ -2042,7 +2420,14 @@ async def on_callback(B, update, context, data):
             await log_staff_notify(
                 B, context.bot, ch, uid, "حماية النقاش",
                 f"{arg2}: {'مفعّل' if ch[arg2] else 'معطّل'}")
-            if arg2 in ("link_strict", "forward_strict"):
+            if arg2 in ("lock_animated", "mass_mention_lock",
+                        "long_repeat_lock", "fake_watch",
+                        "verify_on_join", "impersonation_watch",
+                        "invite_lock", "hidden_link_lock",
+                        "new_hourly_limit", "mass_join_alert",
+                        "repost_lock", "suspicious_warn"):
+                await show_protect_adv(B, update, context, ch["id"])
+            elif arg2 in ("link_strict", "forward_strict"):
                 field = ("link_allow" if arg2 == "link_strict"
                          else "forward_allow")
                 await show_list(B, update, context, ch["id"], field)
@@ -2395,6 +2780,140 @@ async def on_state(B, update, context, state, text):
                     B, context.bot, ch, uid, "حماية النقاش",
                     f"إضافة {entry} إلى {LIST_FIELDS[field][0]}")
         await show_list(B, update, context, ch_id, field)
+    elif state == "jb_trusted_add":
+        ch_id = context.user_data.pop("jb_channel", "")
+        context.user_data.pop("state", None)
+        ch = canonical_channel(B, ch_id)
+        target_id, username = parse_ban_target(text)
+        entry = str(target_id) if target_id else \
+            (username or "").lstrip("@").lower()
+        if ch and entry and _moderate_ok(B, ch, uid):
+            entries = trusted_members(ch)
+            if entry not in entries:
+                entries.append(entry)
+                ch["trusted_members"] = entries[-100:]
+                B.store.put("channels", ch["id"], ch)
+        await show_trusted(B, update, context, ch_id)
+    elif state == "jb_sticker_packs":
+        ch_id = context.user_data.pop("jb_channel", "")
+        context.user_data.pop("state", None)
+        ch = canonical_channel(B, ch_id)
+        if ch and _moderate_ok(B, ch, uid):
+            packs = [re.sub(r"[^A-Za-z0-9_]", "", p)[:64]
+                     for p in text.split(",")]
+            ch["banned_sticker_packs"] = [
+                p for p in packs if p][:50]
+            B.store.put("channels", ch["id"], ch)
+        await show_protect_adv(B, update, context, ch_id)
+    elif state == "jb_temp_exempt":
+        ch_id = context.user_data.pop("jb_channel", "")
+        context.user_data.pop("state", None)
+        ch = canonical_channel(B, ch_id)
+        parts = text.split()
+        if ch and _moderate_ok(B, ch, uid) and len(parts) == 2 \
+                and parts[0].isdigit() and parts[1].isdigit():
+            hours = max(1, min(24 * 30, int(parts[1])))
+            exemptions = ch.get("temp_exemptions")
+            if not isinstance(exemptions, dict):
+                exemptions = {}
+            exemptions = {k: v for k, v in exemptions.items()
+                          if core.parse_iso(v) and core.parse_iso(v)
+                          > datetime.now(timezone.utc)}
+            exemptions[parts[0]] = core.iso(
+                datetime.now(timezone.utc) + timedelta(hours=hours))
+            ch["temp_exemptions"] = dict(
+                list(exemptions.items())[-100:])
+            B.store.put("channels", ch["id"], ch)
+        await show_protect_adv(B, update, context, ch_id)
+    elif state == "jb_readonly":
+        ch_id = context.user_data.pop("jb_channel", "")
+        context.user_data.pop("state", None)
+        ch = canonical_channel(B, ch_id)
+        parts = text.split()
+        if ch and _moderate_ok(B, ch, uid) and len(parts) == 2 \
+                and all(x.isdigit() and 0 <= int(x) <= 23
+                        for x in parts):
+            if parts == ["0", "0"]:
+                ch["readonly_window"] = None
+            else:
+                ok, _msg = protection_gate(
+                    B, ch.get("added_by"), "readonly_window", ch)
+                if ok:
+                    ch["readonly_window"] = [int(parts[0]),
+                                             int(parts[1])]
+                    ch["protection_on"] = True
+            B.store.put("channels", ch["id"], ch)
+        await show_protect_adv(B, update, context, ch_id)
+
+    elif state == "jb_archive_search":
+        ch_id = context.user_data.pop("jb_channel", "")
+        context.user_data.pop("state", None)
+        await show_archive(B, update, context, ch_id, query=text[:100])
+    elif state == "jb_archive_edit":
+        post_id = context.user_data.pop("jb_post", "")
+        context.user_data.pop("state", None)
+        post = B.store.get("posts", post_id)
+        ch = canonical_channel(B, post.get("channel_doc")) if post \
+            else None
+        if post and ch and text and channel_can(B, ch, uid,
+                                                "schedule"):
+            import uuid as _uuid
+            new_post = dict(post)
+            new_post.update({
+                "id": _uuid.uuid4().hex, "status": "pending",
+                "text": text[:4000],
+                "scheduled_at": core.iso(
+                    datetime.now(timezone.utc) + timedelta(days=1)),
+                "created_by": uid, "attempts": 0})
+            B.store.put("posts", new_post["id"], new_post)
+        await show_archive(B, update, context,
+                           ch["id"] if ch else "")
+    elif state == "jb_draft_add":
+        context.user_data.pop("state", None)
+        mine = accessible_channels(B, uid)
+        if mine and text:
+            import uuid as _uuid
+            ch = mine[0]
+            draft = {"id": _uuid.uuid4().hex,
+                     "channel_doc": ch["id"], "text": text[:4000],
+                     "created_by": uid, "status": "pending",
+                     "at": _now()}
+            B.store.put("shared_drafts", draft["id"], draft)
+            await _send(B, context.bot, ch.get("added_by"),
+                        f"مسودة طاقم جديدة لقناة {ch.get('title')} "
+                        "بانتظار اعتمادك من مسودات الطاقم.")
+        await show_drafts(B, update, context)
+
+    elif state == "jb_monthly_goal":
+        ch_id = context.user_data.pop("jb_channel", "")
+        context.user_data.pop("state", None)
+        ch = canonical_channel(B, ch_id)
+        parts = text.split()
+        if ch and len(parts) == 2 and all(x.isdigit() for x in parts) \
+                and channel_can(B, ch, uid, "manage_channels"):
+            ch["goal_posts"] = int(parts[0]) or None
+            ch["goal_subscribers"] = int(parts[1]) or None
+            B.store.put("channels", ch["id"], ch)
+        await show_dashboard(B, update, context, ch_id)
+    elif state == "jb_smart_repost":
+        post_id = context.user_data.pop("jb_post", "")
+        context.user_data.pop("state", None)
+        post = B.store.get("posts", post_id)
+        ch = canonical_channel(B, post.get("channel_doc")) if post \
+            else None
+        if post and ch and channel_can(B, ch, uid, "schedule"):
+            import uuid as _uuid
+            new_post = dict(post)
+            if text.strip().lower() not in ("نفسه", "same"):
+                new_post["text"] = text[:4000]
+            new_post.update({
+                "id": _uuid.uuid4().hex, "status": "pending",
+                "scheduled_at": core.iso(
+                    datetime.now(timezone.utc) + timedelta(days=7)),
+                "created_by": uid, "attempts": 0})
+            B.store.put("posts", new_post["id"], new_post)
+        await show_dashboard(B, update, context,
+                             ch["id"] if ch else "")
     elif state == "jb_support_text":
         kind = "report"  # only abuse reports stay tickets
         context.user_data.pop("jb_support_kind", None)
@@ -2762,6 +3281,70 @@ async def on_group_message(B, update, context):
                 if not sent:
                     await _send(B, context.bot,
                                 ch.get("added_by"), note)
+    if new_members and ch.get("mass_join_alert"):
+        now_ts = datetime.now(timezone.utc).timestamp()
+        bucket = _JOIN_BURST.setdefault(ch["id"], [])
+        bucket[:] = [t for t in bucket if now_ts - t < 3600]
+        before = len(bucket)
+        bucket.extend([now_ts] * len(new_members))
+        if before < 10 <= len(bucket):
+            rows = [[_btn("تفعيل وضع الهجوم",
+                          f"jb:raid_on:{ch['id']}")]]
+            note = (f"تنبيه انضمام جماعي مفاجئ في نقاش "
+                    f"{ch.get('title')}: {len(bucket)} عضوًا في "
+                    "الساعة الأخيرة. أقترح تفعيل وضع الهجوم "
+                    "مؤقتًا؛ القرار لك.")
+            sent = await notify_control(
+                B, context.bot, ch.get("added_by"), note,
+                InlineKeyboardMarkup(rows))
+            if not sent:
+                await _send(B, context.bot, ch.get("added_by"),
+                            note, InlineKeyboardMarkup(rows))
+            log_protection(B, ch, None, "mass_join_alert",
+                           str(len(bucket)))
+    if new_members and (ch.get("verify_on_join")
+                        or ch.get("fake_watch")):
+        for member in new_members:
+            if getattr(member, "is_bot", False):
+                continue
+            if ch.get("fake_watch"):
+                has_photo = True
+                try:
+                    photos = await context.bot.get_user_profile_photos(
+                        member.id, limit=1)
+                    has_photo = bool(getattr(photos, "total_count", 0))
+                except Exception:
+                    pass
+                signals = fake_account_signals(member, has_photo=has_photo)
+                if len(signals) >= 2:
+                    note = (f"تنبيه حساب مشتبه في نقاش "
+                            f"{ch.get('title')}: {member.id}\n"
+                            + "، ".join(signals)
+                            + "\nإشارات للمراجعة لا حكم؛ تلجرام ما "
+                              "يعطي عمر الحساب.")
+                    sent = await notify_control(
+                        B, context.bot, ch.get("added_by"), note)
+                    if not sent:
+                        await _send(B, context.bot,
+                                    ch.get("added_by"), note)
+                    log_protection(B, ch, member.id,
+                                   "fake_account_alert",
+                                   "، ".join(signals))
+            if ch.get("verify_on_join"):
+                try:
+                    await context.bot.restrict_chat_member(
+                        chat_id, member.id,
+                        permissions=ChatPermissions(
+                            can_send_messages=False))
+                except TelegramError:
+                    pass
+                rows = [[_btn("أنا لست روبوتًا، تحقق",
+                              f"jb:verify_join:{ch['id']}:{member.id}")]]
+                await _send(
+                    B, context.bot, chat_id,
+                    f"أهلًا {getattr(member, 'first_name', '')}، "
+                    "اضغط زر التحقق عشان تقدر تتكلم في المجموعة.",
+                    InlineKeyboardMarkup(rows))
     if new_members and ch.get("welcome_enabled"):
         names = [getattr(m, "first_name", "") or ""
                  for m in new_members
@@ -2836,8 +3419,113 @@ async def on_group_message(B, update, context):
             except TelegramError:
                 pass
             return True
+    # Member age/message count for quarantine and raid mode.
+    if uid:
+        member_id = f"{ch['id']}_{uid}"
+        member = B.store.get("protection_members", member_id) or {
+            "id": member_id, "channel_doc": ch["id"], "user_id": uid,
+            "first_seen": _now(), "messages": 0}
+        ch["_member_first_seen"] = member.get("first_seen")
+        try:
+            ch["_member_messages"] = int(member.get("messages") or 0)
+        except (TypeError, ValueError):
+            ch["_member_messages"] = 0
+        member["messages"] = ch["_member_messages"] + 1
+        member["last_seen"] = _now()
+        B.store.put("protection_members", member_id, member)
+    # Admin impersonation: name matches staff/channel, not staff.
+    if ch.get("impersonation_watch") and uid and update.effective_user:
+        author = update.effective_user
+        if channel_rank(B, ch, uid) not in (
+                "owner", "admin", "manager", "supervisor"):
+            name = " ".join(filter(None, [
+                getattr(author, "first_name", ""),
+                getattr(author, "last_name", "")])).strip().lower()
+            staff_names = {str(e.get("name") or "").strip().lower()
+                           for e in staff_of(ch)}
+            staff_names.add(str(ch.get("title") or "").strip().lower())
+            if name and name in staff_names:
+                alert_id = f"{ch['id']}_{uid}_{_today_key()}"
+                if not B.store.get("impersonation_alerts", alert_id):
+                    B.store.put("impersonation_alerts", alert_id,
+                                {"id": alert_id, "at": _now()})
+                    note = (f"تنبيه تقليد محتمل في نقاش "
+                            f"{ch.get('title')}: العضو {uid} اسمه "
+                            f"يطابق اسم مشرف أو القناة ({name}). "
+                            "راجع بنفسك قبل أي إجراء.")
+                    sent = await notify_control(
+                        B, context.bot, ch.get("added_by"), note)
+                    if not sent:
+                        await _send(B, context.bot,
+                                    ch.get("added_by"), note)
+                    log_protection(B, ch, uid,
+                                   "impersonation_alert", name)
+    # Long repeated message across the group (same long text again).
+    if ch.get("long_repeat_lock") and len(text) > 500 and uid:
+        import hashlib
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        key = (chat_id, digest)
+        now_ts = datetime.now(timezone.utc).timestamp()
+        if len(_RECENT_LONG) > 5000:
+            for k in [k for k, v in _RECENT_LONG.items()
+                      if now_ts - v > 3600]:
+                _RECENT_LONG.pop(k, None)
+        if key in _RECENT_LONG and now_ts - _RECENT_LONG[key] < 3600:
+            try:
+                await context.bot.delete_message(chat_id,
+                                                 msg.message_id)
+            except TelegramError:
+                pass
+            log_protection(B, ch, uid, "delete", "long_repeat")
+            return True
+        _RECENT_LONG[key] = now_ts
+    # Suspected ad photo: alert by default, never silent-delete
+    # unless the owner opted into auto-delete (high confidence).
+    if getattr(msg, "photo", None):
+        if await scan_suspected_ad_photo(B, update, context, ch, msg):
+            return True
+    # New-member hourly message limit (5/hour in first 24h).
+    if ch.get("new_hourly_limit") and uid \
+            and member_is_new(ch) \
+            and not is_trusted(ch, update.effective_user):
+        now_ts = datetime.now(timezone.utc).timestamp()
+        bucket = _RATE.setdefault((chat_id, uid, "hour"), [])
+        bucket[:] = [t for t in bucket if now_ts - t < 3600]
+        bucket.append(now_ts)
+        hourly = _penalty_int(ch.get("new_hourly_value"), 5, 1, 100)
+        if len(bucket) > hourly:
+            try:
+                await context.bot.delete_message(chat_id,
+                                                 msg.message_id)
+            except TelegramError:
+                pass
+            log_protection(B, ch, uid, "delete", "new_hourly_limit")
+            return True
+    # Reposting a previously deleted message.
+    if ch.get("repost_lock") and text and uid:
+        import hashlib
+        digest = hashlib.sha256(
+            _norm_word_text(text).encode()).hexdigest()
+        if B.store.get("deleted_hashes", f"{ch['id']}_{digest}"):
+            try:
+                await context.bot.delete_message(chat_id,
+                                                 msg.message_id)
+            except TelegramError:
+                pass
+            log_protection(B, ch, uid, "delete", "repost_deleted")
+            return True
     # Moderation: blacklist, blocked links/forwards, suspicious.
     delete, reason = moderation_verdict(B, ch, msg)
+    if delete and reason == "suspicious_link" \
+            and ch.get("suspicious_warn"):
+        limiter = getattr(B, "RATE_LIMITER", None)
+        if limiter is None or limiter.allow(
+                f"suswarn:{chat_id}:{uid}", 1, window_seconds=600):
+            await _send(B, context.bot, chat_id,
+                        "تحذير: الرابط في الرسالة السابقة مشبوه، "
+                        "لا تفتحه ولا تدخل بياناتك فيه.")
+        log_protection(B, ch, uid, "warn_suspicious_link", reason)
+        return True
     if delete:
         try:
             await context.bot.delete_message(chat_id, msg.message_id)
@@ -2847,6 +3535,7 @@ async def on_group_message(B, update, context):
             ch.get("moderated_count") or 0) + 1
         _stored = B.store.get("channels", ch["id"]) or dict(ch)
         _stored["moderated_count"] = ch["moderated_count"]
+        _bump_day_counter(_stored, "prot_deleted_today")
         B.store.put("channels", ch["id"], _stored)
         # Penalties configured by the group owner: each of
         # warn/restrict/ban on or off, with own thresholds and
@@ -2864,6 +3553,9 @@ async def on_group_message(B, update, context):
             B.store.put("protection_strikes", strike_id, strike)
             count = strike["count"]
             action = penalty_action(ch, count)
+            if action in ("restrict", "ban"):
+                _bump_day_counter(_stored, "prot_penalized_today")
+                B.store.put("channels", ch["id"], _stored)
             if action == "warn":
                 limiter = getattr(B, "RATE_LIMITER", None)
                 if limiter is None or limiter.allow(
@@ -2891,6 +3583,17 @@ async def on_group_message(B, update, context):
                     await context.bot.ban_chat_member(chat_id, uid)
                 except TelegramError:
                     pass
+        if text:
+            import hashlib
+            digest = hashlib.sha256(
+                _norm_word_text(text).encode()).hexdigest()
+            B.store.put("deleted_hashes", f"{ch['id']}_{digest}",
+                        {"id": f"{ch['id']}_{digest}",
+                         "channel_doc": ch["id"], "at": _now()})
+        log_protection(B, ch, uid, "delete", reason)
+        if uid and reason != "blacklist" \
+                and action in ("restrict", "ban"):
+            log_protection(B, ch, uid, action, reason)
         await log_staff_notify(
             B, context.bot, ch, uid, "حماية النقاش",
             f"حذف تعليق ({reason}) من {uid}")
@@ -3000,6 +3703,10 @@ async def show_protection_home(B, update, context, notice=""):
                  "Shared blacklist"), "jb:blacklist"),
          _btn(_t(B, lang, "سجل الطاقم", "Staff log"),
               "jb:stafflog_pick")],
+        [_btn(_t(B, lang, "لوحة القناة", "Channel dashboard"),
+              "jb:dashboard_pick"),
+         _btn(_t(B, lang, "مسودات الطاقم", "Staff drafts"),
+              "jb:drafts")],
         [_btn(_t(B, lang, "لوحة الطاقم", "Staff board"),
               "jb:staff_board"),
          _btn(_t(B, lang, "مهام الطاقم", "Staff tasks"),
@@ -3201,6 +3908,721 @@ async def _apply_penalty_change(B, update, context, ch, cfg):
     B.store.put("channels", ch["id"], ch)
     await show_penalty(B, update, context, ch["id"])
     return True
+
+
+def _image_decision_id(ch_id, chat_id, message_id):
+    return f"{ch_id}_{chat_id}_{message_id}"
+
+
+async def handle_image_decision(B, update, context, head, arg):
+    """Owner/support-group taps delete / keep / exempt on an alert.
+    Only the channel owner or moderate-rank staff may decide; the
+    decision is logged and the alert buttons are retired."""
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    doc = B.store.get("image_decisions", arg)
+    if not doc or doc.get("decision") != "alerted":
+        await show_hub(B, update, context)
+        return
+    ch = canonical_channel(B, doc.get("channel_doc"))
+    if not _moderate_ok(B, ch, uid):
+        await show_hub(B, update, context)
+        return
+    chat_id, message_id = doc.get("chat_id"), doc.get("message_id")
+    if head == "img_del":
+        try:
+            await context.bot.delete_message(chat_id, message_id)
+            doc["decision"] = "deleted_by_owner"
+        except TelegramError:
+            doc["decision"] = "delete_failed"
+    elif head == "img_exempt":
+        entries = trusted_members(ch)
+        sender = str(doc.get("sender_id") or "")
+        if sender and sender not in entries:
+            entries.append(sender)
+            ch["trusted_members"] = entries[-100:]
+            B.store.put("channels", ch["id"], ch)
+        doc["decision"] = "kept_sender_exempted"
+    else:
+        doc["decision"] = "kept_by_owner"
+    doc["decided_by"] = uid
+    doc["decided_at"] = _now()
+    B.store.put("image_decisions", doc["id"], doc)
+    await _send(B, context.bot, update.effective_chat.id, _t(
+        B, lang,
+        {"deleted_by_owner": "حذفت الصورة المشتبهة.",
+         "delete_failed": "ما قدرت أحذفها، ربما حُذفت قبل.",
+         "kept_by_owner": "أبقيت الصورة.",
+         "kept_sender_exempted":
+         "أبقيت الصورة وأعفيت مرسلها من تنبيهات الصور وقفل "
+         "الروابط مستقبلًا."}[doc["decision"]],
+        {"deleted_by_owner": "Suspected photo deleted.",
+         "delete_failed": "Could not delete it; it may be gone.",
+         "kept_by_owner": "Photo kept.",
+         "kept_sender_exempted":
+         "Photo kept; sender exempted from photo alerts and "
+         "link lock."}[doc["decision"]]))
+
+
+async def scan_suspected_ad_photo(B, update, context, ch, msg):
+    """Alert (default) or auto-delete (owner opt-in, high confidence
+    only) a suspected advertising photo.  Returns True if deleted.
+    Innocent/weak suspicion and every failure leave the photo."""
+    mode = image_ad_mode(ch)
+    if mode == "off" or not getattr(msg, "photo", None):
+        return False
+    author = getattr(msg, "from_user", None)
+    if author is None or is_trusted(ch, author) or channel_rank(
+            B, ch, getattr(author, "id", 0)) in (
+            "owner", "admin", "manager", "supervisor"):
+        return False
+    stored = B.store.get("channels", ch["id"]) or dict(ch)
+    if stored.get("prot_day") == _today_key() and int(
+            stored.get("image_scans_today") or 0) \
+            >= _penalty_int(ch.get("image_scan_cap"),
+                            IMAGE_AD_DAILY_CAP, 1, 200):
+        return False
+    photo = msg.photo[-1]
+    if int(getattr(photo, "file_size", 0) or 0) > 5_000_000:
+        return False
+    try:
+        tg_file = await context.bot.get_file(photo.file_id)
+        data = bytes(await tg_file.download_as_bytearray())
+    except Exception:
+        return False
+    if not data or len(data) > 5_000_000:
+        return False
+    _bump_day_counter(stored, "image_scans_today")
+    B.store.put("channels", ch["id"], stored)
+    classifier = getattr(B, "image_ad_classifier", None)
+    if classifier is None:
+        import ai_assistant
+        classifier = ai_assistant.call_gemini_image_ad
+    try:
+        result = await asyncio.to_thread(
+            classifier, ("image/jpeg", data),
+            getattr(msg, "caption", "") or "")
+    except Exception:
+        return False
+    if not isinstance(result, dict):
+        return False
+    verdict = result.get("verdict")
+    try:
+        confidence = int(result.get("confidence"))
+    except (TypeError, ValueError):
+        return False
+    if verdict != "ad" or confidence < IMAGE_AD_MIN_CONFIDENCE:
+        return False
+    reason = str(result.get("reason") or "")[:300]
+    doc_id = _image_decision_id(ch["id"], msg.chat.id, msg.message_id)
+    if B.store.get("image_decisions", doc_id):
+        return False  # already decided/alerted; no duplicate alerts
+    doc = {"id": doc_id, "channel_doc": ch["id"],
+           "chat_id": msg.chat.id, "message_id": msg.message_id,
+           "sender_id": getattr(author, "id", None),
+           "confidence": confidence, "reason": reason,
+           "mode": mode, "at": _now(), "decision": "alerted"}
+    if mode == "auto" and confidence >= IMAGE_AD_AUTO_CONFIDENCE:
+        try:
+            await context.bot.delete_message(msg.chat.id,
+                                             msg.message_id)
+            doc["decision"] = "auto_deleted"
+        except TelegramError:
+            doc["decision"] = "delete_failed"
+        B.store.put("image_decisions", doc_id, doc)
+        _bump_day_counter(stored, "prot_deleted_today")
+        B.store.put("channels", ch["id"], stored)
+        return doc["decision"] == "auto_deleted"
+    # Alert mode (and auto below high confidence): owner decides.
+    if stored.get("prot_day") == _today_key() and int(
+            stored.get("image_alerts_today") or 0) \
+            >= IMAGE_AD_ALERT_CAP:
+        doc["decision"] = "alert_capped"
+        B.store.put("image_decisions", doc_id, doc)
+        return False
+    B.store.put("image_decisions", doc_id, doc)
+    _bump_day_counter(stored, "image_alerts_today")
+    B.store.put("channels", ch["id"], stored)
+    owner_lang = B.user_language(ch.get("added_by"))
+    rows = [[_btn(_t(B, owner_lang, "حذف الصورة", "Delete photo"),
+                  f"jb:img_del:{doc_id}"),
+             _btn(_t(B, owner_lang, "إبقاء الصورة", "Keep photo"),
+                  f"jb:img_keep:{doc_id}")],
+            [_btn(_t(B, owner_lang,
+                     "إبقاء وإعفاء المرسل مستقبلًا",
+                     "Keep and exempt sender"),
+                  f"jb:img_exempt:{doc_id}")]]
+    note = _t(
+        B, owner_lang,
+        f"شك أن صورة في نقاش {ch.get('title')} إعلانية "
+        f"(ثقة {confidence}%). السبب: "
+        + (reason or "إعلان أو رابط داخل الصورة")
+        + ". ما حذفتها؛ القرار لك.",
+        f"A photo in {ch.get('title')} discussion may be an "
+        f"advertisement (confidence {confidence}%). Reason: "
+        f"{reason or 'ad or link inside the photo'}. I did not "
+        "delete it; you decide.")
+    markup = InlineKeyboardMarkup(rows)
+    sent = await notify_control(B, context.bot, ch.get("added_by"),
+                                note, markup)
+    if not sent:
+        await _send(B, context.bot, ch.get("added_by"), note, markup)
+    return False
+
+
+# ------------------------------------- protection-plus screens
+async def show_image_ad(B, update, context, ch_id, notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    ch = canonical_channel(B, ch_id)
+    if not _moderate_ok(B, ch, uid):
+        await show_hub(B, update, context)
+        return
+    mode = image_ad_mode(ch)
+    labels = {"off": ("إيقاف", "Off"),
+              "alert": ("تنبيه فقط (الافتراضي)", "Alert only (default)"),
+              "auto": ("حذف تلقائي عند الاشتباه القوي",
+                       "Auto-delete on strong suspicion")}
+    rows = [[_btn(_t(B, lang, *labels[m])
+                  + (" - الحالي" if lang != "en" and m == mode
+                     else " - current" if m == mode else ""),
+                  f"jb:image_ad_set:{ch['id']}:{m}")]
+            for m in ("alert", "auto", "off")]
+    rows.append(_back(B, lang, f"jb:protect:{ch['id']}"))
+    body = _t(
+        B, lang,
+        "صور إعلانية مشتبهة في مجموعة النقاش:\n\n"
+        "الافتراضي تنبيه فقط: عند الشك أن الصورة إعلانية يصلك "
+        "تنبيه أنت صاحب المجموعة، أو قروب الدعم المرتبط إن "
+        "ضبطته، مع سبب الشك وزرَي حذف وإبقاء، وأنت تقرر. "
+        "لا حذف تلقائي في هذا الوضع مهما كانت الثقة.\n\n"
+        "خيار الحذف التلقائي تفعّله بنفسك: يحذف عند الاشتباه "
+        "القوي فقط، وقد يحذف صورًا غير إعلانية للاشتباه بها. "
+        "يطلب تأكيدًا قبل التفعيل.\n\n"
+        f"حد الفحص {IMAGE_AD_DAILY_CAP} صورة يوميًا للقناة، وكل "
+        f"فحص طلب ذكي واحد، والتنبيهات بحد "
+        f"{IMAGE_AD_ALERT_CAP} يوميًا حتى لا تغرق. المشرفون "
+        "والموثوقون مستثنون في الوضعين. الصور البريئة والشك "
+        "الضعيف تُترك بلا تنبيه.",
+        "Suspected ad photos in the discussion group:\n\n"
+        "Default is alert only: on suspicion you, the group "
+        "owner, or your linked support group get an alert with "
+        "the reason and delete/keep buttons, and you decide. "
+        "No auto-deletion in this mode at any confidence.\n\n"
+        "Auto-delete is your own opt-in: it deletes only on "
+        "strong suspicion, and it may delete non-advertising "
+        "photos it suspects. It asks for confirmation first.\n\n"
+        f"Scan cap {IMAGE_AD_DAILY_CAP} photos a day per channel, "
+        f"one smart request each, alerts capped at "
+        f"{IMAGE_AD_ALERT_CAP} a day. Admins and trusted members "
+        "are exempt in both modes. Innocent photos and weak "
+        "suspicion are left alone.")
+    await B.render(update, context,
+                   (notice + "\n\n" if notice else "") + body,
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_image_ad_confirm(B, update, context, ch_id):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    ch = canonical_channel(B, ch_id)
+    if not _penalty_owner_ok(B, ch, uid):
+        await show_hub(B, update, context, notice=_t(
+            B, lang, "الحذف التلقائي يفعّله صاحب المجموعة وحده.",
+            "Only the group owner enables auto-delete."))
+        return
+    rows = [[_btn(_t(B, lang, "أؤكد تفعيل الحذف التلقائي",
+                     "Confirm auto-delete"),
+                  f"jb:image_ad_set:{ch['id']}:auto_confirmed")],
+            [_btn(_t(B, lang, "إلغاء والإبقاء على التنبيه فقط",
+                     "Cancel, keep alert only"),
+                  f"jb:image_ad:{ch['id']}")],
+            _back(B, lang, f"jb:protect:{ch['id']}")]
+    await B.render(update, context, _t(
+        B, lang,
+        "تحذير قبل التفعيل: الحذف التلقائي عند الاشتباه القوي "
+        "قد يحذف صورًا غير إعلانية للاشتباه بها، ولا يمكن "
+        "استرجاع الصورة المحذوفة من تلجرام. التنبيه فقط هو "
+        "الافتراضي الآمن وأنت تقرر فيه كل مرة.\n\n"
+        "متأكد أنك تريد الحذف التلقائي؟",
+        "Warning before enabling: auto-delete on strong "
+        "suspicion may delete non-advertising photos it "
+        "suspects, and a deleted photo cannot be restored from "
+        "Telegram. Alert only is the safe default where you "
+        "decide each time.\n\nEnable auto-delete?"),
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_trusted(B, update, context, ch_id, notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    ch = canonical_channel(B, ch_id)
+    if not _moderate_ok(B, ch, uid):
+        await show_hub(B, update, context)
+        return
+    entries = trusted_members(ch)
+    lines = [_t(B, lang, "أعضاء موثوقون مستثنون من قفل الروابط "
+                "وحجر الجدد ووضع الهجوم وتنبيهات الصور. الكلمات "
+                "الممنوعة والقائمة السوداء تسري عليهم.",
+                "Trusted members are exempt from link lock, "
+                "quarantine, raid mode and photo alerts. Banned "
+                "words and the blacklist still apply."), ""]
+    lines += [f"- {e}" for e in entries] or [
+        _t(B, lang, "القائمة فاضية.", "The list is empty.")]
+    rows = [[_btn(_t(B, lang, f"حذف {e}", f"Remove {e}"),
+                  f"jb:trusted_del:{ch['id']}:{i}")]
+            for i, e in enumerate(entries)]
+    rows.append([_btn(_t(B, lang, "إضافة عضو موثوق",
+                         "Add trusted member"),
+                      f"jb:trusted_add:{ch['id']}")])
+    rows.append(_back(B, lang, f"jb:protect:{ch['id']}"))
+    await B.render(update, context,
+                   (notice + "\n\n" if notice else "")
+                   + "\n".join(lines),
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_image_log(B, update, context, ch_id):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    ch = canonical_channel(B, ch_id)
+    if not _moderate_ok(B, ch, uid):
+        await show_hub(B, update, context)
+        return
+    logs = [d for d in B.store.list("image_decisions")
+            if d.get("channel_doc") == ch["id"]]
+    logs.sort(key=lambda d: d.get("at") or "", reverse=True)
+    lines = [_t(B, lang, "سجل قرارات الصور المشتبهة",
+                "Suspected photo decision log"), ""]
+    for d in logs[:20]:
+        lines.append(
+            f"- {str(d.get('at') or '')[:16].replace('T', ' ')} | "
+            f"{d.get('decision')} | {d.get('confidence')}% | "
+            f"{d.get('sender_id')} | {str(d.get('reason') or '')[:80]}")
+    if not logs:
+        lines.append(_t(B, lang, "لا قرارات مسجلة بعد.",
+                        "No decisions logged yet."))
+    await B.render(update, context, "\n".join(lines),
+                   reply_markup=InlineKeyboardMarkup(
+                       [_back(B, lang, f"jb:protect:{ch['id']}")]))
+
+
+async def show_protect_adv(B, update, context, ch_id, notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    ch = canonical_channel(B, ch_id)
+    if not _moderate_ok(B, ch, uid):
+        await show_hub(B, update, context)
+        return
+    def state(key):
+        return _t(B, lang, "مفعّل", "On") if ch.get(key) else _t(
+            B, lang, "معطّل", "Off")
+    sticker = {"off": ("معطّل", "Off"), "all": ("كل الملصقات", "All"),
+               "packs": ("حزم محددة", "Named packs")}.get(
+                   ch.get("sticker_lock") or "off", ("معطّل", "Off"))
+    rows = [
+        [_btn(_t(B, lang, "منع الملصقات: ", "Sticker lock: ")
+              + _t(B, lang, *sticker),
+              f"jb:sticker_cycle:{ch['id']}"),
+         _btn(_t(B, lang, "حزم ملصقات ممنوعة", "Banned sticker packs"),
+              f"jb:sticker_packs:{ch['id']}")],
+        [_btn(_t(B, lang, "منع المتحركة: ", "Lock animations: ")
+              + state("lock_animated"),
+              f"jb:protect_toggle:{ch['id']}:lock_animated"),
+         _btn(_t(B, lang, "منع المنشن الجماعي: ",
+                 "Mass-mention lock: ") + state("mass_mention_lock"),
+              f"jb:protect_toggle:{ch['id']}:mass_mention_lock")],
+        [_btn(_t(B, lang, "منع الطويل المكرر: ",
+                 "Long-repeat lock: ") + state("long_repeat_lock"),
+              f"jb:protect_toggle:{ch['id']}:long_repeat_lock"),
+         _btn(_t(B, lang, "قفل وسائط مؤقت", "Timed media lock"),
+              f"jb:media_lock_cycle:{ch['id']}")],
+        [_btn(_t(B, lang, "كشف حسابات وهمية: ",
+                 "Fake-account watch: ") + state("fake_watch"),
+              f"jb:protect_toggle:{ch['id']}:fake_watch"),
+         _btn(_t(B, lang, "تحقق عند الانضمام: ",
+                 "Verify on join: ") + state("verify_on_join"),
+              f"jb:protect_toggle:{ch['id']}:verify_on_join")],
+        [_btn(_t(B, lang, "تنبيه تقليد المشرف: ",
+                 "Admin-impersonation alert: ")
+              + state("impersonation_watch"),
+              f"jb:protect_toggle:{ch['id']}:impersonation_watch"),
+         _btn(_t(B, lang, "إعفاء مؤقت لعضو", "Temporary exemption"),
+              f"jb:temp_exempt:{ch['id']}")],
+        [_btn(_t(B, lang, "منع روابط الدعوة: ",
+                 "Invite-link lock: ") + state("invite_lock"),
+              f"jb:protect_toggle:{ch['id']}:invite_lock"),
+         _btn(_t(B, lang, "روابط مخفية: ", "Hidden links: ")
+              + state("hidden_link_lock"),
+              f"jb:protect_toggle:{ch['id']}:hidden_link_lock")],
+        [_btn(_t(B, lang, "حد رسائل الجديد بالساعة: ",
+                 "New-member hourly limit: ")
+              + state("new_hourly_limit"),
+              f"jb:protect_toggle:{ch['id']}:new_hourly_limit"),
+         _btn(_t(B, lang, "تنبيه انضمام جماعي: ",
+                 "Mass-join alert: ") + state("mass_join_alert"),
+              f"jb:protect_toggle:{ch['id']}:mass_join_alert")],
+        [_btn(_t(B, lang, "حظر إعادة نشر المحذوف: ",
+                 "Block reposting deleted: ")
+              + state("repost_lock"),
+              f"jb:protect_toggle:{ch['id']}:repost_lock"),
+         _btn(_t(B, lang, "حزم كلمات جاهزة", "Ready word packs"),
+              f"jb:word_packs:{ch['id']}")],
+        [_btn(_t(B, lang, "قراءة فقط مجدولة", "Scheduled read-only"),
+              f"jb:readonly_set:{ch['id']}"),
+         _btn(_t(B, lang, "المشبوه: ",
+                 "Suspicious link: ")
+              + _t(B, lang,
+                   "تحذير بلا حذف" if ch.get("suspicious_warn")
+                   else "حذف",
+                   "warn, keep" if ch.get("suspicious_warn")
+                   else "delete"),
+              f"jb:protect_toggle:{ch['id']}:suspicious_warn")],
+        [_btn(_t(B, lang, "حد المنشن الجماعي: ",
+                 "Mass-mention limit: ")
+              + str(_penalty_int(ch.get("mass_mention_threshold"),
+                                 5, 2, 50)),
+              f"jb:adjust_cycle:{ch['id']}:mass_mention_threshold"),
+         _btn(_t(B, lang, "رسائل الجديد بالساعة: ",
+                 "New-member hourly messages: ")
+              + str(_penalty_int(ch.get("new_hourly_value"),
+                                 5, 1, 100)),
+              f"jb:adjust_cycle:{ch['id']}:new_hourly_value")],
+        [_btn(_t(B, lang, "فحص صور يوميًا: ",
+                 "Photo scans per day: ")
+              + str(_penalty_int(ch.get("image_scan_cap"),
+                                 IMAGE_AD_DAILY_CAP, 1, 200)),
+              f"jb:adjust_cycle:{ch['id']}:image_scan_cap")],
+        [_btn(_t(B, lang, "سجل الحماية وتصديره",
+                 "Protection log and export"),
+              f"jb:prot_log:{ch['id']}")],
+        _back(B, lang, f"jb:protect:{ch['id']}"),
+    ]
+    until = ch.get("media_lock_until") or ""
+    body = _t(
+        B, lang,
+        "حماية متقدمة بيدك صاحب المجموعة. الكلمات الممنوعة "
+        "تُكشف بكل صورها: مفصولة وممدودة وبأخطاء مقصودة. "
+        "التحقق عند الانضمام يقيّد العضو الجديد حتى يضغط زر "
+        "التحقق بنفسه. كشف الوهمية إشارات للمراجعة لا حكم، "
+        "وتلجرام لا يعطي عمر الحساب."
+        + (f"\nقفل الوسائط المؤقت حتى {str(until)[:16]}."
+           if until else ""),
+        "Advanced protection under your control. Banned words "
+        "are caught spaced, stretched and misspelled. Verify on "
+        "join restricts a new member until they tap verify. "
+        "Fake-account signals are for review, not a verdict; "
+        "Telegram gives no account age."
+        + (f"\nTimed media lock until {str(until)[:16]}."
+           if until else ""))
+    await B.render(update, context,
+                   (notice + "\n\n" if notice else "") + body,
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_prot_log(B, update, context, ch_id):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    ch = canonical_channel(B, ch_id)
+    if not _moderate_ok(B, ch, uid):
+        await show_hub(B, update, context)
+        return
+    logs = [d for d in B.store.list("protection_log")
+            if d.get("channel_doc") == ch["id"]]
+    logs.sort(key=lambda d: d.get("at") or "", reverse=True)
+    lines = [_t(B, lang, "سجل الحماية: حذف وعقوبة بوقتها وسببها",
+                "Protection log: deletions and penalties with "
+                "time and reason"), ""]
+    for d in logs[:20]:
+        lines.append(
+            f"- {str(d.get('at') or '')[:16].replace('T', ' ')} | "
+            f"{d.get('action')} | {d.get('user_id')} | "
+            f"{d.get('reason')}")
+    if not logs:
+        lines.append(_t(B, lang, "لا إجراءات مسجلة بعد.",
+                        "Nothing logged yet."))
+    rows = [[_btn(_t(B, lang, "تصدير السجل ملفًا",
+                     "Export log as file"),
+                  f"jb:prot_export:{ch['id']}")],
+            _back(B, lang, f"jb:protect_adv:{ch['id']}")]
+    await B.render(update, context, "\n".join(lines),
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+# ------------------------------------------------ channel management
+COPYABLE_SETTINGS = (
+    "lock_links", "lock_forwards", "lock_media", "lock_comments",
+    "moderation_links", "banned_words", "link_allow", "link_block",
+    "forward_allow", "forward_block", "welcome_enabled",
+    "welcome_text", "raid_mode", "disguised_links",
+    "quarantine_mode", "image_ad_mode", "daily_summary",
+    "trusted_members", "penalty_warn", "penalty_restrict",
+    "penalty_ban", "penalty_restrict_after", "penalty_ban_after",
+    "penalty_restrict_hours", "signature", "default_time")
+
+
+def channel_posts(B, ch):
+    return [p for p in B.store.list("posts")
+            if p.get("channel_doc") == ch["id"]]
+
+
+def calendar_counts(posts, year, month):
+    counts = {}
+    for post in posts:
+        when = core.parse_iso(post.get("scheduled_at")
+                              or post.get("published_at"))
+        if when and when.year == year and when.month == month:
+            counts[when.day] = counts.get(when.day, 0) + 1
+    return counts
+
+
+async def show_dashboard(B, update, context, ch_id=None, notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    if ch_id is None:
+        ch = await _channel_picker(B, update, context, "dashboard")
+        if ch is None:
+            return
+        ch_id = ch["id"]
+    ch = canonical_channel(B, ch_id)
+    if not ch or channel_rank(B, ch, uid) is None:
+        await show_hub(B, update, context)
+        return
+    posts = channel_posts(B, ch)
+    pending = sum(1 for p in posts if p.get("status") == "pending")
+    published = sum(1 for p in posts
+                    if p.get("status") == "published")
+    drafts = [d for d in B.store.list("shared_drafts")
+              if d.get("channel_doc") == ch["id"]
+              and d.get("status") == "pending"]
+    lines = [
+        _t(B, lang, f"لوحة قناة {ch.get('title')}",
+           f"Channel dashboard: {ch.get('title')}"),
+        _t(B, lang,
+           f"المشتركون: {ch.get('subscribers') or 'غير معروف بعد'}",
+           f"Subscribers: {ch.get('subscribers') or 'unknown yet'}"),
+        _t(B, lang,
+           f"منشورات مجدولة: {pending} | منشورة: {published}",
+           f"Scheduled: {pending} | Published: {published}"),
+        _t(B, lang,
+           f"الحماية: {'مفعّلة' if ch.get('protection_on') else 'معطّلة'}"
+           f" | محذوف بالحماية: {int(ch.get('moderated_count') or 0)}",
+           f"Protection: {'on' if ch.get('protection_on') else 'off'}"
+           f" | deleted by protection: "
+           f"{int(ch.get('moderated_count') or 0)}"),
+        _t(B, lang, f"الطاقم: {len(staff_of(ch))} عضوًا",
+           f"Staff: {len(staff_of(ch))} members"),
+        _t(B, lang,
+           f"الهدف الشهري: منشورات {published}/"
+           f"{ch.get('goal_posts') or '-'} | مشتركون "
+           f"{ch.get('subscribers') or '-'}/"
+           f"{ch.get('goal_subscribers') or '-'}",
+           f"Monthly goal: posts {published}/"
+           f"{ch.get('goal_posts') or '-'} | subscribers "
+           f"{ch.get('subscribers') or '-'}/"
+           f"{ch.get('goal_subscribers') or '-'}"),
+        _t(B, lang, f"مسودات بانتظار الاعتماد: {len(drafts)}",
+           f"Drafts awaiting approval: {len(drafts)}"),
+    ]
+    rows = [
+        [_btn(_t(B, lang, "تقويم النشر", "Publishing calendar"),
+              f"jb:calendar:{ch['id']}"),
+         _btn(_t(B, lang, "أرشيف المنشورات", "Post archive"),
+              f"jb:archive:{ch['id']}")],
+        [_btn(_t(B, lang, "نسخ الإعدادات لقناة أخرى",
+                 "Copy settings to another channel"),
+              f"jb:copy_settings:{ch['id']}"),
+         _btn(_t(B, lang, "تصدير بيانات القناة",
+                 "Export channel data"),
+              f"jb:export_channel:{ch['id']}")],
+        [_btn(_t(B, lang, "تنبيهات ذكية: ", "Smart alerts: ")
+              + _t(B, lang, "مفعّلة" if ch.get("smart_alerts")
+                   else "معطّلة",
+                   "On" if ch.get("smart_alerts") else "Off"),
+              f"jb:smart_alerts_toggle:{ch['id']}"),
+         _btn(_t(B, lang, "مهام الطاقم", "Staff tasks"),
+              "jb:tasks")],
+        [_btn(_t(B, lang, "مقارنة قنواتي", "Compare my channels"),
+              "jb:compare_channels"),
+         _btn(_t(B, lang, "أفضل وقت للنشر", "Best time to post"),
+              f"jb:best_time:{ch['id']}")],
+        [_btn(_t(B, lang, "إعادة نشر ذكية", "Smart repost"),
+              f"jb:smart_repost:{ch['id']}"),
+         _btn(_t(B, lang, "هدف شهري", "Monthly goal"),
+              f"jb:monthly_goal:{ch['id']}")],
+        [_btn(_t(B, lang, "نسخة احتياطية أسبوعية: ",
+                 "Weekly backup: ")
+              + _t(B, lang, "مفعّلة" if ch.get("weekly_backup")
+                   else "معطّلة",
+                   "On" if ch.get("weekly_backup") else "Off"),
+              f"jb:weekly_backup_toggle:{ch['id']}"),
+         _btn(_t(B, lang, "تنبيه غياب النشر: ",
+                 "Silence alert: ")
+              + _t(B, lang, "مفعّل" if ch.get("silence_alert")
+                   else "معطّل",
+                   "On" if ch.get("silence_alert") else "Off"),
+              f"jb:silence_toggle:{ch['id']}")],
+        [_btn(_t(B, lang, "سجل نشاط الطاقم", "Staff activity log"),
+              f"jb:stafflog:{ch['id']}"),
+         _btn(_t(B, lang, "وسوم المنشورات", "Post tags"),
+              f"jb:archive:{ch['id']}")],
+        [_btn(_t(B, lang, "حماية النقاش", "Discussion protection"),
+              f"jb:protect:{ch['id']}"),
+         _btn(_t(B, lang, "رتب الطاقم", "Staff ranks"),
+              "jb:ranks")],
+        _back(B, lang, "jb:hub"),
+    ]
+    await B.render(update, context,
+                   (notice + "\n\n" if notice else "")
+                   + "\n".join(lines),
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_calendar(B, update, context, ch_id):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    ch = canonical_channel(B, ch_id)
+    if not ch or channel_rank(B, ch, uid) is None:
+        await show_hub(B, update, context)
+        return
+    import calendar as _cal
+    now = datetime.now(timezone.utc) + timedelta(hours=3)
+    counts = calendar_counts(channel_posts(B, ch), now.year, now.month)
+    days = _cal.monthrange(now.year, now.month)[1]
+    lines = [_t(B, lang,
+                f"تقويم نشر {ch.get('title')} لشهر "
+                f"{now.year}-{now.month:02d} بتوقيت السعودية. "
+                "الرقم منشورات اليوم، و. يوم فارغ.",
+                f"Publishing calendar for {ch.get('title')}, "
+                f"{now.year}-{now.month:02d} Saudi time. Number "
+                "is posts that day, . is an empty day."), ""]
+    row = []
+    for day in range(1, days + 1):
+        row.append(f"{day}:{counts.get(day, '.')}")
+        if len(row) == 7:
+            lines.append("  ".join(row)); row = []
+    if row:
+        lines.append("  ".join(row))
+    empty = [d for d in range(1, days + 1) if d >= now.day
+             and not counts.get(d)]
+    busy = [d for d, c in counts.items() if c >= 5]
+    lines += ["", _t(B, lang,
+                     f"أيام فارغة قادمة: {empty[:10] or 'لا شيء'}",
+                     f"Upcoming empty days: {empty[:10] or 'none'}"),
+              _t(B, lang,
+                 f"أيام مزدحمة (5 فأكثر): {sorted(busy) or 'لا شيء'}",
+                 f"Busy days (5+): {sorted(busy) or 'none'}")]
+    await B.render(update, context, "\n".join(lines),
+                   reply_markup=InlineKeyboardMarkup(
+                       [_back(B, lang, f"jb:dashboard:{ch['id']}")]))
+
+
+async def show_archive(B, update, context, ch_id, query=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    ch = canonical_channel(B, ch_id)
+    if not ch or channel_rank(B, ch, uid) is None:
+        await show_hub(B, update, context)
+        return
+    posts = [p for p in channel_posts(B, ch)
+             if p.get("status") in ("published", "pending")]
+    if query:
+        posts = [p for p in posts if query.lower() in
+                 (str(p.get("text") or p.get("caption") or "")
+                  + " " + " ".join(_safe_list(p.get("tags")))).lower()]
+    posts.sort(key=lambda p: p.get("scheduled_at") or "",
+               reverse=True)
+    lines = [_t(B, lang, f"أرشيف منشورات {ch.get('title')}"
+                + (f" بحث: {query}" if query else ""),
+                f"Post archive: {ch.get('title')}"
+                + (f" search: {query}" if query else "")), ""]
+    rows = []
+    for post in posts[:10]:
+        text = str(post.get("text") or post.get("caption") or "")[:60]
+        lines.append(f"- {str(post.get('scheduled_at') or '')[:10]} "
+                     f"| {post.get('status')} | {text}")
+        rows.append([
+            _btn(_t(B, lang, "إعادة نشر", "Repost"),
+                 f"jb:archive_repost:{post['id']}"),
+            _btn(_t(B, lang, "تعديل النص", "Edit text"),
+                 f"jb:archive_edit:{post['id']}")])
+    if not posts:
+        lines.append(_t(B, lang, "لا منشورات مطابقة.",
+                        "No matching posts."))
+    rows.append([_btn(_t(B, lang, "بحث في الأرشيف", "Search archive"),
+                      f"jb:archive_search:{ch['id']}")])
+    rows.append(_back(B, lang, f"jb:dashboard:{ch['id']}"))
+    await B.render(update, context, "\n".join(lines),
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_drafts(B, update, context, notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    mine = {c["id"] for c in accessible_channels(B, uid)}
+    drafts = [d for d in B.store.list("shared_drafts")
+              if d.get("channel_doc") in mine
+              and d.get("status") == "pending"]
+    lines = [_t(B, lang,
+                "مسودات مشتركة للطاقم: أي عضو طاقم يقترح "
+                "مسودة، ولا تنشر إلا باعتماد المسؤول.",
+                "Shared staff drafts: any staff member proposes, "
+                "nothing publishes without manager approval."), ""]
+    rows = []
+    for draft in drafts[:10]:
+        ch = canonical_channel(B, draft.get("channel_doc"))
+        lines.append(f"- {ch.get('title') if ch else ''} | "
+                     f"{str(draft.get('text') or '')[:80]}")
+        if ch and channel_can(B, ch, uid, "manage_channels"):
+            rows.append([
+                _btn(_t(B, lang, "اعتماد ونشر", "Approve and publish"),
+                     f"jb:draft_approve:{draft['id']}"),
+                _btn(_t(B, lang, "رفض", "Reject"),
+                     f"jb:draft_reject:{draft['id']}")])
+    if not drafts:
+        lines.append(_t(B, lang, "لا مسودات بانتظار الاعتماد.",
+                        "No drafts awaiting approval."))
+    rows.append([_btn(_t(B, lang, "مسودة جديدة", "New draft"),
+                      "jb:draft_add")])
+    rows.append(_back(B, lang, "jb:hub"))
+    await B.render(update, context,
+                   (notice + "\n\n" if notice else "")
+                   + "\n".join(lines),
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+def best_posting_hours(posts):
+    """Average recorded views by Saudi hour; [] without real data."""
+    buckets = {}
+    for post in posts or []:
+        views = post.get("views")
+        when = core.parse_iso(post.get("published_at")
+                              or post.get("scheduled_at"))
+        if when is None or not str(views or "").isdigit():
+            continue
+        hour = (when.hour + 3) % 24
+        buckets.setdefault(hour, []).append(int(views))
+    ranked = sorted(
+        ((hour, sum(v) / len(v), len(v))
+         for hour, v in buckets.items()),
+        key=lambda x: x[1], reverse=True)
+    return ranked
+
+
+def compare_channels_rows(B, uid):
+    rows = []
+    for ch in own_channels(B, uid):
+        posts = channel_posts(B, ch)
+        rows.append({
+            "title": ch.get("title"),
+            "subscribers": ch.get("subscribers"),
+            "pending": sum(1 for p in posts
+                           if p.get("status") == "pending"),
+            "published": sum(1 for p in posts
+                             if p.get("status") == "published"),
+            "deleted": int(ch.get("moderated_count") or 0)
+            if str(ch.get("moderated_count") or "").isdigit() else 0})
+    return rows
 
 
 # ------------------------------------------------ inspect/restrict
@@ -3653,6 +5075,602 @@ async def on_callback_extra(B, update, context, data):
                 B.store.put("channels", ch["id"], ch)
         await on_callback_extra(B, update, context,
                                 f"jb:words:{arg}:{arg2}")
+
+
+    elif head == "word_packs":
+        ch = canonical_channel(B, arg)
+        if not _moderate_ok(B, ch, uid):
+            await show_hub(B, update, context)
+            return
+        active = set(_safe_list(ch.get("word_packs")))
+        rows = [[_btn(_t(B, lang, ar, en) + ": "
+                      + _t(B, lang, "مفعّلة" if key in active
+                           else "معطّلة",
+                           "On" if key in active else "Off"),
+                      f"jb:word_pack_toggle:{arg}:{key}")]
+                for key, (ar, en, _w) in WORD_PACKS.items()]
+        rows.append(_back(B, lang, f"jb:protect_adv:{arg}"))
+        await B.render(update, context, _t(
+            B, lang,
+            "حزم كلمات ممنوعة جاهزة يختارها صاحب المجموعة: سبام، "
+            "احتيال، ألفاظ. تفعيل الحزمة يضيف كلماتها لقائمتك، "
+            "وإيقافها يحذف كلماتها فقط.",
+            "Ready banned-word packs the group owner picks: spam, "
+            "scam, profanity. Enabling adds its words to your "
+            "list; disabling removes only its words."),
+            reply_markup=InlineKeyboardMarkup(rows))
+    elif head == "word_pack_toggle":
+        ch = canonical_channel(B, arg)
+        if _moderate_ok(B, ch, uid) and arg2 in WORD_PACKS:
+            ok, gate_msg = protection_gate(
+                B, ch.get("added_by"), "word_packs", ch)
+            if not ok:
+                await show_protect_adv(B, update, context, arg,
+                                       notice=gate_msg)
+                return
+            active = set(_safe_list(ch.get("word_packs")))
+            words = list(ch.get("banned_words") or [])
+            pack_words = WORD_PACKS[arg2][2]
+            if arg2 in active:
+                active.discard(arg2)
+                words = [w for w in words if w not in pack_words]
+            else:
+                active.add(arg2)
+                words += [w for w in pack_words if w not in words]
+                ch["protection_on"] = True
+            ch["word_packs"] = sorted(active)
+            ch["banned_words"] = words[-200:]
+            B.store.put("channels", ch["id"], ch)
+            await on_callback(B, update, context,
+                              f"jb:word_packs:{arg}")
+        else:
+            await show_hub(B, update, context)
+    elif head == "readonly_set":
+        ch = canonical_channel(B, arg)
+        if not _moderate_ok(B, ch, uid):
+            await show_hub(B, update, context)
+            return
+        context.user_data.update({"state": "jb_readonly",
+                                  "jb_channel": arg})
+        await B.render(update, context, _t(
+            B, lang,
+            "اكتب ساعة البدء والانتهاء بتوقيت السعودية، مثل: "
+            "23 7 لقفل الكلام من 11 مساءً إلى 7 صباحًا يوميًا. "
+            "اكتب 0 0 للإلغاء.",
+            "Write start and end hour Saudi time, e.g. 23 7 to "
+            "lock speaking 11pm-7am daily. Write 0 0 to cancel."),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, f"jb:protect_adv:{arg}")]))
+    elif head == "raid_on":
+        ch = canonical_channel(B, arg)
+        if _moderate_ok(B, ch, uid):
+            ch["raid_mode"] = True
+            ch["protection_on"] = True
+            B.store.put("channels", ch["id"], ch)
+            await _send(B, context.bot, update.effective_chat.id,
+                        _t(B, lang,
+                           "فعّلت وضع الهجوم. فكّه من /protection "
+                           "متى هدأت المجموعة.",
+                           "Raid mode on. Lift it from /protection "
+                           "when the group calms down."))
+        else:
+            await show_hub(B, update, context)
+
+    elif head == "dashboard_pick":
+        await show_dashboard(B, update, context)
+    elif head == "dashboard":
+        await show_dashboard(B, update, context, arg)
+    elif head == "calendar":
+        await show_calendar(B, update, context, arg)
+    elif head == "archive":
+        await show_archive(B, update, context, arg)
+    elif head == "archive_search":
+        context.user_data.update({"state": "jb_archive_search",
+                                  "jb_channel": arg})
+        await B.render(update, context, _t(
+            B, lang, "اكتب كلمة البحث في أرشيف المنشورات.",
+            "Write a search word for the post archive."),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, f"jb:archive:{arg}")]))
+    elif head in ("archive_repost", "archive_edit"):
+        post = B.store.get("posts", arg)
+        ch = canonical_channel(B, post.get("channel_doc")) if post \
+            else None
+        if not post or not ch or not channel_can(
+                B, ch, uid, "schedule"):
+            await show_hub(B, update, context)
+            return
+        if head == "archive_edit":
+            context.user_data.update({"state": "jb_archive_edit",
+                                      "jb_post": arg})
+            await B.render(update, context, _t(
+                B, lang,
+                "اكتب النص الجديد للمنشور. ينشأ منشور مجدول "
+                "جديد غدًا بنفس الوقت، والأصلي يبقى.",
+                "Write the new text. A new post is scheduled "
+                "tomorrow at the same time; the original stays."),
+                reply_markup=InlineKeyboardMarkup(
+                    [_back(B, lang, f"jb:archive:{ch['id']}")]))
+            return
+        import uuid as _uuid
+        when = datetime.now(timezone.utc) + timedelta(days=1)
+        new_post = dict(post)
+        new_post.update({
+            "id": _uuid.uuid4().hex, "status": "pending",
+            "scheduled_at": core.iso(when), "created_by": uid,
+            "attempts": 0, "next_retry_at": None})
+        B.store.put("posts", new_post["id"], new_post)
+        await show_archive(B, update, context, ch["id"])
+    elif head == "copy_settings":
+        ch = canonical_channel(B, arg)
+        if not ch or not channel_can(B, ch, uid, "manage_channels"):
+            await show_hub(B, update, context)
+            return
+        targets = [c for c in own_channels(B, uid)
+                   if c["id"] != arg]
+        rows = [[_btn(c.get("title") or "قناة",
+                      f"jb:copy_preview:{arg}:{c['id']}")]
+                for c in targets]
+        rows.append(_back(B, lang, f"jb:dashboard:{arg}"))
+        await B.render(update, context, _t(
+            B, lang,
+            "اختر القناة الهدف لنسخ إعدادات الحماية والقوالب "
+            "والطاقم إليها. تظهر معاينة وتأكيد قبل أي تغيير، "
+            "وإعدادات الهدف الحالية تُستبدل.",
+            "Pick the target channel to copy protection, "
+            "template and staff settings to. Preview and "
+            "confirmation come first; target settings are "
+            "replaced."),
+            reply_markup=InlineKeyboardMarkup(rows))
+    elif head == "copy_preview":
+        src = canonical_channel(B, arg)
+        dst = canonical_channel(B, arg2)
+        if not src or not dst or src.get("added_by") != uid \
+                or dst.get("added_by") != uid:
+            await show_hub(B, update, context)
+            return
+        rows = [[_btn(_t(B, lang, "تأكيد النسخ", "Confirm copy"),
+                      f"jb:copy_do:{arg}:{arg2}")],
+                [_btn(_t(B, lang, "إلغاء", "Cancel"),
+                      f"jb:dashboard:{arg}")]]
+        await B.render(update, context, _t(
+            B, lang,
+            f"معاينة: نسخ إعدادات {src.get('title')} إلى "
+            f"{dst.get('title')}: حماية وقوالب وطاقم "
+            f"({len(staff_of(src))} عضوًا). منشورات الهدف "
+            "ومشتركوه لا يتأثرون.",
+            f"Preview: copy {src.get('title')} settings to "
+            f"{dst.get('title')}: protection, templates and "
+            f"staff ({len(staff_of(src))} members). Target "
+            "posts and subscribers are untouched."),
+            reply_markup=InlineKeyboardMarkup(rows))
+    elif head == "copy_do":
+        src = canonical_channel(B, arg)
+        dst = canonical_channel(B, arg2)
+        if not src or not dst or src.get("added_by") != uid \
+                or dst.get("added_by") != uid:
+            await show_hub(B, update, context)
+            return
+        for key in COPYABLE_SETTINGS:
+            if key in src:
+                dst[key] = src[key]
+        dst["staff"] = [dict(e) for e in staff_of(src)
+                        if core.safe_int(e.get("user_id"))
+                        != core.safe_int(dst.get("added_by"))]
+        dst["protection_on"] = bool(src.get("protection_on"))
+        B.store.put("channels", dst["id"], dst)
+        await log_staff_notify(B, context.bot, dst, uid,
+                               "نسخ إعدادات",
+                               f"من {src.get('title')}")
+        await show_dashboard(B, update, context, dst["id"],
+                             notice=_t(B, lang, "نُسخت الإعدادات.",
+                                       "Settings copied."))
+    elif head == "export_channel":
+        ch = canonical_channel(B, arg)
+        if not ch or ch.get("added_by") != uid:
+            await show_hub(B, update, context)
+            return
+        import io, json as _json
+        safe = {k: v for k, v in ch.items()
+                if not any(x in k.lower() for x in
+                           ("token", "secret", "key", "password"))}
+        payload = {"channel": safe,
+                   "posts": channel_posts(B, ch),
+                   "protection_log": [
+                       d for d in B.store.list("protection_log")
+                       if d.get("channel_doc") == ch["id"]],
+                   "exported_at": _now()}
+        try:
+            await context.bot.send_document(
+                update.effective_chat.id,
+                io.BytesIO(_json.dumps(
+                    payload, ensure_ascii=False, indent=1,
+                    default=str).encode()),
+                filename="channel-export.json")
+        except TelegramError:
+            pass
+        await show_dashboard(B, update, context, arg)
+    elif head == "smart_alerts_toggle":
+        ch = canonical_channel(B, arg)
+        if ch and channel_can(B, ch, uid, "manage_channels"):
+            ch["smart_alerts"] = not ch.get("smart_alerts")
+            B.store.put("channels", ch["id"], ch)
+            await show_dashboard(B, update, context, arg)
+        else:
+            await show_hub(B, update, context)
+    elif head == "drafts":
+        await show_drafts(B, update, context)
+    elif head == "draft_add":
+        context.user_data["state"] = "jb_draft_add"
+        await B.render(update, context, _t(
+            B, lang,
+            "اكتب نص المسودة المشتركة. تصل مسؤول قناتك "
+            "للاعتماد قبل النشر.",
+            "Write the shared draft text. It goes to your "
+            "channel manager for approval before publishing."),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, "jb:drafts")]))
+    elif head in ("draft_approve", "draft_reject"):
+        draft = B.store.get("shared_drafts", arg)
+        ch = canonical_channel(B, draft.get("channel_doc")) \
+            if draft else None
+        if not draft or not ch or not channel_can(
+                B, ch, uid, "manage_channels"):
+            await show_hub(B, update, context)
+            return
+        if head == "draft_approve":
+            import uuid as _uuid
+            post = {"id": _uuid.uuid4().hex,
+                    "channel_doc": ch["id"],
+                    "chat_id": ch.get("chat_id"),
+                    "text": draft.get("text") or "",
+                    "status": "pending",
+                    "scheduled_at": core.iso(
+                        datetime.now(timezone.utc)
+                        + timedelta(minutes=5)),
+                    "created_by": draft.get("created_by"),
+                    "attempts": 0}
+            B.store.put("posts", post["id"], post)
+            draft["status"] = "approved"
+        else:
+            draft["status"] = "rejected"
+        draft["decided_by"] = uid
+        B.store.put("shared_drafts", draft["id"], draft)
+        await show_drafts(B, update, context)
+
+    elif head == "compare_channels":
+        rows_data = compare_channels_rows(B, uid)
+        lines = [_t(B, lang, "مقارنة قنواتك في جدول واحد",
+                    "Your channels compared in one table"), "",
+                 _t(B, lang,
+                    "القناة | مشتركون | مجدول | منشور | محذوف حماية",
+                    "Channel | subscribers | scheduled | "
+                    "published | protection deletions")]
+        for r in rows_data:
+            lines.append(f"{r['title']} | {r['subscribers'] or '-'} "
+                         f"| {r['pending']} | {r['published']} "
+                         f"| {r['deleted']}")
+        if not rows_data:
+            lines.append(_t(B, lang, "لا قنوات بعد.",
+                            "No channels yet."))
+        await B.render(update, context, "\n".join(lines),
+                       reply_markup=InlineKeyboardMarkup(
+                           [_back(B, lang, "jb:hub")]))
+    elif head == "best_time":
+        ch = canonical_channel(B, arg)
+        if not ch or channel_rank(B, ch, uid) is None:
+            await show_hub(B, update, context)
+            return
+        ranked = best_posting_hours(channel_posts(B, ch))
+        if ranked:
+            lines = [_t(B, lang,
+                        "أفضل أوقات النشر من مشاهداتك الفعلية "
+                        "المسجلة بتوقيت السعودية:",
+                        "Best posting times from your recorded "
+                        "views, Saudi time:"), ""]
+            lines += [f"- {hour}:00 | متوسط {avg:.0f} مشاهدة "
+                      f"({count} منشورًا)"
+                      for hour, avg, count in ranked[:5]]
+        else:
+            lines = [_t(B, lang,
+                        "لا بيانات مشاهدات مسجلة بعد لهذه القناة، "
+                        "فلا أخترع وقتًا. سجّل مشاهدات منشوراتك "
+                        "من الإحصائيات ويرجع الحساب من بياناتك.",
+                        "No recorded views yet for this channel, "
+                        "so no invented time. Record post views "
+                        "in statistics and this uses your data.")]
+        await B.render(update, context, "\n".join(lines),
+                       reply_markup=InlineKeyboardMarkup(
+                           [_back(B, lang, f"jb:dashboard:{arg}")]))
+    elif head == "smart_repost":
+        ch = canonical_channel(B, arg)
+        if not ch or not channel_can(B, ch, uid, "schedule"):
+            await show_hub(B, update, context)
+            return
+        published = [p for p in channel_posts(B, ch)
+                     if p.get("status") == "published"
+                     and str(p.get("reactions") or "").isdigit()]
+        published.sort(key=lambda p: int(p["reactions"]),
+                       reverse=True)
+        if not published:
+            await show_dashboard(B, update, context, arg, notice=_t(
+                B, lang,
+                "لا منشور ناجح مسجل التفاعل بعد لإعادة نشره.",
+                "No successful post with recorded reactions yet."))
+            return
+        best = published[0]
+        context.user_data.update({"state": "jb_smart_repost",
+                                  "jb_post": best["id"]})
+        await B.render(update, context, _t(
+            B, lang,
+            "أنجح منشور مسجل:\n"
+            + str(best.get("text") or best.get("caption") or "")[:500]
+            + "\n\nاكتب صياغة جديدة له، أو اكتب «نفسه» "
+              "لإعادة نشره كما هو بعد أسبوع. القرار لك.",
+            "Your most successful recorded post:\n"
+            + str(best.get("text") or best.get("caption") or "")[:500]
+            + "\n\nWrite a fresh wording, or write \"same\" to "
+              "repost as-is in a week. Your call."),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, f"jb:dashboard:{arg}")]))
+    elif head == "monthly_goal":
+        ch = canonical_channel(B, arg)
+        if not ch or not channel_can(B, ch, uid, "manage_channels"):
+            await show_hub(B, update, context)
+            return
+        context.user_data.update({"state": "jb_monthly_goal",
+                                  "jb_channel": arg})
+        await B.render(update, context, _t(
+            B, lang,
+            "اكتب هدف المنشورات ثم المشتركين شهريًا، مثل: "
+            "30 1000. اكتب 0 0 للإلغاء. التقدم يظهر في لوحة "
+            "القناة.",
+            "Write monthly post then subscriber goal, e.g. "
+            "30 1000. Write 0 0 to cancel. Progress shows on "
+            "the dashboard."),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, f"jb:dashboard:{arg}")]))
+    elif head in ("weekly_backup_toggle", "silence_toggle"):
+        ch = canonical_channel(B, arg)
+        if ch and channel_can(B, ch, uid, "manage_channels"):
+            key = ("weekly_backup" if head == "weekly_backup_toggle"
+                   else "silence_alert")
+            ch[key] = not ch.get(key)
+            B.store.put("channels", ch["id"], ch)
+            await show_dashboard(B, update, context, arg)
+        else:
+            await show_hub(B, update, context)
+
+    elif head == "adjust_cycle":
+        ch = canonical_channel(B, arg)
+        cycles = {"mass_mention_threshold": [3, 5, 10, 20],
+                  "new_hourly_value": [3, 5, 10, 20],
+                  "image_scan_cap": [5, 10, 20, 50]}
+        if _moderate_ok(B, ch, uid) and arg2 in cycles:
+            values = cycles[arg2]
+            current = _penalty_int(ch.get(arg2), values[1], 1, 200)
+            nxt = values[(values.index(current) + 1) % len(values)] \
+                if current in values else values[1]
+            ch[arg2] = nxt
+            B.store.put("channels", ch["id"], ch)
+            await show_protect_adv(B, update, context, arg)
+        else:
+            await show_hub(B, update, context)
+    elif head == "protect_adv":
+        await show_protect_adv(B, update, context, arg)
+    elif head == "sticker_cycle":
+        ch = canonical_channel(B, arg)
+        if _moderate_ok(B, ch, uid):
+            order = ["off", "all", "packs"]
+            cur = ch.get("sticker_lock") or "off"
+            nxt = order[(order.index(cur) + 1) % 3] \
+                if cur in order else "off"
+            if nxt != "off":
+                ok, gate_msg = protection_gate(
+                    B, ch.get("added_by"), "sticker_lock", ch)
+                if not ok:
+                    await show_protect_adv(B, update, context, arg,
+                                           notice=gate_msg)
+                    return
+                ch["protection_on"] = True
+            ch["sticker_lock"] = nxt
+            B.store.put("channels", ch["id"], ch)
+            await show_protect_adv(B, update, context, arg)
+        else:
+            await show_hub(B, update, context)
+    elif head == "sticker_packs":
+        ch = canonical_channel(B, arg)
+        if not _moderate_ok(B, ch, uid):
+            await show_hub(B, update, context)
+            return
+        context.user_data.update({"state": "jb_sticker_packs",
+                                  "jb_channel": arg})
+        packs = ", ".join(_safe_list(ch.get("banned_sticker_packs")))
+        await B.render(update, context, _t(
+            B, lang,
+            "اكتب أسماء حزم الملصقات الممنوعة مفصولة بفواصل. "
+            f"الحالية: {packs or 'لا شيء'}",
+            "Write banned sticker pack names separated by commas. "
+            f"Current: {packs or 'none'}"),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, f"jb:protect_adv:{arg}")]))
+    elif head == "media_lock_cycle":
+        ch = canonical_channel(B, arg)
+        if _moderate_ok(B, ch, uid):
+            ok, gate_msg = protection_gate(
+                B, ch.get("added_by"), "media_lock_timed", ch)
+            if not ok:
+                await show_protect_adv(B, update, context, arg,
+                                       notice=gate_msg)
+                return
+            until = core.parse_iso(ch.get("media_lock_until"))
+            now = datetime.now(timezone.utc)
+            if until and until > now + timedelta(hours=12):
+                ch["media_lock_until"] = None
+                note = _t(B, lang, "فككت قفل الوسائط المؤقت.",
+                          "Timed media lock lifted.")
+            else:
+                hours = 24 if until and until > now + timedelta(
+                    hours=3) else 6 if until and until > now else 1
+                ch["media_lock_until"] = core.iso(
+                    now + timedelta(hours=hours))
+                ch["protection_on"] = True
+                note = _t(B, lang,
+                          f"قفلت الوسائط {hours} ساعة. اضغط مرة "
+                          "أخرى لتمديده، ومرة بعد 24 لفكه.",
+                          f"Media locked for {hours}h. Tap again "
+                          "to extend, again after 24h to lift.")
+            B.store.put("channels", ch["id"], ch)
+            await show_protect_adv(B, update, context, arg,
+                                   notice=note)
+        else:
+            await show_hub(B, update, context)
+    elif head == "temp_exempt":
+        ch = canonical_channel(B, arg)
+        if not _moderate_ok(B, ch, uid):
+            await show_hub(B, update, context)
+            return
+        context.user_data.update({"state": "jb_temp_exempt",
+                                  "jb_channel": arg})
+        await B.render(update, context, _t(
+            B, lang,
+            "اكتب رقم حساب العضو ثم عدد ساعات الإعفاء، مثل: "
+            "123456 24. الإعفاء من الحماية والعقوبة مدة محددة، "
+            "والقائمة السوداء تسري.",
+            "Write member ID then exemption hours, e.g. 123456 "
+            "24. Exempt from protection and penalties for that "
+            "period; blacklist still applies."),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, f"jb:protect_adv:{arg}")]))
+    elif head == "prot_log":
+        await show_prot_log(B, update, context, arg)
+    elif head == "prot_export":
+        ch = canonical_channel(B, arg)
+        if not _moderate_ok(B, ch, uid):
+            await show_hub(B, update, context)
+            return
+        logs = [d for d in B.store.list("protection_log")
+                if d.get("channel_doc") == ch["id"]]
+        logs.sort(key=lambda d: d.get("at") or "")
+        text = "\n".join(
+            f"{d.get('at')} | {d.get('action')} | "
+            f"{d.get('user_id')} | {d.get('reason')}"
+            for d in logs[-1000:]) or "empty"
+        import io
+        try:
+            await context.bot.send_document(
+                update.effective_chat.id,
+                io.BytesIO(text.encode()),
+                filename="protection-log.txt")
+        except TelegramError:
+            await _send(B, context.bot, update.effective_chat.id,
+                        text[:3500])
+        await show_prot_log(B, update, context, arg)
+    elif head == "verify_join":
+        # arg = channel id, arg2 = user id who must tap themselves
+        ch = canonical_channel(B, arg)
+        if ch and str(uid) == str(arg2):
+            try:
+                await context.bot.restrict_chat_member(
+                    ch.get("discussion_group_id"), uid,
+                    permissions=ChatPermissions(
+                        can_send_messages=True,
+                        can_send_media_messages=True,
+                        can_send_other_messages=True,
+                        can_add_web_page_previews=True))
+            except TelegramError:
+                pass
+            await _send(B, context.bot, update.effective_chat.id,
+                        _t(B, lang, "تم التحقق، تقدر تتكلم الآن.",
+                           "Verified, you can speak now."))
+        else:
+            await _send(B, context.bot, update.effective_chat.id,
+                        _t(B, lang,
+                           "زر التحقق يضغطه العضو الجديد بنفسه.",
+                           "The new member taps verify themselves."))
+    elif head == "quarantine_cycle":
+        ch = canonical_channel(B, arg)
+        if _moderate_ok(B, ch, uid):
+            order = list(QUARANTINE_MODES)
+            nxt = order[(order.index(quarantine_mode(ch)) + 1)
+                        % len(order)]
+            if nxt != "off":
+                ok, gate_msg = protection_gate(
+                    B, ch.get("added_by"), "quarantine_mode", ch)
+                if not ok:
+                    await show_protect(B, update, context, ch["id"],
+                                       notice=gate_msg)
+                    return
+                ch["protection_on"] = True
+            ch["quarantine_mode"] = nxt
+            B.store.put("channels", ch["id"], ch)
+            await show_protect(B, update, context, ch["id"])
+        else:
+            await show_hub(B, update, context)
+    elif head == "image_ad":
+        await show_image_ad(B, update, context, arg)
+    elif head == "image_ad_set":
+        ch = canonical_channel(B, arg)
+        if not _moderate_ok(B, ch, uid):
+            await show_hub(B, update, context)
+            return
+        if arg2 == "auto":
+            await show_image_ad_confirm(B, update, context, arg)
+            return
+        mode = {"off": "off", "alert": "alert",
+                "auto_confirmed": "auto"}.get(arg2)
+        if mode is None:
+            await show_image_ad(B, update, context, arg)
+            return
+        if mode == "auto" and not _penalty_owner_ok(B, ch, uid):
+            await show_image_ad(B, update, context, arg, notice=_t(
+                B, lang, "الحذف التلقائي يفعّله صاحب المجموعة وحده.",
+                "Only the group owner enables auto-delete."))
+            return
+        if mode != "off":
+            ok, gate_msg = protection_gate(
+                B, ch.get("added_by"), "image_ad_mode", ch)
+            if not ok:
+                await show_image_ad(B, update, context, arg,
+                                    notice=gate_msg)
+                return
+            ch["protection_on"] = True
+        ch["image_ad_mode"] = mode
+        B.store.put("channels", ch["id"], ch)
+        await log_staff_notify(B, context.bot, ch, uid,
+                               "حماية النقاش",
+                               f"صور إعلانية: {mode}")
+        await show_image_ad(B, update, context, arg)
+    elif head == "trusted":
+        await show_trusted(B, update, context, arg)
+    elif head == "trusted_add":
+        if not _moderate_ok(B, canonical_channel(B, arg), uid):
+            await show_hub(B, update, context)
+            return
+        context.user_data.update({"state": "jb_trusted_add",
+                                  "jb_channel": arg})
+        await B.render(update, context, _t(
+            B, lang,
+            "اكتب رقم حساب العضو الموثوق أو يوزره مثل @name.",
+            "Write the trusted member numeric ID or @username."),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, f"jb:trusted:{arg}")]))
+    elif head == "trusted_del":
+        ch = canonical_channel(B, arg)
+        index = int(arg2) if arg2.isdigit() else -1
+        if _moderate_ok(B, ch, uid):
+            entries = trusted_members(ch)
+            if 0 <= index < len(entries):
+                entries.pop(index)
+                ch["trusted_members"] = entries
+                B.store.put("channels", ch["id"], ch)
+            await show_trusted(B, update, context, arg)
+        else:
+            await show_hub(B, update, context)
+    elif head == "image_log":
+        await show_image_log(B, update, context, arg)
+    elif head in ("img_del", "img_keep", "img_exempt"):
+        await handle_image_decision(B, update, context, head, arg)
     elif head == "penalty":
         await show_penalty(B, update, context, arg)
     elif head in ("penalty_toggle", "penalty_cycle", "penalty_set"):
@@ -3968,6 +5986,121 @@ async def periodic_checks(B, app):
             await weekly_meeting_report(B, app, uid)
             await best_repost_preview(B, app, uid)
             await engagement_drop_check(B, app, uid)
+    # Daily protection summary to the group owner (opt-in).
+    for ch in canonical_channels(B):
+        if not ch.get("daily_summary"):
+            continue
+        day = ch.get("prot_day")
+        if not day or day == _today_key(now):
+            continue
+        deleted = int(ch.get("prot_deleted_today") or 0) \
+            if str(ch.get("prot_deleted_today") or "").isdigit() else 0
+        penalized = int(ch.get("prot_penalized_today") or 0) \
+            if str(ch.get("prot_penalized_today") or "").isdigit() else 0
+        if ch.get("prot_summary_sent_day") != day \
+                and (deleted or penalized):
+            lang = B.user_language(ch.get("added_by"))
+            await _send(B, app.bot, ch.get("added_by"), _t(
+                B, lang,
+                f"ملخص حماية {ch.get('title')} ليوم {day}: "
+                f"حُذفت {deleted} رسالة مخالفة، وعوقب "
+                f"{penalized} عضوًا بالتقييد أو الحظر.",
+                f"Protection summary for {ch.get('title')} on "
+                f"{day}: {deleted} violating messages deleted, "
+                f"{penalized} members restricted or banned."))
+            ch["prot_summary_sent_day"] = day
+        ch["prot_day"] = _today_key(now)
+        for key in ("prot_deleted_today", "prot_penalized_today",
+                    "image_scans_today", "image_alerts_today"):
+            ch[key] = 0
+        B.store.put("channels", ch["id"], ch)
+    # Smart alerts: low content, engagement drop, outlier post.
+    for ch in canonical_channels(B):
+        if not ch.get("smart_alerts"):
+            continue
+        marker = f"smart_{ch['id']}_{_today_key(now)}"
+        if B.store.get("smart_alert_marks", marker):
+            continue
+        posts = channel_posts(B, ch)
+        pending = [p for p in posts if p.get("status") == "pending"]
+        published = [p for p in posts
+                     if p.get("status") == "published"]
+        reactions = [int(p.get("reactions") or 0) for p in published
+                     if str(p.get("reactions") or "").isdigit()]
+        notes = []
+        if len(pending) <= 2:
+            notes.append(f"المحتوى المجدول قرب ينفد: باقي "
+                         f"{len(pending)} منشورًا")
+        if len(reactions) >= 6:
+            recent = reactions[-3:]
+            older = reactions[:-3]
+            if older and sum(recent) / len(recent) < \
+                    0.5 * (sum(older) / len(older)):
+                notes.append("انخفاض تفاعل ملحوظ في آخر المنشورات")
+            avg = sum(reactions) / len(reactions)
+            if avg and max(reactions) > 3 * avg:
+                notes.append("منشور تجاوز المعتاد بثلاثة أضعاف")
+        if notes:
+            B.store.put("smart_alert_marks", marker,
+                        {"id": marker, "at": _now()})
+            await _send(B, app.bot, ch.get("added_by"),
+                        f"تنبيه ذكي لقناة {ch.get('title')}: "
+                        + "؛ ".join(notes) + ".")
+    # Weekly backup file + silence alert with archive suggestion.
+    for ch in canonical_channels(B):
+        if ch.get("weekly_backup"):
+            last = core.parse_iso(ch.get("weekly_backup_at"))
+            if not last or now - last >= timedelta(days=7):
+                import io, json as _json
+                safe = {k: v for k, v in ch.items()
+                        if not any(x in k.lower() for x in
+                                   ("token", "secret", "key",
+                                    "password"))}
+                payload = {"channel": safe,
+                           "posts": channel_posts(B, ch),
+                           "exported_at": _now()}
+                try:
+                    await app.bot.send_document(
+                        ch.get("added_by"),
+                        io.BytesIO(_json.dumps(
+                            payload, ensure_ascii=False,
+                            default=str).encode()),
+                        filename="channel-weekly-backup.json",
+                        caption=f"نسخة احتياطية أسبوعية لقناة "
+                                f"{ch.get('title')}")
+                    ch["weekly_backup_at"] = _now()
+                    B.store.put("channels", ch["id"], ch)
+                except Exception:
+                    pass
+        if ch.get("silence_alert"):
+            posts = channel_posts(B, ch)
+            published = [core.parse_iso(
+                p.get("published_at") or p.get("scheduled_at"))
+                for p in posts if p.get("status") == "published"]
+            published = [d for d in published if d]
+            pending = [p for p in posts
+                       if p.get("status") == "pending"]
+            marker = f"silence_{ch['id']}_{_today_key(now)}"
+            if published and not pending and \
+                    now - max(published) >= timedelta(days=3) \
+                    and not B.store.get("smart_alert_marks", marker):
+                B.store.put("smart_alert_marks", marker,
+                            {"id": marker, "at": _now()})
+                best = max(
+                    (p for p in posts
+                     if p.get("status") == "published"),
+                    key=lambda p: int(p["reactions"])
+                    if str(p.get("reactions") or "").isdigit() else 0,
+                    default=None)
+                suggestion = (
+                    f" اقتراح من أرشيفك: أعد نشر «"
+                    f"{str(best.get('text') or '')[:60]}» بصياغة "
+                    "جديدة من إعادة النشر الذكية."
+                    if best else "")
+                await _send(B, app.bot, ch.get("added_by"),
+                            f"تنبيه غياب نشر في {ch.get('title')}: "
+                            "لا منشورات مجدولة وآخر نشر قبل 3 أيام "
+                            "أو أكثر." + suggestion)
     # Task due reminders.
     for task in B.store.list("staff_tasks"):
         if task.get("status") == "open" \

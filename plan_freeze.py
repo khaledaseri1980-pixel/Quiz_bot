@@ -23,7 +23,14 @@ ADVANCED_PROTECTION_FIELDS = (
     "competitor_usernames", "forward_block", "forward_allow",
     "forward_strict", "link_strict", "auto_replies",
     "rate_limit_per_minute", "penalty_mode", "periodic_welcome",
-    "penalty_restrict", "penalty_ban")
+    "penalty_restrict", "penalty_ban", "raid_mode",
+    "disguised_links", "daily_summary", "quarantine_mode",
+    "image_ad_mode", "sticker_lock", "lock_animated",
+    "mass_mention_lock", "long_repeat_lock", "fake_watch",
+    "verify_on_join", "impersonation_watch", "media_lock_until",
+    "invite_lock", "hidden_link_lock", "new_hourly_limit",
+    "mass_join_alert", "repost_lock", "suspicious_warn",
+    "readonly_window")
 
 
 def _channel_key(ch):
@@ -148,6 +155,11 @@ def effective_protection(channel, owner_rank, first_protected=True):
         return ch
     for field in ADVANCED_PROTECTION_FIELDS:
         ch[field] = False if field != "penalty_mode" else "warn"
+    ch["image_ad_mode"] = "off"  # default-alert must not run free
+    ch["quarantine_mode"] = "off"
+    ch["sticker_lock"] = "off"
+    ch["media_lock_until"] = None
+    ch["readonly_window"] = None
     if not first_protected:
         # Free covers one discussion group; other groups keep
         # welcome and reports only.

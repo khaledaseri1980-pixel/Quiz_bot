@@ -98,7 +98,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-support-penalty-owner"
+BUILD_ID = "2027-01-01-protection-plus"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -6272,9 +6272,13 @@ FEATURE_CATEGORIES = [
      "مثال: «انشر قوانين قناتي»\n\n"
      "3. حماية مجموعة النقاش\n"
      "قفل الروابط والتوجيه والوسائط والتعليقات، كلمات ممنوعة، "
-     "سماح ومنع روابط وقنوات محددة، وكشف إعلانات وروابط مشبوهة "
-     "بعقوبات متدرجة تختارها. كلها اختيارية ومطفأة حتى تفعّلها، "
-     "والبوت لازم مشرف في المجموعة.\n"
+     "سماح ومنع روابط وقنوات محددة، وضع هجوم يقفل المجموعة "
+     "مؤقتًا، حجر حسابات جديدة، كشف روابط مختصرة ومموّهة، "
+     "أعضاء موثوقون مستثنون، ملخص يومي، وتنبيه صاحب المجموعة "
+     "عند الشك أن صورة إعلانية بلا حذف افتراضيًا، مع خيار حذف "
+     "تلقائي يفعّله بنفسه بعد تحذير أنه قد يحذف صورًا غير "
+     "إعلانية للاشتباه. عقوبات متدرجة تختارها، وكلها اختيارية "
+     "ومطفأة حتى تفعّلها، والبوت لازم مشرف في المجموعة.\n"
      "مثال: «حماية النقاش» أو «امنع رابط example.com»\n\n"
      "4. بلاغات وحظر عام\n"
      "بلاغ بالرد على الرسالة المخالفة يصل الطاقم، وحظر حساب من "
@@ -6306,9 +6310,12 @@ FEATURE_CATEGORIES = [
      "Example: \"publish channel rules\"\n\n"
      "3. Discussion protection\n"
      "Lock links, forwards, media and comments, banned words, "
-     "allow/block specific links and channels, ad and "
-     "suspicious-link detection with graduated penalties you "
-     "choose. All optional and off until you enable them; the "
+     "allow/block lists, raid mode, new-member quarantine, "
+     "disguised-link detection, trusted exemptions, daily "
+     "summary, and suspected-ad photo alerts with no deletion "
+     "by default plus owner opt-in auto-delete after a warning "
+     "it may delete non-ad photos it suspects. Graduated "
+     "penalties you choose; all optional and off until enabled, "
      "bot must be a group admin.\n"
      "Example: \"discussion protection\"\n\n"
      "4. Reports and global ban\n"

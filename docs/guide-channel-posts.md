@@ -911,3 +911,23 @@ Q: My balance finished mid-week? A: The bot tells you the exact reset time in yo
 ## 9. استطلاعات: وش الميزة اللي تبغونها؟
 
 قالب استطلاع ينشر في القناة: وش الميزة اللي تبغونها بعد؟ خيارات: حماية أقوى للنقاش / إحصائيات أعمق / جدولة أذكى / ردود تلقائية أكثر. النتيجة تعلن هنا، والأكثر طلبًا تدخل خطة التطوير.
+
+## تحديث 2027-01-01: حماية أقوى لمجموعة النقاش
+
+تحديث جديد في البوت.
+
+وش الجديد: وضع هجوم يقفل المجموعة مؤقتًا عند هجوم سبام، حجر حسابات جديدة عن الروابط، كشف روابط مختصرة ومموّهة، قائمة روابط مسموحة، منع إعادة التوجيه، ملخص حماية يومي، أعضاء موثوقون مستثنون، منع ملصقات ومتحركة ومنشن جماعي ورسائل طويلة مكررة، قفل وسائط مؤقت، كشف حسابات وهمية وتحقق عند الانضمام، تنبيه تقليد المشرف، كلمات ممنوعة بكل صورها، سجل حماية قابل للتصدير، وإعفاء مؤقت لعضو.
+
+الصور الإعلانية المشتبهة: الافتراضي تنبيه صاحب المجموعة أو قروب الدعم بلا حذف، وهو يقرر بزرَي حذف وإبقاء. الحذف التلقائي خيار يفعّله صاحب المجموعة بنفسه بعد تحذير صريح أنه قد يحذف صورًا غير إعلانية للاشتباه بها.
+
+وين تلقاها: /protection ثم حماية مجموعة النقاش.
+
+A stronger discussion protection update: raid mode, new-member quarantine, disguised-link detection, allow lists, forward lock, daily summary, trusted exemptions, sticker/animation/mass-mention/long-repeat locks, timed media lock, fake-account watch, verify on join, impersonation alerts, banned-word variants, exportable protection log, and temporary exemptions. Suspected ad photos alert the owner by default with no deletion; auto-delete is the owner's opt-in after an explicit warning.
+
+وحماية إضافية: منع روابط دعوة المجموعات والقنوات تحديدًا، كشف الروابط المخفية داخل النص والأزرار، حد رسائل العضو الجديد بالساعة، تنبيه انضمام جماعي مفاجئ مع اقتراح وضع الهجوم، حظر إعادة نشر رسالة محذوفة، حزم كلمات ممنوعة جاهزة للسبام والاحتيال والألفاظ، وضع قراءة فقط مجدول يوميًا، وخيار رد تحذيري تحت الرابط المشبوه بدل حذفه.
+
+More protection: invite-link lock, hidden-link detection in text and buttons, new-member hourly limit, mass-join alert suggesting raid mode, repost-of-deleted block, ready banned-word packs, scheduled daily read-only, and warn-under-suspicious-link instead of deleting.
+
+وإدارة قناة أوضح: لوحة قناة واحدة للمشتركين والمنشورات والحماية والطاقم، تقويم نشر شهري للأيام الفاضية والمزدحمة، نسخ إعدادات قناة لأخرى بمعاينة وتأكيد، أرشيف منشورات قابل للبحث وإعادة النشر والتعديل، مسودات طاقم باعتماد المسؤول، تنبيهات ذكية لانخفاض التفاعل والمنشور المتجاوز وقرب نفاد المحتوى، تصدير شامل لبيانات القناة، ومهام طاقم بموعد وتذكير.
+
+Clearer channel management: one dashboard, monthly publishing calendar, copy settings with preview, searchable post archive, staff drafts with manager approval, smart alerts, full channel export, and staff tasks with reminders.
