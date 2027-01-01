@@ -17,8 +17,8 @@ def callbacks(markup):
             if b.callback_data]
 
 
-EXPECTED = ["start", "features", "help", "terms", "privacy",
-            "settings", "language", "log", "stats", "plans", "myid"]
+EXPECTED = ["start", "features", "language", "plans", "help",
+            "settings", "stats", "log", "terms", "privacy", "myid"]
 
 
 def test_command_menu_entries_ar_en_no_emoji():
@@ -57,7 +57,8 @@ def test_setup_bot_commands_calls_set_my_commands():
     assert [c[0] for c in calls] == [None, "ar", "en"]
     assert all(c[1] == EXPECTED for c in calls)
     assert calls[0][2] == calls[1][2]
-    assert calls[2][2][3] == "Terms and Conditions"
+    assert calls[2][2][2] == "Change language"
+    assert calls[2][2][3] == "Subscription and plans"
 
 
 def test_every_menu_command_has_own_handler():

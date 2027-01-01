@@ -60,7 +60,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-media-library-preview"
+BUILD_ID = "2027-01-01-command-menu-order"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -14633,27 +14633,27 @@ BOT_COMMANDS = {
     "ar": [
         ("start", "القائمة الرئيسية"),
         ("features", "خصائص البوت مرتبة من الأقوى"),
+        ("language", "تغيير اللغة"),
+        ("plans", "الاشتراك والخطط"),
         ("help", "المساعدة وشرح الاستخدام"),
+        ("settings", "الإعدادات"),
+        ("stats", "الإحصائيات"),
+        ("log", "سجل النشر"),
         ("terms", "الشروط والأحكام"),
         ("privacy", "سياسة الخصوصية"),
-        ("settings", "الإعدادات"),
-        ("language", "تغيير اللغة"),
-        ("log", "سجل النشر"),
-        ("stats", "الإحصائيات"),
-        ("plans", "الاشتراك والخطط"),
         ("myid", "رقم حسابي"),
     ],
     "en": [
         ("start", "Main menu"),
         ("features", "Bot features, strongest first"),
+        ("language", "Change language"),
+        ("plans", "Subscription and plans"),
         ("help", "Help and how to use"),
+        ("settings", "Settings"),
+        ("stats", "Statistics"),
+        ("log", "Publishing log"),
         ("terms", "Terms and Conditions"),
         ("privacy", "Privacy Policy"),
-        ("settings", "Settings"),
-        ("language", "Change language"),
-        ("log", "Publishing log"),
-        ("stats", "Statistics"),
-        ("plans", "Subscription and plans"),
         ("myid", "My account ID"),
     ],
 }
