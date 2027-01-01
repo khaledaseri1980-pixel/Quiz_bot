@@ -33,6 +33,7 @@ from telegram.constants import ParseMode
 from telegram.error import RetryAfter, TelegramError
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler,
+                          MessageReactionHandler,
                           PreCheckoutQueryHandler, filters)
 from telegram.request import HTTPXRequest
 
@@ -52,7 +53,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-attack-simulation-fixes"
+BUILD_ID = "2027-01-01-channel-stats-tables"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -6921,6 +6922,64 @@ async def _direct_chat_received(update, context):
         await direct_ambiguous_options(update, context, text=text)
 
 
+_STATS_WORDS = ("إحصائيات", "احصائيات", "إحصائية", "احصائية",
+                "statistics", "stats")
+_ANALYZE_WORDS = ("حلل", "تحليل", "نصيحة", "انصح", "نصحني",
+                  "رأيك", "analyze", "analyse", "advice", "advise")
+
+
+def is_stats_request(text: str) -> bool:
+    """«هات إحصائيات قناتي» asks to SEE the numbers: open the
+    organized statistics screen (tables + chart), not a short
+    analysis paragraph. Analysis/advice stays a Gemini request."""
+    low = (text or "").lower()
+    return (any(w in low for w in _STATS_WORDS)
+            and not any(w in low for w in _ANALYZE_WORDS))
+
+
+async def show_stats_by_words(update, context, text: str,
+                              channel_name: str = ""):
+    """Open channel statistics from a spoken request. One channel
+    (or a named one) opens directly; several get picker buttons.
+    No Gemini call and no credit: this is the bot's own screen."""
+    uid = update.effective_user.id
+    lang = ai_reply_language(uid, context)
+    mine = channels_for(uid)
+    if not mine:
+        await render(update, context, tr(
+            lang,
+            "ما عندك قنوات بعد. أضف قناة من «القنوات» وبعدها "
+            "تظهر إحصائياتها هنا.",
+            "You have no channels yet. Add one from Channels and "
+            "its statistics will appear here."),
+            reply_markup=back_markup("home"))
+        return
+    wanted = (channel_name or "").strip().lower()
+    matches = [c for c in mine if wanted and (
+        wanted in (c.get("title") or "").lower()
+        or (c.get("title") or "").lower() in wanted)]
+    if not matches and not wanted:
+        low = (text or "").lower()
+        matches = [c for c in mine
+                   if (c.get("title") or "").strip()
+                   and (c.get("title") or "").strip().lower() in low]
+    if len(matches) == 1:
+        await show_channel_stats(update, context, matches[0]["id"])
+        return
+    if len(mine) == 1:
+        await show_channel_stats(update, context, mine[0]["id"])
+        return
+    rows = [[InlineKeyboardButton(
+        core.strip_emojis(c.get("title") or "قناة") or "قناة",
+        callback_data=f"ch_stats:{c['id']}")] for c in mine]
+    rows.append([InlineKeyboardButton(
+        tr(lang, "الرجوع", "Back"), callback_data="home")])
+    await render(update, context, tr(
+        lang, "إحصائيات أي قناة؟ اختر بزر:",
+        "Statistics for which channel? Pick one:"),
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
 async def ai_request_received(update, context, text: str):
     uid = update.effective_user.id
     request_text = (text or "").strip()
@@ -6934,6 +6993,9 @@ async def ai_request_received(update, context, text: str):
         link = next(w for w in request_text.split()
                     if "t.me/" in w)
         await ai_link_received(update, context, link)
+        return
+    if is_stats_request(request_text):
+        await show_stats_by_words(update, context, request_text)
         return
     if ai_assistant.is_forbidden_request(request_text):
         await show_ai(update, context, notice=tr(
@@ -7075,6 +7137,10 @@ async def ai_request_received(update, context, text: str):
         # (attack simulation 2027-01-01).
         ai_record_request(uid, credits=0, feature="clarify")
         await show_ai(update, context, notice=plan["message"])
+        return
+    if plan["action"] == "channel_stats":
+        await show_stats_by_words(update, context, request_text,
+                                  plan.get("channel_name") or "")
         return
     ai_record_request(uid, credits=cost, feature=plan["action"])
     if plan["action"] in ("analyze", "support", "comment_reply"):
@@ -8098,6 +8164,54 @@ async def show_channel_stats(update, context, ch_id: str):
         width = max(len(str(r[0])) for r in rows)
         return "\n".join(f"{str(a):<{width}} | {b}" for a, b in rows)
 
+    # Reactions/comments tracked from live updates since this
+    # feature shipped; Telegram gives bots no backfill for either.
+    reactions = [r for r in store.list("reactions")
+                 if r.get("chat_id") == ch.get("chat_id")]
+    reactions_total = sum(int(r.get("total") or 0) for r in reactions)
+    breakdown = {}
+    for r in reactions:
+        for emoji, count in (r.get("breakdown") or {}).items():
+            breakdown[emoji] = breakdown.get(emoji, 0) + int(count)
+    top_reacted = max(reactions, key=lambda r: int(r.get("total") or 0),
+                      default=None)
+    comments = [c for c in store.list("comments")
+                if c.get("chat_id") == ch.get("chat_id")]
+    comments_total = sum(int(c.get("count") or 0) for c in comments)
+    by_type = {}
+    for post in published:
+        kind = (post.get("content") or {}).get("type", "text")
+        by_type[kind] = by_type.get(kind, 0) + 1
+    type_labels = {"text": "نص", **MEDIA_TYPE_LABELS}
+    last_published = max(
+        (core.parse_iso(p.get("published_at")) for p in published),
+        default=None)
+    next_pending = min(
+        (core.parse_iso(p.get("scheduled_at")) for p in pending),
+        default=None)
+    week_total = sum(day_counts[-7:])
+    fortnight_total = sum(day_counts)
+    busiest = max(range(14), key=lambda i: day_counts[i]) \
+        if any(day_counts) else None
+    # Growth over the last 7/14 days from daily snapshots.
+    def growth_since(days_back):
+        if len(sub_history) < 2:
+            return None
+        cutoff = (core.now_tz(user_timezone(uid))
+                  - timedelta(days=days_back)).strftime("%Y-%m-%d")
+        past = [h for h in history
+                if isinstance(h.get("subscribers"), int)
+                and h.get("date", "") <= cutoff]
+        if not past:
+            return None
+        return sub_history[-1] - past[-1]["subscribers"]
+    growth7, growth14 = growth_since(7), growth_since(14)
+    suggested_hour = best_hour if len(published) >= 5 else 20
+
+    def fmt_when(when):
+        return (core.format_dt(core.iso(when), user_timezone(uid))
+                if when else "لا يوجد")
+
     summary = table([
         ("المشتركون الآن",
          subscribers if subscribers is not None else "غير متاح"),
@@ -8105,21 +8219,70 @@ async def show_channel_stats(update, context, ch_id: str):
          f"{growth:+d} منذ {history[0]['date']}"
          if growth is not None
          else "يبدأ التسجيل من اليوم، يظهر بعد ثاني قياس"),
+        ("النمو آخر 7 أيام",
+         f"{growth7:+d}" if growth7 is not None
+         else "ما فيه قياس قبل أسبوع بعد"),
+        ("النمو آخر 14 يومًا",
+         f"{growth14:+d}" if growth14 is not None
+         else "ما فيه قياس قبل أسبوعين بعد"),
         ("منشورات منشورة", len(published)),
         ("منشورات مجدولة", len(pending)),
         ("منشورات فاشلة", len(failed)),
+        ("نسبة نجاح النشر",
+         _success_rate(len(published), len(failed))),
+        ("آخر نشر", fmt_when(last_published)),
+        ("أقرب منشور قادم", fmt_when(next_pending)),
+        ("حالة القناة",
+         "موقوفة مؤقتًا" if ch.get("paused") else "شغالة"),
+    ])
+    activity = table([
+        ("منشورات آخر 7 أيام", week_total),
+        ("منشورات آخر 14 يومًا", fortnight_total),
+        ("متوسط النشر اليومي (14 يومًا)",
+         f"{fortnight_total / 14:.1f}"),
+        ("أنشط يوم",
+         f"{days[busiest].strftime('%d-%m')} "
+         f"({day_counts[busiest]} منشور)"
+         if busiest is not None else "ما فيه نشر بعد"),
         ("أكثر ساعة نشرًا",
          f"{best_hour}:00" if best_hour is not None
          else "ما فيه بيانات بعد"),
+        ("أفضل وقت مقترح",
+         f"{suggested_hour}:00"
+         + ("" if len(published) >= 5
+            else " (اقتراح عام، بياناتك قليلة)")),
     ])
+    types_table = table([
+        (type_labels.get(kind, kind), count)
+        for kind, count in sorted(by_type.items(),
+                                  key=lambda kv: -kv[1])])
+    engagement = table([
+        ("التفاعلات المرصودة", reactions_total),
+        ("أكثر منشور تفاعلًا",
+         f"{int(top_reacted.get('total') or 0)} تفاعل"
+         if top_reacted and int(top_reacted.get("total") or 0)
+         else "ما رُصدت تفاعلات بعد"),
+        ("التعليقات المرصودة", comments_total),
+    ])
+    if breakdown:
+        engagement += "\n" + table([
+            (emoji, count) for emoji, count in
+            sorted(breakdown.items(), key=lambda kv: -kv[1])[:8]])
     week = table([(d.strftime("%d-%m"), c)
                   for d, c in zip(days[-7:], day_counts[-7:])])
+    fortnight = table([(d.strftime("%d-%m"), c)
+                       for d, c in zip(days, day_counts)])
     top_hours = sorted(range(24), key=lambda h: -by_hour[h])[:5]
     hours_table = table([(f"{h:02d}:00", by_hour[h])
                          for h in top_hours if by_hour[h]])
     lines = [f"إحصائيات قناة {ch.get('title')}", "",
              "الملخص", summary, "",
-             "المنشورات آخر 7 أيام", week]
+             "النشاط", activity]
+    if types_table:
+        lines += ["", "المنشورات حسب النوع", types_table]
+    lines += ["", "التفاعل", engagement, "",
+              "المنشورات آخر 7 أيام", week, "",
+              "المنشورات آخر 14 يومًا", fortnight]
     if hours_table:
         lines += ["", "أكثر ساعات النشر", hours_table]
     lines += ["",
@@ -8129,8 +8292,10 @@ async def show_channel_stats(update, context, ch_id: str):
               + "المنشورات آخر 14 يوم، ثم توزيع النشر على ساعات "
                 "اليوم. الأرقام فوق الأعمدة هي القيم الفعلية.",
               "",
-              "مشاهدات كل منشور وأفضل منشور بالتفاعل: تلجرام ما "
-              "يوفرها للبوت، فما أخترع أرقامًا."]
+              "المشاهدات: تلجرام ما يوفرها للبوت أبدًا، فما "
+              "أخترع أرقامًا. التفاعلات والتعليقات تُرصد من اليوم "
+              "فقط (التعليقات تحتاج البوت مشرفًا في مجموعة "
+              "النقاش)، وما قبلها ما يوصل للبوت."]
     try:
         chart = stats_chart.channel_chart(
             day_counts, day_labels, by_hour, sub_history)
@@ -8139,8 +8304,68 @@ async def show_channel_stats(update, context, ch_id: str):
             caption=f"إحصائيات {ch.get('title')}")
     except Exception:
         pass  # tables below still carry every number
-    await render(update, context, "\n".join(lines),
+    await render(update, context, "\n".join(lines)[:3500],
                  reply_markup=back_markup(f"ch:{ch_id}"), fresh=True)
+
+# --------------------------------- engagement tracking (reactions)
+async def on_message_reaction_count(update, context):
+    """Bot API sends aggregate reaction counts per channel post to
+    admin bots (message_reaction_count). Views are never sent.
+    Store the latest totals so channel statistics show real
+    engagement from today on; there is no backfill."""
+    rc = getattr(update, "message_reaction_count", None)
+    if rc is None:
+        return
+    breakdown, total = {}, 0
+    for item in getattr(rc, "reactions", None) or []:
+        count = int(getattr(item, "total_count", 0) or 0)
+        total += count
+        rtype = getattr(item, "type", None)
+        label = (getattr(rtype, "emoji", None)
+                 or ("مدفوع" if getattr(item, "is_paid", False)
+                     else "مخصص"))
+        breakdown[label] = breakdown.get(label, 0) + count
+    chat_id = rc.chat.id
+    doc_id = f"{chat_id}_{rc.message_id}"
+    store.put("reactions", doc_id, {
+        "id": doc_id, "chat_id": chat_id,
+        "message_id": rc.message_id, "total": total,
+        "breakdown": breakdown,
+        "updated_at": core.iso(datetime.now(timezone.utc))})
+    for post in store.list("posts"):
+        if post.get("channel_id") == chat_id \
+                and post.get("message_id") == rc.message_id:
+            post["reactions_total"] = total
+            store.put("posts", post["id"], post)
+            break
+
+
+def record_discussion_comment(msg) -> bool:
+    """Count a discussion-group comment on a channel post. Needs
+    the bot as admin in the linked discussion group; comments
+    before that never reach the bot. Returns True when counted."""
+    reply = getattr(msg, "reply_to_message", None)
+    if reply is None or getattr(msg, "is_automatic_forward", False):
+        return False
+    origin = getattr(reply, "forward_origin", None)
+    channel = getattr(origin, "chat", None) \
+        or getattr(reply, "sender_chat", None)
+    channel_msg_id = getattr(origin, "message_id", None) \
+        or getattr(reply, "message_id", None)
+    if channel is None or not channel_msg_id:
+        return False
+    if not getattr(reply, "is_automatic_forward", False) \
+            and origin is None:
+        return False
+    doc_id = f"{channel.id}_{channel_msg_id}"
+    doc = store.get("comments", doc_id) or {
+        "id": doc_id, "chat_id": channel.id,
+        "message_id": channel_msg_id, "count": 0}
+    doc["count"] = int(doc.get("count") or 0) + 1
+    doc["updated_at"] = core.iso(datetime.now(timezone.utc))
+    store.put("comments", doc_id, doc)
+    return True
+
 
 async def ai_link_received(update, context, url: str):
     uid = update.effective_user.id
@@ -10472,9 +10697,15 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def _on_message_inner(update: Update,
                             context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
     msg = update.message
-    if msg is None:
+    if msg is None or update.effective_user is None:
+        return
+    uid = update.effective_user.id
+    chat_type = getattr(getattr(msg, "chat", None), "type", "private")
+    if chat_type in ("group", "supergroup"):
+        record_discussion_comment(msg)
+        return
+    if chat_type != "private":
         return
     # Record (never reject) content updates: a newer message makes an
     # older queued Contact/Ads navigation tap stale, while album items
@@ -10998,7 +11229,8 @@ def main():
            .concurrent_updates(True)
            .build())
     register_handlers(app)
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling(drop_pending_updates=True,
+                    allowed_updates=Update.ALL_TYPES)
 
 
 async def on_error(update, context):
@@ -11113,6 +11345,10 @@ def register_handlers(app):
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT,
                                    on_successful_payment))
     app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageReactionHandler(
+        on_message_reaction_count,
+        message_reaction_types=(
+            MessageReactionHandler.MESSAGE_REACTION_COUNT_UPDATED)))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, on_message))
     app.add_error_handler(on_error)
 

@@ -87,7 +87,7 @@ def test_analysis_reply_stands_alone(tmp_path, monkeypatch):
                                     "عندك 8 مساءً."})
     ctx = make_context()
     asyncio.run(bot.ai_request_received(
-        make_update(), ctx, "شلون أداء قناتي؟ انطيني إحصائيات"))
+        make_update(), ctx, "شلون أداء قناتي؟ حلل إحصائياتي وانصحني"))
     text, markup = seen[-1]
     assert "أداء قناتك مستقر" in text
     # No assistant menu text or buttons appended after the answer.

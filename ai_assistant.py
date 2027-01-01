@@ -247,9 +247,16 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         "this caption. Base the caption on its current caption/text "
         "above; keep its meaning and add fitting hashtags when "
         "asked. delete_original false only if they want both.\n"
+        '- {"action":"channel_stats","channel_name":"optional"} '
+        "the user asks to SEE their channel statistics/numbers "
+        "(e.g. «هات إحصائيات قناتي», show my channel stats): the "
+        "bot opens its organized statistics screen with tables "
+        "and a chart. channel_name only if they named a channel.\n"
         '- {"action":"analyze","message":"advice"} analyse this '
         "user's own statistics and posting times/types and advise "
-        "improvements, in the user language.\n"
+        "improvements, in the user language. Only when they ask "
+        "for analysis/advice, not when they just ask to see the "
+        "statistics (that is channel_stats).\n"
         '- {"action":"support","message":"answer"} help using the '
         "bot or diagnose this user's own problem (e.g. why a post "
         "did not publish) from their statistics/logs above.\n"
@@ -519,7 +526,8 @@ def plan_cost(plan: dict) -> int:
 
 
 CONTENT_ACTIONS = ("create_post", "create_posts", "rewrite_post",
-                   "analyze", "recycle_post", "republish_last")
+                   "analyze", "channel_stats", "recycle_post",
+                   "republish_last")
 ALLOWED_ACTIONS = ALLOWED_ACTIONS + CONTENT_ACTIONS
 
 
@@ -538,6 +546,9 @@ def validate_content_action(action: dict, posts: list[dict],
     if kind == "analyze":
         return {"action": "analyze",
                 "message": _clean_text(action.get("message"), 3000)}
+    if kind == "channel_stats":
+        name = str(action.get("channel_name") or "").strip()[:120]
+        return {"action": "channel_stats", "channel_name": name}
     if kind == "create_post":
         plan = {"action": "create_post",
                 "text": _clean_text(action.get("text"))}
@@ -944,7 +955,8 @@ PLAN_FEATURES = {
               "batch_captions", "photo_publish", "republish_last"},
     "pro": {"create_posts", "translate_channel", "trend_ideas",
             "comment_reply", "recycle_post", "best_time",
-            "copy_schedule", "link_repost", "seasonal"},
+            "copy_schedule", "link_repost", "seasonal",
+            "channel_stats"},
 }
 PLAN_ORDER = ("free", "basic", "pro", "teams")
 

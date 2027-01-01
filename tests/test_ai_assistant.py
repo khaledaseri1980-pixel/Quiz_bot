@@ -317,7 +317,7 @@ def test_entry_points_direct_button_on_start(tmp_path, monkeypatch):
     assert ("ai", "المساعد الذكي") in bot.BOT_COMMANDS["ar"]
     # Back from the assistant screen returns home.
     assert bot.ai_menu("ar").inline_keyboard[-1][0].callback_data == "home"
-    assert bot.BUILD_ID == "2027-01-01-attack-simulation-fixes"
+    assert bot.BUILD_ID == "2027-01-01-channel-stats-tables"
     assert bot.BUILD_ID in bot.dev_status_text()
 
 
@@ -1179,3 +1179,95 @@ def test_quota_error_falls_back_then_records(monkeypatch):
     text = ai_assistant.last_error_text()
     assert "429" in text and "Quota exceeded" in text
     assert "gemini-3.5-flash-lite" in text
+
+
+def test_stats_by_words_opens_tables_not_paragraph(tmp_path,
+                                                    monkeypatch):
+    """Khaled: «هات إحصائيات قناتي» must open the organized
+    statistics screen (tables + chart), not a short analysis."""
+    posts = make_posts(3)
+    for i, post in enumerate(posts):
+        post["channel_doc"] = "ch1"
+        post["status"] = "published"
+        post["message_id"] = 100 + i
+        post["published_at"] = core.iso(
+            datetime.now(timezone.utc) - timedelta(days=i))
+    fresh, seen = setup_bot(tmp_path, monkeypatch, posts)
+    fresh.put("channels", "ch1", make_channel())
+    grant_plan(fresh, "pro")
+    fresh.put("reactions", "-1001_100", {
+        "id": "-1001_100", "chat_id": -1001, "message_id": 100,
+        "total": 42, "breakdown": {"\U0001F525": 30, "\u2764": 12}})
+    fresh.put("comments", "-1001_100", {
+        "id": "-1001_100", "chat_id": -1001, "message_id": 100,
+        "count": 7})
+    photos = []
+
+    class StatsBot:
+        async def send_photo(self, chat_id, photo=None, caption=None):
+            photos.append(photo.read())
+
+        async def get_chat_member_count(self, chat_id):
+            return 1500
+
+    ctx = make_context()
+    ctx.bot = StatsBot()
+    # No Gemini key in setup: the screen must open without it and
+    # without charging credit.
+    asyncio.run(bot.ai_request_received(
+        make_update(), ctx, "هات إحصائيات قناتي"))
+    text = seen[-1][0]
+    assert "إحصائيات قناة كهربيديا" in text
+    assert "الملخص" in text and "المشتركون الآن" in text
+    assert "1500" in text
+    assert "النشاط" in text and "آخر 14 يومًا" in text
+    assert "المنشورات حسب النوع" in text
+    assert "التفاعلات المرصودة" in text and "42" in text
+    assert "التعليقات المرصودة" in text
+    assert "المشاهدات: تلجرام ما يوفرها للبوت" in text
+    assert photos and photos[0].startswith(b"\x89PNG")
+    assert bot.ai_credits_used_month(UID) == 0
+    # Analysis stays a separate Gemini request.
+    assert bot.is_stats_request("هات إحصائيات قناتي")
+    assert not bot.is_stats_request("حلل إحصائياتي وانصحني")
+    plan = ai_assistant.validate_content_action(
+        {"action": "channel_stats", "channel_name": "كهربيديا"},
+        [], [], "Asia/Riyadh")
+    assert plan == {"action": "channel_stats",
+                    "channel_name": "كهربيديا"}
+    assert ai_assistant.feature_allowed("pro", "channel_stats")
+    assert not ai_assistant.feature_allowed("basic", "channel_stats")
+
+
+def test_reaction_and_comment_tracking(tmp_path, monkeypatch):
+    fresh, seen = setup_bot(tmp_path, monkeypatch, make_posts(1))
+    post = fresh.get("posts", "post_1")
+    post["message_id"] = 555
+    fresh.put("posts", "post_1", post)
+    rc = SimpleNamespace(
+        chat=SimpleNamespace(id=-1001), message_id=555,
+        reactions=[
+            SimpleNamespace(total_count=5, is_paid=False,
+                            type=SimpleNamespace(emoji="\U0001F525")),
+            SimpleNamespace(total_count=2, is_paid=True,
+                            type=SimpleNamespace(emoji=None))])
+    asyncio.run(bot.on_message_reaction_count(
+        SimpleNamespace(message_reaction_count=rc), make_context()))
+    doc = fresh.get("reactions", "-1001_555")
+    assert doc["total"] == 7
+    assert doc["breakdown"]["\U0001F525"] == 5
+    assert fresh.get("posts", "post_1")["reactions_total"] == 7
+
+    forwarded = SimpleNamespace(
+        message_id=900, is_automatic_forward=True,
+        sender_chat=SimpleNamespace(id=-1001),
+        forward_origin=SimpleNamespace(
+            chat=SimpleNamespace(id=-1001), message_id=555))
+    comment = SimpleNamespace(is_automatic_forward=False,
+                              reply_to_message=forwarded)
+    assert bot.record_discussion_comment(comment) is True
+    assert bot.record_discussion_comment(comment) is True
+    assert fresh.get("comments", "-1001_555")["count"] == 2
+    plain = SimpleNamespace(is_automatic_forward=False,
+                            reply_to_message=None)
+    assert bot.record_discussion_comment(plain) is False
