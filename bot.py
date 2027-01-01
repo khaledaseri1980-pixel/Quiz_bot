@@ -51,6 +51,7 @@ import limit_overflow
 import batch_cycles
 import plan_freeze
 import media_caption
+import word_nav
 import core
 from store import make_store
 
@@ -98,7 +99,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-owner-lists-audit"
+BUILD_ID = "2027-01-01-word-navigation"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -11287,6 +11288,147 @@ async def direct_ambiguous_options(update, context, text: str = "",
                  reply_markup=InlineKeyboardMarkup(rows))
 
 
+# ---------------------------------------------------- word navigation
+# Khaled 2027-01-01: «ابغى لما اقول لبوت زر يوجهني له مثلا قلت
+# المساعدة يوجهني للمساعدة او قلت الجدولة يوجهني لها أو قلت
+# قنواتي يطلع لي قنواتي». Typing a screen/button name opens it
+# directly: navigation only, no Gemini and no smart-request credit.
+# Permissions are exactly the button's: the same action_map as
+# on_callback, owner screens owner-only.
+_WORD_NAV_ACTIONS = {"channels": "view", "schedule": "schedule",
+                     "batch": "schedule", "media": "view",
+                     "templates": "view", "pending": "view",
+                     "stats": "view", "log": "view"}
+
+
+async def open_screen_by_word(update, context, key: str):
+    uid = update.effective_user.id
+    if key in ("owner", "devtools") and user_role(uid) != "owner":
+        await deny(update, context)
+        return
+    action = _WORD_NAV_ACTIONS.get(key)
+    if action and not allowed(uid, action):
+        await deny(update, context)
+        return
+    if key == "home":
+        await show_home(update, context)
+    elif key == "channels":
+        await show_channels(update, context)
+    elif key == "schedule":
+        await start_schedule(update, context)
+    elif key == "batch":
+        await start_batch(update, context)
+    elif key == "media":
+        await show_media(update, context)
+    elif key == "templates":
+        await show_templates(update, context)
+    elif key == "pending":
+        await show_pending(update, context)
+    elif key == "plans":
+        await show_plans(update, context)
+    elif key == "ads":
+        await show_contact(update, context, ads=True)
+    elif key == "ads_market":
+        mine = channels_for(uid)
+        lang = user_language(uid)
+        if not mine:
+            await render(update, context, tr(
+                lang,
+                "سوق الإعلانات يرتبط بقناة. ما عندك قنوات بعد؛ "
+                "أضف قناة أولًا.",
+                "The ad marketplace needs a channel. Add one "
+                "first."),
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton(
+                        tr(lang, "القنوات", "Channels"),
+                        callback_data="channels")],
+                    [InlineKeyboardButton(
+                        tr(lang, "الرجوع", "Back"),
+                        callback_data="home")]]))
+        elif len(mine) == 1:
+            await jabal_actions.on_callback(
+                bot_module(), update, context,
+                f"jb:ads_market:{mine[0]['id']}")
+        else:
+            rows = [[InlineKeyboardButton(
+                core.strip_emojis(c.get("title") or "قناة")
+                or "قناة",
+                callback_data=f"jb:ads_market:{c['id']}")]
+                for c in mine]
+            rows.append([InlineKeyboardButton(
+                tr(lang, "الرجوع", "Back"), callback_data="home")])
+            await render(update, context, tr(
+                lang, "سوق إعلانات أي قناة؟ اختر بزر:",
+                "Ad marketplace for which channel? Pick one:"),
+                reply_markup=InlineKeyboardMarkup(rows))
+    elif key == "ai":
+        await show_ai(update, context)
+    elif key == "help":
+        await show_help(update, context)
+    elif key == "features":
+        await show_features(update, context)
+    elif key == "settings":
+        await show_settings(update, context)
+    elif key == "language":
+        await show_language(update, context)
+    elif key == "terms":
+        await show_terms(update, context)
+    elif key == "privacy":
+        await show_privacy(update, context)
+    elif key == "stats":
+        await show_stats_by_words(update, context, "الإحصائيات")
+    elif key == "log":
+        await show_log(update, context)
+    elif key == "protection":
+        await jabal_actions.show_protection_home(
+            bot_module(), update, context)
+    elif key == "invite":
+        await show_invite(update, context)
+    elif key == "trash":
+        await show_trash(update, context)
+    elif key == "owner":
+        await show_owner_dashboard(update, context)
+    elif key == "devtools":
+        await show_devtools(update, context)
+
+
+async def try_word_navigation(update, context, text: str) -> bool:
+    """Open the named screen, or offer closest options as buttons.
+
+    Returns False when the text is not navigation, so the direct
+    request continues to the assistant exactly as before."""
+    key, candidates = word_nav.match(text)
+    if key:
+        await open_screen_by_word(update, context, key)
+        return True
+    if candidates:
+        uid = update.effective_user.id
+        lang = user_language(uid)
+        # Never offer a screen the user may not open.
+        visible_keys = [
+            k for k in candidates
+            if k not in ("owner", "devtools")
+            or user_role(uid) == "owner"]
+        if not visible_keys:
+            return False
+        if len(visible_keys) == 1:
+            await open_screen_by_word(update, context,
+                                      visible_keys[0])
+            return True
+        rows = [[InlineKeyboardButton(
+            tr(lang, word_nav.SCREENS[k][0],
+               word_nav.SCREENS[k][1]),
+            callback_data=f"wordnav:{k}")] for k in visible_keys]
+        rows.append([InlineKeyboardButton(
+            tr(lang, "الرجوع", "Back"), callback_data="home")])
+        await render(update, context, tr(
+            lang, "تقصد أي وحدة؟ اختر بزر:",
+            "Which one do you mean? Pick one:"),
+            reply_markup=InlineKeyboardMarkup(rows))
+        return True
+    return False
+
+
 async def direct_chat_received(update, context):
     """Free message outside any waiting state (direct request).
 
@@ -11330,6 +11472,11 @@ async def _direct_chat_received(update, context):
         await direct_ambiguous_options(update, context, text=text,
                                        greeting=True)
     elif text:
+        # Word navigation first: a bare screen/button name opens
+        # that screen directly, no Gemini and no credit. Anything
+        # else is a direct request exactly as before.
+        if await try_word_navigation(update, context, text):
+            return
         # Khaled: «خلي التواصل مباشرة مع جيماني». No local word
         # gate rejects a message: Gemini reads it and decides.
         # Security guards, confirmation and credit limits inside
@@ -18543,6 +18690,15 @@ async def _on_callback_inner(update: Update,
         await show_contact(update, context, ads=True)
     elif data == "home":
         await show_home(update, context)
+    elif data.startswith("wordnav:"):
+        # Ambiguous word-navigation choice; open_screen_by_word
+        # re-checks the same permissions as the button itself, and
+        # only known screen keys are accepted.
+        _key = data.split(":", 1)[1]
+        if _key in word_nav.SCREENS:
+            await open_screen_by_word(update, context, _key)
+        else:
+            await show_home(update, context)
     elif data == "channels":
         await show_channels(update, context)
     elif data == "ch_add":
