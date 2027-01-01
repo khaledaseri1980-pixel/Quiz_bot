@@ -98,7 +98,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-owner-lists"
+BUILD_ID = "2027-01-01-owner-lists-audit"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -5864,8 +5864,18 @@ async def _owner_page(update, context, title, lines, page, back,
             "التالي", callback_data=f"{back}:{page + 1}"))
     if nav:
         rows.append(nav)
+    _kind = back.split(":")[1] if back.startswith("ownl:") else ""
+    _group = ("channels" if _kind in
+              ("channels", "topchannels", "removed", "deals",
+               "adreports", "setup", "silent", "surveys")
+              else "money" if _kind in
+              ("revenue", "codes", "partners", "goal", "compare",
+               "besttime", "broadcasts")
+              else "system" if _kind in
+              ("errors", "gemini", "source", "actionlog", "ratings")
+              else "users")
     rows.append([InlineKeyboardButton(
-        "الرجوع", callback_data="owner_group:users"
+        "الرجوع", callback_data=f"owner_group:{_group}"
         if back.startswith("ownl:") else "owner_dash")])
     await render(update, context, "\n".join(body)[:3900],
                  reply_markup=InlineKeyboardMarkup(rows))
@@ -6468,11 +6478,15 @@ def _save_controls(**kw):
     doc.update(kw)
     store.put("settings", "owner_controls", doc)
     _CONTROLS_CACHE["data"] = None
+    _GATE_CACHE.clear()
     _owner_log("ضبط تحكم المالك", str(kw)[:150])
     return owner_controls()
 
 
-def gate_message(uid, is_new=False):
+_GATE_CACHE = {}
+
+
+def _gate_message_inner(uid, is_new=False):
     """Maintenance / closed registration / temporary suspension.
     Owner is never gated."""
     if uid in OWNER_IDS:
@@ -6489,6 +6503,18 @@ def gate_message(uid, is_new=False):
         return ("التسجيلات الجديدة موقوفة مؤقتًا. "
                 "جرّب لاحقًا، وشكرًا لاهتمامك.")
     return None
+
+
+def gate_message(uid, is_new=False):
+    import time as _t
+    if uid in OWNER_IDS:
+        return None
+    hit = _GATE_CACHE.get(uid)
+    if hit and _t.monotonic() - hit[0] < 30 and not is_new:
+        return hit[1]
+    result = _gate_message_inner(uid, is_new)
+    _GATE_CACHE[uid] = (_t.monotonic(), result)
+    return result
 
 
 async def show_owner_controls(update, context, notice=""):
@@ -15678,16 +15704,16 @@ def format_stats(stats: dict, channels: list[dict],
         lines += [
             "",
             f"{i}. {title}{state}",
-            f"المشتركون: {subs if subs is not None else 'غير متاح'}",
-            f"مجدول قادم: {b.get('pending', 0)}",
-            f"منشور: {b.get('published', 0)}",
-            f"فاشل: {b.get('failed', 0)}",
-            f"مكرر تم تخطيه: {b.get('skipped', 0)}",
-            f"نسبة نجاح النشر: "
-            f"{_success_rate(b.get('published', 0), b.get('failed', 0))}",
+            f"المشتركون: {subs if subs is not None else 'غير متاح'}"
+            f" | مجدول: {b.get('pending', 0)}"
+            f" | منشور: {b.get('published', 0)}"
+            f" | فاشل: {b.get('failed', 0)}",
+            f"نجاح النشر: "
+            f"{_success_rate(b.get('published', 0), b.get('failed', 0))}"
+            f" | مكرر تخطي: {b.get('skipped', 0)}",
             f"آخر نشر: "
-            f"{core.format_dt(b.get('last_published'), tz_name) if b.get('last_published') else 'لا يوجد بعد'}",
-            f"أقرب منشور قادم: "
+            f"{core.format_dt(b.get('last_published'), tz_name) if b.get('last_published') else 'لا يوجد بعد'}"
+            f" | الأقرب: "
             f"{core.format_dt(b.get('next_scheduled'), tz_name) if b.get('next_scheduled') else 'لا يوجد'}",
         ]
     return "\n".join(lines)
@@ -17318,9 +17344,15 @@ async def _on_callback_inner(update: Update,
     if head in action_map and not allowed(uid, action_map[head]):
         await deny(update, context)
         return
-    if data.startswith("owner_") and user_role(uid) != "owner":
+    if data.startswith(("owner_", "ownl:", "ownc:")) \
+            and user_role(uid) != "owner":
         await deny(update, context)
         return
+    if uid not in OWNER_IDS:
+        _gate = gate_message(uid)
+        if _gate:
+            await render(update, context, _gate)
+            return
     await track_and_notify(update, context)
     if is_banned(uid):
         await show_banned(update, context)
@@ -18147,8 +18179,7 @@ async def _on_callback_inner(update: Update,
     elif data.startswith("support_rate:"):
         uid = update.effective_user.id
         score = data.split(":", 1)[1]
-        store.put("support_tickets", f"rate-{uid}-"
-                  f"{int(datetime.now(timezone.utc).timestamp())}",
+        store.put("support_tickets", f"rate-{uid}",
                   {"id": f"rate-{uid}", "user_id": uid,
                    "type": "rating", "score": score,
                    "at": core.iso(datetime.now(timezone.utc))})
