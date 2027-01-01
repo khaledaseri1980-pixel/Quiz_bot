@@ -48,6 +48,7 @@ import stats_chart
 import stats_flex
 import jabal_actions
 import limit_overflow
+import batch_cycles
 import media_caption
 import core
 from store import make_store
@@ -96,7 +97,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-guide-channel-links"
+BUILD_ID = "2027-01-01-batch-cycles"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -7542,8 +7543,16 @@ async def start_batch(update: Update, context, ch_id: str | None = None):
             "ما عندك قنوات بعد. أضف قناة أولًا.", reply_markup=BACK)
         return
     if ch_id is None:
+        markup = channel_picker("batch_ch", update.effective_user.id)
+        if own_batch_cycles(update.effective_user.id):
+            lang = user_language(update.effective_user.id)
+            markup = InlineKeyboardMarkup(
+                list(markup.inline_keyboard) + [[InlineKeyboardButton(
+                    tr(lang, "دورات الدفعات الشغالة",
+                       "Active batch cycles"),
+                    callback_data="batch_cycles_list")]])
         await render(update, context,
-            "دفعة وسائط لأي قناة؟", reply_markup=channel_picker("batch_ch", update.effective_user.id))
+            "دفعة وسائط لأي قناة؟", reply_markup=markup)
         return
     ch = jabal_actions.canonical_channel(bot_module(), ch_id)
     if not ch or not jabal_actions.channel_can(
@@ -7664,17 +7673,73 @@ async def batch_confirm_screen(update: Update, context):
     times = core.distribute_batch(len(items), start, interval) if items and start else []
     label = {1: "كل يوم", 2: "كل يومين", 7: "كل أسبوع"}.get(
         interval, f"كل {interval} أيام")
+    lang = user_language(update.effective_user.id)
+    order = context.user_data.get("batch_order", "ordered")
+    cycles = batch_cycles.valid_cycles(
+        context.user_data.get("batch_cycles", 1))
     rows = [
+        [InlineKeyboardButton(
+            tr(lang, "بالترتيب", "In order")
+            + (tr(lang, " (الحالي)", " (current)") if order == "ordered" else ""),
+            callback_data="batch_order:ordered"),
+         InlineKeyboardButton(
+            tr(lang, "عشوائي", "Random")
+            + (tr(lang, " (الحالي)", " (current)") if order == "random" else ""),
+            callback_data="batch_order:random")],
+        [InlineKeyboardButton(
+            tr(lang, "مرة واحدة", "Once")
+            + (tr(lang, " (الحالي)", " (current)") if cycles == 1 else ""),
+            callback_data="batch_cycles:1"),
+         InlineKeyboardButton(
+            tr(lang, "تكرار", "Repeat")
+            + (tr(lang, " (الحالي)", " (current)") if cycles != 1 else ""),
+            callback_data="batch_cycles:0")],
+    ]
+    if cycles != 1:
+        rows.append([
+            InlineKeyboardButton(
+                tr(lang, "بلا نهاية", "Endless")
+                + (tr(lang, " (الحالي)", " (current)") if cycles == 0 else ""),
+                callback_data="batch_cycles:0"),
+            InlineKeyboardButton(
+                tr(lang, "دورتان", "2 cycles")
+                + (tr(lang, " (الحالي)", " (current)") if cycles == 2 else ""),
+                callback_data="batch_cycles:2"),
+            InlineKeyboardButton(
+                tr(lang, "3 دورات", "3 cycles")
+                + (tr(lang, " (الحالي)", " (current)") if cycles == 3 else ""),
+                callback_data="batch_cycles:3"),
+            InlineKeyboardButton(
+                tr(lang, "5 دورات", "5 cycles")
+                + (tr(lang, " (الحالي)", " (current)") if cycles == 5 else ""),
+                callback_data="batch_cycles:5")])
+    rows += [
         [InlineKeyboardButton("تأكيد الجدولة", callback_data="batch_confirm")],
         [InlineKeyboardButton("تغيير البداية", callback_data="batch_done"),
          InlineKeyboardButton("تغيير الفاصل",
                               callback_data="batch_interval_ask")],
         [InlineKeyboardButton("الرجوع", callback_data="back:batch")],
     ]
+    cycle_line = tr(
+        lang,
+        ("مرة واحدة." if cycles == 1 else
+         "تتكرر بلا نهاية حتى توقفها من شاشة الدفعة." if cycles == 0
+         else f"تتكرر {cycles} دورات."),
+        ("Once." if cycles == 1 else
+         "Repeats endlessly until you stop it from the batch screen."
+         if cycles == 0 else f"Repeats {cycles} cycles."))
     await render(update, context,
         f"جدولة {len(items)} عنصر، عنصر {label}.\n"
         + (f"الأول: {core.format_dt(times[0], user_timezone(update.effective_user.id))}\n"
-           f"الأخير: {core.format_dt(times[-1], user_timezone(update.effective_user.id))}" if times else ""),
+           f"الأخير: {core.format_dt(times[-1], user_timezone(update.effective_user.id))}\n" if times else "")
+        + cycle_line + "\n"
+        + tr(lang,
+             f"التكلفة: {len(items)} من سعة الجدولة أثناء الانتظار، "
+             "وبدون طلبات ذكية. كل دورة جديدة تنحسب منشوراتها "
+             "على السعة من جديد.",
+             f"Cost: {len(items)} of scheduled-post capacity while "
+             "waiting, no smart requests. Each new cycle counts "
+             "against capacity again."),
         reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -7706,6 +7771,162 @@ def _batch_posts(uid, ch, items, start, interval,
     return posts, times
 
 
+
+def own_batch_cycles(uid):
+    return [d for d in store.list("batch_cycles")
+            if d.get("user_id") == uid
+            and d.get("status") == "active"]
+
+
+def _save_batch_cycle(uid, ch, items, start, interval, order,
+                      cycles, template="", template_id="",
+                      last_key=""):
+    """Persist a repeating batch. Only the next cycle is ever
+    materialised as posts; this doc is the cycle definition."""
+    if cycles == 1:
+        return None
+    doc = {
+        "id": core.new_id("bcycle_"), "user_id": uid,
+        "channel_id": ch.get("id"), "items": [dict(i) for i in items],
+        "interval": int(interval), "order": order,
+        "cycles_total": cycles, "cycles_done": 1,
+        "next_start": core.iso(start + timedelta(
+            days=int(interval) * len(items))),
+        "template": template, "template_id": template_id,
+        "last_key": last_key, "status": "active",
+        "notified_for": 0,
+        "created_at": core.iso(datetime.now(timezone.utc))}
+    store.put("batch_cycles", doc["id"], doc)
+    return doc
+
+
+async def show_batch_cycles(update, context):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    cycles = own_batch_cycles(uid)
+    rows = []
+    for d in cycles[:20]:
+        ch = store.get("channels", d.get("channel_id") or "") or {}
+        total = d.get("cycles_total") or 0
+        label = tr(
+            lang,
+            f"إيقاف دورة {ch.get('title', '')} "
+            f"({len(d.get('items') or [])} عنصر، "
+            + ("بلا نهاية" if not total else
+               f"دورة {d.get('cycles_done', 1)} من {total}") + ")",
+            f"Stop cycle {ch.get('title', '')} "
+            f"({len(d.get('items') or [])} items, "
+            + ("endless" if not total else
+               f"cycle {d.get('cycles_done', 1)} of {total}") + ")")
+        rows.append([InlineKeyboardButton(
+            label[:60], callback_data=f"batch_cycle_stop:{d['id']}")])
+    rows.append([InlineKeyboardButton(
+        tr(lang, "الرجوع", "Back"), callback_data="batch")])
+    await render(update, context, tr(
+        lang,
+        f"دورات الدفعات الشغالة ({len(cycles)}). إيقاف الدورة "
+        "يمنع الدورات الجاية، والمنشورات المجدولة الحالية تبقى.",
+        f"Active batch cycles ({len(cycles)}). Stopping prevents "
+        "future cycles; already scheduled posts stay."),
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def stop_batch_cycle(update, context, cycle_id):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    doc = store.get("batch_cycles", cycle_id)
+    # Isolation: only the cycle's creator can stop it.
+    if not doc or doc.get("user_id") != uid:
+        await render(update, context, tr(
+            lang, "ما لقيت دورة بهذا الاسم عندك.",
+            "No such cycle on your account."),
+            reply_markup=back_markup("batch"))
+        return
+    store.delete("batch_cycles", cycle_id)
+    await show_batch_cycles(update, context)
+
+
+async def advance_batch_cycles(app) -> int:
+    """Scheduler tick: materialise the next cycle when due.
+
+    Capacity is checked (and reserved) before creating posts, so
+    a cycle never exceeds the scheduled-post limit; when full it
+    waits and notifies once per cycle. Channel permission is
+    rechecked every cycle (removed staff lose the cycle)."""
+    advanced = 0
+    now = datetime.now(timezone.utc)
+    for doc in store.list("batch_cycles"):
+        if doc.get("status") != "active":
+            continue
+        due = core.parse_iso(doc.get("next_start") or "")
+        if not due or due > now:
+            continue
+        uid = int(doc.get("user_id") or 0)
+        items = doc.get("items") or []
+        total = int(doc.get("cycles_total") or 0)
+        done = int(doc.get("cycles_done") or 1)
+        if not items or (total and done >= total):
+            store.delete("batch_cycles", doc["id"])
+            continue
+        ch = store.get("channels", doc.get("channel_id") or "")
+        if not ch or not jabal_actions.channel_can(
+                bot_module(), ch, uid, "schedule_post"):
+            store.delete("batch_cycles", doc["id"])
+            try:
+                await app.bot.send_message(uid, tr(
+                    user_language(uid),
+                    "أوقفت دورة دفعة لأن القناة ما عادت موجودة "
+                    "أو صلاحيتك فيها تغيرت.",
+                    "Stopped a batch cycle: the channel is gone "
+                    "or your permission changed."))
+            except Exception:
+                pass
+            continue
+        capacity = posts_capacity_left(uid)
+        if capacity is not None and len(items) > capacity:
+            if int(doc.get("notified_for") or 0) != done:
+                doc["notified_for"] = done
+                store.put("batch_cycles", doc["id"], doc)
+                try:
+                    await app.bot.send_message(uid, tr(
+                        user_language(uid),
+                        f"دورة دفعتك الجاية ({len(items)} منشور) "
+                        "تنتظر سعة جدولة. بتتجدول تلقائيًا إذا "
+                        "توفرت سعة، بدون طلبات ذكية إضافية.",
+                        f"Your next batch cycle ({len(items)} posts) "
+                        "is waiting for scheduled-post capacity. "
+                        "It will schedule automatically when space "
+                        "frees up, with no extra smart requests."))
+                except Exception:
+                    pass
+            continue
+        if not await _reserve("posts", uid, len(items),
+                              posts_capacity_left(uid)):
+            continue  # parallel request took capacity; retry tick
+        start = max(due, now + timedelta(minutes=5))
+        ordered = batch_cycles.ordered_items(
+            items, doc.get("order", "ordered"),
+            avoid_first_key=doc.get("last_key") or None)
+        try:
+            posts, _times = _batch_posts(
+                uid, ch, ordered, start,
+                int(doc.get("interval") or 1),
+                doc.get("template", ""), doc.get("template_id", ""))
+            await store.aput_many("posts", posts)
+        finally:
+            _release("posts", uid, len(items))
+        doc["cycles_done"] = done + 1
+        doc["last_key"] = batch_cycles.item_key(ordered[-1])
+        doc["next_start"] = core.iso(start + timedelta(
+            days=int(doc.get("interval") or 1) * len(items)))
+        if total and doc["cycles_done"] >= total:
+            store.delete("batch_cycles", doc["id"])
+        else:
+            store.put("batch_cycles", doc["id"], doc)
+        advanced += 1
+    return advanced
+
+
 async def batch_create(update: Update, context, text: str = ""):
     data = context.user_data
     items, ch = data["batch_items"], data["channel"]
@@ -7721,6 +7942,20 @@ async def batch_create(update: Update, context, text: str = ""):
         start = core.parse_when(text or "بكرة 20:00", user_timezone(uid))
     if start is None:
         start = default_when(uid)
+    # Direct words («انشر وحدة كل يوم وإذا خلصت كرر», «بشكل
+    # عشوائي») set order/cycles; buttons set them in user_data.
+    # Either way scheduling itself costs no smart requests; a
+    # direct request is charged once by the request path.
+    if text:
+        opts = batch_cycles.parse_options(text) or {}
+        if "order" in opts:
+            data["batch_order"] = opts["order"]
+        if "cycles" in opts:
+            data["batch_cycles"] = opts["cycles"]
+    order = data.get("batch_order", "ordered")
+    cycles = batch_cycles.valid_cycles(data.get("batch_cycles", 1))
+    items = batch_cycles.ordered_items(items, order)
+    data["batch_items"] = items
     capacity = posts_capacity_left(uid)
     if capacity is not None and len(items) > capacity:
         # Over the scheduled-post limit (e.g. 15 photos, limit
@@ -7732,7 +7967,10 @@ async def batch_create(update: Update, context, text: str = ""):
             "channel": ch, "interval": interval,
             "start": core.iso(start),
             "template": data.get("batch_template", ""),
-            "template_id": data.get("batch_template_id", "")}
+            "template_id": data.get("batch_template_id", ""),
+            "order": order, "cycles": cycles,
+            "all_items": [dict(i) for i in items],
+            "cycle_start": core.iso(start)}
         await render(update, context, limit_overflow.overflow_text(
             "posts", len(items), capacity, lang),
             reply_markup=overflow_markup(lang, "overflow_batch"))
@@ -7753,11 +7991,32 @@ async def batch_create(update: Update, context, text: str = ""):
         await store.aput_many("posts", new_posts)
     finally:
         _release("posts", uid, len(items))
+    _save_batch_cycle(
+        uid, ch, items, start, interval, order, cycles,
+        data.get("batch_template", ""),
+        data.get("batch_template_id", ""),
+        last_key=batch_cycles.item_key(items[-1]) if items else "")
     clear_state(context)
+    lang = user_language(uid)
+    extra = ""
+    if cycles != 1:
+        extra = tr(lang,
+                   "\nالدورة شغالة: إذا خلصت تبدأ من جديد"
+                   + (" بلا نهاية حتى توقفها من شاشة الدفعة."
+                      if cycles == 0 else f" حتى {cycles} دورات.")
+                   + " كل دورة تنحسب على سعة الجدولة فقط.",
+                   "\nCycle on: it restarts when finished"
+                   + (" endlessly until you stop it from the batch screen."
+                      if cycles == 0 else f" for {cycles} cycles.")
+                   + " Each cycle counts against capacity only.")
+    if order == "random":
+        extra += tr(lang, "\nالترتيب عشوائي، وخلط جديد كل دورة.",
+                    "\nRandom order, reshuffled each cycle.")
     await render(update, context,
         f"جدولت {len(items)} عنصر في {ch.get('title')}:\n"
         f"الأول {core.format_dt(times[0], user_timezone(uid))}\n"
-        f"الأخير {core.format_dt(times[-1], user_timezone(uid))}",
+        f"الأخير {core.format_dt(times[-1], user_timezone(uid))}"
+        + extra,
         reply_markup=main_menu_for(uid))
 
 
@@ -7799,6 +8058,14 @@ async def overflow_batch_confirm(update, context):
             "template": pending.get("template", ""),
             "template_id": pending.get("template_id", ""),
             "index_offset": now_count, "total": len(items)})
+    _all = pending.get("all_items") or items
+    _save_batch_cycle(
+        uid, ch, _all,
+        core.parse_iso(pending.get("cycle_start") or "") or start,
+        interval, pending.get("order", "ordered"),
+        batch_cycles.valid_cycles(pending.get("cycles", 1)),
+        pending.get("template", ""), pending.get("template_id", ""),
+        last_key=batch_cycles.item_key(_all[-1]) if _all else "")
     clear_state(context)
     await render(update, context, tr(
         lang,
@@ -9441,6 +9708,29 @@ async def ai_request_received(update, context, text: str):
     context.user_data.pop("state", None)
     if not request_text:
         await ai_ask(update, context)
+        return
+    if batch_cycles.is_stop_request(request_text):
+        # Direct request: one smart request total, stops only
+        # the requester's own cycles.
+        remaining = ai_credits_remaining(uid)
+        if remaining is not None and remaining < 1:
+            await show_exhausted(update, context, lang)
+            return
+        cycles = own_batch_cycles(uid)
+        for d in cycles:
+            store.delete("batch_cycles", d["id"])
+        if cycles:
+            ai_record_request(uid, 1, "batch_cycle_stop")
+        await render(update, context, tr(
+            lang,
+            (f"أوقفت {len(cycles)} دورة دفعة. المنشورات "
+             "المجدولة الحالية تبقى. (طلب ذكي واحد)"
+             if cycles else
+             "ما عندك دورات دفعات شغالة."),
+            (f"Stopped {len(cycles)} batch cycle(s). Already "
+             "scheduled posts stay. (One smart request)"
+             if cycles else "You have no active batch cycles.")),
+            reply_markup=main_menu_for(uid))
         return
     if word_actions.is_balance_request(request_text):
         await render(update, context,
@@ -16301,6 +16591,19 @@ async def _on_callback_inner(update: Update,
             default_batch_interval(uid) if raw_interval == "default"
             else int(raw_interval))
         await batch_confirm_screen(update, context)
+    elif data.startswith("batch_order:"):
+        context.user_data["batch_order"] = (
+            "random" if data.endswith("random") else "ordered")
+        await batch_confirm_screen(update, context)
+    elif data.startswith("batch_cycles:"):
+        context.user_data["batch_cycles"] = \
+            batch_cycles.valid_cycles(data.split(":", 1)[1])
+        await batch_confirm_screen(update, context)
+    elif data == "batch_cycles_list":
+        await show_batch_cycles(update, context)
+    elif data.startswith("batch_cycle_stop:"):
+        await stop_batch_cycle(update, context,
+                               data.split(":", 1)[1])
     elif data == "batch_confirm":
         await batch_create(update, context)
     elif data == "when:default":
@@ -17015,6 +17318,7 @@ async def scheduler_loop(app: Application):
                 bot_module(), app)
             await publish_due(app)
             await promote_limit_queue(app)
+            await advance_batch_cycles(app)
             await word_actions.reminders_check(bot_module(), app)
             await milestone_actions.conditional_check(
                 bot_module(), app)

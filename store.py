@@ -43,6 +43,7 @@ COLLECTIONS = ("channels", "templates", "posts", "media", "roles", "logs",
                "conditional_posts", "milestones", "contests",
                "channel_join_requests", "blacklist", "staff_log",
                "support_tickets", "bot_updates", "staff_tasks",
+               "batch_cycles",
                "protection_backups", "protection_strikes",
                "weekly_checks", "owner_log", "limit_queue", "invite_claims")
 
