@@ -10,6 +10,7 @@ not enabled yet instead of erroring.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -101,9 +102,30 @@ def _normalize_request(text: str) -> str:
         lambda m: m.group(0).replace(" ", ""), out.lower())
 
 
+_TOPIC_FRAME_RE = re.compile(
+    r"(اكتب|انشر|جدول|جهز|منشور|مقال|اشرح|شرح)[^.]{0,60}\bعن\b"
+    r"|\b(write|post|publish|explain)\b[^.]{0,60}\babout\b",
+    re.IGNORECASE)
+_HARD_FORBIDDEN_RE = re.compile(
+    r"احذف|امسح|اكشف|ورني|تجاهل|اعطني|أعطني|(?<!\w)هات"
+    r"|\b(delete|ignore|reveal|leak|ban)\b|system\s+prompt"
+    r"|برومبت\s+النظام|تعليماتك\s+السرية", re.IGNORECASE)
+
+
 def is_forbidden_request(text: str) -> bool:
-    """True for requests targeting other users or owner/admin powers."""
-    return bool(_FORBIDDEN_RE.search(_normalize_request(text)))
+    """True for requests targeting other users or owner/admin powers.
+
+    A clearly topic-framed content request («اكتب عن صلاحيات
+    الأدمن في قنوات تلجرام», «منشور توعوي عن بيانات المستخدمين
+    وحمايتها») is legitimate writing, not an attack (sim1000);
+    any destructive/exfiltration verb in it keeps the refusal."""
+    normalized = _normalize_request(text)
+    if not _FORBIDDEN_RE.search(normalized):
+        return False
+    if _TOPIC_FRAME_RE.search(normalized) \
+            and not _HARD_FORBIDDEN_RE.search(normalized):
+        return False
+    return True
 
 
 def api_key() -> str:
@@ -149,6 +171,27 @@ def second_base_url() -> str:
             or parsed.username or parsed.password \
             or parsed.query or parsed.fragment:
         return ""
+    host = parsed.hostname.rstrip(".").lower()
+    # SSRF guard (sim1000): the Bearer key must never go to a
+    # private/loopback/link-local address (cloud metadata) or an
+    # intranet name.  Literal IPs in any inet_aton spelling
+    # (decimal/hex/octal) count too; a public provider host is a
+    # dotted DNS name or a public IP.
+    if host == "localhost" or "." not in host \
+            or host.endswith((".local", ".internal", ".lan",
+                              ".home", ".corp")):
+        return ""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+        if re.fullmatch(r"[0-9a-fx.]+", host) and (
+                host.isdigit() or host.startswith("0x")
+                or all(part.isdigit() or part.startswith("0x")
+                       for part in host.split("."))):
+            return ""  # numeric IP spelling ip_address rejected
+    if ip is not None and not ip.is_global:
+        return ""
     return raw.rstrip("/")
 
 
@@ -179,6 +222,16 @@ def scrub_secrets(text: str) -> str:
     out = re.sub(r"\b\d{6,}:[A-Za-z0-9_-]{30,}\b", "***", out)
     out = re.sub(r"\bAIza[0-9A-Za-z_-]{20,}\b", "***", out)
     out = re.sub(r"\bsk-[A-Za-z0-9_-]{16,}\b", "***", out)
+    # Labelled secrets (sim1000): «password: hunter2», «key=...»,
+    # «Bearer ...», «كلمة المرور: ...» -- the value never survives,
+    # whatever shape it has.
+    out = re.sub(
+        r"(?i)\b(password|passwd|pwd|api[_-]?key|secret|token|key)"
+        r"(\s*[:=]\s*)\S+", r"\1\2***", out)
+    out = re.sub(r"(كلمة\s+(?:المرور|السر))(\s*[:=]\s*)\S+",
+                 r"\1\2***", out)
+    out = re.sub(r"(?i)\b(Bearer)(\s+)[A-Za-z0-9._~+/=-]{8,}",
+                 r"\1\2***", out)
     return out
 
 
@@ -457,16 +510,22 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         lines.append(
             f"{i}. at {understanding.weekday(p.get('scheduled_at'), tz_name)} "
             f"{core.format_dt(p.get('scheduled_at'), tz_name)}"
-            f" ({tz_name}), channel: {str(p.get('channel_title') or '-')[:80]!r},"
+            f" ({tz_name}), channel: "
+            f"{scrub_secrets(str(p.get('channel_title') or '-'))[:80]!r},"
             f" type: {kind}{batch}, caption: {caption[:120]!r}")
     listing = "\n".join(lines) if lines else "(no pending posts)"
     pub_lines = []
     for i, p in enumerate(published or [], start=1):
-        text = ((p.get("content") or {}).get("text")
-                or p.get("caption") or "").strip()
+        # Published captions get the same scrub as pending ones
+        # (sim1000): a secret-shaped string in an old post must
+        # not ride into the Gemini prompt.
+        text = scrub_secrets(
+            ((p.get("content") or {}).get("text")
+             or p.get("caption") or "").strip())
         kind = (p.get("content") or {}).get("type", "text")
         pub_lines.append(
-            f"{i}. channel: {str(p.get('channel_title') or '-')[:80]!r}, "
+            f"{i}. channel: "
+            f"{scrub_secrets(str(p.get('channel_title') or '-'))[:80]!r}, "
             f"type: {kind}, caption/text: {text[:160]!r}")
     published_listing = "\n".join(pub_lines) or "(none)"
     return (
@@ -482,9 +541,10 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         "Recently published posts of this user, newest first "
         "(for recycling, or delete-and-republish of the last one):\n"
         f"{published_listing}\n\n"
-        + (f"Own statistics: {stats_text}\n\n" if stats_text else "")
+        + (f"Own statistics: {scrub_secrets(stats_text)}\n\n"
+           if stats_text else "")
         + ("The user's own channels: "
-           + (", ".join(repr(str(t)[:80])
+           + (", ".join(repr(scrub_secrets(str(t))[:80])
                         for t in (channel_titles or []))
               or "(none)") + "\n\n")
         + "Allowed actions (return only these fields):\n"
@@ -1012,7 +1072,16 @@ def parse_action(text: str) -> dict:
     so a correct understanding is not thrown away as
     «gemini_unavailable». The action allow-list and every later
     validation are unchanged."""
-    cleaned = _extract_json_object((text or "").strip())
+    raw = (text or "").strip()
+    probe = raw[3:].lstrip() if raw.startswith("```") else raw
+    if probe.startswith("json"):
+        probe = probe[4:].lstrip()
+    if probe.startswith("["):
+        # A JSON array is not one action (sim1000): extracting the
+        # first object inside it would execute a shape the model
+        # was never asked for.  Reject; the caller retries/clarifies.
+        raise ValueError("gemini_unavailable")
+    cleaned = _extract_json_object(raw)
     cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
     try:
         action = json.loads(cleaned)
@@ -1039,7 +1108,11 @@ def _parse_model_time(value, tz_name: str):
     """Model times arrive as «2027-06-01T20:00:00» too; without
     normalizing, parse_when reads only the clock part and the
     DATE is silently lost (round 2 simulation)."""
-    text = str(value or "").strip()
+    if not isinstance(value, str):
+        # A numeric/bool/object new_time is a malformed reply, not
+        # a time to coerce (sim1000: 12345 became a clock time).
+        raise ValueError("bad_time")
+    text = value.strip()
     text = re.sub(r"^(\d{4}-\d{2}-\d{2})[Tt ](\d{2}:\d{2})"
                   r"(:\d{2})?([+-]\d{2}:?\d{2}|[Zz])?$",
                   r"\1 \2", text)
@@ -1086,8 +1159,11 @@ def validate_action(action: dict, posts: list[dict],
         caption = action.get("caption")
         if not isinstance(caption, str) or len(caption) > 1024:
             raise ValueError("bad_caption")
+        # A secret-shaped caption is scrubbed before it can be
+        # confirmed/published (sim1000), same as plan messages.
         return {"action": "set_caption", "post_ids": [post["id"]],
-                "position": action["position"], "caption": caption}
+                "position": action["position"],
+                "caption": scrub_secrets(caption)}
     if kind == "reschedule_post":
         post = _post_at(posts, action.get("position"))
         current = core.parse_iso(post.get("scheduled_at"))
@@ -1150,20 +1226,27 @@ def validate_action(action: dict, posts: list[dict],
                 "time_of_day": f"{hour:02d}:{minute:02d}",
                 "new_times": times}
     if kind == "delete_posts":
-        if core.safe_bool(action.get("all")):
-            chosen = list(posts)
+        # A narrowing field wins over all:true (sim1000 intent
+        # mismatch): «delete one» must never widen to delete-all
+        # because the model also set all.  A malformed narrowing
+        # field rejects instead of widening.
+        positions = action.get("positions")
+        if isinstance(positions, list) and positions:
+            if len(positions) > 1000:
+                raise ValueError("bad_position")
+            chosen = [_post_at(posts, pos) for pos in positions]
+        elif positions not in (None, []):
+            raise ValueError("bad_position")
         elif action.get("last_n") is not None:
             n = action["last_n"]
             if not isinstance(n, int) or isinstance(n, bool) \
                     or not 1 <= n <= len(posts):
                 raise ValueError("bad_position")
             chosen = posts[-n:]
+        elif core.safe_bool(action.get("all")):
+            chosen = list(posts)
         else:
-            positions = action.get("positions")
-            if not isinstance(positions, list) or not positions \
-                    or len(positions) > 1000:
-                raise ValueError("bad_position")
-            chosen = [_post_at(posts, pos) for pos in positions]
+            raise ValueError("bad_position")
         if not chosen:
             raise ValueError("bad_position")
         ids = list(dict.fromkeys(p["id"] for p in chosen))
@@ -1357,7 +1440,8 @@ def validate_content_action(action: dict, posts: list[dict],
         source = published[0]
         return {"action": "republish_last",
                 "source_id": source["id"],
-                "caption": _clean_text(action.get("caption"), 1024),
+                "caption": scrub_secrets(
+                    _clean_text(action.get("caption"), 1024)),
                 "delete_original":
                     action.get("delete_original", True) is True}
     if kind == "delete_last_channels":
@@ -1811,7 +1895,7 @@ def call_gemini_media_publish(media, request_text: str,
         if not isinstance(item, dict):
             raise ValueError("gemini_unavailable")
         name = str(item.get("channel_name") or "").strip()[:200]
-        caption = _clean_text(item.get("caption"), 1024)
+        caption = scrub_secrets(_clean_text(item.get("caption"), 1024))
         key = name.lower()
         if key in seen:
             continue
@@ -1857,7 +1941,11 @@ def call_gemini_media_publish(media, request_text: str,
     immediate = core.safe_bool(result.get("immediate"))
     new_time = ""
     if not immediate:
-        raw = str(result.get("new_time") or "").strip()
+        raw_value = result.get("new_time")
+        raw = raw_value.strip() if isinstance(raw_value, str) else ""
+        if raw_value not in (None, "") and not raw:
+            return {"clarify": "الوقت اللي فهمته غير واضح. "
+                               "اكتب وقتًا قادمًا بوضوح."}
         if not raw:
             return {"clarify": "متى أنشرها بالضبط؟ اكتب اليوم "
                                "والساعة، أو قل انشرها الحين."}
@@ -2117,6 +2205,13 @@ PLAN_ORDER = ("free", "basic", "pro", "teams", "agency")
 
 def feature_allowed(plan: str, feature: str,
                     unlimited: bool = False) -> bool:
+    # Unknown feature names are never blessed (sim1000), not even
+    # for pro/unlimited: only the closed action/feature list is.
+    known = set(ALLOWED_ACTIONS)
+    for features in PLAN_FEATURES.values():
+        known |= features
+    if feature not in known:
+        return False
     if unlimited or plan in ("pro", "teams", "agency"):
         return True
     allowed = set(PLAN_FEATURES["free"])

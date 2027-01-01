@@ -159,7 +159,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-sim-fixes-9"
+BUILD_ID = "2027-01-02-sim-fixes-2"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -900,6 +900,200 @@ def back_markup(target: str = "home", label: str = "الرجوع"):
         [[InlineKeyboardButton(label, callback_data=target)]])
 
 
+
+# ------------------------------------------------------ back to previous
+# Khaled 2027-01-01: «لما ادخل على فرع لفرع ما يكون فيه زر رجوع
+# للسابق يكون موجود العودة للرئيسية فقط».  A coded back target is a
+# fixed parent, but many screens are reachable from several doors, so
+# the fixed parent is often not where the user actually came from.
+# Keep a small per-user stack of the screens actually visited; a
+# trailing «الرجوع» button then returns to the real previous screen,
+# and where home was the only way out a «القائمة الرئيسية» button
+# stays beside it.  Only known screen callbacks enter the stack, so
+# going back can never replay an action (toggle, delete, payment).
+_NAV_SCREEN_EXACT = frozenset({
+    "channels", "schedule", "batch", "batch_cycles_list",
+    "batch_media", "batch_tpl", "batch_interval_ask", "media",
+    "media_search", "media_search_type", "templates", "tpl_add",
+    "tpl_example", "tpl_build", "pending", "pending_search",
+    "pending_select", "trash", "stats", "log", "log_channels",
+    "plans", "addons", "help", "help_guide", "help_terms",
+    "help_privacy", "features", "legal", "legal_terms",
+    "legal_privacy", "language", "appearance", "settings", "ai",
+    "ai_captions", "ai_ask", "ai_photo", "roles", "role_add",
+    "ch_add", "grp_add", "ch_pick", "grp_pick", "freeze",
+    "loyalty", "contact", "ads", "updates", "diagnose", "tour",
+    "service_status", "guide_search", "dev", "owner_dash",
+    "owner_codes", "owner_code_new", "owner_broadcast",
+    "owner_plans", "owner_plan_stats", "owner_stats",
+    "owner_payments", "owner_marketers", "owner_export_menu",
+    "owner_alerts", "owner_search", "owner_ref_new",
+    "setup_service", "gift_redeem", "discount_enter", "backup",
+    "sched_media", "media_add", "back:when", "back:recurrence",
+    "back:batch", "btn:edit", "dtp:back_day", "dtp:back_hour",
+    "dtp:back_min",
+})
+_NAV_SCREEN_PREFIXES = (
+    "features:", "settings:sec:", "plan_detail:", "addon_detail:",
+    "ch_stats:", "ch_stats_sec:", "ch_stats_sections:",
+    "ch_stats_more:", "ch_views:", "owner_group:", "owner_user:",
+    "owner_code:", "ownl:", "log_page:", "log_filter:",
+    "log_channel:", "media_page:", "media_filter:",
+    "library_picker_page:", "pending_select_page:", "invite:",
+    "churn:", "copy_ch:", "copy_to:", "copy_when:",
+    "freeze_ch:", "batch_cycles:", "batch_interval:",
+    "sched_ch:", "batch_ch:", "ai_ch:", "ai_cap_ch:",
+    "ai_link_ch:", "ai_photo_ch:", "media_ch:", "media_sched:",
+    "media_preview:", "tpl:", "owner_bc_aud:",
+)
+_JB_NAV_HEADS = frozenset({
+    "hub", "protection", "protect", "protect_pick", "protect_sec",
+    "protect_adv", "dashboard", "dashboard_pick", "door_publish",
+    "door_protect", "door_manage", "audience", "ads_market",
+    "ads_browse", "ads_offer", "ad_exchange", "giveaway",
+    "public_page", "competitor_set", "blacklist", "rules",
+    "rules_pick", "ranks", "staff_board", "tasks", "unified",
+    "multi", "drafts", "index", "support", "support_type",
+    "security", "owner_security", "owner_tickets", "words",
+    "trusted", "auto_replies", "archive", "publish_plus",
+    "botname", "inspect", "inspect_pick", "stafflog",
+    "stafflog_pick", "control", "control_pick", "calendar",
+    "compare_channels", "best_time", "smart_repost",
+    "comment_analysis", "satisfaction", "seasonal_templates",
+    "penalty", "list", "image_ad", "prot_log", "link_check",
+    "auto_translate", "periodic_welcome", "welcome_preview",
+    "preview_post", "copy_settings", "copy_preview",
+    "monthly_goal", "rate_limit", "emergency_channel",
+    "emergency_user", "ticket", "join_rank", "staff_add",
+    "staff_rank", "task_add", "ban_add", "words_add",
+    "trusted_add", "auto_reply_add", "draft_add", "list_add",
+    "seasonal_add", "index_publish_pick", "botname_pick",
+    "botname_edit", "rules_edit", "welcome_edit",
+})
+_NAV_MAX = 30
+_NAV_TTL = 1800
+
+
+def _is_nav_screen(data: str) -> bool:
+    if not data or len(data) > 128:
+        return False
+    if data in _NAV_SCREEN_EXACT:
+        return True
+    if data.startswith("jb:"):
+        return data.split(":")[1] in _JB_NAV_HEADS \
+            if len(data.split(":")) > 1 else False
+    if data.startswith(("ch:", "post:")):
+        return len(data.split(":")) == 2
+    if data.startswith("settings:"):
+        return not data.endswith(("_confirm", ":export"))
+    if data.startswith("owner_users"):
+        return True
+    return data.startswith(_NAV_SCREEN_PREFIXES)
+
+
+def _nav_stack(context) -> list:
+    """Sanitised visited-screen stack; stale stacks start over."""
+    raw = context.user_data.get("_nav_stack")
+    try:
+        at = float(context.user_data.get("_nav_at") or 0)
+    except (TypeError, ValueError):
+        at = 0
+    if not isinstance(raw, list) or time.time() - at > _NAV_TTL:
+        raw = []
+    stack = [x for x in raw[-100:] if isinstance(x, str)
+             and _is_nav_screen(x)][-_NAV_MAX:]
+    context.user_data["_nav_stack"] = stack
+    return stack
+
+
+def _nav_touch(context):
+    context.user_data["_nav_at"] = time.time()
+
+
+def _nav_push(context, data: str, back_press: bool = False):
+    stack = _nav_stack(context)
+    if data in stack:
+        # Returning to an ancestor (coded back or a shortcut up):
+        # everything above it is history now.
+        del stack[stack.index(data) + 1:]
+    elif back_press:
+        # A coded back to a screen outside the visited path (deep
+        # entry, expired stack): that screen becomes the new root,
+        # never a loop back into the branch just left.
+        stack[:] = [data]
+    else:
+        stack.append(data)
+        del stack[:-_NAV_MAX]
+    _nav_touch(context)
+
+
+def _nav_reset(context, root: str = ""):
+    context.user_data["_nav_stack"] = \
+        [root] if root and _is_nav_screen(root) else []
+    _nav_touch(context)
+
+
+def _nav_current(context) -> str:
+    stack = _nav_stack(context)
+    return stack[-1] if stack else "home"
+
+
+def _nav_back_target(context) -> str:
+    """Pop the current screen; return the real previous one."""
+    stack = _nav_stack(context)
+    if len(stack) >= 2:
+        stack.pop()
+        _nav_touch(context)
+        return stack[-1]
+    _nav_reset(context)
+    return "home"
+
+
+def _nav_rewrite_markup(context, markup, lang: str):
+    """Point «الرجوع» at the previous screen actually visited.
+
+    Only when that differs from the coded target; where home was
+    the only way out, «القائمة الرئيسية» stays beside it so the
+    main menu is never lost.
+    """
+    if markup is None:
+        return markup
+    stack = _nav_stack(context)
+    if len(stack) < 2:
+        return markup
+    previous = stack[-2]
+    rows = [list(row) for row in markup.inline_keyboard]
+    if any(getattr(b, "callback_data", None) == previous
+           and b.text not in ("الرجوع", "Back")
+           for row in rows for b in row):
+        return markup  # already a named button to the previous
+    for row in rows:
+        for index, button in enumerate(row):
+            if button.text not in ("الرجوع", "Back"):
+                continue
+            coded = getattr(button, "callback_data", None)
+            if not coded or coded == previous or coded == stack[-1]:
+                # Already back to the previous, or this is a child
+                # prompt of the stack top (not itself a stack screen):
+                # its coded back to that top is the correct previous.
+                return markup
+            row[index] = InlineKeyboardButton(
+                tr(lang, "الرجوع", "Back"),
+                callback_data="nav:back")
+            if coded == "home" and not any(
+                    getattr(b, "callback_data", None) == "home"
+                    for r in rows for b in r):
+                home_btn = InlineKeyboardButton(
+                    tr(lang, "القائمة الرئيسية", "Main menu"),
+                    callback_data="home")
+                if len(row) == 1:
+                    row.append(home_btn)
+                else:
+                    rows.append([home_btn])
+            return InlineKeyboardMarkup(rows)
+    return markup
+
+
 def _cancel_panel_task(context):
     task = context.user_data.pop("_panel_task", None)
     if task is not None and not task.done():
@@ -942,7 +1136,8 @@ def clear_state(context):
                        "ai_reply_lang",
                        "_tracked_user", "_tracked_at", "_ui_update_id",
                        "_word_buttons", "_word_buttons_at",
-                       "_forced_ok_until", "ai_turn")}
+                       "_forced_ok_until", "ai_turn", "_nav_stack",
+                       "_nav_at")}
     context.user_data.clear()
     context.user_data.update({k: v for k, v in panel.items() if v})
 
@@ -1022,6 +1217,10 @@ async def render(update: Update, context, text: str,
         shown = 4096 - len(note.format(4096))
         text = text[:shown].rstrip() + note.format(shown)
     reply_markup = localize_markup(reply_markup, lang or "ar")
+    _rewrite_once = context.user_data.pop("_nav_rewrite_once", False)
+    if update.callback_query is not None or _rewrite_once:
+        reply_markup = _nav_rewrite_markup(
+            context, reply_markup, lang or "ar")
     # Every button by words: remember the visible keyboard so typing
     # any label presses that very button (word_all / try_word_all).
     try:
@@ -1190,17 +1389,23 @@ def user_addons(user_id: int) -> dict:
 
 def grant_addon(user_id: int, addon_key: str, charge_id: str) -> bool:
     """Apply a purchased pack once per charge id. False if duplicate."""
-    info = core.ADDONS[addon_key]
+    info = core.ADDONS.get(addon_key)
+    if info is None or not charge_id:
+        return False
     doc = store.get("addons", str(user_id)) or {
         "id": str(user_id), "user_id": user_id, "extra_channels": 0,
         "posts_balance": 0, "ai_balance": 0, "purchases": []}
-    if any(p.get("charge_id") == charge_id
-           for p in doc.get("purchases") or []):
+    purchases = [p for p in (doc.get("purchases") or [])
+                 if isinstance(p, dict)]
+    if any(p.get("charge_id") == charge_id for p in purchases):
         return False
     field = {"channels": "extra_channels", "posts": "posts_balance",
              "ai": "ai_balance"}[info["kind"]]
-    doc[field] = int(doc.get(field) or 0) + info["amount"]
-    doc["purchases"] = list(doc.get("purchases") or []) + [{
+    # A junk stored balance («garbage») must not crash a paid grant
+    # (sim1000); it counts as zero, never negative.
+    doc[field] = max(0, core.safe_int(doc.get(field))) \
+        + info["amount"]
+    doc["purchases"] = purchases + [{
         "addon": addon_key, "charge_id": charge_id,
         "at": core.iso(datetime.now(timezone.utc))}]
     store.put("addons", str(user_id), doc)
@@ -1265,7 +1470,8 @@ def frozen_channel_id_set(all_channels=None) -> set:
 def frozen_posts(posts=None) -> set:
     docs = posts if posts is not None else _tap_list("posts")
     creators = {p.get("created_by") for p in docs
-                if p.get("status") == "pending"}
+                if isinstance(p, dict)
+                and p.get("status") == "pending"}
     capacity = {}
     for creator in creators:
         _cid = core.safe_int(creator, 0)
@@ -1278,9 +1484,11 @@ def frozen_posts(posts=None) -> set:
 def freeze_summary(uid: int, frozen_ids=None) -> dict:
     own = own_channel_docs(uid)
     active = set(active_channel_ids(uid))
-    frozen_ch = [c for c in own if c["id"] not in active]
+    frozen_ch = [c for c in own
+                 if c.get("id") and c["id"] not in active]
     posts = [p for p in _tap_list("posts")
-             if str(p.get("created_by")) == str(uid)
+             if isinstance(p, dict)
+             and str(p.get("created_by")) == str(uid)
              and p.get("status") == "pending"]
     if frozen_ids is None:
         frozen_ids = frozen_posts()
@@ -1288,7 +1496,7 @@ def freeze_summary(uid: int, frozen_ids=None) -> dict:
             "frozen_channels": frozen_ch,
             "pending": len(posts),
             "frozen_posts": sum(1 for p in posts
-                                 if p["id"] in frozen_ids)}
+                                 if p.get("id") in frozen_ids)}
 
 
 async def show_freeze(update, context, notice: str = ""):
@@ -1445,6 +1653,8 @@ async def limit_hit(update, context, kind: str, adding: int = 1) -> bool:
     uid = update.effective_user.id
     limit = plan_limit(uid, kind)
     current = channel_count(uid) if kind == "channels" else pending_count(uid)
+    # A negative/zero adding must never manufacture room (sim1000).
+    adding = max(1, core.safe_int(adding, 1))
     if core.within_limit(current, limit, adding):
         return False
     lang = user_language(uid)
@@ -2439,6 +2649,32 @@ def _process_payment(uid, username, charge, amount, code_name,
     twice, and a discount code at its limit is consumed by
     exactly one payer. Banned/code-invalid payments are recorded
     as refund_pending with no grant."""
+    # Defence in depth (sim1000): the granting function itself
+    # refuses a malformed charge/amount/grant, not only its
+    # callers.  An empty charge id can never be the once-only key
+    # a discount redemption or duplicate check relies on.
+    if not isinstance(charge, str) or not charge.strip() \
+            or isinstance(amount, bool) \
+            or not isinstance(amount, (int, float)) \
+            or amount < 0 or amount != amount \
+            or amount in (float("inf"), float("-inf")) \
+            or amount != int(amount) \
+            or isinstance(base_price, bool) \
+            or not isinstance(base_price, (int, float)) \
+            or base_price <= 0 or base_price != base_price \
+            or base_price in (float("inf"), float("-inf")) \
+            or grant_kind not in ("plan", "addon") \
+            or (grant_kind == "plan" and (
+                grant_key not in core.PLANS
+                or grant_key == "free")) \
+            or (grant_kind == "addon"
+                and grant_key not in core.ADDONS):
+        return {"status": "refund_pending", "reason": "bad_payment"}
+    amount = int(amount)
+    base_price = int(base_price)
+    # Absurd durations are bounded here too (sim1000 apply_payment).
+    days = max(1, min(4000, core.safe_int(
+        days, core.SUBSCRIPTION_DAYS)))
     ctx = discount_context(uid, username)
     keys = [("payments", charge), ("users", str(uid)),
             ("subscriptions" if grant_kind == "plan" else "addons",
@@ -2465,6 +2701,15 @@ def _process_payment(uid, username, charge, amount, code_name,
             payment_doc["reason"] = "banned"
             return {("payments", charge): payment_doc}, \
                 {"status": "refund_pending", "reason": "banned"}
+        if not code_name and amount != base_price:
+            # No discount code: the paid amount must equal the
+            # price exactly, checked inside the grant itself
+            # (sim1000: 1 star must not grant pro on direct call).
+            payment_doc["status"] = "refund_pending"
+            payment_doc["reason"] = "amount_mismatch"
+            return {("payments", charge): payment_doc}, \
+                {"status": "refund_pending",
+                 "reason": "amount_mismatch"}
         updates = {}
         referral_sale = None
         code_doc = None
@@ -2515,14 +2760,17 @@ def _process_payment(uid, username, charge, amount, code_name,
                 "id": str(uid), "user_id": uid,
                 "extra_channels": 0, "posts_balance": 0,
                 "ai_balance": 0, "purchases": []}
+            purchases = [x for x in (doc.get("purchases") or [])
+                         if isinstance(x, dict)]
             if any(x.get("charge_id") == charge
-                   for x in doc.get("purchases") or []):
+                   for x in purchases):
                 return {}, {"status": "duplicate"}
             field = {"channels": "extra_channels",
                      "posts": "posts_balance",
                      "ai": "ai_balance"}[info["kind"]]
-            doc[field] = int(doc.get(field) or 0) + info["amount"]
-            doc["purchases"] = list(doc.get("purchases") or []) + [{
+            doc[field] = max(0, core.safe_int(doc.get(field))) \
+                + info["amount"]
+            doc["purchases"] = purchases + [{
                 "addon": grant_key, "charge_id": charge,
                 "at": core.iso(datetime.now(timezone.utc))}]
             updates[("addons", str(uid))] = doc
@@ -3823,9 +4071,14 @@ async def export_owner_stats(update, context):
     if user_role(update.effective_user.id) != "owner":
         return await deny(update, context)
     snap = await owner_snapshot()
+    # Junk stored rows must not crash the export (sim1000).
+    _dicts = lambda rows: [r for r in (rows or [])
+                           if isinstance(r, dict)]
     csv_text = core.stats_export_csv(
-        snap["dashboard"], snap["collections"]["payments"],
-        snap["users"], snap["collections"]["discount_codes"])
+        snap["dashboard"],
+        _dicts(snap["collections"]["payments"]),
+        _dicts(snap["users"]),
+        _dicts(snap["collections"]["discount_codes"]))
     await context.bot.send_document(
         update.effective_chat.id,
         document=io.BytesIO(csv_text.encode("utf-8-sig")),
@@ -11912,6 +12165,16 @@ _WORD_NAV_ACTIONS = {"channels": "view", "schedule": "schedule",
 
 async def open_screen_by_word(update, context, key: str):
     uid = update.effective_user.id
+    _canonical = {"home": "", "protection": "jb:protection",
+                  "owner": "owner_dash", "devtools": "dev",
+                  "terms": "legal_terms",
+                  "privacy": "legal_privacy",
+                  "ads_market": ""}.get(key, key)
+    if _canonical:
+        _nav_push(context, _canonical)
+        context.user_data["_nav_rewrite_once"] = True
+    elif key == "home":
+        _nav_reset(context)
     if key in ("owner", "devtools") and user_role(uid) != "owner":
         await deny(update, context)
         return
@@ -12029,7 +12292,8 @@ async def try_word_navigation(update, context, text: str) -> bool:
                word_nav.SCREENS[k][1]),
             callback_data=f"wordnav:{k}")] for k in visible_keys]
         rows.append([InlineKeyboardButton(
-            tr(lang, "الرجوع", "Back"), callback_data="home")])
+            tr(lang, "الرجوع", "Back"),
+            callback_data=_nav_current(context))])
         await render(update, context, tr(
             lang, "تقصد أي وحدة؟ اختر بزر:",
             "Which one do you mean? Pick one:"),
@@ -12093,7 +12357,8 @@ class _WordQuery:
         # A button alert spoken instead of tapped: show it as text.
         if text:
             await render(self._update, self._context, text,
-                         reply_markup=back_markup("home"))
+                         reply_markup=back_markup(
+                             _nav_current(self._context)))
 
     async def edit_message_text(self, text, reply_markup=None, **kw):
         return await self.message.edit_text(
@@ -12188,7 +12453,8 @@ async def try_word_all(update, context, text: str,
                 callback_data=b["callback_data"])]
                 for b in hits if b.get("callback_data")]
             rows.append([InlineKeyboardButton(
-                tr(lang, "الرجوع", "Back"), callback_data="home")])
+                tr(lang, "الرجوع", "Back"),
+                callback_data=_nav_current(context))])
             await render(update, context, tr(
                 lang, "تقصد أي وحدة؟ اختر بزر:",
                 "Which one do you mean? Pick one:"),
@@ -12356,6 +12622,32 @@ _CORRECTION_STARTS = ("لا ", "لا،", "لا,", "مو ", "مش ", "قصدي", 
 
 _REFERS_BACK = ("نفس", "زيه", "زيها", "مثله", "كمان", "برضو", "برضه",
                 "و ", "ونفس", "same", "also", "too")
+
+
+def _negated_stop_request(text: str) -> bool:
+    """Local stop for negations smart_words misses (sim1000):
+    «don't delete this post», «never publish this», «خلاص لا
+    تنشر», «ما أبغى تنشر ذا المنشور».  A correction («don't
+    delete the first, delete the second») is not a stop."""
+    raw = re.sub(r"[\u0640\u064b-\u0652]", "", str(text or ""))
+    low = raw.lower()
+    if smart_words.corrected_command(raw):
+        return False
+    if re.search(r"[,،;]\s*(please\s+)?"
+                 r"(delete|publish|post|send|schedule|remove|edit"
+                 r"|انشر|احذف|ارسل|جدول|امسح)\b", low):
+        return False
+    if re.search(r"\b(don'?t|do not|never)\s+"
+                 r"(delete|publish|post|send|schedule|remove|edit"
+                 r"|pin)\b", low):
+        return True
+    if re.search(r"(خلاص|خلص)\s+لا\s+"
+                 r"(تنشر|تحذف|ترسل|تجدول|تمسح|تشيل)", raw):
+        return True
+    if re.search(r"ما\s+(أبغى|ابغى|أبغي|ابغي|أريد|اريد|بدي|عايز)"
+                 r"\s+(تنشر|تحذف|ترسل|تجدول|تمسح|تشيل)", raw):
+        return True
+    return False
 
 
 def ai_record_miss(uid: int, sentence: str):
@@ -12532,7 +12824,8 @@ async def ai_request_received(update, context, text: str):
                 "Nothing to undo right now."))
         return
     if request_text.lower().startswith(_CORRECTION_STARTS) \
-            or smart_words.is_negated_publish(request_text):
+            or smart_words.is_negated_publish(request_text) \
+            or _negated_stop_request(request_text):
         ai_drop_waiting_plan(uid, context)
     # «لا تحذف الأول، احذف الثاني»: local rules see only the part to
     # do; Gemini gets the whole sentence.
@@ -12541,7 +12834,8 @@ async def ai_request_received(update, context, text: str):
     if _kept:
         ai_drop_waiting_plan(uid, context)
         _full_text, request_text = request_text, _kept
-    if smart_words.is_negated_publish(request_text):
+    if smart_words.is_negated_publish(request_text) \
+            or _negated_stop_request(request_text):
         await show_ai(update, context, notice=tr(
             lang, "فهمت إنك ما تبغى أنفذ. ما نفذت شيئًا؛ "
             "إذا قصدك شيء ثانٍ وضحه.",
@@ -12766,6 +13060,12 @@ async def ai_request_received(update, context, text: str):
         link = next(w for w in request_text.split()
                     if "t.me/" in w)
         await ai_link_received(update, context, link)
+        return
+    if await subscriber_count_word_request(update, context,
+                                           request_text):
+        return
+    if await posts_count_word_request(update, context,
+                                      request_text):
         return
     if await stats_word_request(update, context, request_text):
         return
@@ -15999,6 +16299,430 @@ async def _apply_stats_pending(update, context, ch, pending, lang):
         return
 
 
+# ------------------------------------------- subscriber count by words
+# Khaled 2027-01-02 asked the bot «كم عدد المشتركين الجدد من قناة
+# كهربيديا» and Gemini answered that it had no permission, although
+# the bot already reads member counts for statistics.  A count
+# question is the bot's own data, not a Gemini guess: answer it
+# locally, with no written-command charge, only for a channel the
+# asker added or staffs AND still administers on Telegram right now.
+_SUBS_MEMBER_WORDS = ("مشتركين", "مشتركون", "مشتركي", "مشترك",
+                      "اشترك", "اعضاء", "أعضاء", "subscribers",
+                      "subscriber", "subs", "members", "member")
+_SUBS_QUESTION_WORDS = ("كم", "كام", "شكد", "شحال", "قديش",
+                        "عدد", "وش", "ايش", "إيش", "هات", "بقوا",
+                        "صاروا", "ورني", "وريني", "اعرض", "قل لي",
+                        "قول لي", "how many", "count", "show",
+                        "tell me", "numbers")
+_SUBS_NEW_WORDS = ("جدد", "جداد", "الجدد", "انضم", "انضموا",
+                   "دخل", "زاد", "زيادة", "نمو", "new", "joined",
+                   "join", "growth", "grew")
+_SUBS_NOT_A_QUESTION = (
+    "انشر", "نشر", "جدول", "سو منشور", "سوي منشور", "اكتب منشور",
+    "منشور ترحيب", "ترحيب بالمشتركين", "رحب", "هدفي", "هدف",
+    "نبهني", "احتفل", "احتفال", "إذا وصل", "اذا وصل", "عند وصول",
+    "احذف", "امسح", "publish", "post a", "welcome post", "goal",
+    "notify me", "celebrate", "when subscribers reach")
+
+
+def _subs_norm(text) -> str:
+    folded = str(text or "").strip().lower()
+    for a, b in (("إ", "ا"), ("أ", "ا"), ("آ", "ا"), ("ة", "ه"),
+                 ("ى", "ي"), ("ؤ", "و"), ("ئ", "ي")):
+        folded = folded.replace(a, b)
+    folded = re.sub(r"[^\w@]+", " ", folded, flags=re.UNICODE)
+    return " ".join(
+        w[2:] if w.startswith("ال") and len(w) > 4 else w
+        for w in folded.split())
+
+
+def subscriber_count_request(text: str):
+    """{'new': bool} for a member-count question, else None.
+
+    Content/goal/milestone requests that merely mention subscribers
+    («سوّ منشور ترحيب بالمشتركين الجدد», «هدفي 1000 مشترك») are not
+    questions and stay with their own flows."""
+    norm = _subs_norm(text)
+    if not norm or any(_subs_norm(w) in norm
+                       for w in _SUBS_NOT_A_QUESTION):
+        return None
+    if not any(_subs_norm(w) in norm for w in _SUBS_MEMBER_WORDS):
+        # «نمو قناتي كيف؟» / "channel growth numbers": growth of
+        # the asker's channel is the subscriber-growth answer.
+        if (any(_subs_norm(w) in norm
+                for w in ("نمو", "growth"))
+                and any(w in norm
+                        for w in ("قنات", "قناة", "channel"))):
+            return {"new": True}
+        return None
+    wants_new = any(_subs_norm(w) in norm for w in _SUBS_NEW_WORDS)
+    asks = any(_subs_norm(w) in norm for w in _SUBS_QUESTION_WORDS)
+    if not (asks or wants_new):
+        return None
+    return {"new": wants_new}
+
+
+def _subscriber_channel_matches(uid: int, text: str,
+                                channels_list: list) -> list:
+    """The asker's own channels named in the question.
+
+    A title word («كهربيديا» inside «كهربيديا | موسوعة الكهرباء»),
+    the full title, the @username, or the asker's saved nickname
+    all match; a channel that is not in the asker's list never
+    matches, so naming someone else's channel reaches nothing."""
+    norm = _subs_norm(text)
+    tokens = set(norm.split())
+    doc = store.get("users", str(uid)) or {}
+    aliases = doc.get("ai_aliases") or {}
+    by_id = {c.get("id"): c for c in channels_list}
+    named = []
+    if isinstance(aliases, dict):
+        for alias, ch_id in aliases.items():
+            if _subs_norm(alias) and _subs_norm(alias) in norm \
+                    and isinstance(ch_id, str) and ch_id in by_id:
+                named.append(by_id[ch_id])
+    if named:
+        return named
+    scored = []
+    for ch in channels_list:
+        username = _subs_norm(ch.get("username")).lstrip("@")
+        title = _subs_norm(core.strip_emojis(ch.get("title") or ""))
+        title_tokens = [t for t in title.split() if len(t) > 2]
+        score = 0
+        if username and (f"@{username}" in norm
+                         or username in tokens):
+            score = 3
+        elif title and title in norm:
+            score = 3
+        elif title_tokens and all(t in tokens for t in title_tokens):
+            score = 2
+        elif title_tokens and title_tokens[0] in tokens:
+            score = 1
+        if score:
+            scored.append((score, ch))
+    if not scored:
+        return []
+    best = max(score for score, _ch in scored)
+    return [ch for score, ch in scored if score == best]
+
+
+def _subscriber_named_unknown(text: str) -> bool:
+    """True when the question names a channel/group («من قناة
+    كهربيديا», «@SomeChannel») rather than asking in general, so a
+    name that matches none of the asker's channels is answered as
+    not-added instead of silently using their only channel."""
+    if re.search(r"@[A-Za-z0-9_]{4,}", str(text or "")):
+        return True
+    norm = _subs_norm(text)
+    match = re.search(r"\b(?:قناه|قناة|مجموعه|مجموعة|channel|group)\b"
+                      r"\s+(.+)$", norm)
+    if not match:
+        return False
+    stop = {_subs_norm(w) for w in (
+        _SUBS_MEMBER_WORDS + _SUBS_QUESTION_WORDS + _SUBS_NEW_WORDS
+        + ("من", "في", "حق", "حقي", "قناتي", "مجموعتي", "my",
+           "the", "of", "in", "اليوم", "امس", "أمس", "today"))}
+    return any(token not in stop and len(token) > 1
+               for token in match.group(1).split())
+
+
+def _subscriber_count_error(exc, lang: str, noun_ar: str) -> str:
+    """One simple reason, never the raw Telegram error."""
+    low = str(exc or "").lower()
+    if any(w in low for w in ("kicked", "not a member", "left",
+                              "bot was blocked")):
+        return tr(lang,
+                  f"ما قدرت أجيب العدد: البوت مو عضو أو مشرف في "
+                  f"ذي {noun_ar} الحين. أضف البوت مشرفًا فيها ثم "
+                  "اسألني مرة ثانية.",
+                  "I could not get the count: the bot is not a "
+                  "member or admin there now. Add the bot as an "
+                  "admin, then ask again.")
+    if "chat not found" in low:
+        return tr(lang,
+                  f"ما قدرت أجيب العدد: ما لقيت ذي {noun_ar} على "
+                  "تلجرام. يمكن تغيرت أو انحذفت؛ حدّثها من شاشة "
+                  "القنوات والمجموعات.",
+                  "I could not get the count: Telegram cannot "
+                  "find that chat. It may have changed or been "
+                  "deleted; refresh it from Channels and groups.")
+    if any(w in low for w in ("forbidden", "not enough rights",
+                              "permission", "admin")):
+        return tr(lang,
+                  f"ما قدرت أجيب العدد: صلاحيات البوت في ذي "
+                  f"{noun_ar} ما تكفي. خلّ البوت مشرفًا فيها ثم "
+                  "اسألني مرة ثانية.",
+                  "I could not get the count: the bot's rights "
+                  "there are not enough. Make the bot an admin, "
+                  "then ask again.")
+    if any(w in low for w in ("retry", "flood", "too many")):
+        return tr(lang,
+                  "ما قدرت أجيب العدد الحين: تلجرام طلب الانتظار "
+                  "شوي. اسألني بعد دقيقة.",
+                  "I could not get the count now: Telegram asked "
+                  "to wait a little. Ask again in a minute.")
+    return tr(lang,
+              f"ما قدرت أجيب العدد الحين. تأكد أنك والبوت مشرفان "
+              f"في ذي {noun_ar}، ثم اسألني مرة ثانية.",
+              "I could not get the count now. Make sure you and "
+              "the bot are both admins there, then ask again.")
+
+
+async def show_subscriber_count(update, context, ch_id: str,
+                                wants_new: bool = False):
+    """Answer the member count of one of the asker's channels.
+
+    Live checks, in order: the channel is in the asker's own list,
+    the asker still administers it on Telegram, then the count
+    itself.  «الجدد» is the net change since the last daily
+    snapshot the bot recorded; Telegram gives bots the total only,
+    never a list of who joined, and the answer says so plainly."""
+    uid = update.effective_user.id
+    lang = ai_reply_language(uid, context)
+    mine = {c.get("id"): c for c in channels_for(uid)}
+    ch = mine.get(ch_id) or store.get("channels", ch_id)
+    if not ch or ch.get("id") not in mine:
+        await render(update, context, tr(
+            lang,
+            "ذي القناة مو مضافة عندك، فما أقدر أجيب عدد "
+            "مشتركيها. أضفها من «القنوات والمجموعات» وخلّك أنت "
+            "والبوت مشرفين فيها، ثم اسألني.",
+            "That channel is not added under your account, so I "
+            "cannot get its subscriber count. Add it from "
+            "Channels and groups, with you and the bot as "
+            "admins, then ask me."),
+            reply_markup=back_markup("channels"))
+        return
+    if not isinstance(ch.get("chat_id"), int) \
+            or isinstance(ch.get("chat_id"), bool):
+        await render(update, context, tr(
+            lang,
+            "بيانات ذي القناة ناقصة عندي، فما أقدر أجيب العدد. "
+            "حدّثها من شاشة القنوات والمجموعات.",
+            "This channel's saved data is incomplete, so I "
+            "cannot get the count. Refresh it from Channels and "
+            "groups."),
+            reply_markup=back_markup("channels"))
+        return
+    group = ch.get("chat_type") in ("group", "supergroup")
+    noun_ar = "المجموعة" if group else "القناة"
+    member_ar = "الأعضاء" if group else "المشتركين"
+    title = core.strip_emojis(ch.get("title") or "") or noun_ar
+    try:
+        member = await context.bot.get_chat_member(
+            ch["chat_id"], uid)
+    except Exception as exc:
+        await render(update, context,
+                     _subscriber_count_error(exc, lang, noun_ar),
+                     reply_markup=back_markup("ai"))
+        return
+    if getattr(member, "status", "") not in ("creator",
+                                              "administrator"):
+        await render(update, context, tr(
+            lang,
+            f"ما أقدر أعرض عدد {member_ar} «{title}» لأنك مو "
+            f"مشرف فيها الحين. إذا رجعت مشرفًا اسألني وأجيبه لك.",
+            f"I cannot show the member count of “{title}” "
+            "because you are not an admin there now. Ask again "
+            "once you are an admin."),
+            reply_markup=back_markup("ai"))
+        return
+    try:
+        count = await context.bot.get_chat_member_count(
+            ch["chat_id"])
+    except Exception as exc:
+        await render(update, context,
+                     _subscriber_count_error(exc, lang, noun_ar),
+                     reply_markup=back_markup("ai"))
+        return
+    if not isinstance(count, int) or isinstance(count, bool) \
+            or count < 0:
+        await render(update, context,
+                     _subscriber_count_error("", lang, noun_ar),
+                     reply_markup=back_markup("ai"))
+        return
+    today = core.now_tz(user_timezone(uid)).strftime("%Y-%m-%d")
+    history = [h for h in (ch.get("stats_history") or [])
+               if isinstance(h, dict)
+               and isinstance(h.get("subscribers"), int)
+               and not isinstance(h.get("subscribers"), bool)]
+    previous = next((h for h in reversed(history)
+                     if str(h.get("date") or "") < today), None)
+    history = [h for h in history
+               if str(h.get("date") or "") != today]
+    history.append({"date": today, "subscribers": count})
+    ch["stats_history"] = history[-60:]
+    store.put("channels", ch["id"], ch)
+    lines = [tr(lang,
+                f"عدد {member_ar} «{title}» الحين: {count:,}",
+                f"“{title}” has {count:,} "
+                f"{'members' if group else 'subscribers'} now.")]
+    if previous is not None:
+        delta = count - previous["subscribers"]
+        lines.append(tr(
+            lang,
+            f"التغير من آخر تسجيل عندي ({previous.get('date')}): "
+            f"{delta:+,} — ذا صافي التغير، وتلجرام ما يعطي "
+            "البوت قائمة بالمنضمين الجدد.",
+            f"Change since my last record "
+            f"({previous.get('date')}): {delta:+,} — that is the "
+            "net change; Telegram does not give bots a list of "
+            "new joiners."))
+    elif wants_new:
+        lines.append(tr(
+            lang,
+            "تلجرام يعطي البوت العدد الكلي بس، ما يعطيه عدد "
+            "الجدد قبل اليوم. سجلت عدد اليوم، ومن بكرة أقدر "
+            "أحسب لك الفرق.",
+            "Telegram gives bots only the total, not how many "
+            "joined before today. I recorded today's count, so "
+            "from tomorrow I can work out the difference."))
+    await render(update, context, "\n".join(lines),
+                 reply_markup=back_markup("ai"))
+
+
+async def subscriber_count_word_request(update, context,
+                                        text: str) -> bool:
+    """«كم عدد المشتركين الجدد من قناة كهربيديا» answered locally:
+    no Gemini, no written-command charge, own channels only."""
+    request = subscriber_count_request(text)
+    if request is None:
+        return False
+    uid = update.effective_user.id
+    lang = ai_reply_language(uid, context)
+    mine = channels_for(uid)
+    if not mine:
+        await render(update, context, tr(
+            lang,
+            "ما عندك قناة أو مجموعة مضافة بعد، فما أقدر أجيب "
+            "عدد المشتركين. أضف قناتك من «القنوات والمجموعات» "
+            "وخلّك أنت والبوت مشرفين فيها، ثم اسألني.",
+            "You have no channel or group added yet, so I cannot "
+            "get a subscriber count. Add your channel from "
+            "Channels and groups, with you and the bot as "
+            "admins, then ask me."),
+            reply_markup=back_markup("channels"))
+        return True
+    matches = _subscriber_channel_matches(uid, text, mine)
+    if not matches and _subscriber_named_unknown(text):
+        rows = [[InlineKeyboardButton(
+            core.strip_emojis(c.get("title") or "قناة") or "قناة",
+            callback_data=(
+                f"subs_count:{c['id']}:"
+                f"{1 if request['new'] else 0}"))]
+            for c in mine[:25]]
+        rows.append([InlineKeyboardButton(
+            tr(lang, "الرجوع", "Back"), callback_data="ai")])
+        await render(update, context, tr(
+            lang,
+            "القناة اللي ذكرتها مو مضافة عندك، فما أقدر أجيب "
+            "عدد مشتركيها. أضفها من «القنوات والمجموعات» وخلّك "
+            "أنت والبوت مشرفين فيها، أو اختر وحدة من قنواتك:",
+            "The channel you named is not added under your "
+            "account, so I cannot get its subscriber count. Add "
+            "it from Channels and groups, with you and the bot "
+            "as admins, or pick one of your channels:"),
+            reply_markup=InlineKeyboardMarkup(rows))
+        return True
+    if not matches and len(mine) > 1:
+        # A name was given but it is not one of the asker's, or no
+        # name at all with several channels: picker buttons, never
+        # a guess and never someone else's channel.
+        rows = [[InlineKeyboardButton(
+            core.strip_emojis(c.get("title") or "قناة") or "قناة",
+            callback_data=(
+                f"subs_count:{c['id']}:"
+                f"{1 if request['new'] else 0}"))]
+            for c in mine[:25]]
+        rows.append([InlineKeyboardButton(
+            tr(lang, "الرجوع", "Back"), callback_data="ai")])
+        await render(update, context, tr(
+            lang,
+            "عدد مشتركي أي قناة أو مجموعة؟ اختر بزر من قنواتك:",
+            "Subscriber count for which of your channels or "
+            "groups? Pick one:"),
+            reply_markup=InlineKeyboardMarkup(rows))
+        return True
+    if len(matches) > 1:
+        rows = [[InlineKeyboardButton(
+            core.strip_emojis(c.get("title") or "قناة") or "قناة",
+            callback_data=(
+                f"subs_count:{c['id']}:"
+                f"{1 if request['new'] else 0}"))]
+            for c in matches[:25]]
+        rows.append([InlineKeyboardButton(
+            tr(lang, "الرجوع", "Back"), callback_data="ai")])
+        await render(update, context, tr(
+            lang, "أي وحدة تقصد؟ اختر بزر:",
+            "Which one do you mean? Pick one:"),
+            reply_markup=InlineKeyboardMarkup(rows))
+        return True
+    ch = matches[0] if matches else mine[0]
+    await show_subscriber_count(update, context, ch["id"],
+                                wants_new=request["new"])
+    return True
+
+
+_POSTS_COUNT_NOT = ("احذف", "امسح", "عدل", "عدّل", "انشر", "جدول منشور",
+                    "delete", "remove", "edit", "publish", "schedule a")
+
+
+def posts_count_request(text: str):
+    """'scheduled'/'published' for «كم منشور مجدول عندي؟» style
+    count questions (50-question simulation 2027-01-02), else None.
+    Commands that merely mention posts stay with their flows."""
+    norm = _subs_norm(text)
+    if not norm or any(_subs_norm(w) in norm
+                       for w in _POSTS_COUNT_NOT):
+        return None
+    if not any(_subs_norm(w) in norm
+               for w in ("كم", "كام", "شكد", "شحال", "قديش",
+                         "عدد", "how many", "count")):
+        return None
+    if any(w in norm for w in ("مجدول", "scheduled")):
+        return "scheduled"
+    if any(w in norm for w in ("نشرت", "منشور", "published",
+                                "posted")):
+        return "published"
+    return None
+
+
+async def posts_count_word_request(update, context, text: str) -> bool:
+    """Answer scheduled/published post counts from the asker's own
+    posts only, locally, with no written-command charge."""
+    kind = posts_count_request(text)
+    if kind is None:
+        return False
+    uid = update.effective_user.id
+    lang = ai_reply_language(uid, context)
+    mine = channels_for(uid)
+    matches = _subscriber_channel_matches(uid, text, mine)
+    status = "pending" if kind == "scheduled" else "published"
+    posts = [p for p in posts_for(uid) if p.get("status") == status]
+    if matches:
+        ids = {c.get("id") for c in matches}
+        chat_ids = {c.get("chat_id") for c in matches}
+        posts = [p for p in posts
+                 if p.get("channel_doc") in ids
+                 or p.get("channel_id") in chat_ids]
+        scope = "، ".join(
+            core.strip_emojis(c.get("title") or "") or "قناة"
+            for c in matches)
+    else:
+        scope = tr(lang, "كل قنواتك ومجموعاتك",
+                   "all your channels and groups")
+    label = tr(lang,
+               "المنشورات المجدولة" if kind == "scheduled"
+               else "المنشورات المنشورة بالبوت",
+               "Scheduled posts" if kind == "scheduled"
+               else "Posts published by the bot")
+    await render(update, context, tr(
+        lang, f"{label} في {scope}: {len(posts):,}",
+        f"{label} in {scope}: {len(posts):,}"),
+        reply_markup=back_markup("ai"))
+    return True
+
+
 async def stats_word_request(update, context, text: str) -> bool:
     """Deterministic spoken statistics requests, before Gemini and
     with no credit: they operate the bot's own statistics screen."""
@@ -16138,6 +16862,18 @@ async def show_stats_sections(update, context, ch_id: str):
         reply_markup=InlineKeyboardMarkup(rows))
 
 
+def _csv_safe_cell(value):
+    """core.csv_safe_cell plus space-prefixed/pipe formulas
+    (sim1000): « =cmd» and «|cmd» are neutralised too."""
+    cell = core.csv_safe_cell(value)
+    if isinstance(cell, str):
+        stripped = cell.lstrip(" \t\r\n")
+        if stripped[:1] in ("=", "+", "-", "@", "|") \
+                and not stripped.startswith("'"):
+            return "'" + stripped
+    return cell
+
+
 async def export_channel_stats(update, context, ch_id: str):
     """Export statistics as a CSV file plus the chart image, ready
     to share. Manual numbers are labelled as the user's records."""
@@ -16186,7 +16922,7 @@ async def export_channel_stats(update, context, ch_id: str):
     import csv as _csv
     buffer = io.StringIO()
     _csv.writer(buffer).writerows(
-        [[core.csv_safe_cell(v) for v in row] for row in rows])
+        [[_csv_safe_cell(v) for v in row] for row in rows])
     data = ("﻿" + buffer.getvalue()).encode("utf-8")
     await context.bot.send_document(
         update.effective_chat.id, document=io.BytesIO(data),
@@ -16364,10 +17100,12 @@ async def show_channel_stats(update, context, ch_id: str,
         by_type[kind] = by_type.get(kind, 0) + 1
     type_labels = {"text": "نص", **MEDIA_TYPE_LABELS}
     last_published = max(
-        (core.parse_iso(p.get("published_at")) for p in published),
+        (t for t in (core.parse_iso(p.get("published_at"))
+                     for p in published) if t is not None),
         default=None)
     next_pending = min(
-        (core.parse_iso(p.get("scheduled_at")) for p in pending),
+        (t for t in (core.parse_iso(p.get("scheduled_at"))
+                     for p in pending) if t is not None),
         default=None)
     week_total = sum(day_counts[-7:])
     fortnight_total = sum(day_counts)
@@ -17748,9 +18486,37 @@ async def show_roles(update: Update, context, notice: str = ""):
         "اضغط اسم لحذفه.", reply_markup=InlineKeyboardMarkup(rows))
 
 
+_BACKUP_SECRET_KEY_RE = re.compile(
+    r"token|secret|password|passwd|pwd|api_?key|gemini_?key"
+    r"|credential|authorization|(^|_)auth($|_)|private_?key"
+    r"|session|cookie|bearer",
+    re.IGNORECASE)
+
+
+def _strip_backup_secrets(value, depth=0):
+    """Drop secret fields/values from a backup at any depth.
+
+    Defence in depth on export AND restore (sim1000): fields like
+    gemini_key/key/pwd and secret-shaped values hiding under an
+    innocuous key («note») never leave in a backup file and are
+    never written back by a restore."""
+    if depth > 30:
+        return None
+    if isinstance(value, dict):
+        return {k: _strip_backup_secrets(v, depth + 1)
+                for k, v in value.items()
+                if str(k).lower() not in ("key", "pwd")
+                and not _BACKUP_SECRET_KEY_RE.search(str(k))}
+    if isinstance(value, list):
+        return [_strip_backup_secrets(v, depth + 1) for v in value]
+    if isinstance(value, str):
+        return ai_assistant.scrub_secrets(value)
+    return value
+
+
 def backup_bytes() -> bytes:
     data = {name: store.list(name) for name in core.BACKUP_COLLECTIONS}
-    payload = core.make_backup(data)
+    payload = _strip_backup_secrets(core.make_backup(data))
     return json.dumps(payload, ensure_ascii=False, indent=2).encode()
 
 
@@ -17791,7 +18557,8 @@ async def restore_backup(update: Update, context):
                      reply_markup=BACK)
         return
     try:
-        clean = core.validate_backup(json.loads(raw.decode("utf-8")))
+        clean = _strip_backup_secrets(
+            core.validate_backup(json.loads(raw.decode("utf-8"))))
     except (ValueError, UnicodeDecodeError) as exc:
         await render(update, context, f"{exc}", reply_markup=BACK)
         return
@@ -19527,6 +20294,20 @@ async def _on_callback_inner(update: Update,
         and data[8:] in _DELETE_CONFIRMS
     if second_yes:
         data = data[8:]
+    if data == "nav:back":
+        # Back to the previous screen actually visited; the target
+        # then passes exactly the same checks as its own button.
+        data = _nav_back_target(context)
+    if data == "home":
+        _nav_reset(context)
+    elif _is_nav_screen(data):
+        _pressed = [b for b in
+                    (context.user_data.get("_word_buttons") or [])
+                    if isinstance(b, dict)
+                    and b.get("callback_data") == data]
+        _nav_push(context, data, back_press=any(
+            b.get("text") in ("الرجوع", "Back", "إلغاء", "Cancel")
+            for b in _pressed))
     action_map = {"channels": "view", "schedule": "schedule",
                   "batch": "schedule", "media": "view",
                   "templates": "view", "pending": "view", "stats": "view",
@@ -20742,6 +21523,11 @@ async def _on_callback_inner(update: Update,
     elif data.startswith("ch_views:"):
         await show_views_record_prompt(update, context,
                                        data.split(":", 1)[1])
+    elif data.startswith("subs_count:"):
+        _p = data.split(":")
+        await show_subscriber_count(
+            update, context, _p[1] if len(_p) > 1 else "",
+            wants_new=len(_p) > 2 and _p[2] == "1")
     elif data.startswith("ch_stats:"):
         await show_channel_stats(update, context,
                                  data.split(":", 1)[1])
@@ -22981,6 +23767,21 @@ def _current_command(handler):
             # Any command abandons a half-finished button flow (e.g.
             # add-channel) instead of being read as its text input.
             clear_state(context)
+            _cmd_text = ((getattr(update, "message", None).text or "")
+                         if getattr(update, "message", None) else "")
+            _cmd_name = _cmd_text.split()[0].split("@")[0] \
+                .lstrip("/").lower() if _cmd_text.startswith("/") \
+                else ""
+            _nav_reset(context, {
+                "protection": "jb:protection",
+                "control": "jb:control", "features": "features",
+                "help": "help", "settings": "settings",
+                "language": "language", "terms": "legal_terms",
+                "privacy": "legal_privacy", "log": "log",
+                "stats": "stats", "plans": "plans",
+                "devtools": "dev", "owner": "owner_dash",
+                "backup": "backup",
+            }.get(_cmd_name, ""))
             user = getattr(update, "effective_user", None)
             if user is not None:
                 text0 = ((getattr(update, "message", None).text or "")

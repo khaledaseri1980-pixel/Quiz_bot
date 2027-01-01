@@ -10,8 +10,9 @@ import re
 # meaning -> words and phrases (Gulf, Egyptian, Levantine, Iraqi,
 # Maghrebi, Yemeni, Sudanese, English)
 WORDS = {
-    "delete": "احذف امسح شيل الغ الغي كنسل فكنا طير شطب امحي احذفها "
-              "شيلو|delete|remove|cancel|drop|get rid of|scrap",
+    "delete": "احذف امسح شيل اشيل نمسح نشيل الغ الغي كنسل فكنا طير "
+              "شطب امحي احذفها شيلو|delete|remove|cancel|drop|"
+              "get rid of|scrap|emsa7",
     "publish now": "انشر نزل نزّل ارسل دز طرش ابعث ابعت حط ودي صيفط "
                    "رسل|publish|post it|send|share|drop it now",
     "schedule": "جدول برمج وقت حدد موعد|schedule|queue|plan it|set up",
@@ -100,12 +101,22 @@ def hints(request_text: str) -> str:
     for meaning, groups in WORDS.items():
         first, *rest = groups.split("|")
         hit = [w for w in first.split() + rest if _found(w, text)]
+        if meaning == "delete" and _found("drop it now", text):
+            hit = [w for w in hit if w != "drop"]
         if hit:
             lines.append(f"{'/'.join(hit[:4])} = {meaning}")
     lines += [f"{phrase} = {meaning}" for phrase, meaning in PHRASES.items()
               if _found(phrase, text)]
-    lines += [f"{name} = {clock}" for name, clock in TIMES.items()
-              if _found(name, text)]
+    matched_times = [(name, clock) for name, clock in TIMES.items()
+                     if _found(name, text)]
+    # «آخر الليل» is 23:30 only; the shorter «الليل» inside it must not
+    # add a conflicting 21:00 hint.
+    kept = []
+    for name, clock in sorted(matched_times, key=lambda p: -len(p[0])):
+        if not any(name != other and name in other
+                   for other, _ in kept):
+            kept.append((name, clock))
+    lines += [f"{name} = {clock}" for name, clock in kept]
     if not lines:
         return ""
     return ("Word hints (dialect dictionary; use them unless the context "

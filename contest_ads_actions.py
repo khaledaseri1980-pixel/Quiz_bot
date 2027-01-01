@@ -10,6 +10,7 @@ Gemini only interprets/writes; ownership, validation, pricing
 math and execution live here and in bot.py."""
 from __future__ import annotations
 
+import asyncio
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -97,13 +98,31 @@ def normalize_currency(value):
         return re.sub(r"(^|\s|[بل])ال(?=[\u0621-\u064a])",
                       r"\1", s)
     bare = _bare(text)
+    # A negated mention («مو بالدولار، باليورو» / "not in
+    # dollars, in euros") must not win over the currency the
+    # user actually chose: an occurrence whose clause (since
+    # the last comma) carries a negation before it is skipped.
+    neg = re.compile(
+        r"(?:^|\s)(?:مو|ما|لا|مش|ماشي|ليس|ليست|not|no|never|"
+        r"n't)(?:\s|$)")
     best, best_len = "", 0
     for code, (_ar, _en, _rate, aliases) in CURRENCIES.items():
         for alias in aliases:
             alias_bare = _bare(alias)
-            if len(alias_bare) > 2 and alias_bare in bare \
-                    and len(alias_bare) > best_len:
-                best, best_len = code, len(alias_bare)
+            if len(alias_bare) <= 2 and alias_bare not in "$€£":
+                continue
+            start = 0
+            while True:
+                idx = bare.find(alias_bare, start)
+                if idx < 0:
+                    break
+                clause = bare[max(bare.rfind(",", 0, idx),
+                                  bare.rfind("،", 0, idx),
+                                  bare.rfind("؛", 0, idx)) + 1:idx]
+                if not neg.search(clause) \
+                        and len(alias_bare) > best_len:
+                    best, best_len = code, len(alias_bare)
+                start = idx + 1
     return best
 
 
@@ -153,17 +172,65 @@ def _safe_amount(value):
     """Finite non-negative float from anything, else 0."""
     try:
         amount = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
     if amount != amount or amount in (float("inf"), float("-inf")):
         return 0.0
     return max(0.0, amount)
 
 
+_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+
+
+def _safe_number(value):
+    """Finite float from a number or numeric string, else None.
+    Booleans and absurd magnitudes are not numbers here."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = value.strip().translate(_AR_DIGITS)
+        if not value or len(value) > 20:
+            return None
+    try:
+        amount = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if amount != amount or amount in (float("inf"), float("-inf")) \
+            or abs(amount) > 10 ** 12:
+        return None
+    return amount
+
+
+def _safe_count(value):
+    amount = _safe_number(value)
+    return int(amount) if amount is not None and amount > 0 else 0
+
+
+def _clean_names(raw):
+    """Participant names from anything: real strings only, one
+    string is one name, duplicates folded case-insensitively."""
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        return []
+    names, seen = [], set()
+    for item in raw[:500]:
+        if not isinstance(item, str):
+            continue
+        name = item.strip()[:120]
+        if name and name.lower() not in seen:
+            seen.add(name.lower())
+            names.append(name)
+    return names
+
+
 def convert_range(low_sar, high_sar, code):
     rate = CURRENCIES.get(code, CURRENCIES["SAR"])[2]
-    low = _nice(_safe_amount(low_sar) * rate)
-    high = _nice(_safe_amount(high_sar) * rate)
+    a, b = _safe_amount(low_sar), _safe_amount(high_sar)
+    if b < a:
+        a, b = b, a
+    low = _nice(a * rate)
+    high = _nice(b * rate)
     if high <= low:
         high = _nice(low * 1.2 + 0.1)
     return low, high
@@ -202,13 +269,14 @@ def _when(action, tz_name):
 
 def validate(action, posts, published, tz_name):
     """Normalized plan or None when not one of these actions."""
+    if not isinstance(action, dict):
+        return None
     kind = action.get("action")
     if kind not in ACTIONS:
         return None
     if kind == "create_contest":
-        days = action.get("duration_days")
-        if not isinstance(days, (int, float)) \
-                or isinstance(days, bool) or not 0 < days <= 90:
+        days = _safe_number(action.get("duration_days"))
+        if days is None or not 0 < days <= 90:
             raise ValueError("bad_time")
         plan = {"action": kind, "text": _clean(action.get("text")),
                 "channel_name": str(action.get("channel_name")
@@ -221,14 +289,9 @@ def validate(action, posts, published, tz_name):
         return plan
     if kind == "pick_contest_winner":
         raw = action.get("names") or []
-        if not isinstance(raw, list) or len(raw) > 500:
+        if isinstance(raw, (list, tuple)) and len(raw) > 500:
             raise ValueError("bad_caption")
-        names, seen = [], set()
-        for item in raw:
-            name = str(item or "").strip()[:120]
-            if name and name.lower() not in seen:
-                seen.add(name.lower())
-                names.append(name)
+        names = _clean_names(raw)
         return {"action": kind, "names": names,
                 "channel_name": str(action.get("channel_name")
                                     or "").strip()[:200]}
@@ -254,40 +317,54 @@ def channel_stats(bot, channel, subscribers=None):
     count when fetched, else the latest daily snapshot, else
     None (declared, never invented)."""
     store = bot.store
-    mine = [p for p in store.list("posts")
-            if p.get("channel_doc") == channel["id"]
-            or p.get("channel_id") == channel.get("chat_id")]
+    mine = [p for p in store.list("posts") if isinstance(p, dict)
+            and (p.get("channel_doc") == channel.get("id")
+                 or p.get("channel_id") == channel.get("chat_id"))]
     published = [p for p in mine if p.get("status") == "published"]
     pending = [p for p in mine if p.get("status") == "pending"]
     history = [h for h in (channel.get("stats_history") or [])
-               if isinstance(h.get("subscribers"), int)]
+               if isinstance(h, dict)
+               and _safe_number(h.get("subscribers")) is not None
+               and _safe_number(h.get("subscribers")) >= 0]
+    # Restored history may be unordered: growth is oldest to
+    # newest by snapshot date, never list position.
+    history.sort(key=lambda h: str(h.get("date") or ""))
+    if subscribers is not None:
+        live = _safe_number(subscribers)
+        subscribers = int(live) if live is not None \
+            and live >= 0 else None
     if subscribers is None and history:
-        subscribers = history[-1]["subscribers"]
-    growth = (history[-1]["subscribers"] - history[0]["subscribers"]
+        subscribers = int(_safe_number(
+            history[-1].get("subscribers")))
+    growth = (int(_safe_number(history[-1].get("subscribers")))
+              - int(_safe_number(history[0].get("subscribers")))
               if len(history) >= 2 else None)
     growth_since = history[0].get("date") if growth is not None \
         else None
     reactions = [r for r in store.list("reactions")
-                 if r.get("chat_id") == channel.get("chat_id")]
-    reactions_total = sum(int(r.get("total") or 0)
+                 if isinstance(r, dict)
+                 and r.get("chat_id") == channel.get("chat_id")]
+    reactions_total = sum(_safe_count(r.get("total"))
                           for r in reactions)
     comments = [c for c in store.list("comments")
-                if c.get("chat_id") == channel.get("chat_id")]
-    comments_total = sum(int(c.get("count") or 0) for c in comments)
+                if isinstance(c, dict)
+                and c.get("chat_id") == channel.get("chat_id")]
+    comments_total = sum(_safe_count(c.get("count"))
+                         for c in comments)
     now = datetime.now(timezone.utc)
     last14 = 0
     by_hour = [0] * 24
     for post in published:
         when = core.parse_iso(post.get("published_at")
                               or post.get("scheduled_at"))
-        if when:
+        if when and when <= now:
             if now - when <= timedelta(days=14):
                 last14 += 1
             by_hour[when.hour] += 1
     best_hour = max(range(24), key=lambda h: by_hour[h]) \
         if any(by_hour) else None
     engaged_posts = len([r for r in reactions
-                         if int(r.get("total") or 0) > 0])
+                         if _safe_count(r.get("total")) > 0])
     return {
         "subscribers": subscribers,
         "growth": growth, "growth_since": growth_since,
@@ -308,11 +385,10 @@ def ad_price(stats):
     (reactions + comments the bot actually recorded). No
     subscriber count means no price at all, never an invented
     one."""
-    subs = stats.get("subscribers")
-    if isinstance(subs, bool) \
-            or not isinstance(subs, (int, float)) \
-            or subs != subs or subs < 50:
+    subs = _safe_number(stats.get("subscribers"))
+    if subs is None or subs < 50:
         return None, None, [], False
+    subs = int(subs)
     published = int(_safe_amount(stats.get("published")))
     reactions = int(_safe_amount(stats.get("reactions_total")))
     comments = int(_safe_amount(stats.get("comments_total")))
@@ -349,8 +425,8 @@ def ad_price(stats):
 
 def profile_text(channel, stats, lang="ar", currency="SAR"):
     en = lang == "en"
-    title = channel.get("title") or "-"
-    username = channel.get("username") or ""
+    title = " ".join(str(channel.get("title") or "-").split()).replace(":", "-").replace("：", "-")[:120]
+    username = " ".join(str(channel.get("username") or "").split())[:64]
     lines = [(f"Channel profile: {title}" if en
               else f"ملف تعريف قناة: {title}")]
     if username:
@@ -362,25 +438,26 @@ def profile_text(channel, stats, lang="ar", currency="SAR"):
          "Subscribers: not tracked yet") if en else
         (f"المشتركون: {subs}" if subs is not None else
          "المشتركون: غير مرصودين بعد"))
-    if stats.get("growth") is not None:
+    growth = _safe_number(stats.get("growth"))
+    if growth is not None:
         lines.append(
-            f"Growth: {stats['growth']:+d} since "
-            f"{stats['growth_since']}" if en else
-            f"النمو: {stats['growth']:+d} منذ "
-            f"{stats['growth_since']}")
+            f"Growth: {int(growth):+d} since "
+            f"{stats.get('growth_since')}" if en else
+            f"النمو: {int(growth):+d} منذ "
+            f"{stats.get('growth_since')}")
     lines += [
-        (f"Published posts (via the bot): {stats['published']}"
+        (f"Published posts (via the bot): {_safe_count(stats.get('published'))}"
          if en else
-         f"منشورات منشورة عبر البوت: {stats['published']}"),
-        (f"Posts in the last 14 days: {stats['last14']}"
+         f"منشورات منشورة عبر البوت: {_safe_count(stats.get('published'))}"),
+        (f"Posts in the last 14 days: {_safe_count(stats.get('last14'))}"
          if en else
-         f"منشورات آخر 14 يومًا: {stats['last14']}"),
-        (f"Tracked reactions: {stats['reactions_total']}"
+         f"منشورات آخر 14 يومًا: {_safe_count(stats.get('last14'))}"),
+        (f"Tracked reactions: {_safe_count(stats.get('reactions_total'))}"
          if en else
-         f"التفاعلات المرصودة: {stats['reactions_total']}"),
-        (f"Tracked comments: {stats['comments_total']}"
+         f"التفاعلات المرصودة: {_safe_count(stats.get('reactions_total'))}"),
+        (f"Tracked comments: {_safe_count(stats.get('comments_total'))}"
          if en else
-         f"التعليقات المرصودة: {stats['comments_total']}"),
+         f"التعليقات المرصودة: {_safe_count(stats.get('comments_total'))}"),
     ]
     if stats.get("best_hour") is not None:
         lines.append(
@@ -408,13 +485,15 @@ def profile_text(channel, stats, lang="ar", currency="SAR"):
 # --------------------------------------------------------- contests
 def open_contest(bot, uid, channel_doc=None):
     contests = [c for c in bot.store.list("contests")
-                if c.get("user_id") == uid
+                if isinstance(c, dict)
+                and c.get("user_id") == uid
                 and c.get("status") == "open"
                 and (channel_doc is None
                      or c.get("channel_doc") == channel_doc)]
     if not contests:
         return None
-    contests.sort(key=lambda c: c.get("created_at") or "")
+    contests.sort(key=lambda c: c.get("created_at")
+                  if isinstance(c.get("created_at"), str) else "")
     return contests[-1]
 
 
@@ -433,8 +512,10 @@ def contest_participants(bot, contest):
         or {}
     names, seen = [], set()
     for person in doc.get("participants") or []:
-        label = (person.get("username") or person.get("name")
-                 or "").strip()
+        if not isinstance(person, dict):
+            continue
+        label = person.get("username") or person.get("name")
+        label = label.strip() if isinstance(label, str) else ""
         key = str(person.get("user_id") or label).lower()
         if label and key not in seen:
             seen.add(key)
@@ -467,11 +548,8 @@ def enrich(bot, uid, plan):
                                  if channel else "")
         tracked = contest_participants(bot, contest) \
             if contest else []
-        merged, seen = [], set()
-        for name in tracked + list(plan.get("names") or []):
-            if name.lower() not in seen:
-                seen.add(name.lower())
-                merged.append(name)
+        merged = _clean_names(
+            tracked + _clean_names(plan.get("names")))
         plan["participants"] = merged
         plan["tracked_count"] = len(tracked)
         return True
@@ -510,7 +588,7 @@ def summarize(plan, lang="ar", tz_name="Asia/Riyadh"):
                 if plan.get("immediate")
                 else core.format_dt(plan.get("new_time"),
                                     tz_name, lang))
-        days = plan["duration_days"]
+        days = _safe_number(plan.get("duration_days")) or 0
         days = int(days) if days == int(days) else days
         head = (f"Publish this contest in "
                 f"{plan.get('channel_title')} ({when}), open "
@@ -528,7 +606,7 @@ def summarize(plan, lang="ar", tz_name="Asia/Riyadh"):
                 "الأسماء بنفسك وقت اختيار الفائز:\n\n")
         return head + plan["text"]
     if kind == "pick_contest_winner":
-        people = plan.get("participants") or []
+        people = _clean_names(plan.get("participants"))
         if not plan.get("contest_id") and not people:
             return ("No open contest found and no names given. "
                     "Create a contest first, or paste the "
@@ -645,9 +723,11 @@ async def execute(bot, update, context, plan):
             "message_id": post.get("message_id"),
             "prize": plan.get("prize") or "",
             "conditions": plan.get("conditions") or "",
-            "duration_days": plan["duration_days"],
-            "ends_at": core.iso(
-                starts + timedelta(days=plan["duration_days"])),
+            "duration_days": _safe_number(
+                plan.get("duration_days")) or 1,
+            "ends_at": core.iso(starts + timedelta(
+                days=_safe_number(plan.get("duration_days"))
+                or 1)),
             "status": "open",
             "created_at": core.iso(datetime.now(timezone.utc)),
         }
@@ -674,8 +754,10 @@ async def execute(bot, update, context, plan):
         return True
 
     if kind == "pick_contest_winner":
-        people = plan.get("participants") or []
+        people = _clean_names(plan.get("participants"))
         contest = store.get("contests", plan.get("contest_id") or "")
+        if not isinstance(contest, dict):
+            contest = None
         if not people:
             await bot.show_ai(update, context, notice=tr(
                 lang,
@@ -831,8 +913,19 @@ async def execute(bot, update, context, plan):
     return False
 
 
+_announce_lock = asyncio.Lock()
+
+
 async def announce_winner(bot, update, context, contest_id):
-    """Publish the previewed winner announcement (one tap)."""
+    """Publish the previewed winner announcement (one tap).
+    A double tap (or two devices) must publish it once: the
+    status is re-checked inside the lock."""
+    async with _announce_lock:
+        await _announce_winner_locked(
+            bot, update, context, contest_id)
+
+
+async def _announce_winner_locked(bot, update, context, contest_id):
     uid = update.effective_user.id
     lang = bot.ai_reply_language(uid, context)
     tr = bot.tr

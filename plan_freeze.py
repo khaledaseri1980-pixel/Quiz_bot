@@ -41,7 +41,22 @@ def _safe_int(value, default=0):
 
 
 def _channel_key(ch):
+    if not isinstance(ch, dict):
+        return ("", "")
     return (str(ch.get("created_at") or ""), str(ch.get("id") or ""))
+
+
+def _doc_id(doc):
+    """Usable id of a stored doc, or None for a malformed one.
+
+    A doc without an id (junk/partial write) must never crash the
+    freeze math or occupy a capacity place it cannot be named by."""
+    if not isinstance(doc, dict):
+        return None
+    doc_id = doc.get("id")
+    if doc_id is None or doc_id == "":
+        return None
+    return doc_id
 
 
 def active_channel_ids(channels, capacity, selected=None):
@@ -49,7 +64,8 @@ def active_channel_ids(channels, capacity, selected=None):
 
     The user's own selection wins; remaining places fill with the
     oldest channels.  capacity None means unlimited."""
-    own = sorted(channels or [], key=_channel_key)
+    own = sorted((c for c in (channels or [])
+                  if _doc_id(c) is not None), key=_channel_key)
     if capacity is None:
         return [c["id"] for c in own]
     capacity = max(0, _safe_int(capacity))
@@ -65,6 +81,8 @@ def active_channel_ids(channels, capacity, selected=None):
 
 
 def _post_key(post):
+    if not isinstance(post, dict):
+        return ("", "", "")
     return (str(post.get("scheduled_at") or ""),
             str(post.get("created_at") or ""),
             str(post.get("id") or ""))
@@ -79,7 +97,9 @@ def frozen_post_ids(posts, capacity_by_creator, frozen_channels):
     frozen = set()
     by_creator = {}
     for post in posts or []:
-        if post.get("status") != "pending":
+        if not isinstance(post, dict) \
+                or post.get("status") != "pending" \
+                or _doc_id(post) is None:
             continue
         if post.get("channel_doc") in (frozen_channels or set()):
             frozen.add(post["id"])
@@ -102,10 +122,12 @@ def shifted_times(posts, now, min_gap_minutes=5):
     The whole queue shifts by one delta so original spacing (a
     post a day stays a post a day) survives, with a minimum gap so
     nothing publishes in a mass burst."""
-    items = sorted(posts or [], key=_post_key)
-    if not items:
+    items = sorted((p for p in (posts or [])
+                    if _doc_id(p) is not None), key=_post_key)
+    if not items or not isinstance(now, datetime):
         return {}
-    if isinstance(now, datetime) and now.tzinfo is None:
+    min_gap_minutes = max(0, _safe_int(min_gap_minutes, 5))
+    if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
     def parse(value):
         try:
@@ -113,9 +135,10 @@ def shifted_times(posts, now, min_gap_minutes=5):
                 str(value).replace("Z", "+00:00"))
         except (TypeError, ValueError):
             return None
-    first = parse(items[0].get("scheduled_at"))
-    if first is None:
+    items = [p for p in items if parse(p.get("scheduled_at")) is not None]
+    if not items:
         return {}
+    first = parse(items[0].get("scheduled_at"))
     if first.tzinfo is None:
         first = first.replace(tzinfo=timezone.utc)
     delta = (now + timedelta(minutes=min_gap_minutes)) - first

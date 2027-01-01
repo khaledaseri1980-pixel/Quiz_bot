@@ -6,6 +6,7 @@ instead of running or charging it twice."""
 from __future__ import annotations
 
 import json
+import re
 import time
 from datetime import datetime
 
@@ -31,8 +32,26 @@ def _encode(value):
 
 def _decode(obj):
     if set(obj) == {"__datetime__"}:
-        return datetime.fromisoformat(obj["__datetime__"])
+        try:
+            return datetime.fromisoformat(str(obj["__datetime__"]))
+        except ValueError:
+            return obj["__datetime__"]
     return obj
+
+
+_SECRET_KEY = re.compile(
+    r"token|secret|password|passwd|api_?key|private_?key|session|"
+    r"cookie|bearer", re.I)
+
+
+def _scrub(value):
+    """Never persist secret-named values with the waiting request."""
+    if isinstance(value, dict):
+        return {k: _scrub(v) for k, v in value.items()
+                if not _SECRET_KEY.search(str(k))}
+    if isinstance(value, (list, tuple)):
+        return [_scrub(v) for v in value]
+    return value
 
 
 def _write(store, uid: int, data: str) -> None:
@@ -49,12 +68,20 @@ def begin(store, uid: int, user_data: dict) -> bool:
         record = store.get(COLLECTION, str(uid)) or {}
         has = bool(record.get("data"))
         if has and not _is_pending(user_data):
-            restored = json.loads(record["data"], object_hook=_decode)
-            age = restored.pop("_plan_age", None)
-            if age is not None:
-                age += max(0.0, time.time() - record.get("saved_at", 0))
-                restored["ai_plan_at"] = time.monotonic() - age
-            user_data.update(restored)
+            try:
+                restored = json.loads(record["data"], object_hook=_decode)
+            except Exception:
+                restored = None  # corrupt record: drop it, never stick
+            if isinstance(restored, dict):
+                age = restored.pop("_plan_age", None)
+                saved_at = record.get("saved_at", 0)
+                if isinstance(age, (int, float)) \
+                        and not isinstance(age, bool):
+                    if isinstance(saved_at, (int, float)) \
+                            and not isinstance(saved_at, bool):
+                        age += max(0.0, time.time() - saved_at)
+                    restored["ai_plan_at"] = time.monotonic() - age
+                user_data.update(restored)
         _seen[uid] = seen = (store, has)
     if seen[1]:
         try:
@@ -70,8 +97,8 @@ def begin(store, uid: int, user_data: dict) -> bool:
 def end(store, uid: int, user_data: dict) -> None:
     if not _is_pending(user_data):
         return
-    data = {k: v for k, v in user_data.items()
-            if not k.startswith("_") and k != "ai_plan_at"}
+    data = _scrub({k: v for k, v in user_data.items()
+                   if not str(k).startswith("_") and k != "ai_plan_at"})
     if user_data.get("ai_plan_at") is not None:
         data["_plan_age"] = time.monotonic() - user_data["ai_plan_at"]
     try:

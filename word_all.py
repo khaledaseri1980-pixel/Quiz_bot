@@ -23,7 +23,7 @@ import re
 
 import word_nav
 
-CONSTRUCTIONS = 968
+CONSTRUCTIONS = 970
 
 # label -> tuple of callbacks (or url:/wordcmd: pseudo targets)
 STATIC = {
@@ -86,7 +86,7 @@ STATIC = {
     'Active and frozen channels': ('freeze',),
     'Active batch cycles': ('batch_cycles_list',),
     'Add-on packs': ('addons',),
-    'Back': ('ai', 'back:batch', 'batch', 'channels', 'help', 'home', 'log', 'pending', 'schedule', 'settings', 'templates'),
+    'Back': ('ai', 'back:batch', 'batch', 'channels', 'help', 'home', 'log', 'nav:back', 'pending', 'schedule', 'settings', 'templates'),
     'Back to categories': ('features',),
     'Back to packs': ('addons',),
     'Back to plan comparison': ('plans',),
@@ -270,7 +270,7 @@ STATIC = {
     'الخصوصية': ('legal_privacy',),
     'الخطط والمكافآت': ('features:plans',),
     'الدعم والبلاغات': ('jb:support',),
-    'الرجوع': ('ai', 'back:batch', 'back:recurrence', 'back:when', 'batch', 'batch_done', 'btn:edit', 'channels', 'dtp:cancel', 'help', 'home', 'log', 'owner_codes', 'owner_dash', 'owner_group:system', 'owner_users:0', 'pending', 'plans', 'roles', 'schedule', 'settings', 'templates', 'tpl_add'),
+    'الرجوع': ('ai', 'back:batch', 'back:recurrence', 'back:when', 'batch', 'batch_done', 'btn:edit', 'channels', 'dtp:cancel', 'help', 'home', 'log', 'nav:back', 'owner_codes', 'owner_dash', 'owner_group:system', 'owner_users:0', 'pending', 'plans', 'roles', 'schedule', 'settings', 'templates', 'tpl_add'),
     'الرجوع لاختيار الأزرار': ('btn:edit',),
     'الرجوع لاختيار الرابط': ('btn:edit',),
     'الرجوع لاختيار الساعة': ('dtp:back_hour',),
@@ -575,6 +575,7 @@ DYNAMIC_TEMPLATES = (
     ('', 'set:{}'),
     ('', 'smart_clarify:{}'),
     ('', 'smart_suggest:{}'),
+    ('', 'subs_count:{}:{}'),
     ('', 'support_rate:{}'),
     ('', 'templates'),
     ('', 'tpl:{}'),
@@ -1088,7 +1089,9 @@ _MARKS = re.compile(r"[✅✔☑❌✖🔒🔓⭐📌🔔🔕🟢🔴🟡⚪⬜�
 
 
 def normalize(text):
-    return word_nav.normalize(_MARKS.sub(" ", text or "").replace("@", " "))
+    if not isinstance(text, str):
+        return ""
+    return word_nav.normalize(_MARKS.sub(" ", text).replace("@", " "))
 
 
 def strip_verb(text):
@@ -1115,13 +1118,25 @@ _INDEX = {}
 for _label, _targets in STATIC.items():
     _INDEX.setdefault(normalize(_label), set()).update(_targets)
 
+# Destructive confirm buttons: pressable by words only when the
+# confirmation screen is actually visible (match_visible), never
+# globally by name from anywhere -- the user must have seen the
+# warning screen first. STATIC keeps them for coverage; only the
+# global route is closed.
+CONFIRM_ONLY = frozenset({
+    "settings:delete_confirm", "settings:reset_confirm",
+    "smart_bulk_cancel", "jb:bulk_delete_do", "jb:ban_do",
+})
+
 
 def match_global(text):
     """Exact button-name speech -> tuple of targets, else ().
 
     Only a bare name (optional directing verb) matches, so real
     requests mentioning a button keep going to the assistant."""
-    raw = (text or "").strip()
+    if not isinstance(text, str):
+        return ()
+    raw = text.strip()
     if not raw or len(raw) > 80:
         return ()
     name = strip_verb(raw)
@@ -1131,7 +1146,10 @@ def match_global(text):
                  name[2:] if name.startswith("ال") else name):
         targets = _INDEX.get(cand)
         if targets:
-            return tuple(sorted(targets))
+            targets = tuple(sorted(
+                t for t in targets if t not in CONFIRM_ONLY))
+            if targets:
+                return targets
     return ()
 
 
@@ -1140,7 +1158,9 @@ def match_visible(text, buttons):
 
     buttons: iterable of dicts {text, callback_data, url}.
     Returns list of matching button dicts (exact label only)."""
-    raw = (text or "").strip()
+    if not isinstance(text, str):
+        return []
+    raw = text.strip()
     if not raw or len(raw) > 120:
         return []
     name = strip_verb(raw)
@@ -1148,11 +1168,24 @@ def match_visible(text, buttons):
         return []
     names = {name, "ال" + name,
              name[2:] if name.startswith("ال") else name}
+    if isinstance(buttons, (str, bytes, dict)) or buttons is None:
+        return []
+    try:
+        iterator = iter(buttons)
+    except TypeError:
+        return []
     out, seen = [], set()
-    for btn in buttons or []:
-        if normalize(btn.get("text") or "") not in names:
+    for btn in iterator:
+        if not isinstance(btn, dict):
             continue
-        key = (btn.get("callback_data"), btn.get("url"))
+        label = btn.get("text")
+        if not isinstance(label, str) or \
+                normalize(label) not in names:
+            continue
+        callback = btn.get("callback_data")
+        url = btn.get("url")
+        key = (callback if isinstance(callback, str) else None,
+               url if isinstance(url, str) else None)
         if key in seen:
             continue
         seen.add(key)

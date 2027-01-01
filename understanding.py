@@ -36,19 +36,106 @@ SELECT_RULE = (
 
 
 def weekday(value, tz_name: str) -> str:
-    when = core.parse_iso(value) if isinstance(value, str) else value
+    when = core.parse_iso(value)
     return WEEKDAYS[when.astimezone(core.tz(tz_name)).weekday()] \
         if when else "-"
 
 
 def post_text(post: dict) -> str:
-    return " ".join(str(post.get("caption")
-                        or (post.get("content") or {}).get("text")
-                        or "").split())
+    if not isinstance(post, dict):
+        return ""
+    content = post.get("content")
+    text = post.get("caption") or (
+        content.get("text") if isinstance(content, dict) else content)
+    return " ".join(str(text or "").split())
 
 
 def _norm(text) -> str:
     return re.sub("[أإآ]", "ا", str(text or "").strip().lower())
+
+
+def _loose(text) -> str:
+    # «الأخبار» must match a channel titled «أخبار ...» and vice versa
+    return " ".join(w[2:] if w.startswith("ال") and len(w) > 3 else w
+                    for w in _norm(text).split())
+
+
+def _matches(needle, haystack) -> bool:
+    """Substring match, except a 1-2 letter filter («ا») must be a
+    whole word: as a substring it would match almost every channel
+    title and silently widen a delete (sim1000)."""
+    want = _loose(needle)
+    if not want:
+        return False
+    have = _loose(haystack)
+    if len(want) <= 2:
+        return want in [w.strip("«»\"'()[]|،,.:؛-")
+                        for w in have.split()]
+    return want in have
+
+
+MAX_SHIFT_HOURS = 720  # same bound ai_assistant validation uses
+
+
+def _shift_value(value):
+    """Coerced shift_hours, or None when missing/textual junk/
+    zero/absurd: «2» from the model is fine, -999999/None/'x'
+    must become a question, never a move (sim1000)."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip().translate(
+            str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+        if len(text) > 12 or not re.fullmatch(
+                r"[+-]?\d+(?:\.\d+)?", text):
+            return None
+        value = float(text)
+    if not isinstance(value, (int, float)):
+        return None
+    if value != value or value in (float("inf"), float("-inf")) \
+            or not value or not -MAX_SHIFT_HOURS <= value \
+            <= MAX_SHIFT_HOURS:
+        return None
+    return int(value) if float(value).is_integer() else value
+
+
+_ORDINALS = {"الأول": 1, "الاول": 1, "الثاني": 2, "الثالث": 3,
+             "الرابع": 4, "الخامس": 5, "السادس": 6, "السابع": 7,
+             "الثامن": 8, "التاسع": 9, "العاشر": 10}
+
+
+def _except_positions(raw, total: int):
+    """Set of excluded positions, or None when any entry is junk.
+
+    Model output may carry them as strings («1») or ordinal words
+    («الأول»): ignoring those deleted the very post the user
+    excepted (sim1000). A bool stays ignored (older behaviour);
+    anything else unreadable/out of range is a question."""
+    if raw is None:
+        return set()
+    if isinstance(raw, (int, str)) and not isinstance(raw, bool):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)) or len(raw) > 1000:
+        return None
+    skip = set()
+    for item in raw:
+        if isinstance(item, bool):
+            continue
+        if isinstance(item, float) and item.is_integer():
+            item = int(item)
+        if isinstance(item, str):
+            text = item.strip().translate(
+                str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+            if text in _ORDINALS:
+                item = _ORDINALS[text]
+            elif re.fullmatch(r"\d{1,6}", text):
+                item = int(text)
+            else:
+                return None
+        if not isinstance(item, int) or not 1 <= item <= total:
+            return None
+        skip.add(item)
+    return skip
 
 
 def expand_selection(action: dict, posts: list[dict],
@@ -57,6 +144,9 @@ def expand_selection(action: dict, posts: list[dict],
 
     Anything unknown or empty becomes a question: a filter is never
     silently widened."""
+    if not isinstance(action, dict):
+        return {"action": "clarify",
+                "message": "ما فهمت الطلب، وضّح أكثر. / Please clarify."}
     if action.get("action") == "compound":
         return {**action, "steps": [
             expand_selection(s, posts, tz_name)
@@ -71,25 +161,38 @@ def expand_selection(action: dict, posts: list[dict],
             "channel", "weekday", "type", "keyword"} \
             or any(v in (None, "") for v in rule.values()):
         return ask
-    skip = {p for p in action.get("except_positions") or []
-            if isinstance(p, int)}
+    if any(k in rule and not isinstance(rule[k], str)
+           for k in ("channel", "keyword", "type")) \
+            or rule.get("type") not in (
+                None, "text", "photo", "video", "audio", "document") \
+            or ("weekday" in rule and str(rule["weekday"])
+                not in {str(d) for d in range(7)}):
+        return ask
+    skip = _except_positions(action.get("except_positions"),
+                             len(posts or []))
+    if skip is None:
+        return ask
     chosen = []
-    for position, post in enumerate(posts, start=1):
+    for position, post in enumerate(posts or [], start=1):
+        if not isinstance(post, dict):
+            continue
         if position in skip:
             continue
-        if "channel" in rule and _norm(rule["channel"]) not in _norm(
-                post.get("channel_title")):
+        if "channel" in rule and not _matches(
+                rule["channel"], post.get("channel_title")):
             continue
         if "weekday" in rule:
             when = core.parse_iso(post.get("scheduled_at"))
             if not when or str(when.astimezone(core.tz(tz_name))
                                .weekday()) != str(rule["weekday"]):
                 continue
-        if "type" in rule and (post.get("content") or {}).get(
-                "type", "text") != rule["type"]:
+        content = post.get("content")
+        if "type" in rule and (content.get("type", "text")
+                               if isinstance(content, dict)
+                               else "text") != rule["type"]:
             continue
-        if "keyword" in rule and _norm(rule["keyword"]) not in _norm(
-                post_text(post)):
+        if "keyword" in rule and not _matches(
+                rule["keyword"], post_text(post)):
             continue
         chosen.append(position)
     if not chosen:
@@ -97,8 +200,14 @@ def expand_selection(action: dict, posts: list[dict],
     if action.get("operation") == "delete":
         return {"action": "delete_posts", "positions": chosen}
     if action.get("operation") == "shift":
+        shift = _shift_value(action.get("shift_hours"))
+        if shift is None:
+            return {"action": "clarify",
+                    "message": "كم ساعة أزحزحها؟ اكتب عددًا مثل "
+                               "«ساعة» أو «-2» (بين -720 و720، "
+                               "غير الصفر). / By how many hours?"}
         return {"action": "reschedule_batch", "positions": chosen,
-                "shift_hours": action.get("shift_hours")}
+                "shift_hours": shift}
     return ask
 
 
@@ -108,6 +217,8 @@ def problem_with(action: dict, posts: list[dict], now: datetime,
     steps = action.get("steps") if action.get("action") == "compound" \
         else [action]
     for step in steps or []:
+        if not isinstance(step, dict):
+            return "a step is not an object"
         kind = step.get("action")
         numbers = []
         if kind in ("set_caption", "reschedule_post", "rewrite_post",
@@ -116,8 +227,8 @@ def problem_with(action: dict, posts: list[dict], now: datetime,
         elif kind == "delete_posts" and not step.get("all") \
                 and step.get("last_n") is None:
             numbers = step.get("positions") or [None]
-        if any(not isinstance(n, int) or not 1 <= n <= len(posts)
-               for n in numbers):
+        if any(not isinstance(n, int) or isinstance(n, bool)
+               or not 1 <= n <= len(posts or []) for n in numbers):
             return (f"{kind} used a position that is not in the list "
                     f"(there are {len(posts)} posts)")
         if kind == "reschedule_post" and step.get("new_time"):
@@ -130,6 +241,28 @@ def problem_with(action: dict, posts: list[dict], now: datetime,
         if kind == "reschedule_post" and not step.get("new_time") \
                 and step.get("shift_hours") is None:
             return "reschedule_post needs shift_hours or new_time"
+        # A shift that is missing, textual junk, zero or absurd
+        # (-999999) is a mistake to re-ask about, for a selected
+        # batch exactly as for one post (sim1000).
+        if kind == "select_posts" and step.get("operation") == "shift" \
+                and _shift_value(step.get("shift_hours")) is None:
+            return ("select_posts shift needs shift_hours as a "
+                    "non-zero number between -720 and 720")
+        if kind in ("reschedule_batch", "shift_week") \
+                and "shift_hours" in step \
+                and _shift_value(step.get("shift_hours")) is None:
+            return (f"{kind} shift_hours must be a non-zero number "
+                    "between -720 and 720")
+        if kind == "reschedule_post" and not step.get("new_time") \
+                and (isinstance(step.get("shift_hours"), str)
+                     or _shift_value(step.get("shift_hours")) is None):
+            return ("reschedule_post shift_hours must be a non-zero "
+                    "number between -720 and 720")
+        if kind == "select_posts" and _except_positions(
+                step.get("except_positions"),
+                len(posts or [])) is None:
+            return ("except_positions must be post numbers from "
+                    "the list")
     return ""
 
 
@@ -151,25 +284,44 @@ def parse_alias(text: str):
         return None
     title, alias = [g for g in match.groups() if g is not None]
     title, alias = title.strip(" «»\"'"), alias.strip(" «»\"'.")
-    return (title, alias[:30]) if title and alias else None
+    return (title[:100], alias[:30]) if title and alias else None
 
 
 def apply_aliases(text: str, aliases: dict, titles: dict) -> str:
-    """Replace «قناة <alias>» only; the same word elsewhere stays."""
-    for alias, channel_id in list((aliases or {}).items())[:20]:
-        title = titles.get(channel_id)
-        if not title:
+    """Replace «قناة <alias>» only; the same word elsewhere stays.
+
+    One pass over the original text: a channel title that itself looks
+    like «قناة <another alias>» is never expanded again."""
+    if not isinstance(aliases, dict) or not isinstance(titles, dict):
+        return str(text or "")
+    pairs = []
+    for alias, channel_id in list(aliases.items())[:20]:
+        if not isinstance(alias, str) or not alias.strip():
             continue
-        text = re.sub(
-            r"((?:[وبل]|لل)?(?:قناة|القناة|channel)\s+)"
-            + re.escape(alias) + r"(?!\w)",
-            lambda m, t=title: m.group(1) + t, text, flags=re.I)
-    return text
+        try:
+            title = titles.get(channel_id)
+        except TypeError:
+            continue
+        if title:
+            pairs.append((alias.strip(), str(title)))
+    if not pairs:
+        return str(text or "")
+    pairs.sort(key=lambda p: -len(p[0]))
+    pattern = re.compile(
+        r"((?:[وبل]|لل)?(?:قناة|القناة|channel)\s+)("
+        + "|".join(re.escape(a) for a, _ in pairs) + r")(?!\w)", re.I)
+    by_alias = {a.lower(): t for a, t in pairs}
+    return pattern.sub(
+        lambda m: m.group(1) + by_alias[m.group(2).lower()],
+        str(text or ""))
 
 
 def is_harder(text: str) -> bool:
     """Extra shapes worth the stronger model when a slot is free."""
     low = _norm(text)
+    if any(w in low for w in ("مو كل", "مش كل", "لا كل", "ما كل",
+                              "not all", "never all")):
+        return False
     every = any(w in low for w in ("كل ", "جميع", "all ", "every"))
     condition = any(w in low for w in (
         "الا ", "ما عدا", "except", "اللي ", "قناة", "الجمعة", "السبت",
@@ -180,7 +332,10 @@ def is_harder(text: str) -> bool:
 def summary_line(plan: dict, posts: list[dict], tz_name: str,
                  en: bool = False) -> str:
     """One short sentence naming the posts about to be touched."""
-    by_id = {p["id"]: p for p in posts}
+    if not isinstance(plan, dict):
+        return ""
+    by_id = {p["id"]: p for p in posts or []
+             if isinstance(p, dict) and p.get("id")}
     verbs = {"delete_posts": ("تحذف", "delete"),
              "delete_matching": ("تحذف", "delete"),
              "reschedule_post": ("تغيّر موعد", "move"),
@@ -188,6 +343,8 @@ def summary_line(plan: dict, posts: list[dict], tz_name: str,
              "set_caption": ("تغيّر وصف", "edit")}
     parts = []
     for step in plan.get("steps") or [plan]:
+        if not isinstance(step, dict):
+            continue
         verb = verbs.get(step.get("action"))
         ids = [i for i in step.get("post_ids") or [] if i in by_id]
         if not verb or not ids:

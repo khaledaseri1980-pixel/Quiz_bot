@@ -99,7 +99,8 @@ def min_rank(ch, action):
         rank = cfg.get(action)
         if rank in RANK_ORDER:
             return rank
-    return ACTIONS[action][2]
+    # Unknown/restored action fails closed: owner only, never crash.
+    return ACTIONS.get(action, (None, None, "owner"))[2]
 
 
 def rank_at_least(rank, minimum):
@@ -107,9 +108,28 @@ def rank_at_least(rank, minimum):
         RANK_ORDER.index(rank) >= RANK_ORDER.index(minimum)
 
 
+def _alias_for(head):
+    """Alias for a command head, tolerating shadda/diacritics and a
+    dialect pronoun suffix: «حذّر»/«اطرده»/«اكتمه»/«احظرها»."""
+    clean = re.sub(r"[\u064b-\u0652\u0670\u0640]", "", head or "")
+    candidates = [head, clean]
+    if clean.startswith("و") and len(clean) > 2:
+        candidates.append(clean[1:])
+    for cand in list(candidates):
+        for suffix in ("ها", "هم", "هن", "ني", "ه"):
+            if cand.endswith(suffix) and len(cand) > len(suffix) + 2:
+                candidates.append(cand[:-len(suffix)])
+    for cand in candidates:
+        if cand in ALIASES:
+            return ALIASES[cand]
+    return None
+
+
 def parse_group_command(text):
     """(action, rest, slashed) or None. Pure, no side effects."""
-    raw = (text or "").strip()
+    if not isinstance(text, str):
+        return None
+    raw = text.strip()
     if not raw:
         return None
     slashed = raw.startswith("/")
@@ -118,13 +138,15 @@ def parse_group_command(text):
     head = parts[0].split("@", 1)[0].strip().lower()
     # «فك التثبيت» / «فك الحظر» as two words.
     rest = parts[1].strip() if len(parts) > 1 else ""
-    if head == "فك" and rest:
+    if re.sub(r"[\u064b-\u0652\u0670\u0640]", "", head) == "فك" \
+            and rest:
         first = rest.split(None, 1)
-        joined = "فك_" + first[0]
+        joined = "فك_" + re.sub(
+            r"[\u064b-\u0652\u0670\u0640]", "", first[0])
         if joined in ALIASES:
             return ALIASES[joined], \
                 (first[1].strip() if len(first) > 1 else ""), slashed
-    action = ALIASES.get(head)
+    action = _alias_for(head)
     if not action:
         return None
     return action, rest, slashed
@@ -132,7 +154,7 @@ def parse_group_command(text):
 
 def command_mention(text):
     """@BotName in a slashed command head, or ''."""
-    raw = (text or "").strip()
+    raw = text.strip() if isinstance(text, str) else ""
     if not raw.startswith("/"):
         return ""
     head = raw[1:].split(None, 1)[0]
@@ -150,50 +172,215 @@ _DURATION_UNITS = {
     "week": 604800, "weeks": 604800, "w": 604800,
 }
 _AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+# A duration word must stand alone: «نصب» is not «نص», «يوميات» is
+# not «يوم», "permission" is not "perm", "admin" is not "min".
+# Attached «ونص/ونصف» after a unit («3 أيامونص») still counts, and
+# a following digit («2h30m») is a compound, not a letter. Arabic
+# punctuation («،») is not a letter and never blocks a unit.
+_LETTER = r"[^\W\d_]"
+_UNIT_END = (r"(?=(?:ونص|ونصف)(?!%s)|(?!%s))"
+             % (_LETTER, _LETTER))
+_TOKEN_STRIP = " ،,؛;:.«»\"'()[]{}!?؟-"
+
+
+def _tokens(text):
+    """Punctuation-stripped lower-case tokens of a duration text."""
+    out = []
+    for token in (text or "").lower().split():
+        token = token.strip(_TOKEN_STRIP)
+        token = re.sub(r"[\u064b-\u0652\u0670\u0640]", "", token)
+        if token:
+            out.append(token)
+    return out
+
+
+def _bare_token(token):
+    """Token with a leading conjunction/preposition removed when the
+    remainder is a known duration word («ويوم»/«ليوم» -> «يوم»).
+    «اليوم» (today) is deliberately not reduced to «يوم»."""
+    if token[:1] in ("و", "ف", "ب", "ل") and len(token) > 2:
+        rest = token[1:]
+        if rest in _DURATION_UNITS or rest in (
+                "نص", "نصف", "ربع", "دائم", "دائما", "للأبد",
+                "ساعتين", "يومين", "أسبوعين", "اسبوعين"):
+            return rest
+    return token
+
+
+def _permanent_match(text):
+    """Match object for an explicit permanent word, or None.
+
+    «دائم»/permanent/forever/perm must be whole words. «دائما» at
+    the start followed by a description («دائما يسب») is an adverb
+    about the member, not a duration; alone or trailing
+    («سبام دائما») it is the duration."""
+    tokens = _tokens(text)
+    for i, token in enumerate(tokens):
+        word = _bare_token(token)
+        if word in ("دائم", "للأبد", "permanent", "permanently",
+                    "forever", "perm"):
+            return word
+        if word in ("دائما", "دائمًا") and \
+                (i > 0 or len(tokens) == 1):
+            return word
+    return None
+
+_BARE_PHRASES = (
+    (("نص", "ساعة"), 1800), (("نصف", "ساعة"), 1800),
+    (("ربع", "ساعة"), 900), (("نص", "يوم"), 43200),
+    (("نصف", "يوم"), 43200), (("ربع", "يوم"), 21600),
+    (("نص", "أسبوع"), 302400), (("نصف", "أسبوع"), 302400),
+    (("ربع", "أسبوع"), 151200), (("ساعتين", "ونص"), 9000),
+    (("ساعتين", "ونصف"), 9000), (("ساعة", "ونص"), 5400),
+    (("ساعة", "ونصف"), 5400), (("ساعة", "وربع"), 4500),
+    (("يوم", "ونص"), 129600), (("يوم", "ونصف"), 129600),
+    (("أسبوع", "ونص"), 907200), (("اسبوع", "ونص"), 907200),
+    (("an", "hour"), 3600), (("a", "day"), 86400),
+    (("a", "week"), 604800), (("a", "minute"), 60),
+    (("ساعتين",), 7200), (("يومين",), 172800),
+    (("أسبوعين",), 1209600), (("اسبوعين",), 1209600),
+    (("دقيقة",), 60), (("دقيقه",), 60), (("دقائق",), 60),
+    (("ساعة",), 3600), (("ساعه",), 3600), (("ساعات",), 3600),
+    (("يوم",), 86400), (("أسبوع",), 604800),
+    (("اسبوع",), 604800), (("minute",), 60),
+    (("hour",), 3600), (("day",), 86400), (("week",), 604800),
+)
+
+
+def _word_norm(word):
+    token = word.strip(_TOKEN_STRIP).lower()
+    return re.sub(r"[\u064b-\u0652\u0670\u0640]", "", token)
+
+
+def _bare_duration(text):
+    """(seconds, reason) for a bare unit phrase («ساعة»/«نص يوم»/
+    «يوم ونص») as whole tokens, else (None, text). «يوميات» and
+    «نصب» never match."""
+    words = (text or "").split()
+    norms = [_word_norm(w) for w in words]
+    for phrase, unit in _BARE_PHRASES:
+        n = len(phrase)
+        for i in range(len(norms) - n + 1):
+            window = norms[i:i + n]
+            if _bare_token(window[0]) == phrase[0] and \
+                    tuple(window[1:]) == phrase[1:]:
+                reason = " ".join(words[:i] + words[i + n:])
+                return unit, reason.strip(" ،,-")
+    # Attached half: «ساعةونص» / «يومونصف».
+    for i, norm in enumerate(norms):
+        for suffix in ("ونصف", "ونص"):
+            if norm.endswith(suffix) and \
+                    _bare_token(norm[:-len(suffix)]) in _DURATION_UNITS:
+                base = _DURATION_UNITS[_bare_token(
+                    norm[:-len(suffix)])]
+                reason = " ".join(words[:i] + words[i + 1:])
+                return base + base // 2, reason.strip(" ،,-")
+    return None, text
+
 
 
 def parse_duration(rest, default_seconds):
     """(seconds or None for permanent, reason). Caps at 365 days;
     Telegram treats <30s or >366d ban/restrict as permanent, so
-    temporary durations are clamped into [60s, 365d]."""
-    text = (rest or "").strip().translate(_AR_DIGITS)
-    # «مو دائم، يوم واحد»: a negated permanent is a temporary ban,
-    # never permanent. Drop the negated phrase, keep the duration.
+    temporary durations are clamped into [60s, 365d]. Duration
+    words must stand alone: «نصب»/«يوميات»/"permission" are
+    reasons, never durations."""
+    if not isinstance(rest, str):
+        rest = ""
+    try:
+        default_seconds = int(default_seconds)
+    except (TypeError, ValueError):
+        default_seconds = 0
+    text = rest.strip().translate(_AR_DIGITS)
+    # Decimal comma / Arabic decimal separator: «1,5 ساعة» = 1.5h,
+    # never the 5 after the comma alone.
+    text = text.replace("٫", ".")
+    text = re.sub(r"(\d),(\d)", r"\1.\2", text)
+    # «مو دائم، يوم واحد» / «مو للأبد» / "never ban forever": a
+    # negated permanent is a temporary ban, never permanent.
     text = re.sub(
-        r"(مو|مش|غير|لا|ما|not|non)[\s\-]*(دائمًا|دائما|دائم|"
-        r"permanent|forever|perm)\b", " ", text, flags=re.I)
+        r"(مو|مش|غير|لا|ما|never|not|non|no)[\s\-]+"
+        r"(?:تحظره|تحظرها|تحظر|يبقى|يكون|ban|be)?[\s\-]*"
+        r"(دائمًا|دائما|دائم|للأبد|permanently|permanent|forever|"
+        r"perm)(?!\w)",
+        " ", text, flags=re.I)
     text = " ".join(text.split())
     low = text.lower()
-    for word in ("دائم", "دائما", "للأبد", "permanent", "forever",
-                 "perm"):
-        if word in low:
-            reason = re.sub(re.escape(word), "", text,
-                            flags=re.I).strip(" ،,-")
-            return None, _clean_reason(reason)
+    permanent = _permanent_match(text)
+    if permanent:
+        words = text.split()
+        for i, word in enumerate(words):
+            if _bare_token(_word_norm(word)) == permanent:
+                del words[i]
+                break
+        return None, _clean_reason(" ".join(words))
     seconds, reason = None, text
-    match = re.search(
+    # Compound durations sum: "2h30m", «2 ساعة 30 دقيقة». A negated
+    # component («مو 3 أيام، ساعة») is dropped, never added; the
+    # remaining bare unit then carries the duration.
+    matches = list(re.finditer(
         r"(-?\d+(?:\.\d+)?)\s*(دقيقة|دقائق|دقيقه|ساعة|ساعات|ساعه|يوم|أيام|ايام|"
         r"أسبوع|اسبوع|أسابيع|minutes?|min|hours?|days?|weeks?|"
-        r"[mhdw])\b", low)
-    if match and len(match.group(1).replace(".", "").lstrip("-")) > 7:
-        # Absurd digit runs cap at the maximum, never overflow/crash.
-        seconds = 365 * 86400
-        reason = (text[:match.start()] + text[match.end():]).strip()
-    elif match and float(match.group(1)) > 0:
-        seconds = int(float(match.group(1)) * _DURATION_UNITS[
-            match.group(2)])
-        reason = (text[:match.start()] + text[match.end():]).strip()
-    elif match:
-        # Negative/zero duration is a typo, never its absolute value.
-        seconds = default_seconds
-        reason = (text[:match.start()] + text[match.end():]).strip()
+        r"[mhdw])(?![a-z])" + _UNIT_END, low))
+    if matches:
+        total, kept = 0, []
+        for match in matches:
+            before = low[max(0, match.start() - 8):match.start()]
+            negated = bool(re.search(
+                r"(مو|مش|لا|ما|not|never)\s*$", before))
+            digits = match.group(1).replace(".", "").lstrip("-")
+            if negated:
+                pass
+            elif len(digits) > 7:
+                # Absurd digit runs cap at the maximum, no crash.
+                total = 365 * 86400
+            elif float(match.group(1)) > 0:
+                total += int(float(match.group(1)) *
+                             _DURATION_UNITS[match.group(2)])
+            # Negative/zero component is a typo, never its abs value.
+            span_start = match.start()
+            if negated:
+                # Drop the negation word with its component so the
+                # reason is not left as a bare «مو».
+                neg = re.search(
+                    r"(مو|مش|لا|ما|not|never)\s*$", before)
+                if neg:
+                    span_start = match.start() - len(before) + \
+                        neg.start()
+            kept.append((span_start, match.end()))
+        pieces, pos = [], 0
+        for start, end in kept:
+            pieces.append(text[pos:start])
+            pos = end
+        pieces.append(text[pos:])
+        reason = " ".join("".join(pieces).split())
+        if total > 0:
+            seconds = total
+            half = re.search(
+                r"(?<![^\W\d_])(?:ونصف|ونص)(?!\w)", reason)
+            if half:
+                last_unit = _DURATION_UNITS[matches[-1].group(2)]
+                seconds = total + last_unit // 2
+                reason = (reason[:half.start()] +
+                          reason[half.end():]).strip()
+        else:
+            # Every numeric component was negated/zero: a remaining
+            # bare unit («مو 3 أيام، ساعة») is the duration.
+            bare, bare_reason = _bare_duration(reason)
+            if bare is not None:
+                seconds, reason = bare, bare_reason
+                if set(_tokens(reason)) <= {
+                        "مو", "مش", "لا", "ما", "not", "never"}:
+                    reason = ""
+            else:
+                seconds = default_seconds
     else:
         word_match = re.search(
-            r"(واحدة|واحد|اثنتين|اثنين|تنين|ثلاثة|ثلاث|أربعة|اربعة|"
+            r"(?:ال)?(واحدة|واحد|اثنتين|اثنين|تنين|ثلاثة|ثلاث|أربعة|اربعة|"
             r"أربع|اربع|خمسة|خمس|ستة|ست|سبعة|سبع|ثمانية|ثماني|"
             r"تسعة|تسع|عشرة|عشر)\s+"
-            r"(دقائق|دقيقة|ساعات|ساعة|أيام|ايام|يوم|أسابيع|أسبوع|اسبوع)",
-            low)
+            r"(دقائق|دقيقة|ساعات|ساعة|أيام|ايام|يوم|أسابيع|أسبوع|اسبوع)"
+            + _UNIT_END, low)
         if word_match:
             numbers = {"واحد": 1, "واحدة": 1, "اثنين": 2,
                        "اثنتين": 2, "تنين": 2, "ثلاث": 3,
@@ -206,29 +393,25 @@ def parse_duration(rest, default_seconds):
                      "ساعات": 3600, "يوم": 86400, "أيام": 86400,
                      "ايام": 86400, "أسبوع": 604800,
                      "اسبوع": 604800, "أسابيع": 604800}
-            seconds = numbers[word_match.group(1)] *                 units[word_match.group(2)]
+            seconds = numbers[word_match.group(1)] * \
+                units[word_match.group(2)]
             reason = (text[:word_match.start()] +
                       text[word_match.end():]).strip()
+            half = re.search(
+                r"(?<![^\W\d_])(?:ونصف|ونص)(?!\w)", reason)
+            if half:
+                # «ثلاثة أيام ونص» = 3.5 days, half is not dropped.
+                seconds += units[word_match.group(2)] // 2
+                reason = (reason[:half.start()] +
+                          reason[half.end():]).strip()
         else:
-            for word, unit in (("نص ساعة", 1800),
-                               ("نصف ساعة", 1800),
-                               ("ربع ساعة", 900),
-                               ("ساعتين ونص", 9000),
-                               ("ساعة ونص", 5400),
-                               ("ساعة وربع", 4500),
-                               ("ساعتين", 7200), ("يومين", 172800),
-                               ("أسبوعين", 1209600),
-                               ("ساعة", 3600), ("يوم", 86400),
-                               ("أسبوع", 604800), ("اسبوع", 604800)):
-                if word in low:
-                    seconds = unit
-                    reason = text.replace(word, "", 1).strip()
-                    break
+            bare, bare_reason = _bare_duration(text)
+            if bare is not None:
+                seconds, reason = bare, bare_reason
     if seconds is None:
         seconds = default_seconds
     seconds = max(60, min(seconds, 365 * 86400))
     return seconds, _clean_reason(reason)
-
 
 def _clean_reason(reason):
     reason = re.sub(r"^(ذا|هذا|هذي|دي|ده)\b\s*", "",
@@ -236,11 +419,54 @@ def _clean_reason(reason):
     return reason.strip(" ،,-")[:200]
 
 
+def has_explicit_duration(rest):
+    """True when the moderator named a duration (or permanent) as
+    whole words. «ثلاث ساعات»/«دقيقة»/«نص يوم» count; a bare
+    number or a reason that merely contains a unit substring
+    («سبام 99 مرة»/«نصب»/«يوميات»/"permission") does not, so it
+    stays a permanent-ban confirmation instead of a silent
+    one-minute ban."""
+    if not isinstance(rest, str) or not rest.strip():
+        return False
+    text = rest.translate(_AR_DIGITS).lower()
+    if _permanent_match(text):
+        return True
+    if re.search(
+            r"\d\s*(?:دقيقة|دقائق|دقيقه|ساعة|ساعات|ساعه|يوم|أيام|ايام|"
+            r"أسبوع|اسبوع|أسابيع|minutes?|min|hours?|days?|weeks?|"
+            r"[mhdw])(?![a-z])" + _UNIT_END, text):
+        return True
+    tokens = [_bare_token(t) for t in _tokens(text)]
+    units = {"دقيقة", "دقيقه", "دقائق", "ساعة", "ساعه", "ساعات",
+             "ساعتين", "يوم", "يومين", "أيام", "ايام", "أسبوع",
+             "اسبوع", "أسبوعين", "اسبوعين", "أسابيع", "minute",
+             "minutes", "min", "hour", "hours", "day", "days",
+             "week", "weeks"}
+    for i, token in enumerate(tokens):
+        if token in units:
+            return True
+        # A fraction counts only with its unit («نص ساعة»/
+        # «ساعة ونص»), never «نشر نص ممنوع».
+        if token in ("نص", "نصف", "ربع", "ونص", "ونصف", "وربع"):
+            neighbours = tokens[max(0, i - 1):i] + tokens[i + 1:i + 2]
+            if any(n in units for n in neighbours):
+                return True
+        if (token.endswith("ونصف") and token[:-4] in units) or \
+                (token.endswith("ونص") and token[:-3] in units):
+            return True
+    return False
+
+
 def parse_count(rest, default=10, cap=100):
-    text = (rest or "").translate(_AR_DIGITS)
-    match = re.search(r"\d+", text)
+    text = rest.translate(_AR_DIGITS) \
+        if isinstance(rest, str) else ""
+    match = re.search(r"(-?)\s*(\d+)", text)
     if not match:
         return default
+    if match.group(1) == "-":
+        # «تنظيف -5» is a typo: safest minimum, never 5 deletions.
+        return 1
+    match = re.search(r"\d+", text[match.start():])
     if len(match.group()) > 6:  # absurd digit run: cap, never crash
         return cap
     return max(1, min(int(match.group()), cap))
@@ -520,9 +746,7 @@ async def handle(B, update, context, ch):
                     + (f": {reason}" if reason else "."))
         elif action == "ban":
             seconds, reason = parse_duration(rest, 0)
-            if seconds is None or not re.search(
-                    r"\d|ساعة|يوم|أسبوع|اسبوع|hour|day|week",
-                    rest or "", re.I):
+            if seconds is None or not has_explicit_duration(rest):
                 # No explicit duration = permanent: confirm first.
                 pending_id = uuid.uuid4().hex[:16]
                 B.store.put("group_cmd_pending", pending_id, {
