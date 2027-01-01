@@ -74,7 +74,8 @@ def test_each_command_screen_only_own_branches(tmp_path, monkeypatch):
 
     assert callbacks(bot.devtools_menu()) == [
         "dev:status", "dev:failures", "dev:commands", "dev:health",
-        "dev:publish_due", "dev:test_alert", "home"]
+        "dev:publish_due", "dev:test_alert",
+        "owner_broadcast", "ownl:broadcasts:0", "home"]
 
     for menu in (help_menu, bot.legal_menu(), bot.language_menu("ar"),
                  settings, log, bot.devtools_menu()):

@@ -101,7 +101,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-repeat-seconds"
+BUILD_ID = "2027-01-01-devtools-today"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -1504,7 +1504,7 @@ PLAN_COPY = {
         "audience": "مناسبة لتجربة البوت وبدء جدولة قناة واحدة.",
         "sections": [
             ("ما تشمله خطتك", ["قناة واحدة", "10 منشورات مجدولة",
-                         "10 طلبات بالكلام بالشهر"]),
+                         "10 طلب بالكلام بالشهر"]),
             ("النشر والجدولة", ["جدولة نصوص وصور وفيديو وملفات",
                                   "دفعة صور أو وسائط توزع على الأيام",
                                   "تكرار يومي أو كل كم يوم أو أسبوعي",
@@ -1528,7 +1528,7 @@ PLAN_COPY = {
         "audience": "مناسبة لصاحب قناة ينشر بانتظام ويريد مساحة أكبر وقدرة على الكتابة والنشر بالكلام.",
         "sections": [
             ("ما تشمله خطتك", ["3 قنوات", "100 منشور مجدول",
-                         "300 طلب بالكلام بالشهر"]),
+                         "200 طلب بالكلام بالشهر"]),
             ("كل مزايا الخطة المجانية، إضافة إلى", ["إعفاء من الانضمام إلى قنواتنا ومن الإعلانات",
                                              "ما يصل إلى 4 أزرار روابط تحت المنشور",
                                              "ما يصل إلى 20 قالب وصف",
@@ -1557,7 +1557,7 @@ PLAN_COPY = {
         "audience": "مناسبة لمن يدير قنوات نشطة وينشر محتوى كثيرًا ويريد إحصائيات وخطط محتوى كاملة.",
         "sections": [
             ("ما تشمله خطتك", ["10 قنوات", "1000 منشور مجدول",
-                         "1500 طلب بالكلام بالشهر"]),
+                         "800 طلب بالكلام بالشهر"]),
             ("كل مزايا الخطة الأساسية، إضافة إلى", ["ما يصل إلى 100 قالب وصف",
                                              "إعفاء من الانضمام إلى قنواتنا ومن الإعلانات",
                                              "إحصائيات القناة جداول ورسوم بيانية: مشتركون ونمو وتفاعلات وتعليقات مرصودة",
@@ -1578,7 +1578,7 @@ PLAN_COPY = {
         "audience": "مناسبة للفرق ومديري القنوات الذين لديهم قنوات ومحتوى كثير.",
         "sections": [
             ("ما تشمله خطتك", ["25 قناة", "5000 منشور مجدول",
-                         "5000 طلب بالكلام بالشهر"]),
+                         "2000 طلب بالكلام بالشهر"]),
             ("المزايا", ["ما يصل إلى 500 قالب وصف",
                           "كل مزايا الاحترافية كاملة بدون استثناء",
                           "إحصائيات وخطط محتوى وترجمة قنوات ومسابقات",
@@ -1593,7 +1593,7 @@ PLAN_COPY = {
         "audience": "مناسبة للوكالات ومديري حسابات كثيرة يديرون قنوات عملاء متعددين من حساب واحد.",
         "sections": [
             ("ما تشمله خطتك", ["60 قناة", "15000 منشور مجدول",
-                         "15000 طلب بالكلام بالشهر"]),
+                         "5000 طلب بالكلام بالشهر"]),
             ("المزايا", ["ما يصل إلى 1000 قالب وصف",
                           "كل مزايا الفرق كاملة بدون استثناء",
                           "إحصائيات وخطط محتوى وترجمة قنوات ومسابقات",
@@ -1641,7 +1641,7 @@ PLAN_COPY_EN = {
         "audience": "For a channel owner who publishes regularly and wants more room plus writing and publishing by words.",
         "sections": [
             ("What your plan includes", ["3 channels", "100 scheduled posts",
-                        "300 word requests/month"]),
+                        "200 word requests/month"]),
             ("Everything in Free, plus",
              ["No need to join our channels, and no ads",
               "Up to 4 link buttons under a post",
@@ -1673,7 +1673,7 @@ PLAN_COPY_EN = {
         "audience": "For active channels with lots of content that need statistics and full content plans.",
         "sections": [
             ("What your plan includes", ["10 channels", "1000 scheduled posts",
-                        "1500 word requests/month"]),
+                        "800 word requests/month"]),
             ("Everything in Basic, plus",
              ["Up to 100 caption templates",
               "No need to join our channels, and no ads",
@@ -1697,7 +1697,7 @@ PLAN_COPY_EN = {
         "audience": "For teams and channel managers with many channels and lots of content.",
         "sections": [
             ("What your plan includes", ["25 channels", "5000 scheduled posts",
-                        "5000 word requests/month"]),
+                        "2000 word requests/month"]),
             ("Features", ["Up to 500 caption templates",
                           "Every Professional feature, no exceptions",
                           "Statistics, content plans, channel translation and contests",
@@ -1712,7 +1712,7 @@ PLAN_COPY_EN = {
         "audience": "For agencies and account managers running many client channels from one account.",
         "sections": [
             ("What your plan includes", ["60 channels", "15000 scheduled posts",
-                        "15000 word requests/month"]),
+                        "5000 word requests/month"]),
             ("Features", ["Up to 1000 caption templates",
                           "Every Teams feature, no exceptions",
                           "Statistics, content plans, channel translation and contests",
@@ -3434,7 +3434,8 @@ _OWNER_SNAPSHOT: dict = {"at": 0.0, "data": None, "store_id": None}
 _OWNER_SNAPSHOT_TTL = 15.0
 _OWNER_COLLECTIONS = ("users", "subscriptions", "payments", "channels",
                       "posts", "logs", "discount_codes", "ai_usage",
-                      "ad_deals", "setup_requests", "support_tickets")
+                      "ad_deals", "setup_requests", "support_tickets",
+                      "templates", "media")
 
 
 def invalidate_owner_snapshot() -> None:
@@ -3557,6 +3558,7 @@ async def show_owner_dashboard(update, context):
         f"- أساسية: {by_plan['basic']} ({pct['basic']}%)",
         f"- احترافية: {by_plan['pro']} ({pct['pro']}%)",
         f"- فرق: {by_plan['teams']} ({pct['teams']}%)",
+        f"- وكالات: {by_plan['agency']} ({pct['agency']}%)",
         f"تنتهي خلال 7 أيام: {d['expiring_7d']}",
         "",
         f"الإيرادات بالنجوم: {d['revenue_stars_total']} إجمالي، "
@@ -3721,15 +3723,74 @@ async def show_owner_user_card(update, context, uid: int,
     lines = []
     if notice:
         lines += [notice, ""]
+    snap = await owner_snapshot()
+    cols = snap["collections"]
+    mine = [c for c in cols["channels"]
+            if core.safe_int(c.get("added_by")) == uid]
+    chans = [c for c in mine if not is_group_doc(c)]
+    groups = [c for c in mine if is_group_doc(c)]
+
+    def names(docs):
+        out = []
+        for c in docs[:10]:
+            title = core.strip_emojis(
+                str(c.get("title") or "بدون اسم")) or "بدون اسم"
+            handle = f" @{c['username']}" if c.get("username") else ""
+            out.append(f"- {title}{handle}")
+        if len(docs) > 10:
+            out.append(f"و{len(docs) - 10} أخرى")
+        return out or ["- لا يوجد"]
+
+    templates = sum(1 for t in cols.get("templates") or []
+                    if core.safe_int(t.get("added_by")) == uid)
+    media = sum(1 for m in cols.get("media") or []
+                if core.safe_int(m.get("added_by")) == uid)
+    pays = sorted(
+        (p for p in cols["payments"]
+         if core.safe_int(p.get("user_id")) == uid
+         and not core.safe_bool(p.get("manual"))),
+        key=lambda p: str(p.get("paid_at") or ""), reverse=True)
+    paid_total = sum(core.safe_int(p.get("stars")) for p in pays)
+    first = core.parse_iso(u.get("first_seen"))
+    days = (max(0, (datetime.now(timezone.utc) - first).days)
+            if first else None)
+    used_ai = ai_credits_used_month(uid)
+    left_ai = ai_credits_remaining(uid)
+    cap_ai = ai_assistant.MONTHLY_CREDIT_LIMITS.get(u["plan"], 10)
     lines += [
         "بطاقة مستخدم", "",
         _user_label(u),
         f"المعرف: {u['id']}",
         f"الخطة: {plan}{expiry}",
         f"الحالة: {'محظور' if u.get('banned') else 'نشط'}",
-        f"القنوات: {u['channels_count']} | مجدول: "
-        f"{u['posts_pending']} | منشور: {u['posts_published']}",
-        f"التسجيل: {_fmt_date(u['first_seen'])} | "
+        "",
+        f"قنواته ({len(chans)}):",
+        *names(chans),
+        f"مجموعاته ({len(groups)}):",
+        *names(groups),
+        "",
+        f"مجدول قادم: {u['posts_pending']} | "
+        f"منشور: {u['posts_published']} | "
+        f"قوالب: {templates} | وسائط: {media}",
+        "طلبات ذكية هذا الشهر: "
+        + (f"مستعمل {used_ai} | متوفر بدون حد"
+           if left_ai is None else
+           f"مستعمل {used_ai} من {cap_ai} | متوفر {left_ai}"),
+        "الباقات الإضافية:",
+        *("- " + line for line in addon_balance_lines(uid)),
+        "",
+        f"مدفوعاته: {len(pays)} عملية | مجموعها {paid_total} نجمة",
+    ]
+    for pay in pays[:3]:
+        plan_name = core.PLANS.get(
+            str(pay.get("plan") or ""), {}).get(
+                "name", pay.get("addon") or "-")
+        lines.append(f"- {_fmt_date(pay.get('paid_at'))} | "
+                     f"{plan_name} | {pay.get('stars') or 0} نجمة")
+    lines += [
+        "",
+        f"يستخدم البوت منذ: {_fmt_date(u['first_seen'])}"
+        + (f" ({days} يوم)" if days is not None else ""),
         f"آخر نشاط: {_fmt_date(u['last_seen'])}",
     ]
     rows = []
@@ -4048,6 +4109,52 @@ async def show_owner_stats(update, context):
                                            callback_data="owner_dash")]]))
 
 
+async def show_owner_plan_stats(update, context):
+    """Per-category statistics: free/basic/pro/teams/agency and
+    all, every possible figure organised (Khaled 2027-01-01)."""
+    if not _is_owner(update):
+        return await deny(update, context)
+    snap = await owner_snapshot()
+    cols = snap["collections"]
+    month = core.now_tz(TZ_NAME).strftime("%Y-%m")
+    stats = core.plan_category_stats(
+        snap["users"], cols["payments"], cols["ai_usage"], month,
+        channels=cols["channels"], templates=cols.get("templates"),
+        media=cols.get("media"),
+        ai_caps=ai_assistant.MONTHLY_CREDIT_LIMITS)
+    total_users = max(1, stats["all"]["users"])
+
+    def block(title, c):
+        pct = round(c["users"] * 100 / total_users, 1)
+        return [
+            f"{title}: {c['users']} مستخدم ({pct}%)",
+            f"قنوات {c['channels']} | مجموعات {c['groups']} | "
+            f"مجدول قادم {c['pending']} | منشور {c['published']}",
+            f"طلبات ذكية هذا الشهر: مستعمل {c['ai_month']} | "
+            f"باقي {c['ai_left']} | قوالب {c['templates']} | "
+            f"وسائط {c['media']}",
+            f"إيراد {c['revenue']} نجمة | قرب انتهاء "
+            f"{c['expiring_7d']} | نشط اليوم {c['active_today']} | "
+            f"جدد 7 أيام {c['new_7d']} | محظورون {c['banned']}",
+            ""]
+
+    lines = ["إحصائيات كل فئة", ""]
+    for key in ("free", "basic", "pro", "teams", "agency"):
+        lines += block(core.PLANS[key]["name"],
+                       stats["categories"][key])
+    lines += block("الكل", stats["all"])
+    lines.append("باقي الطلبات من سعة خطط الفئة هذا الشهر، "
+                 "والإيراد منسوب لخطة عملية الدفع.")
+    await render(update, context, "\n".join(lines),
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(
+                         "تحديث", callback_data="owner_plan_stats")],
+                     [InlineKeyboardButton(
+                         "إعلان موجه", callback_data="owner_broadcast")],
+                     [InlineKeyboardButton(
+                         "الرجوع", callback_data="owner_dash")]]))
+
+
 async def show_owner_payments(update, context, page: int = 0):
     if not _is_owner(update):
         return await deny(update, context)
@@ -4097,7 +4204,48 @@ BROADCAST_AUDIENCES = (
     ("all", "كل المستخدمين"), ("free", "المجانيون"),
     ("paid", "المدفوعون"), ("basic", "الأساسية"),
     ("pro", "الاحترافية"), ("teams", "الفرق"),
-    ("agency", "الوكالات"))
+    ("agency", "الوكالات"), ("user", "مستخدم معين"))
+
+
+def _broadcast_recipients(context, audience):
+    """Sorted recipient rows for an audience (Khaled 2027-01-01:
+    فرز كل فئة). Sorted by plan (strongest first), then name,
+    then id. A specific user is resolved by stored id and must
+    exist, not be banned and not be an owner."""
+    rows = owner_users_data()
+    if audience == "user":
+        uid = core.safe_int(context.user_data.get("owner_bc_user"))
+        ids = [uid] if uid else []
+    else:
+        ids = core.broadcast_audience(rows, audience, OWNER_IDS)
+    by_id = {}
+    for r in rows:
+        rid = core.safe_int(r.get("id"))
+        if rid and rid not in by_id:
+            by_id[rid] = r
+    out = []
+    for uid in ids:
+        r = by_id.get(uid)
+        if r is None or core.safe_bool(r.get("banned")) \
+                or uid in OWNER_IDS:
+            continue
+        out.append(r)
+    out.sort(key=lambda r: (
+        -core.PLAN_RANK.get(str(r.get("plan") or "free"), 0),
+        str(r.get("first_name") or "").lower(),
+        core.safe_int(r.get("id"))))
+    return out
+
+
+def _broadcast_sorted_lines(recipients, limit=15):
+    lines = []
+    for r in recipients[:limit]:
+        plan = core.PLANS.get(str(r.get("plan") or "free"),
+                              core.PLANS["free"])["name"]
+        lines.append(f"- {_user_label(r)} | {r.get('id')} | {plan}")
+    if len(recipients) > limit:
+        lines.append(f"و{len(recipients) - limit} آخرين")
+    return "\n".join(lines) or "لا مستلمين في ذي الفئة."
 
 
 async def show_owner_broadcast(update, context):
@@ -4106,15 +4254,23 @@ async def show_owner_broadcast(update, context):
     rows_data = (await owner_snapshot())["users"]
     rows = []
     for key, label in BROADCAST_AUDIENCES:
+        if key == "user":
+            rows.append([InlineKeyboardButton(
+                "مستخدم معين", callback_data="owner_bc_aud:user")])
+            continue
         count = len(core.broadcast_audience(rows_data, key, OWNER_IDS))
         rows.append([InlineKeyboardButton(
             f"{label} ({count})",
             callback_data=f"owner_bc_aud:{key}")])
+    rows.append([InlineKeyboardButton(
+        "سجل الإعلانات", callback_data="ownl:broadcasts:0")])
     rows.append([InlineKeyboardButton("الرجوع",
                                       callback_data="owner_dash")])
     await render(update, context,
-                 "رسالة جماعية\n\nاختر الجمهور. المالك والمحظورون "
-                 "مستثنون تلقائيًا.",
+                 "إعلان موجه\n\nاختر الفئة: المشتركون، المجانيون، "
+                 "خطة بعينها، أو مستخدم معين بمعرفه. المالك "
+                 "والمحظورون مستثنون تلقائيًا، والمستلمون يظهرون "
+                 "مفرزين بالخطة والاسم قبل الإرسال.",
                  reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -4124,14 +4280,61 @@ async def owner_broadcast_audience_chosen(update, context, audience):
     if audience not in dict(BROADCAST_AUDIENCES):
         return await show_owner_broadcast(update, context)
     context.user_data["owner_bc_audience"] = audience
-    context.user_data["state"] = "owner_broadcast_text"
     label = dict(BROADCAST_AUDIENCES)[audience]
-    count = len(core.broadcast_audience(
-        owner_users_data(), audience, OWNER_IDS))
+    if audience == "user":
+        context.user_data.pop("owner_bc_user", None)
+        context.user_data["state"] = "owner_broadcast_user"
+        await render(update, context,
+                     "اكتب معرف المستخدم الرقمي أو يوزره "
+                     "مثل @name.",
+                     reply_markup=back_markup("owner_broadcast"))
+        return
+    context.user_data["state"] = "owner_broadcast_text"
+    recipients = _broadcast_recipients(context, audience)
     await render(update, context,
-                 f"الجمهور: {label} ({count} مستلم)\n"
-                 "اكتب نص الرسالة الجماعية الآن.",
+                 f"الفئة: {label} ({len(recipients)} مستلم)\n"
+                 "المستلمون مفرزون بالخطة والاسم:\n"
+                 + _broadcast_sorted_lines(recipients)
+                 + "\n\nاكتب نص الإعلان الآن.",
                  reply_markup=back_markup("owner_broadcast"))
+
+
+async def owner_broadcast_user_received(update, context, text: str):
+    if not _is_owner(update):
+        return await deny(update, context)
+    query = (text or "").strip().lstrip("@")
+    rows = owner_users_data()
+    match = None
+    for r in rows:
+        if query == str(r.get("id")) or (
+                query and query.lower()
+                == str(r.get("username") or "").lower()):
+            match = r
+            break
+    if match is None:
+        await render(update, context,
+                     "ما لقيت مستخدمًا بذا المعرف أو اليوزر في "
+                     "مستخدمي البوت. اكتبه من جديد، ما أرسلت شيئًا.",
+                     reply_markup=back_markup("owner_broadcast"),
+                     fresh=True)
+        return
+    uid = core.safe_int(match.get("id"))
+    if uid in OWNER_IDS or core.safe_bool(match.get("banned")):
+        await render(update, context,
+                     "ذا المستخدم مالك أو محظور، ما يوصله الإعلان. "
+                     "اختر غيره.",
+                     reply_markup=back_markup("owner_broadcast"),
+                     fresh=True)
+        return
+    context.user_data["owner_bc_user"] = uid
+    context.user_data["state"] = "owner_broadcast_text"
+    plan = core.PLANS.get(str(match.get("plan") or "free"),
+                          core.PLANS["free"])["name"]
+    await render(update, context,
+                 f"المستلم: {_user_label(match)} | {uid} | {plan}\n"
+                 "اكتب نص الإعلان الآن.",
+                 reply_markup=back_markup("owner_broadcast"),
+                 fresh=True)
 
 
 async def owner_broadcast_text_received(update, context, text: str):
@@ -4153,12 +4356,12 @@ async def owner_broadcast_text_received(update, context, text: str):
     audience = context.user_data.get("owner_bc_audience", "all")
     context.user_data["owner_bc_text"] = text
     context.user_data.pop("state", None)
-    count = len(core.broadcast_audience(
-        owner_users_data(), audience, OWNER_IDS))
+    recipients = _broadcast_recipients(context, audience)
     label = dict(BROADCAST_AUDIENCES).get(audience, audience)
     await render(update, context,
-                 f"معاينة الرسالة الجماعية\n\n{text}\n\n"
-                 f"الجمهور: {label} | المستلمون: {count}",
+                 f"معاينة الإعلان\n\n{text}\n\n"
+                 f"الفئة: {label} | المستلمون: {len(recipients)}\n"
+                 + _broadcast_sorted_lines(recipients, limit=10),
                  reply_markup=InlineKeyboardMarkup([
                      [InlineKeyboardButton(
                          "إرسال الآن", callback_data="owner_bc_send")],
@@ -4173,16 +4376,26 @@ _BROADCAST_LOCK = asyncio.Lock()
 async def do_owner_broadcast(update, context):
     if not _is_owner(update):
         return await deny(update, context)
-    # Claim the text atomically: a double tap (even parallel) can
-    # never send the same broadcast twice.
+    # One broadcast at a time: a parallel second send (double tap
+    # or a second prepared ad) never goes out while one is running.
+    if _BROADCAST_LOCK.locked():
+        await render(update, context,
+                     "في إعلان يُرسل الحين، انتظر يخلص ثم أرسل "
+                     "التالي. ما أرسلت ذا.",
+                     reply_markup=back_markup("owner_broadcast"))
+        return
     async with _BROADCAST_LOCK:
-        text = context.user_data.pop("owner_bc_text", "") or ""
-        audience = context.user_data.pop(
-            "owner_bc_audience", "all")
+        await _do_owner_broadcast_locked(update, context)
+
+
+async def _do_owner_broadcast_locked(update, context):
+    text = context.user_data.pop("owner_bc_text", "") or ""
+    audience = context.user_data.pop("owner_bc_audience", "all")
     if not text or len(text) > 4096:
         return await show_owner_broadcast(update, context)
-    recipients = core.broadcast_audience(
-        owner_users_data(), audience, OWNER_IDS)
+    recipients = [core.safe_int(r.get("id"))
+                  for r in _broadcast_recipients(context, audience)]
+    context.user_data.pop("owner_bc_user", None)
     sent = failed = 0
     for uid in recipients:
         await send_pace(uid)
@@ -5557,8 +5770,9 @@ async def show_owner_group(update, context, group):
             [("أكثر المزايا استخدامًا", "ownl:features:0"),
              ("بحث عن مستخدم", "owner_search")],
             [("وصلوا حدهم", "ownl:atlimit:0"),
-             ("رسالة جماعية موجهة", "owner_broadcast")],
-            [("الخطط والاشتراكات", "owner_plans")]],
+             ("إعلان موجه", "owner_broadcast")],
+            [("إحصائيات كل فئة", "owner_plan_stats"),
+             ("الخطط والاشتراكات", "owner_plans")]],
         "channels": [
             [("قنوات البوت كلها", "ownl:channels:0"),
              ("أعلى القنوات مشتركين", "ownl:topchannels:0")],
@@ -5964,8 +6178,7 @@ async def show_owner_list(update, context, kind, page=0):
                   for x in cols.get("ai_usage") or []
                   if x.get("day") == today
                   and str(x.get("user_id") or "").isdigit()}
-        limits = {"free": 10, "basic": 300, "pro": 1500,
-                  "teams": 5000, "agency": 15000}
+        limits = dict(ai_assistant.MONTHLY_CREDIT_LIMITS)
         rows = [u for u in users
                 if ai.get(u["id"], (0, 0))[0] >= limits.get(u["plan"], 10)
                 or u["posts_pending"] >= core.PLANS[u["plan"]]["posts"]]
@@ -6370,10 +6583,80 @@ def devtools_menu(settings: dict | None = None) -> InlineKeyboardMarkup:
         [InlineKeyboardButton("تشغيل النشر المستحق",
                               callback_data="dev:publish_due"),
          InlineKeyboardButton("تنبيه تجريبي", callback_data="dev:test_alert")],
+        [InlineKeyboardButton("إعلان موجه",
+                              callback_data="owner_broadcast"),
+         InlineKeyboardButton("سجل الإعلانات",
+                              callback_data="ownl:broadcasts:0")],
         [InlineKeyboardButton("الرجوع", callback_data="home")],
     ]
     return reflow_markup(InlineKeyboardMarkup(rows),
                          settings.get("appearance_layout", "balanced"))
+
+
+def _strong_used_today() -> int:
+    """Today's strong-request counter, read-only and bounded.
+
+    Malformed stored values never break devtools or inflate the
+    display beyond a sane bound."""
+    try:
+        doc = store.get("ai_usage", _strong_day_id()) or {}
+    except Exception:
+        return 0
+    return max(0, min(999, core.safe_int(doc.get("strong_count") or 0)))
+
+
+def dev_today_lines(users) -> str:
+    """Today's additions at a glance, owner-only, no secrets."""
+    used = _strong_used_today()
+    limit = ai_assistant.STRONG_DAILY_LIMIT
+    first_use = sum(1 for u in users
+                    if isinstance(u, dict) and u.get("first_use_at"))
+    try:
+        setup_count = len(store.list("setup_requests"))
+    except Exception:
+        setup_count = 0
+    gate = " و".join("@" + ch["username"]
+                      for ch in core.FORCED_JOIN_CHANNELS)
+    caps = ai_assistant.MONTHLY_CREDIT_LIMITS
+    return (
+        "\nإضافات اليوم:\n"
+        f"الطلبات المعقدة (فلاش قوي): للمشتركين فقط | "
+        f"المستعمل اليوم {used}/{limit} | "
+        f"المتبقي {max(0, limit - used)}"
+        + (" | متوقف اليوم لبلوغ الحد" if used >= limit else "")
+        + "\n"
+        f"بوابة قنواتنا: بعد أول استخدام حقيقي | {gate} | "
+        f"أكملوا أول استخدام: {first_use}\n"
+        "خدمة إعداد قناة كاملة: "
+        + ("ظاهرة" if core.SETUP_SERVICE_VISIBLE
+           else "مخفية مؤقتًا")
+        + f" | طلبات مسجلة: {setup_count}\n"
+        f"سعة الطلبات الذكية شهريًا: مجاني {caps['free']} | "
+        f"أساسية {caps['basic']} | احترافية {caps['pro']} | "
+        f"فرق {caps['teams']} | وكالات {caps['agency']}\n")
+
+
+def dev_health_text() -> str:
+    """Comprehensive owner health check: scheduler, store, Gemini."""
+    payload = health_payload()
+    age = payload.get("scheduler_age_seconds")
+    scheduler = ("لم ينبض بعد" if age is None else
+                 f"ينبض، آخر نبضة قبل {age} ثانية"
+                 + (" (متأخر)" if age > 90 else ""))
+    used = _strong_used_today()
+    return (
+        "فحص الصحة الشامل:\n"
+        f"الحالة: {'سليم' if payload['ok'] else 'فيه عطل'} | "
+        f"النسخة: {payload['build']}\n"
+        f"المجدول: {scheduler}\n"
+        f"التخزين: {payload['store']}\n"
+        "جيماني: " + ("المفتاح مضبوط" if ai_assistant.api_key()
+                       else "المفتاح غير مضبوط")
+        + f" | النموذج: {ai_assistant.model_name()} | "
+        f"البديل: {ai_assistant.GEMINI_FALLBACK_MODEL}\n"
+        f"الفلاش القوي اليوم: {used}/"
+        f"{ai_assistant.STRONG_DAILY_LIMIT} للمشتركين فقط\n"
+        f"آخر خطأ جيماني: {ai_assistant.last_error_text()}")
 
 
 def dev_status_text() -> str:
@@ -6417,7 +6700,8 @@ def dev_status_text() -> str:
         f"الاشتراكات: {counts['subscriptions']} | "
         f"الدفعات: {counts['payments']}\n"
         f"القوالب: {counts['templates']} | الوسائط: {counts['media']}\n"
-        "الأوامر: " + " ".join("/" + c for c, _ in BOT_COMMANDS["ar"])
+        + dev_today_lines(lists["users"])
+        + "الأوامر: " + " ".join("/" + c for c, _ in BOT_COMMANDS["ar"])
         + " و/devtools (مخفي)")
 
 
@@ -6473,12 +6757,8 @@ async def on_devtools_action(update, context, action: str):
             notice = f"فشل تحديث قائمة الأوامر: {exc}"
         await show_devtools(update, context, notice=notice)
     elif action == "health":
-        payload = health_payload()
-        await show_devtools(
-            update, context,
-            notice=f"فحص الصحة: ok={payload['ok']} "
-                   f"service={payload['service']} "
-                   f"store={payload['store']}")
+        await show_devtools(update, context,
+                            notice=dev_health_text())
     elif action == "publish_due":
         await publish_due(context.application)
         await show_devtools(update, context,
@@ -6734,7 +7014,9 @@ TERMS_TEXT = (
     "4. بعد أول استخدام، الخطة المجانية تتطلب الانضمام إلى "
     "قنواتنا لمواصلة الاستخدام، وقد تظهر فيها إعلانات. الخطة "
     "المدفوعة تعفيك من الانضمام إلى قنواتنا ومن الإعلانات.\n"
-    "5. حدود الخطط والاستخدام العادل مطبقة لمنع إساءة الاستخدام، "
+    "5. سعة الطلبات الذكية شهريًا: مجاني 10، أساسي 200، "
+    "احترافي 800، فرق 2000، وكالات 5000. وحدود الخطط "
+    "والاستخدام العادل مطبقة لمنع إساءة الاستخدام، "
     "ويحق لصاحب البوت إيقاف أي حساب مسيء.\n"
     "6. النشر المجدول يعتمد على توفر تلجرام والاستضافة، وقد يتأخر "
     "عند أعطال خارجة عن إرادتنا، والمنشورات المحفوظة لا تضيع.\n"
@@ -6752,8 +7034,9 @@ TERMS_TEXT_EN = (
     "4. After your first use, the free plan requires joining our "
     "channels to keep using it and may show ads. A paid plan means "
     "no need to join our channels and no ads.\n"
-    "5. Plan limits and fair-use limits prevent abuse. The bot owner "
-    "may suspend abusive accounts.\n"
+    "5. Smart requests/month: Free 10, Basic 200, Professional 800, "
+    "Teams 2000, Agency 5000. Plan limits and fair-use limits "
+    "prevent abuse. The bot owner may suspend abusive accounts.\n"
     "6. Scheduled publishing depends on Telegram and hosting "
     "availability and may be delayed during outages outside our "
     "control. Saved posts are not lost.\n"
@@ -7293,7 +7576,7 @@ FEATURE_CATEGORIES = [
      "\"Pick the contest winner\""),
     ("plans", "الخطط والمكافآت", "Plans and rewards",
      "1. خطط بالنجوم\n"
-     "مجاني وأساسي واحترافي وفرق، والإحصائيات للاحترافي وفوق.\n"
+     "طلبات ذكية شهريًا: مجاني 10، أساسي 200، احترافي 800، فرق 2000، وكالات 5000. والإحصائيات للاحترافي وفوق.\n"
      "مثال: /plans\n\n"
      "2. باقات إضافية ما تنتهي\n"
      "قناة إضافية أو منشورات أو طلبات فوق أي خطة.\n"
@@ -7305,8 +7588,9 @@ FEATURE_CATEGORIES = [
      "خصم عند الاشتراك وعمولة للمسوّقين على المبيعات.\n"
      "مثال: عند الدفع اضغط «لديّ رمز خصم»",
      "1. Plans in Stars\n"
-     "Free, Basic, Professional, and Teams; statistics for "
-     "Professional and above.\n"
+     "Smart requests/month: Free 10, Basic 200, Professional 800, "
+     "Teams 2000, Agency 5000. Statistics for Professional "
+     "and above.\n"
      "Example: /plans\n\n"
      "2. Add-on packs that never expire\n"
      "An extra channel, posts, or requests above any plan.\n"
@@ -18538,6 +18822,8 @@ async def _on_callback_inner(update: Update,
     elif data.startswith("owner_payments:"):
         await show_owner_payments(update, context,
                                   int(data.split(":")[1]))
+    elif data == "owner_plan_stats":
+        await show_owner_plan_stats(update, context)
     elif data == "owner_broadcast":
         await show_owner_broadcast(update, context)
     elif data.startswith("owner_bc_aud:"):
@@ -20167,13 +20453,17 @@ async def _on_message_inner(update: Update,
             msg.text or "")
         return
     if context.user_data.get("state") in (
-            "owner_search", "owner_broadcast_text"):
+            "owner_search", "owner_broadcast_text",
+            "owner_broadcast_user"):
         if user_role(uid) != "owner":
             context.user_data.pop("state", None)
             await deny(update, context)
             return
         if context.user_data["state"] == "owner_search":
             await owner_search_received(update, context, msg.text or "")
+        elif context.user_data["state"] == "owner_broadcast_user":
+            await owner_broadcast_user_received(
+                update, context, msg.text or "")
         else:
             await owner_broadcast_text_received(
                 update, context, msg.text or "")

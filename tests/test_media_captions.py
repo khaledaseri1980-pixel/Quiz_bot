@@ -372,10 +372,10 @@ def test_parallel_reservation_blocks_second(tmp_path, monkeypatch):
 
     async def scenario():
         first = await bot._reserve(
-            "ai", UID, 300, lambda: bot.ai_credits_remaining(UID))
+            "ai", UID, 200, lambda: bot.ai_credits_remaining(UID))
         second = await bot._reserve(
             "ai", UID, 1, lambda: bot.ai_credits_remaining(UID))
-        bot._release("ai", UID, 300)
+        bot._release("ai", UID, 200)
         third = await bot._reserve(
             "ai", UID, 1, lambda: bot.ai_credits_remaining(UID))
         bot._release("ai", UID, 1)

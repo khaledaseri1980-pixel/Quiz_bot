@@ -169,7 +169,8 @@ def test_devtools_hidden_owner_only_command():
     menu = bot.devtools_menu()
     assert callbacks(menu) == [
         "dev:status", "dev:failures", "dev:commands", "dev:health",
-        "dev:publish_due", "dev:test_alert", "home"]
+        "dev:publish_due", "dev:test_alert",
+        "owner_broadcast", "ownl:broadcasts:0", "home"]
     assert all(core.strip_emojis(x) == x for x in labels(menu))
     assert "أدوات المطور" in bot.dev_status_text()
     assert "/devtools" in bot.dev_status_text()

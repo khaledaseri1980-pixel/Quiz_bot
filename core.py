@@ -1355,18 +1355,24 @@ def owner_dashboard(users, subscriptions, payments, channels, posts,
     }
 
 
-def plan_category_stats(user_rows, payments, ai_usage,
-                        month: str) -> dict:
+def plan_category_stats(user_rows, payments, ai_usage, month: str,
+                        channels=(), templates=(), media=(),
+                        ai_caps=None, base=None) -> dict:
     """Per-plan owner statistics (Khaled 2027-01-01: فرز لكل فئة
-    والكل). Each category: users, channels, pending scheduled,
-    published, smart requests this month, revenue stars.
-    Revenue is attributed by the payment's own plan when known,
-    else by the payer's current plan; manual grants excluded.
-    Malformed docs never crash or widen a category."""
-    cats = {key: {"users": 0, "channels": 0, "pending": 0,
-                  "published": 0, "ai_month": 0, "revenue": 0}
-            for key in PLANS}
+    والكل، كل البيانات الممكنة مرتبة). Each category: users,
+    channels, groups, pending scheduled, published, smart
+    requests used/left this month, templates, media, revenue,
+    expiring within 7 days, active today, new in 7 days, banned.
+    Revenue by the payment's own plan when known, else payer's
+    current plan; manual grants excluded. Malformed docs never
+    crash or widen a category."""
+    base = base or datetime.now(timezone.utc)
+    fields = ("users", "channels", "groups", "pending", "published",
+              "ai_month", "ai_left", "templates", "media", "revenue",
+              "expiring_7d", "active_today", "new_7d", "banned")
+    cats = {key: {f: 0 for f in fields} for key in PLANS}
     plan_of = {}
+    today = base.date()
     for r in _dicts(user_rows):
         uid = _doc_user_id({"id": r.get("id")})
         if not uid or uid in plan_of:
@@ -1377,17 +1383,44 @@ def plan_category_stats(user_rows, payments, ai_usage,
         plan_of[uid] = plan
         c = cats[plan]
         c["users"] += 1
-        c["channels"] += max(0, safe_int(r.get("channels_count")))
         c["pending"] += max(0, safe_int(r.get("posts_pending")))
         c["published"] += max(0, safe_int(r.get("posts_published")))
+        if safe_bool(r.get("banned")):
+            c["banned"] += 1
+        expiry = parse_iso(r.get("expires_at"))
+        if plan != "free" and expiry and \
+                base <= expiry <= base + timedelta(days=7):
+            c["expiring_7d"] += 1
+        seen = parse_iso(r.get("last_seen"))
+        if seen and seen.date() == today:
+            c["active_today"] += 1
+        first = parse_iso(r.get("first_seen"))
+        if first and first >= base - timedelta(days=7):
+            c["new_7d"] += 1
+    for ch in _dicts(channels):
+        plan = plan_of.get(safe_int(ch.get("added_by")))
+        if not plan:
+            continue
+        if str(ch.get("chat_type") or "") in ("group", "supergroup"):
+            cats[plan]["groups"] += 1
+        else:
+            cats[plan]["channels"] += 1
+    for name, docs in (("templates", templates), ("media", media)):
+        for d in _dicts(docs):
+            plan = plan_of.get(safe_int(d.get("added_by")))
+            if plan:
+                cats[plan][name] += 1
     for d in _dicts(ai_usage):
         if str(d.get("day") or "") != str(month):
             continue
-        uid = safe_int(d.get("user_id"))
-        plan = plan_of.get(uid)
+        plan = plan_of.get(safe_int(d.get("user_id")))
         if plan:
             cats[plan]["ai_month"] += max(
                 0, safe_int(d.get("credits") or d.get("count")))
+    caps = ai_caps or {}
+    for key, c in cats.items():
+        cap = max(0, safe_int(caps.get(key))) * c["users"]
+        c["ai_left"] = max(0, cap - c["ai_month"])
     for pay in _dicts(payments):
         if safe_bool(pay.get("manual")):
             continue
@@ -1395,9 +1428,7 @@ def plan_category_stats(user_rows, payments, ai_usage,
         if plan not in PLANS:
             plan = plan_of.get(safe_int(pay.get("user_id")), "free")
         cats[plan]["revenue"] += safe_int(pay.get("stars"))
-    total = {k: sum(c[k] for c in cats.values())
-             for k in ("users", "channels", "pending", "published",
-                       "ai_month", "revenue")}
+    total = {f: sum(c[f] for c in cats.values()) for f in fields}
     return {"categories": cats, "all": total}
 
 
