@@ -52,7 +52,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-direct-intent-fix"
+BUILD_ID = "2027-01-01-last-post-context"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -6459,9 +6459,10 @@ def ai_own_channels(user_id: int) -> list[dict]:
 def ai_own_published(user_id: int, limit: int = 10) -> list[dict]:
     posts = [p for p in _tap_list("posts")
              if p.get("created_by") == user_id
-             and p.get("status") in ("published", "sent", "done")]
-    posts.sort(key=lambda p: p.get("scheduled_at") or "",
-               reverse=True)
+             and p.get("status") in ("published", "sent", "done")
+             and not p.get("deleted_from_channel_at")]
+    posts.sort(key=lambda p: p.get("published_at")
+               or p.get("scheduled_at") or "", reverse=True)
     return posts[:limit]
 
 
@@ -6794,7 +6795,25 @@ async def direct_ambiguous_options(update, context, text: str = "",
 
 
 async def direct_chat_received(update, context):
-    """Free message outside any waiting state (direct request)."""
+    """Free message outside any waiting state (direct request).
+
+    Never silent: any unexpected failure replies with a clear
+    message instead of leaving the user waiting («ما استجاب»).
+    """
+    try:
+        await _direct_chat_received(update, context)
+    except Exception:
+        traceback.print_exc()
+        lang = user_language(update.effective_user.id)
+        await show_ai(update, context, notice=tr(
+            lang,
+            "ما قدرت أكمل طلبك الحين. ما نفذت شيئًا؛ جرّب مرة "
+            "ثانية، أو اكتبه بصياغة ثانية.",
+            "I could not finish that request. Nothing ran; "
+            "try again or rephrase it."))
+
+
+async def _direct_chat_received(update, context):
     msg = update.message
     content = extract_content(msg)
     caption = (msg.caption or "").strip()
@@ -6909,11 +6928,52 @@ async def ai_request_received(update, context, text: str):
                 raise ValueError("bad_channel")
             plan["channel_id"] = matches[0]["id"]
             plan["channel_title"] = matches[0].get("title")
+        if plan is None:
+            raise ValueError("gemini_unavailable")
+        if plan["action"] == "republish_last":
+            source = next((x for x in published
+                           if x["id"] == plan["source_id"]), None)
+            if source is None:
+                raise ValueError("bad_position")
+            plan["channel_title"] = source.get("channel_title")
+            plan["old_caption"] = (source.get("caption") or "")
+            content = source.get("content") or {}
+            if content.get("type") in ("photo", "video",
+                                       "animation") \
+                    and content.get("file_id"):
+                # Caption from actually seeing the media, with
+                # hashtags when the user asked for them.
+                try:
+                    image = await _download_photo(
+                        context, content["file_id"],
+                        content.get("type", "photo"))
+                    seen = await asyncio.to_thread(
+                        ai_assistant.call_gemini_photo_publish,
+                        image,
+                        request_text + " — اكتب وصفًا مناسبًا "
+                        "حسب ما تشوف، مع هاشتاقات مناسبة إن "
+                        "طلبتها، وانشرها الحين في نفس القناة.",
+                        [source.get("channel_title") or ""],
+                        user_timezone(uid),
+                        core.now_tz(user_timezone(uid)))
+                    if seen.get("caption"):
+                        plan["caption"] = seen["caption"][:1024]
+                except Exception:
+                    pass  # keep Gemini's text caption
     except ValueError as exc:
         # Failed request: no credit deducted.
         ar, en = _AI_ERRORS.get(str(exc),
                                 _AI_ERRORS["gemini_unavailable"])
         await show_ai(update, context, notice=tr(lang, ar, en))
+        return
+    except Exception:
+        traceback.print_exc()
+        await show_ai(update, context, notice=tr(
+            lang,
+            "ما فهمت طلبك أو المساعد ما رد. ما نفذت شيئًا وما "
+            "خصمت شيئًا؛ جرّب مرة ثانية بصياغة ثانية.",
+            "I did not understand or the assistant did not "
+            "respond. Nothing ran and nothing was charged."))
         return
     if not ai_assistant.feature_allowed(
             user_plan(uid), plan["action"],
@@ -7000,6 +7060,9 @@ async def ai_request_received(update, context, text: str):
                      reply_markup=InlineKeyboardMarkup(rows))
         return
     context.user_data["ai_plan"] = plan
+    if plan["action"] == "republish_last":
+        await ai_republish_preview(update, context, plan)
+        return
     if plan["action"] == "copy_schedule":
         summary = tr(
             lang,
@@ -7048,6 +7111,52 @@ async def ai_request_received(update, context, text: str):
                  ]))
 
 
+async def ai_republish_preview(update, context, plan):
+    """Full preview (media + new caption + channel) before any
+    delete/republish; nothing changes until confirm."""
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    source = next((x for x in ai_own_published(uid, limit=50)
+                   if x["id"] == plan.get("source_id")), None)
+    if source is None:
+        await show_ai(update, context, notice=tr(
+            lang, "ما لقيت آخر منشور منشور عندك.",
+            "No last published post found."))
+        return
+    markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            tr(lang, "تأكيد الحذف وإعادة النشر", "Confirm"),
+            callback_data="ai_confirm"),
+         InlineKeyboardButton(tr(lang, "إلغاء", "Cancel"),
+                              callback_data="ai_cancel")],
+        [InlineKeyboardButton("الرجوع", callback_data="ai")],
+    ])
+    body = (
+        tr(lang, "معاينة قبل التنفيذ\n\n",
+           "Preview before executing\n\n")
+        + ai_assistant.summarize_content(plan, lang)
+        + tr(lang, "\n\nالقناة: ", "\n\nChannel: ")
+        + f"{source.get('channel_title')}"
+        + tr(lang,
+             "\n\nما حذفت ولا نشرت شيئًا بعد. أكد أو ألغِ.",
+             "\n\nNothing deleted or published yet."))
+    content = source.get("content") or {}
+    sender_name = {"photo": "send_photo", "video": "send_video",
+                   "animation": "send_animation",
+                   "document": "send_document"}.get(
+                       content.get("type"))
+    if sender_name and content.get("file_id"):
+        sender = getattr(context.bot, sender_name)
+        msg = await sender(update.effective_chat.id,
+                           content["file_id"],
+                           caption=body[:1024],
+                           reply_markup=markup)
+        _remember_panel(context, msg)
+    else:
+        await render(update, context, body[:3500],
+                     reply_markup=markup)
+
+
 async def ai_execute(update, context):
     """Run the confirmed plan, re-verifying ownership and state."""
     uid = update.effective_user.id
@@ -7058,6 +7167,60 @@ async def ai_execute(update, context):
         await show_ai(update, context, notice=tr(
             lang, "ما فيه طلب بانتظار التأكيد.",
             "There is no request waiting for confirmation."))
+        return
+    if plan["action"] == "republish_last":
+        source = next((x for x in ai_own_published(uid, limit=50)
+                       if x["id"] == plan.get("source_id")), None)
+        channel = next((c for c in ai_own_channels(uid)
+                        if source and c["id"]
+                        == source.get("channel_doc")), None)
+        if source is None or channel is None:
+            await show_ai(update, context, notice=tr(
+                lang, "تغيرت بياناتك، فما نفذت شيئًا.",
+                "Your data changed; nothing was changed."))
+            return
+        if plan.get("delete_original") and source.get("message_id"):
+            try:
+                await context.bot.delete_message(
+                    source["channel_id"], source["message_id"])
+            except TelegramError as exc:
+                await show_ai(update, context, notice=tr(
+                    lang,
+                    f"ما قدرت أحذف المنشور من القناة ({exc})، "
+                    "فما أعدت نشره عشان ما يتكرر.",
+                    f"Could not delete the channel post ({exc}); "
+                    "not republished, to avoid a duplicate."))
+                return
+            source["deleted_from_channel_at"] = core.iso(
+                datetime.now(timezone.utc))
+            store.put("posts", source["id"], source)
+        content = dict(source.get("content") or {})
+        if content.get("type") == "text":
+            content["text"] = plan["caption"]
+            caption = ""
+        else:
+            caption = plan["caption"][:1024]
+        post = make_post(channel, content,
+                         datetime.now(timezone.utc), caption,
+                         created_by=uid)
+        store.put("posts", post["id"], post)
+        await publish_due(context.application)
+        fresh = store.get("posts", post["id"]) or {}
+        if fresh.get("status") == "published":
+            notice = tr(
+                lang,
+                f"حذفت المنشور وأعدت نشره في "
+                f"{channel.get('title')} بالوصف الجديد.",
+                f"Deleted and republished in "
+                f"{channel.get('title')} with the new caption.")
+        else:
+            notice = tr(
+                lang,
+                "حذفت المنشور، وإعادة النشر ما اكتملت الحين "
+                f"({fresh.get('status')}). شيّك سجل النشر.",
+                "Deleted, but republishing did not complete "
+                f"({fresh.get('status')}). Check the log.")
+        await show_pending(update, context, notice=notice)
         return
     if plan["action"] == "copy_schedule":
         target = next((c for c in ai_own_channels(uid)
@@ -7428,7 +7591,9 @@ async def ai_photo_preview(update, context):
     when_text = tr(lang, "فورًا بعد التأكيد", "immediately") \
         if plan.get("immediate") else core.format_dt(
             plan.get("new_time"), user_timezone(uid))
-    caption = (f"{plan['caption']}\n\n"
+    caption = (tr(lang, "معاينة قبل النشر\n\nالوصف:\n",
+                  "Preview before publishing\n\nCaption:\n")
+               + f"{plan['caption']}\n\n"
                + tr(lang, "القناة: ", "Channel: ")
                + f"{channel.get('title')}\n"
                + tr(lang, "الوقت: ", "Time: ") + when_text
@@ -7476,8 +7641,18 @@ async def ai_photo_confirm(update, context):
     store.put("posts", post["id"], post)
     if plan.get("immediate"):
         await publish_due(context.application)
-        notice = tr(lang, f"نشرت الصورة في {channel.get('title')}.",
-                    f"Published to {channel.get('title')}.")
+        fresh = store.get("posts", post["id"]) or {}
+        if fresh.get("status") == "published":
+            notice = tr(
+                lang, f"نشرت الصورة في {channel.get('title')}.",
+                f"Published to {channel.get('title')}.")
+        else:
+            notice = tr(
+                lang,
+                "النشر الفوري ما اكتمل الحين "
+                f"({fresh.get('status')}). شيّك سجل النشر.",
+                "Immediate publishing did not complete "
+                f"({fresh.get('status')}). Check the log.")
     else:
         notice = tr(lang,
                     f"جدولت الصورة في {channel.get('title')} "

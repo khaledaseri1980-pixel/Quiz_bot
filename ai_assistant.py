@@ -171,7 +171,10 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
     for i, p in enumerate(published or [], start=1):
         text = ((p.get("content") or {}).get("text")
                 or p.get("caption") or "").strip()
-        pub_lines.append(f"{i}. {text[:160]!r}")
+        kind = (p.get("content") or {}).get("type", "text")
+        pub_lines.append(
+            f"{i}. channel: {p.get('channel_title') or '-'}, "
+            f"type: {kind}, caption/text: {text[:160]!r}")
     published_listing = "\n".join(pub_lines) or "(none)"
     return (
         "You convert a Telegram channel-automation user's free-text "
@@ -179,7 +182,8 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         f"Current time: {now.isoformat()} in time zone {tz_name}.\n"
         "The user's pending scheduled posts, numbered by position:\n"
         f"{listing}\n\n"
-        "Recently published posts of this user (for recycling):\n"
+        "Recently published posts of this user, newest first "
+        "(for recycling, or delete-and-republish of the last one):\n"
         f"{published_listing}\n\n"
         + (f"Own statistics: {stats_text}\n\n" if stats_text else "")
         + "Allowed actions (return only these fields):\n"
@@ -214,6 +218,15 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         '- {"action":"recycle_post","position":N,"text":"new '
         'wording","day_offset":1,"time":"20:00"} republish '
         "published post N in new wording.\n"
+        '- {"action":"republish_last","caption":"full new caption, '
+        'with hashtags when asked","delete_original":true} when the '
+        "user refers to the last published post (e.g. «احذفها وارجع "
+        "انشرها بهاشتاقات», «عدّل آخر منشور», delete it and "
+        "republish with hashtags): delete that channel message and "
+        "republish the same media/text in the same channel with "
+        "this caption. Base the caption on its current caption/text "
+        "above; keep its meaning and add fitting hashtags when "
+        "asked. delete_original false only if they want both.\n"
         '- {"action":"analyze","message":"advice"} analyse this '
         "user's own statistics and posting times/types and advise "
         "improvements, in the user language.\n"
@@ -485,7 +498,7 @@ def plan_cost(plan: dict) -> int:
 
 
 CONTENT_ACTIONS = ("create_post", "create_posts", "rewrite_post",
-                   "analyze", "recycle_post")
+                   "analyze", "recycle_post", "republish_last")
 ALLOWED_ACTIONS = ALLOWED_ACTIONS + CONTENT_ACTIONS
 
 
@@ -537,6 +550,15 @@ def validate_content_action(action: dict, posts: list[dict],
         return {"action": "rewrite_post", "post_ids": [post["id"]],
                 "position": action["position"],
                 "text": _clean_text(action.get("text"), 3500)}
+    if kind == "republish_last":
+        if not published:
+            raise ValueError("bad_position")
+        source = published[0]
+        return {"action": "republish_last",
+                "source_id": source["id"],
+                "caption": _clean_text(action.get("caption"), 1024),
+                "delete_original": bool(
+                    action.get("delete_original", True))}
     if kind == "recycle_post":
         source = _post_at(published, action.get("position"))
         offset = action.get("day_offset", 1)
@@ -577,6 +599,16 @@ def summarize_content(plan: dict, lang: str = "ar") -> str:
                 if en else
                 f"استبدال المنشور رقم {plan['position']} بـ:")
         return head + "\n\n" + plan["text"]
+    if kind == "republish_last":
+        if en:
+            head = ("Delete the last published post from "
+                    f"{plan.get('channel_title') or 'your channel'} "
+                    "and republish it with this caption:")
+        else:
+            head = ("حذف آخر منشور منشور في "
+                    f"{plan.get('channel_title') or 'قناتك'} "
+                    "وإعادة نشره بهذا الوصف:")
+        return head + "\n\n" + plan["caption"]
     if kind == "recycle_post":
         head = "Republish an old post in new wording:" if en \
             else "إعادة نشر منشور قديم بصياغة جديدة:"
@@ -859,7 +891,7 @@ PLAN_FEATURES = {
              "reschedule_batch", "delete_posts", "clarify",
              "support", "review_post"},
     "basic": {"create_post", "rewrite_post", "analyze",
-              "batch_captions", "photo_publish"},
+              "batch_captions", "photo_publish", "republish_last"},
     "pro": {"create_posts", "translate_channel", "trend_ideas",
             "comment_reply", "recycle_post", "best_time",
             "copy_schedule", "link_repost", "seasonal"},
