@@ -48,6 +48,7 @@ import stats_chart
 import stats_flex
 import jabal_actions
 import limit_overflow
+import media_caption
 import core
 from store import make_store
 
@@ -93,7 +94,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-security-spam-fixes"
+BUILD_ID = "2027-01-01-media-captions"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -1256,7 +1257,7 @@ PLAN_COPY = {
                                              "لين 20 قالب وصف",
                                              "تنبيه فشل فوري مع زر إعادة محاولة",
                                              "تنبيه قبل نشر المنشور المهم"]),
-            ("الكتابة والنشر بالكلام", ["كتابة منشور ووصف صورة من الصورة نفسها",
+            ("الكتابة والنشر بالكلام", ["كتابة منشور ووصف صورة وفيديو وصوت وملف من محتواه، بتكلفة موزونة تظهر قبل التنفيذ",
                                           "نشر صورة في قناة أو عدة قنوات أو كل قنواتك، بوصف مختلف لكل قناة",
                                           "إعادة صياغة واختصار وترجمة آخر منشور",
                                           "تعديل وصف منشور بعد نشره وحذفه من عدة قنوات",
@@ -1353,7 +1354,7 @@ PLAN_COPY_EN = {
               "Instant failure alert with a retry button",
               "Alert before an important post publishes"]),
             ("Write and publish by words",
-             ["Write posts and photo captions from the photo itself",
+             ["Write posts and caption photos, video, audio and files from their content, weighted cost shown first",
               "Publish a photo to one, several or all your channels, with a different caption each",
               "Rewrite, shorten and translate the last post",
               "Edit a published caption and delete from several channels",
@@ -5435,7 +5436,7 @@ PRIVACY_TEXT = (
     "فقط لإعادة نشرها لك.\n"
     "4. الدفع يتم بالنجوم داخل تلجرام، ولا نستلم ولا نحفظ بيانات "
     "بطاقتك البنكية.\n"
-    "5. طلباتك بالكلام والصور اللي ترسلها للوصف تُعالج لتنفيذ "
+    "5. طلباتك بالكلام والوسائط والملفات اللي ترسلها للوصف تُعالج لتنفيذ "
     "طلبك فقط، والأرقام اللي تسجلها بنفسك (مثل المشاهدات) "
     "تنحفظ مع إحصائياتك.\n"
     "6. تقدر تصدّر بياناتك أو تحذفها من الإعدادات، أو تطلب المساعدة "
@@ -5457,7 +5458,7 @@ PRIVACY_TEXT_EN = (
     "IDs so the bot can publish them again for you.\n"
     "4. Payment uses Telegram Stars. We never receive or store your "
     "bank card details.\n"
-    "5. Your word requests and photos you send for captions are "
+    "5. Your word requests and media/files you send for captions are "
     "processed only to carry out your request, and numbers you "
     "record yourself (such as views) are stored with your "
     "statistics.\n"
@@ -5785,9 +5786,13 @@ FEATURE_CATEGORIES = [
      "publishing.\n"
      "Example: send 15 photos with a limit of 10"),
     ("content", "الكتابة والمحتوى", "Writing and content",
-     "1. وصف من الصورة نفسها\n"
-     "البوت يشوف الصورة ويكتب وصفًا مناسبًا وهاشتاقات.\n"
-     "مثال: «انشر ذي الصورة واكتب الوصف اللي تشوفه مناسب»\n\n"
+     "1. وصف من محتوى الوسائط نفسها\n"
+     "البوت يشوف الصورة أو الفيديو، يفرّغ الصوت، ويقرأ "
+     "الملف، ويكتب وصفًا مناسبًا وهاشتاقات. الصورة بطلب "
+     "واحد، والفيديو والصوت والملف تكلفتها موزونة حسب "
+     "المدة أو الحجم وتظهر لك قبل التنفيذ، بحد 10 دقائق "
+     "و14 ميجا للوصف.\n"
+     "مثال: «انشر ذا الفيديو واكتب الوصف اللي تشوفه مناسب»\n\n"
      "2. خطة محتوى ومحتوى موسمي\n"
      "أسبوع أو شهر منشورات مجدولة بطلب واحد، أو حزمة محتوى "
      "لأي موسم تسميه: رمضان، العيد، اليوم الوطني، العودة "
@@ -5816,10 +5821,13 @@ FEATURE_CATEGORIES = [
      "ملخص منشورات أسبوعك ينشر منشورًا واحدًا، أو مقال بنسخة "
      "مختصرة لقناة وطويلة لقناة ثانية بتأكيد واحد.\n"
      "مثال: «سوّ ملخص أسبوعي لمنشوراتي وانشره»",
-     "1. Captions from the image itself\n"
-     "The bot sees the photo and writes a fitting caption and "
-     "hashtags.\n"
-     "Example: \"Post this photo with a caption you see fit\"\n\n"
+     "1. Captions from the media itself\n"
+     "The bot sees the photo or video, transcribes audio, and "
+     "reads the file, then writes a fitting caption and "
+     "hashtags. A photo costs 1 request; video, audio and "
+     "files are weighted by duration or size and shown before "
+     "anything runs, capped at 10 minutes and 14 MB.\n"
+     "Example: \"Post this video with a fitting caption\"\n\n"
      "2. Content plan and seasonal content\n"
      "A week or month of scheduled posts in one request, or a "
      "content pack for any season you name: Ramadan, Eid, "
@@ -7016,34 +7024,63 @@ def make_post(channel: dict, content: dict, when: datetime,
 MEDIA_MAX_BYTES = {"photo": 10 * 1024 * 1024,
                    "video": 50 * 1024 * 1024,
                    "animation": 50 * 1024 * 1024,
-                   "document": 50 * 1024 * 1024}
+                   "document": 50 * 1024 * 1024,
+                   "audio": 50 * 1024 * 1024,
+                   "voice": 50 * 1024 * 1024}
 
 
 def extract_content(message) -> dict | None:
-    for kind in ("photo", "video", "document", "animation"):
+    for kind in ("photo", "video", "document", "animation",
+                 "audio", "voice"):
         obj = getattr(message, kind, None)
         if obj:
             item = obj[-1] if kind == "photo" else obj
             size = int(getattr(item, "file_size", 0) or 0)
             if size > MEDIA_MAX_BYTES[kind]:
                 return None
+    # Duration/size/mime ride along: caption cost and caps are
+    # computed from them before any download or Gemini call.
     if message.photo:
         photo = message.photo[-1]
         return {"type": "photo", "file_id": photo.file_id,
-                "file_unique_id": photo.file_unique_id}
+                "file_unique_id": photo.file_unique_id,
+                "file_size": int(getattr(photo, "file_size", 0) or 0)}
     if message.video:
         v = message.video
         return {"type": "video", "file_id": v.file_id,
-                "file_unique_id": v.file_unique_id}
+                "file_unique_id": v.file_unique_id,
+                "file_size": int(getattr(v, "file_size", 0) or 0),
+                "duration": int(getattr(v, "duration", 0) or 0),
+                "mime_type": getattr(v, "mime_type", "") or ""}
     if message.document:
         d = message.document
         return {"type": "document", "file_id": d.file_id,
                 "file_unique_id": d.file_unique_id,
-                "file_name": d.file_name or ""}
+                "file_name": getattr(d, "file_name", "") or "",
+                "file_size": int(getattr(d, "file_size", 0) or 0),
+                "mime_type": getattr(d, "mime_type", "") or ""}
     if message.animation:
         a = message.animation
         return {"type": "animation", "file_id": a.file_id,
-                "file_unique_id": a.file_unique_id}
+                "file_unique_id": a.file_unique_id,
+                "file_size": int(getattr(a, "file_size", 0) or 0),
+                "duration": int(getattr(a, "duration", 0) or 0),
+                "mime_type": getattr(a, "mime_type", "") or ""}
+    if getattr(message, "audio", None):
+        a = message.audio
+        return {"type": "audio", "file_id": a.file_id,
+                "file_unique_id": a.file_unique_id,
+                "file_name": getattr(a, "file_name", "") or "",
+                "file_size": int(getattr(a, "file_size", 0) or 0),
+                "duration": int(getattr(a, "duration", 0) or 0),
+                "mime_type": getattr(a, "mime_type", "") or ""}
+    if getattr(message, "voice", None):
+        v = message.voice
+        return {"type": "voice", "file_id": v.file_id,
+                "file_unique_id": v.file_unique_id,
+                "file_size": int(getattr(v, "file_size", 0) or 0),
+                "duration": int(getattr(v, "duration", 0) or 0),
+                "mime_type": getattr(v, "mime_type", "") or "audio/ogg"}
     if message.text:
         return {"type": "text", "text": message.text}
     return None
@@ -7833,6 +7870,31 @@ async def promote_limit_queue(app) -> int:
                                "Resume queued request"),
                             callback_data=(
                                 "overflow_resume:" + doc["id"]))]]))
+            elif doc.get("kind") == "media_caption":
+                remaining = ai_credits_remaining(uid)
+                cost = int(payload.get("cost") or 1)
+                if remaining is not None and cost > remaining:
+                    continue
+                if doc.get("notified_at"):
+                    continue
+                doc["notified_at"] = core.iso(
+                    datetime.now(timezone.utc))
+                store.put("limit_queue", doc["id"], doc)
+                advanced += 1
+                lang = payload.get("lang") or user_language(uid)
+                await app.bot.send_message(uid, tr(
+                    lang,
+                    "رصيدك تجدد أو زاد، وطلب وصف الوسائط المنتظر "
+                    "جاهز للاستئناف بدون ما تعيد إرساله.",
+                    "Your balance renewed or grew; your queued "
+                    "media caption is ready to resume."),
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton(
+                            tr(lang, "استئناف وصف الوسائط",
+                               "Resume media caption"),
+                            callback_data=(
+                                "overflow_media_resume:"
+                                + doc["id"]))]]))
             elif doc.get("kind") == "captions":
                 remaining = ai_credits_remaining(uid)
                 items = payload.get("items") or []
@@ -8902,7 +8964,7 @@ def ai_menu(lang: str = "ar") -> InlineKeyboardMarkup:
             tr(lang, "اكتب طلبك", "Write your request"),
             callback_data="ai_ask")],
         [InlineKeyboardButton(
-            tr(lang, "انشر صورة بوصف ذكي", "Publish a photo with AI caption"),
+            tr(lang, "انشر وسائط بوصف من محتواها", "Publish media captioned from its content"),
             callback_data="ai_photo"),
          InlineKeyboardButton(
              tr(lang, "أوصاف دفعة صور", "Batch photo captions"),
@@ -8948,20 +9010,24 @@ async def show_ai(update, context, notice: str = ""):
                  tr(lang,
                     f"رصيد طلباتك الذكية هذا الشهر: {remaining} "
                     f"من {month_limit} (طلبات اليوم: {used} من "
-                    f"{limit}). الطلب العادي = 1، وكل صورة في "
-                    "الدفعة = 1، وكل منشور في خطة المحتوى = 1.",
+                    f"{limit}). الطلب العادي والصورة = 1، وكل "
+                    "صورة في الدفعة = 1، وكل منشور في خطة "
+                    "المحتوى = 1، ووصف الفيديو والصوت والملف "
+                    "موزون حسب المدة أو الحجم ويظهر قبل التنفيذ.",
                     f"Smart-request balance this month: {remaining} "
                     f"of {month_limit} (today: {used} of {limit}). "
-                    "Plain request = 1, each batch photo = 1, each "
-                    "content-plan post = 1."))
+                    "Plain request and photo = 1, each batch photo "
+                    "= 1, each content-plan post = 1; video, audio "
+                    "and file captions are weighted and shown "
+                    "first."))
         body = tr(lang,
                   "اوصف للبوت ما تريد وينفذه لك مباشرة: اكتب طلبك "
                   "هنا أو في المحادثة مباشرة بدون أي أمر، أو أرسل "
-                  "صورة واكتب طلبك معها. أوجهه "
+                  "وسائط أو ملفًا واكتب طلبك معه. أوجهه "
                   "للميزة المناسبة، وأعرض وش بسوي قبل أي تنفيذ.\n\n"
                   "إدارة وجدولة:\n"
                   "- قدم منشور بكرة ساعتين / احذف آخر ثلاثة\n"
-                  "- أرسل صورة وقل: انشرها في قناتي بكرة 8 مساءً\n\n"
+                  "- أرسل فيديو أو صوتًا أو ملفًا وقل: انشره في قناتي بكرة 8 مساءً واكتب وصفه\n\n"
                   "كتابة ومحتوى:\n"
                   "- اكتب منشورًا عن موضوع / خطة محتوى أسبوع\n"
                   "- راجع منشوري الأول قبل النشر\n"
@@ -9151,8 +9217,13 @@ async def direct_ambiguous_options(update, context, text: str = "",
     if content:
         context.user_data["direct_media_content"] = content
         rows = [[InlineKeyboardButton(
-            tr(lang, "انشرها بطلب أكتبه", "Publish it, I will write"),
-            callback_data="direct_media_request")],
+            tr(lang, "اكتب وصفًا من محتواها وانشرها",
+               "Caption it from its content and publish"),
+            callback_data="direct_media_describe")],
+            [InlineKeyboardButton(
+                tr(lang, "انشرها بطلب أكتبه",
+                   "Publish it, I will write"),
+                callback_data="direct_media_request")],
             [InlineKeyboardButton(
                 tr(lang, "جدولة منشور بالأزرار", "Schedule with buttons"),
                 callback_data="schedule")]]
@@ -9548,17 +9619,28 @@ async def ai_request_received(update, context, text: str):
             plan["old_caption"] = (source.get("caption") or "")
             content = source.get("content") or {}
             if content.get("type") in ("photo", "video",
-                                       "animation") \
+                                       "animation", "audio",
+                                       "voice", "document") \
                     and content.get("file_id"):
-                # Caption from actually seeing the media, with
-                # hashtags when the user asked for them.
+                # Caption from actually seeing/hearing/reading
+                # the media, with hashtags when asked.  Caps and
+                # weighted cost apply exactly as for sent media:
+                # an oversized last post keeps the text caption
+                # instead of burning cost unseen.
                 try:
-                    image = await _download_photo(
+                    media_cost, _kind = \
+                        media_caption.estimate_cost(content)
+                    _mime, raw = await _download_photo(
                         context, content["file_id"],
                         content.get("type", "photo"))
+                    raw = bytes(raw)
+                    validated = media_caption.validate_bytes(
+                        content, raw)
+                    media_cost = media_caption.actual_cost(
+                        content, validated)
                     seen = await asyncio.to_thread(
                         ai_assistant.call_gemini_photo_publish,
-                        image,
+                        validated,
                         request_text + " — اكتب وصفًا مناسبًا "
                         "حسب ما تشوف، مع هاشتاقات مناسبة إن "
                         "طلبتها، وانشرها الحين في نفس القناة.",
@@ -9567,6 +9649,8 @@ async def ai_request_received(update, context, text: str):
                         core.now_tz(user_timezone(uid)))
                     if seen.get("caption"):
                         plan["caption"] = seen["caption"][:1024]
+                        plan["media_extra_cost"] = max(
+                            0, media_cost - 1)
                 except Exception:
                     pass  # keep Gemini's text caption
     except ValueError as exc:
@@ -9604,6 +9688,7 @@ async def ai_request_received(update, context, text: str):
             else ai_assistant.growth_plan_cost(plan)
             if plan["action"] in ai_assistant.GROWTH_ACTIONS
             else ai_assistant.bulk_plan_cost(plan))
+    cost += int(plan.get("media_extra_cost") or 0)
     if remaining is not None and cost > remaining:
         # e.g. 25 smart requests, balance 20: show the split and
         # let the user choose.  Nothing charged yet.
@@ -10135,6 +10220,7 @@ async def ai_republish_preview(update, context, plan):
     content = source.get("content") or {}
     sender_name = {"photo": "send_photo", "video": "send_video",
                    "animation": "send_animation",
+                   "audio": "send_audio", "voice": "send_voice",
                    "document": "send_document"}.get(
                        content.get("type"))
     if sender_name and content.get("file_id"):
@@ -10809,16 +10895,21 @@ async def ai_photo_start(update, context):
     context.user_data["state"] = "ai_photo_wait"
     await render(update, context, tr(
         lang,
-        "انشر صورة بوصف ذكي\n\n"
-        "أرسل الصورة واكتب معها طلبك، مثل:\n"
-        "«انشر لي هذي الصورة في قناة كهربيديا بكرة الساعة 8 "
-        "مساءً واكتب الوصف المناسب حسب ما تشوف»\n\n"
-        "أو «انشرها الحين في قناتي» للنشر الفوري. أعرض لك معاينة "
-        "كاملة قبل أي نشر.",
-        "Publish a photo with AI caption\n\n"
-        "Send the photo with your request, e.g. \"publish this in "
-        "my channel tomorrow at 8 pm with a fitting caption\", or "
-        "\"publish it now\". You get a full preview first."),
+        "انشر وسائط بوصف من محتواها\n\n"
+        "أرسل صورة أو فيديو أو صوتًا أو ملفًا واكتب معه طلبك، "
+        "مثل:\n"
+        "«انشر ذا الفيديو في قناتي بكرة 8 مساءً واكتب الوصف "
+        "المناسب»\n\n"
+        "الصورة بطلب واحد، والفيديو والصوت والملف تكلفتها حسب "
+        "المدة أو الحجم وأعرضها لك قبل التنفيذ. معاينة كاملة "
+        "قبل أي نشر.",
+        "Publish media captioned from its content\n\n"
+        "Send a photo, video, audio or file with your request, "
+        "e.g. \"publish this video in my channel tomorrow 8 pm "
+        "with a fitting caption\". A photo costs 1 request; "
+        "video, audio and files are weighted by duration or "
+        "size and shown before anything runs. Full preview "
+        "first."),
         reply_markup=back_markup("ai"))
 
 
@@ -10830,6 +10921,11 @@ _MEDIA_MIME = {"photo": "image/jpeg", "video": "video/mp4",
 async def _download_photo(context, file_id: str,
                           content_type: str = "photo"):
     tg_file = await context.bot.get_file(file_id)
+    # Bound memory before downloading: Telegram's own bot download
+    # cap is 20 MB, and captioning refuses above 14 MB anyway.
+    if int(getattr(tg_file, "file_size", 0) or 0) > \
+            media_caption.MAX_INLINE_BYTES:
+        raise media_caption.MediaCaptionError("too_big")
     data = await tg_file.download_as_bytearray()
     return (_MEDIA_MIME.get(content_type, "image/jpeg"), bytes(data))
 
@@ -10849,8 +10945,78 @@ def _ai_match_channel(uid: int, name: str):
             or (c.get("title") or "").lower() in wanted]
 
 
+_MEDIA_ERRORS = {
+    "unsupported": (
+        "ما أقدر أوصف ذا النوع من الملفات. اللي أقدر عليه: صورة، "
+        "فيديو، صوت أو رسالة صوتية، PDF، ملف نصي، أو وورد. "
+        "تقدر تجدوله بالأزرار بوصف تكتبه بنفسك. ما خصمت شيئًا.",
+        "I cannot caption that file type. I can do photo, video, "
+        "audio or voice, PDF, text, or Word. You can still "
+        "schedule it with buttons and your own caption. Nothing "
+        "was charged."),
+    "too_big": (
+        "الملف أكبر من حد الوصف (14 ميجا)، فما أرسلته ولا خصمت "
+        "شيئًا. صغّره أو قصّه، أو جدوله بالأزرار بوصفك.",
+        "The file is over the captioning cap (14 MB), so I did "
+        "not send it and charged nothing. Shrink or trim it, or "
+        "schedule it with buttons and your own caption."),
+    "too_long_video": (
+        "الفيديو أطول من حد الوصف (10 دقائق)، فما أرسلته ولا "
+        "خصمت شيئًا. قصّه أو جدوله بالأزرار بوصفك.",
+        "The video is over the captioning cap (10 minutes), so "
+        "I did not send it and charged nothing. Trim it, or "
+        "schedule it with buttons and your own caption."),
+    "too_long_audio": (
+        "الصوت أطول من حد الوصف والتفريغ (10 دقائق)، فما "
+        "أرسلته ولا خصمت شيئًا.",
+        "The audio is over the captioning cap (10 minutes), so "
+        "I did not send it and charged nothing."),
+    "too_many_pages": (
+        "الملف أكثر من 100 صفحة، فما أرسلته ولا خصمت شيئًا. "
+        "قسّمه أو جدوله بالأزرار بوصفك.",
+        "The file has over 100 pages, so I did not send it and "
+        "charged nothing. Split it, or schedule it with buttons."),
+    "encrypted": (
+        "الملف مشفر أو محمي بكلمة مرور، فما أقدر أقراه. ما "
+        "خصمت شيئًا.",
+        "The file is encrypted or password-protected, so I "
+        "cannot read it. Nothing was charged."),
+    "unreadable": (
+        "ما قدرت أقرأ ذا الملف (يمكن تالف أو نوعه غير اللي "
+        "يظهر). ما خصمت شيئًا، جرّب ملفًا ثاني أو جدوله "
+        "بالأزرار بوصفك.",
+        "I could not read that file (corrupt, or not the type "
+        "it claims). Nothing was charged; try another file or "
+        "schedule it with buttons."),
+}
+
+_MEDIA_KIND_NAMES = {
+    "photo": ("صورة", "photo"), "video": ("فيديو", "video"),
+    "audio": ("صوت", "audio"), "pdf": ("ملف PDF", "PDF file"),
+    "text": ("ملف نصي", "text file"),
+    "docx": ("ملف وورد", "Word file"),
+}
+
+
+async def _media_refusal(update, context, lang, code):
+    ar, en = _MEDIA_ERRORS.get(code, _MEDIA_ERRORS["unreadable"])
+    await render(update, context, tr(lang, ar, en),
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(
+                         tr(lang, "جدولة منشور بالأزرار",
+                            "Schedule with buttons"),
+                         callback_data="schedule")],
+                     [InlineKeyboardButton(
+                         tr(lang, "الرجوع", "Back"),
+                         callback_data="ai")]]))
+
+
 async def ai_photo_received(update, context, content: dict,
                             request_text: str):
+    """Media + written request: photo, video, audio/voice, PDF,
+    text or Word file.  Photo keeps the one-request flow; other
+    media show their weighted cost first and run only after the
+    user confirms it, so nothing is charged unseen."""
     uid = update.effective_user.id
     lang = detect_request_language(request_text or "",
                                    user_language(uid))
@@ -10863,6 +11029,15 @@ async def ai_photo_received(update, context, content: dict,
         return
     if not await ai_gate(update, context, "photo_publish"):
         return
+    try:
+        cost, kind = media_caption.estimate_cost(content)
+    except media_caption.MediaCaptionError as exc:
+        await _media_refusal(update, context, lang, str(exc))
+        return
+    if kind == "photo":
+        await _ai_media_execute(update, context, content,
+                                request_text, cost, kind, lang)
+        return
     limit = ai_assistant.daily_limit(user_plan(uid),
                                      unlimited=is_unlimited(uid))
     if limit is not None and ai_usage_today(uid) >= limit:
@@ -10870,30 +11045,215 @@ async def ai_photo_received(update, context, content: dict,
                              daily_left=False)
         return
     remaining = ai_credits_remaining(uid)
-    if remaining is not None and remaining < 1:
+    if remaining is not None and cost > remaining:
+        # Indivisible media caption over balance: same overflow
+        # behaviour as other requests — queue it whole, charge
+        # nothing, resume on renewal/pack/upgrade.
+        _daily, monthly = _reset_labels(uid, lang)
+        context.user_data["overflow_pending"] = {
+            "kind": "media_caption", "content": content,
+            "request_text": request_text, "cost": cost,
+            "media_kind": kind, "lang": lang}
+        await render(update, context, limit_overflow.overflow_text(
+            "requests", cost, remaining, lang, monthly),
+            reply_markup=overflow_markup(lang, "overflow_media"))
+        return
+    context.user_data["ai_media_pending"] = {
+        "content": content, "request_text": request_text,
+        "cost": cost, "kind": kind, "lang": lang, "uid": uid}
+    await _ai_media_cost_screen(update, context)
+
+
+async def _ai_media_cost_screen(update, context):
+    pending = context.user_data.get("ai_media_pending") or {}
+    lang = pending.get("lang") or user_language(
+        update.effective_user.id)
+    kind = pending.get("kind") or "video"
+    cost = int(pending.get("cost") or 1)
+    content = pending.get("content") or {}
+    uid = update.effective_user.id
+    remaining = ai_credits_remaining(uid)
+    name_ar, name_en = _MEDIA_KIND_NAMES.get(kind, ("وسائط", "media"))
+    details = []
+    duration = int(content.get("duration") or 0)
+    if duration:
+        details.append(tr(
+            lang, f"المدة: {duration // 60}:{duration % 60:02d}",
+            f"Duration: {duration // 60}:{duration % 60:02d}"))
+    size = int(content.get("file_size") or 0)
+    if size:
+        details.append(tr(
+            lang, f"الحجم: {size / 1024 / 1024:.1f} ميجا",
+            f"Size: {size / 1024 / 1024:.1f} MB"))
+    if content.get("file_name"):
+        details.append(tr(lang, "الملف: ", "File: ")
+                       + str(content["file_name"])[:80])
+    body = tr(
+        lang,
+        f"وصف {name_ar} من محتواه\n\n"
+        + ("\n".join(details) + "\n\n" if details else "")
+        + media_caption.cost_explanation(kind, cost, lang) + "\n"
+        + (f"رصيدك الحين: {remaining} طلب.\n"
+           if remaining is not None else "رصيدك: بدون حد.\n")
+        + "\nما أرسلت شيئًا بعد ولا خصمت. إذا أكدت، أقرأ "
+          "المحتوى وأكتب الوصف وأعرض معاينة كاملة قبل النشر "
+          "أو الجدولة، والخصم عند نجاح الوصف فقط.",
+        f"Caption this {name_en} from its content\n\n"
+        + ("\n".join(details) + "\n\n" if details else "")
+        + media_caption.cost_explanation(kind, cost, lang) + "\n"
+        + (f"Your balance now: {remaining} requests.\n"
+           if remaining is not None else "Your balance: unlimited.\n")
+        + "\nNothing sent or charged yet. On confirm I read the "
+          "content, write the caption, and show a full preview "
+          "before publishing or scheduling; charging only on a "
+          "successful caption.")
+    await render(update, context, body,
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(
+                         tr(lang, "تأكيد الوصف", "Confirm caption"),
+                         callback_data="ai_media_cost_confirm")],
+                     [InlineKeyboardButton(
+                         tr(lang, "إلغاء", "Cancel"),
+                         callback_data="ai_cancel")],
+                     [InlineKeyboardButton(
+                         tr(lang, "الرجوع", "Back"),
+                         callback_data="ai")]]))
+
+
+async def ai_media_cost_confirm(update, context):
+    # Pop first: a double tap or stale button cannot run or
+    # charge twice.
+    pending = context.user_data.pop("ai_media_pending", None)
+    if not pending or pending.get("uid") != update.effective_user.id:
+        await show_ai(update, context)
+        return
+    await _ai_media_execute(
+        update, context, pending["content"],
+        pending["request_text"], int(pending["cost"]),
+        pending["kind"], pending["lang"])
+
+
+async def overflow_media_confirm(update, context):
+    """Queue an over-balance media caption whole, charge nothing;
+    it resumes after renewal/pack/upgrade with the cost screen."""
+    uid = update.effective_user.id
+    pending = context.user_data.pop("overflow_pending", None)
+    if not pending or pending.get("kind") != "media_caption":
+        await show_ai(update, context)
+        return
+    lang = pending.get("lang") or user_language(uid)
+    queue_limit_overflow(uid, "media_caption", {
+        "content": pending["content"],
+        "request_text": pending["request_text"],
+        "cost": int(pending["cost"]),
+        "media_kind": pending["media_kind"], "lang": lang})
+    await render(update, context, tr(
+        lang,
+        f"حفظت طلب وصف الوسائط في قائمة الانتظار بدون خصم "
+        f"(يحتاج {pending['cost']} طلب). عند تجدد رصيدك أو "
+        "شراء باقة أو ترقية أنبهك لتستأنفه، وما تحتاج تعيد "
+        "إرساله.",
+        f"Queued the media caption with no charge (needs "
+        f"{pending['cost']} requests). I will prompt you to "
+        "resume it when your balance renews or grows; no need "
+        "to resend it."),
+        reply_markup=main_menu_for(uid))
+
+
+async def overflow_media_resume(update, context, queue_id: str):
+    uid = update.effective_user.id
+    doc = store.get("limit_queue", queue_id)
+    if not doc or int(doc.get("user_id") or 0) != uid \
+            or doc.get("kind") != "media_caption":
+        await show_ai(update, context)
+        return
+    payload = doc.get("payload") or {}
+    lang = payload.get("lang") or user_language(uid)
+    cost = int(payload.get("cost") or 1)
+    remaining = ai_credits_remaining(uid)
+    if remaining is not None and cost > remaining:
+        doc.pop("notified_at", None)
+        store.put("limit_queue", queue_id, doc)
+        _daily, monthly = _reset_labels(uid, lang)
+        await render(update, context, limit_overflow.overflow_text(
+            "requests", cost, remaining, lang, monthly),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(
+                    tr(lang, "شراء باقة", "Buy a pack"),
+                    callback_data="addons"),
+                 InlineKeyboardButton(
+                     tr(lang, "الاشتراك والترقية", "Upgrade plan"),
+                     callback_data="plans")],
+                [InlineKeyboardButton(
+                    tr(lang, "الرجوع", "Back"),
+                    callback_data="home")]]))
+        return
+    store.delete("limit_queue", queue_id)
+    context.user_data["ai_media_pending"] = {
+        "content": payload["content"],
+        "request_text": payload["request_text"], "cost": cost,
+        "kind": payload.get("media_kind") or "video",
+        "lang": lang, "uid": uid}
+    await _ai_media_cost_screen(update, context)
+
+
+async def _ai_media_execute(update, context, content, request_text,
+                            cost, kind, lang):
+    uid = update.effective_user.id
+    limit = ai_assistant.daily_limit(user_plan(uid),
+                                     unlimited=is_unlimited(uid))
+    if limit is not None and ai_usage_today(uid) >= limit:
+        await show_exhausted(update, context, lang,
+                             daily_left=False)
+        return
+    remaining = ai_credits_remaining(uid)
+    if remaining is not None and cost > remaining:
         await show_exhausted(update, context, lang)
         return
     channels = ai_own_channels(uid)
-    if not await _reserve("ai", uid, 1, ai_credits_remaining(uid)):
+    # Atomic reservation of the full weighted cost: parallel
+    # requests cannot both pass the same balance check.
+    if not await _reserve("ai", uid, cost,
+                          lambda: ai_credits_remaining(uid)):
         await show_exhausted(update, context, lang)
         return
     try:
-        image = await _download_photo(
-            context, content["file_id"], content.get("type", "photo"))
+        _mime, data = await _download_photo(
+            context, content["file_id"],
+            content.get("type", "photo"))
+        data = bytes(data)
+        # Real bytes, not declared size: caps and magic checks
+        # run before any Gemini call.
+        validated = media_caption.validate_bytes(content, data)
+        real_cost = media_caption.actual_cost(content, validated)
+        if real_cost > cost:
+            # Pages/text made it pricier than approved: re-ask
+            # with the true cost, charge nothing yet.
+            _release("ai", uid, cost)
+            context.user_data["ai_media_pending"] = {
+                "content": content, "request_text": request_text,
+                "cost": real_cost, "kind": kind, "lang": lang,
+                "uid": uid}
+            await _ai_media_cost_screen(update, context)
+            return
         result = await asyncio.to_thread(
-            ai_assistant.call_gemini_photo_publish, image,
+            ai_assistant.call_gemini_photo_publish, validated,
             request_text, [c.get("title") or "" for c in channels],
             user_timezone(uid), core.now_tz(user_timezone(uid)))
+    except media_caption.MediaCaptionError as exc:
+        _release("ai", uid, cost)
+        await _media_refusal(update, context, lang, str(exc))
+        return
     except Exception:
-        _release("ai", uid, 1)
-        ai_record_attempt(uid, "photo_publish", "failed")
+        _release("ai", uid, cost)
+        ai_record_attempt(uid, "media_caption", "failed")
         await show_ai(update, context, notice=tr(
-            lang, "ما قدرت أقرأ الصورة أو المساعد ما رد. ما خصمت "
-                  "شيئًا، جرّب مرة ثانية.",
-            "Could not read the photo or the assistant did not "
+            lang, "ما قدرت أقرأ الوسائط أو المساعد ما رد. ما "
+                  "خصمت شيئًا، جرّب مرة ثانية.",
+            "Could not read the media or the assistant did not "
             "respond. Nothing was charged; try again."))
         return
-    _release("ai", uid, 1)
+    _release("ai", uid, cost)
     if result.get("clarify"):
         # Clarifying: no credit, but counts toward the daily cap.
         ai_record_request(uid, credits=0, feature="clarify")
@@ -10903,9 +11263,9 @@ async def ai_photo_received(update, context, content: dict,
                                   "ai_photo_content": content})
         await render(update, context, tr(
             lang, "المساعد الذكي\n\n" + result["clarify"]
-            + "\n\nاكتب التوضيح في رسالة، والصورة محفوظة عندي.",
+            + "\n\nاكتب التوضيح في رسالة، والوسائط محفوظة عندي.",
             "AI Assistant\n\n" + result["clarify"]
-            + "\n\nWrite the clarification; I kept the photo."),
+            + "\n\nWrite the clarification; I kept the media."),
             reply_markup=back_markup("ai"))
         return
     raw_targets = result.get("targets") or [{
@@ -10914,7 +11274,9 @@ async def ai_photo_received(update, context, content: dict,
     plan = {"content": content, "caption": result["caption"],
             "new_time": result["new_time"],
             "immediate": result["immediate"],
-            "recurrence": result.get("recurrence")}
+            "recurrence": result.get("recurrence"),
+            "media_cost": cost, "media_kind": kind,
+            "transcript": result.get("transcript") or ""}
     targets, unresolved, seen_ids = [], [], set()
     for item in raw_targets:
         matches = _ai_match_channel(
@@ -10926,12 +11288,16 @@ async def ai_photo_received(update, context, content: dict,
             continue
         seen_ids.add(matches[0]["id"])
         targets.append({"channel_id": matches[0]["id"],
-                        "caption": (item.get("caption") or "")
-                        .strip()[:1024],
+                        "caption": ai_assistant.scrub_secrets(
+                            (item.get("caption") or "")
+                            .strip())[:1024],
                         "delay_hours": float(
                             item.get("delay_hours") or 0)})
     if unresolved and len(raw_targets) == 1:
         # Single unnamed/unknown channel: picker buttons, as before.
+        # Caption already written, so the cost is charged here.
+        ai_record_request(uid, credits=cost,
+                          feature=f"media_caption_{kind}")
         context.user_data["ai_photo_plan"] = plan
         rows = [[InlineKeyboardButton(
             core.strip_emojis(c.get("title") or "قناة") or "قناة",
@@ -10959,14 +11325,15 @@ async def ai_photo_received(update, context, content: dict,
         await render(update, context, tr(
             lang,
             f"ما تعرفت على ذي القناة من قنواتك: {names}. اكتب "
-            "أسماء قنواتك بالضبط، والصورة محفوظة عندي. ما نشرت "
+            "أسماء قنواتك بالضبط، والوسائط محفوظة عندي. ما نشرت "
             "شيئًا.",
             f"I could not match this channel of yours: {names}. "
             "Write your channel names exactly; nothing was "
             "published."),
             reply_markup=back_markup("ai"))
         return
-    ai_record_request(uid, credits=1, feature="photo_publish")
+    ai_record_request(uid, credits=cost,
+                      feature=f"media_caption_{kind}")
     plan["targets"] = targets
     plan["channel_id"] = targets[0]["channel_id"]
     plan["caption"] = targets[0]["caption"]
@@ -11038,6 +11405,18 @@ async def ai_photo_preview(update, context):
         body += tr(lang, "\n\nوتتكرر أسبوعيًا في نفس اليوم "
                          "والساعة.",
                    "\n\nRepeats weekly on the same day/time.")
+    if plan.get("media_cost"):
+        body += tr(
+            lang,
+            f"\n\nتكلفة الوصف: {plan['media_cost']} طلب ذكي "
+            "(انخصمت عند نجاح الوصف، والنشر أو الجدولة بدون "
+            "تكلفة إضافية).",
+            f"\n\nCaption cost: {plan['media_cost']} smart "
+            "request(s), charged when the caption succeeded; "
+            "publishing or scheduling adds no cost.")
+    if plan.get("transcript"):
+        body += tr(lang, "\n\nتفريغ الصوت:\n",
+                   "\n\nTranscript:\n") + plan["transcript"][:1500]
     rows = [[InlineKeyboardButton(
         tr(lang, "تأكيد النشر", "Confirm"),
         callback_data="ai_photo_confirm")]]
@@ -11059,6 +11438,7 @@ async def ai_photo_preview(update, context):
     markup = InlineKeyboardMarkup(rows)
     sender_name = {"photo": "send_photo", "video": "send_video",
                    "animation": "send_animation",
+                   "audio": "send_audio", "voice": "send_voice",
                    "document": "send_document"}.get(
                        plan["content"].get("type", "photo"),
                        "send_photo")
@@ -13613,6 +13993,14 @@ async def publish_post(app: Application, post: dict) -> bool:
             msg = await app.bot.send_animation(
                 post["channel_id"], content["file_id"], caption=caption,
                 reply_markup=markup)
+        elif kind == "audio":
+            msg = await app.bot.send_audio(
+                post["channel_id"], content["file_id"], caption=caption,
+                reply_markup=markup)
+        elif kind == "voice":
+            msg = await app.bot.send_voice(
+                post["channel_id"], content["file_id"], caption=caption,
+                reply_markup=markup)
         else:
             msg = await app.bot.send_document(
                 post["channel_id"], content["file_id"], caption=caption,
@@ -14294,6 +14682,7 @@ async def send_library_previews(update, context, mode: str):
     selected = set(context.user_data.get("batch_media_selected", []))
     senders = {"photo": "send_photo", "video": "send_video",
                "animation": "send_animation",
+               "audio": "send_audio", "voice": "send_voice",
                "document": "send_document"}
     sent = failed = 0
     for m, label in zip(items, labels):
@@ -15077,6 +15466,18 @@ async def _on_callback_inner(update: Update,
             await ai_request_received(update, context, text)
         else:
             await ai_ask(update, context)
+    elif data == "direct_media_describe":
+        content = context.user_data.pop("direct_media_content", None)
+        if content:
+            lang = user_language(uid)
+            await ai_photo_received(update, context, content, tr(
+                lang,
+                "انشرها في قناتي الحين واكتب وصفًا مناسبًا من "
+                "محتواها مع هاشتاقات مناسبة",
+                "Publish it in my channel now with a fitting "
+                "caption from its content and suitable hashtags"))
+        else:
+            await show_ai(update, context)
     elif data == "direct_media_request":
         content = context.user_data.pop("direct_media_content", None)
         if content:
@@ -15239,6 +15640,8 @@ async def _on_callback_inner(update: Update,
             f"Default publish time set to {hour}:00."))
     elif data == "ai_photo":
         await ai_photo_start(update, context)
+    elif data == "ai_media_cost_confirm":
+        await ai_media_cost_confirm(update, context)
     elif data.startswith("ai_photo_ch:"):
         plan = context.user_data.get("ai_photo_plan") or {}
         plan["channel_id"] = data.split(":", 1)[1]
@@ -15285,6 +15688,11 @@ async def _on_callback_inner(update: Update,
         await overflow_captions_confirm(update, context)
     elif data == "overflow_plan":
         await overflow_plan_confirm(update, context)
+    elif data == "overflow_media":
+        await overflow_media_confirm(update, context)
+    elif data.startswith("overflow_media_resume:"):
+        await overflow_media_resume(update, context,
+                                    data.split(":", 1)[1])
     elif data.startswith("overflow_resume:"):
         await overflow_resume(update, context,
                               data.split(":", 1)[1])
@@ -15299,7 +15707,8 @@ async def _on_callback_inner(update: Update,
             reply_markup=main_menu_for(uid))
     elif data == "ai_cancel":
         for key in ("ai_plan", "ai_photo_plan", "ai_photo_content",
-                    "ai_cap_items", "ai_cap_channel", "state"):
+                    "ai_media_pending", "ai_cap_items",
+                    "ai_cap_channel", "state"):
             context.user_data.pop(key, None)
         await show_ai(update, context, notice=tr(
             user_language(uid), "ألغيت الطلب، ما تغير شيء.",
@@ -16050,31 +16459,33 @@ async def _on_message_inner(update: Update,
                                          msg.text or "")
         elif state == "ai_request":
             content = extract_content(msg)
-            if content and content["type"] == "photo" \
+            if content and content["type"] != "text" \
                     and (msg.caption or "").strip():
                 context.user_data.pop("state", None)
                 await ai_photo_received(update, context, content,
                                         msg.caption)
-            elif content and content["type"] == "photo":
+            elif content and content["type"] != "text":
                 context.user_data.update({
                     "state": "ai_photo_text",
                     "ai_photo_content": content})
                 await render(update, context, tr(
                     user_language(uid),
-                    "استلمت الصورة. اكتب طلبك: في أي قناة ومتى "
+                    "استلمت الوسائط. اكتب طلبك: في أي قناة ومتى "
                     "أنشرها؟",
-                    "Got the photo. Which channel and when?"),
+                    "Got the media. Which channel and when?"),
                     reply_markup=back_markup("ai"))
             else:
                 await ai_request_received(update, context,
                                           msg.text or "")
         elif state == "ai_photo_wait":
             content = extract_content(msg)
-            if not content or content["type"] != "photo":
+            if not content or content["type"] == "text":
                 await render(update, context, tr(
                     user_language(uid),
-                    "أرسل صورة مع طلبك مكتوبًا معها.",
-                    "Send a photo with your request as its caption."),
+                    "أرسل صورة أو فيديو أو صوتًا أو ملفًا مع طلبك "
+                    "مكتوبًا معه.",
+                    "Send a photo, video, audio or file with "
+                    "your request as its caption."),
                     reply_markup=back_markup("ai"))
             elif (msg.caption or "").strip():
                 context.user_data.pop("state", None)
@@ -16086,10 +16497,10 @@ async def _on_message_inner(update: Update,
                     "ai_photo_content": content})
                 await render(update, context, tr(
                     user_language(uid),
-                    "استلمت الصورة. اكتب طلبك: في أي قناة ومتى "
-                    "أنشرها؟ مثل: انشرها في قناة كهربيديا بكرة "
-                    "8 مساءً واكتب الوصف المناسب.",
-                    "Got the photo. Which channel and when?"),
+                    "استلمت الوسائط. اكتب طلبك: في أي قناة ومتى "
+                    "أنشرها؟ مثل: انشرها في قناتي بكرة 8 مساءً "
+                    "واكتب الوصف المناسب.",
+                    "Got the media. Which channel and when?"),
                     reply_markup=back_markup("ai"))
         elif state == "ai_link_caption":
             plan = context.user_data.get("ai_link_plan") or {}

@@ -424,15 +424,15 @@ Example: "Alert me if publishing stops for a day"
 
 ## منشور 23 | Post 23 — الكتابة والمحتوى | Writing and content
 
-1. وصف من الصورة نفسها
-البوت يشوف الصورة ويكتب وصفًا مناسبًا وهاشتاقات.
-مثال: «انشر ذي الصورة واكتب الوصف اللي تشوفه مناسب»
+1. وصف من محتوى الوسائط نفسها
+البوت يشوف الصورة أو الفيديو، يفرّغ الصوت والرسالة الصوتية، ويقرأ PDF والملف النصي والوورد، ويكتب وصفًا مناسبًا وهاشتاقات. الصورة بطلب واحد، والفيديو طلبان لأول دقيقة وطلب لكل دقيقة إضافية بسقف 11، والصوت طلب لكل دقيقة بسقف 10، والملف حسب حجمه بسقف 7. التكلفة تظهر لك قبل التنفيذ، والحد 10 دقائق و14 ميجا للوصف، والملف المشفر أو غير المقروء يرفض بدون خصم.
+مثال: «انشر ذا الفيديو في قناتي بكرة 8 مساءً واكتب الوصف المناسب»
 
 --- English ---
 
-1. Captions from the image itself
-The bot sees the photo and writes a fitting caption and hashtags.
-Example: "Post this photo with a caption you see fit"
+1. Captions from the media itself
+The bot sees the photo or video, transcribes audio and voice, and reads PDF, text and Word files, then writes a fitting caption and hashtags. Photo = 1 request; video = 2 for the first minute +1 per extra minute, max 11; audio = 1 per minute, max 10; files by size, max 7. Cost is shown before anything runs; caps are 10 minutes and 14 MB; encrypted or unreadable files are refused with no charge.
+Example: "Publish this video in my channel tomorrow 8 pm with a fitting caption"
 
 ---
 
@@ -889,6 +889,8 @@ workspace/video-projects/d3bf1f8d-e145-58b7-8d81-d2c437f24706/final/alnashr-alti
 س: وين المشاهدات في الإحصائيات؟ ج: تلجرام ما يعطي المشاهدات للبوت. سجلها بنفسك والبوت يرتبها مع إحصائياتك.
 س: كيف ألغي منشور مجدول؟ ج: من «المجدولة» أو بالكلام: «احذف منشور بكرة». المحذوف يرجع من سلة المحذوفات خلال 7 أيام.
 س: طلبت أكثر من حدي، مثل 15 صورة وحدي 10؟ ج: البوت يعرض كم يقدر ينفذ الآن وكم ينتظر، وتختار تنفيذ الممكن الآن وحفظ الباقي في قائمة انتظار تنفذ عند تجدد الحد أو شراء باقة أو ترقية، أو إلغاء. ما ينخصم شيء عن ما لم ينفذ، ومجدولاتك القائمة تبقى تنشر.
+س: يقدر البوت يوصف فيديو أو ملف أو صوت؟ ج: إيه، من محتواه نفسه، والتكلفة موزونة حسب المدة أو الحجم وتظهر قبل التنفيذ. الحد 10 دقائق و14 ميجا، والمشفر أو غير المقروء يرفض بدون خصم.
+Q: Can it caption video, files or audio? A: Yes, from the content itself, weighted by duration or size and shown before anything runs. Caps: 10 minutes and 14 MB; encrypted or unreadable files are refused with no charge.
 س: خلص رصيدي وسط الأسبوع؟ ج: البوت يقولك متى يتجدد بالضبط بتوقيتك، والأزرار والجدولة اليدوية ضمن حدها تبقى تعمل مجانًا، وتقدر تشتري باقة أو ترقّي من نفس الشاشة.
 Q: I asked for more than my limit, like 15 photos with a limit of 10? A: The bot shows how much runs now and how much waits; choose run-and-queue (runs on renewal, a pack, or upgrade) or cancel. Nothing is charged for what did not run, and scheduled posts keep publishing.
 Q: My balance finished mid-week? A: The bot tells you the exact reset time in your timezone; buttons and manual scheduling within its limit keep working free, and you can buy a pack or upgrade from the same screen.
