@@ -34,14 +34,124 @@ PROMPT_LINES = (
     "open contest («اختر فائز المسابقة»): names only when the "
     "user pasted participant names manually; otherwise empty "
     "and participants come from tracked discussion comments.\n"
-    '- {"action":"ad_price_review","channel_name":"optional"} '
-    "suggest an ad price for the channel from its tracked "
-    "subscribers and engagement («راجع أسعار إعلاناتي», "
-    "«كم أبيع إعلان في قناتي؟»).\n"
-    '- {"action":"channel_profile","channel_name":"optional"} '
-    "channel profile for advertisers with real tracked numbers "
-    "(«جهز ملف تعريف قناتي للمعلنين»).\n"
+    '- {"action":"ad_price_review","channel_name":"optional",'
+    '"currency":"optional ISO code"} suggest an ad price for '
+    "the channel from its tracked subscribers and engagement "
+    "(«راجع أسعار إعلاناتي», «كم أبيع إعلان في قناتي؟»). If "
+    "the user names a currency («بالدولار», «in euros», EGP), "
+    "put its ISO code in currency (SAR, USD, EUR, EGP, AED, "
+    "KWD, QAR, JOD, GBP, MAD); otherwise leave it empty.\n"
+    '- {"action":"channel_profile","channel_name":"optional",'
+    '"currency":"optional ISO code"} channel profile for '
+    "advertisers with real tracked numbers («جهز ملف تعريف "
+    "قناتي للمعلنين»); same currency rule as ad_price_review.\n"
 )
+
+# Ad-price currencies (Khaled 2027-01-01: «ليش الحساب فقط
+# بالريال ممكن المستخدم غير سعودي»). The heuristic computes in
+# SAR; other currencies are an approximate conversion at the
+# fixed rates below, always declared as approximate in the
+# reply. Rates are units of the currency per 1 SAR.
+CURRENCIES = {
+    "SAR": ("ريال سعودي", "Saudi riyal", 1.0,
+            ("ريال", "ر.س", "saudi riyal", "riyals")),
+    "USD": ("دولار أمريكي", "US dollar", 0.2666,
+            ("دولار", "dollar", "dollars", "$")),
+    "EUR": ("يورو", "euro", 0.245,
+            ("يورو", "euro", "euros", "€")),
+    "EGP": ("جنيه مصري", "Egyptian pound", 12.6,
+            ("جنيه مصري", "جنيه", "egyptian pound")),
+    "AED": ("درهم إماراتي", "UAE dirham", 0.979,
+            ("درهم", "dirham", "dirhams")),
+    "KWD": ("دينار كويتي", "Kuwaiti dinar", 0.082,
+            ("دينار كويتي", "kuwaiti dinar")),
+    "QAR": ("ريال قطري", "Qatari riyal", 0.971,
+            ("ريال قطري", "qatari riyal")),
+    "JOD": ("دينار أردني", "Jordanian dinar", 0.189,
+            ("دينار أردني", "jordanian dinar")),
+    "GBP": ("جنيه إسترليني", "British pound", 0.21,
+            ("جنيه إسترليني", "استرليني", "pound sterling",
+             "british pound", "£")),
+    "MAD": ("درهم مغربي", "Moroccan dirham", 2.66,
+            ("درهم مغربي", "moroccan dirham")),
+}
+
+
+def normalize_currency(value):
+    """ISO code from a code or a named currency, else ''."""
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    if text.upper() in CURRENCIES:
+        return text.upper()
+    for code, (_ar, _en, _rate, aliases) in CURRENCIES.items():
+        if text in aliases:
+            return code
+    for code, (_ar, _en, _rate, aliases) in CURRENCIES.items():
+        if any(alias in text for alias in aliases
+               if len(alias) > 2):
+            return code
+    return ""
+
+
+def currency_label(code, lang="ar"):
+    ar, en, _rate, _aliases = CURRENCIES.get(
+        code, CURRENCIES["SAR"])
+    return en if lang == "en" else ar
+
+
+def resolve_currency(bot, uid, plan, lang="ar"):
+    """Request currency, else the saved setting, else SAR for
+    Arabic and USD for English."""
+    chosen = normalize_currency(plan.get("currency"))
+    if chosen:
+        return chosen
+    settings = {}
+    getter = getattr(bot, "get_user_settings", None)
+    if getter is not None:
+        try:
+            settings = getter(uid) or {}
+        except Exception:
+            settings = {}
+    chosen = normalize_currency(settings.get("ad_currency"))
+    if chosen:
+        return chosen
+    return "USD" if lang == "en" else "SAR"
+
+
+def _nice(value):
+    if value >= 1000:
+        step = 50
+    elif value >= 100:
+        step = 5
+    elif value >= 20:
+        step = 1
+    elif value >= 5:
+        step = 0.5
+    else:
+        step = 0.1
+    rounded = round(value / step) * step
+    if rounded == int(rounded):
+        return int(rounded)
+    return round(rounded, 1)
+
+
+def convert_range(low_sar, high_sar, code):
+    rate = CURRENCIES.get(code, CURRENCIES["SAR"])[2]
+    low, high = _nice(low_sar * rate), _nice(high_sar * rate)
+    if high <= low:
+        high = _nice(low * 1.2 + 0.1)
+    return low, high
+
+
+def price_range_text(stats, code, lang="ar"):
+    """Suggested range in the chosen currency, or '' when the
+    tracked data cannot support an honest price."""
+    low, high, _reasons, _enough = ad_price(stats)
+    if low is None:
+        return ""
+    low, high = convert_range(low, high, code)
+    return f"{low}–{high} {currency_label(code, lang)}"
 
 
 def _clean(value, limit=3500):
@@ -97,7 +207,9 @@ def validate(action, posts, published, tz_name):
                                     or "").strip()[:200]}
     return {"action": kind,
             "channel_name": str(action.get("channel_name")
-                                or "").strip()[:200]}
+                                or "").strip()[:200],
+            "currency": normalize_currency(
+                action.get("currency"))}
 
 
 def plan_cost(plan):
@@ -207,7 +319,7 @@ def ad_price(stats):
     return low, high, reasons, enough
 
 
-def profile_text(channel, stats, lang="ar"):
+def profile_text(channel, stats, lang="ar", currency="SAR"):
     en = lang == "en"
     title = channel.get("title") or "-"
     username = channel.get("username") or ""
@@ -247,6 +359,13 @@ def profile_text(channel, stats, lang="ar"):
             f"Most active publishing hour (UTC): "
             f"{stats['best_hour']}:00" if en else
             f"أكثر ساعة نشرًا (UTC): {stats['best_hour']}:00")
+    price = price_range_text(stats, currency, lang)
+    if price:
+        lines.append(
+            f"Suggested ad price: {price} per ad post "
+            "(approximate conversion)" if en else
+            f"سعر إعلان مقترح: {price} للمنشور الإعلاني "
+            "(تحويل تقريبي)")
     lines += ["",
               ("Note: views are not available to bots on "
                "Telegram, so no view numbers are claimed here. "
@@ -334,15 +453,23 @@ def enrich(bot, uid, plan):
     plan["channel_id"] = channel["id"]
     plan["channel_title"] = channel.get("title")
     if kind in ("ad_price_review", "channel_profile"):
+        lang = plan.get("reply_lang") or "ar"
+        plan["currency"] = resolve_currency(bot, uid, plan, lang)
         stats = channel_stats(bot, channel)
         plan["stats"] = stats
         if kind == "ad_price_review":
-            low, high, reasons, enough = ad_price(stats)
-            plan["price_low"], plan["price_high"] = low, high
+            low_sar, high_sar, reasons, enough = ad_price(stats)
+            if low_sar is None:
+                plan["price_low"] = plan["price_high"] = None
+            else:
+                plan["price_low"], plan["price_high"] = \
+                    convert_range(low_sar, high_sar,
+                                  plan["currency"])
             plan["price_reasons"] = reasons
             plan["enough_data"] = enough
         else:
-            plan["profile"] = profile_text(channel, stats)
+            plan["profile"] = profile_text(
+                channel, stats, lang, plan["currency"])
     return True
 
 
@@ -408,13 +535,17 @@ def summarize(plan, lang="ar", tz_name="Asia/Riyadh"):
                  f"{listed}{more}\n\nبعد التأكيد أختار وأعرض "
                  "لك معاينة إعلان الفائز قبل النشر."))
     if kind == "ad_price_review":
+        code = plan.get("currency") or (
+            "USD" if en else "SAR")
         return (f"Review the ad price for "
-                f"{plan.get('channel_title')} from tracked "
+                f"{plan.get('channel_title')} in "
+                f"{currency_label(code, lang)} from tracked "
                 "subscribers and engagement only. Confirm to "
                 "see the suggested range and its reasons."
                 if en else
                 f"مراجعة سعر إعلان قناة "
-                f"{plan.get('channel_title')} من المشتركين "
+                f"{plan.get('channel_title')} بـ"
+                f"{currency_label(code, lang)} من المشتركين "
                 "والتفاعل المرصود فقط. أكّد عشان تشوف "
                 "النطاق المقترح وأسبابه.")
     if kind == "channel_profile":
@@ -598,8 +729,9 @@ async def execute(bot, update, context, plan):
         channel = own[plan["channel_id"]]
         subscribers = await _live_subscribers(context, channel)
         stats = channel_stats(bot, channel, subscribers)
+        code = resolve_currency(bot, uid, plan, lang)
         if kind == "channel_profile":
-            text = profile_text(channel, stats, lang)
+            text = profile_text(channel, stats, lang, code)
             await context.bot.send_message(uid, text)
             await bot.show_ai(update, context, notice=tr(
                 lang,
@@ -610,7 +742,10 @@ async def execute(bot, update, context, plan):
                 "copy to advertisers. Tracked numbers only, "
                 "no claimed views."))
             return True
-        low, high, reasons, enough = ad_price(stats)
+        low_sar, high_sar, reasons, enough = ad_price(stats)
+        low = high = None
+        if low_sar is not None:
+            low, high = convert_range(low_sar, high_sar, code)
         if low is None:
             body = tr(
                 lang,
@@ -625,9 +760,13 @@ async def execute(bot, update, context, plan):
             body = tr(
                 lang,
                 f"سعر إعلان مقترح لقناة {channel.get('title')}: "
-                f"{low}–{high} ريال للمنشور الإعلاني الواحد.\n\n"
+                f"{low}–{high} {currency_label(code, lang)} "
+                "للمنشور الإعلاني الواحد.\n\n"
                 "السبب:\n"
                 + "\n".join("- " + r for r in reasons)
+                + ("" if code == "SAR" else
+                   "\n\nالتحويل من الريال تقريبي بسعر صرف "
+                   "ثابت عندي، مو سعر صرف لحظي.")
                 + "\n\nذا تقدير من أرقام مرصودة فقط، مو سعر "
                 "سوق مضمون؛ المشاهدات غير متاحة للبوت فما "
                 "دخلت في الحساب."
@@ -636,8 +775,12 @@ async def execute(bot, update, context, plan):
                    "تقريبي أكثر من المعتاد وبيتحسن مع رصد "
                    "أطول."),
                 f"Suggested ad price for {channel.get('title')}: "
-                f"{low}–{high} SAR per ad post.\n\nReasons:\n"
+                f"{low}–{high} {currency_label(code, lang)} "
+                "per ad post.\n\nReasons:\n"
                 + "\n".join("- " + r for r in reasons)
+                + ("" if code == "SAR" else
+                   "\n\nConverted from SAR at a fixed "
+                   "approximate rate, not a live exchange rate.")
                 + "\n\nAn estimate from tracked numbers only, "
                 "not a guaranteed market price; views are "
                 "unavailable to bots and excluded."

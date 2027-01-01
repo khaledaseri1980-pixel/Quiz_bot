@@ -230,7 +230,7 @@ def test_ad_price_review_from_tracked_numbers(
     assert "مراجعة سعر إعلان" in seen[-1][0]
     confirm(ctx)
     body = seen[-1][0]
-    assert "ريال للمنشور الإعلاني" in body
+    assert "ريال سعودي للمنشور الإعلاني" in body
     assert "المشتركون المرصودون: 10000" in body
     assert "المشاهدات غير متاحة" in body
     # Buttons carry no emojis and include back.
@@ -277,3 +277,53 @@ def test_plan_tiers():
         "basic", "ad_price_review")
     assert ai_assistant.feature_allowed("pro", "ad_price_review")
     assert ai_assistant.feature_allowed("pro", "channel_profile")
+
+
+def test_ad_price_currency_from_request_and_setting(
+        tmp_path, monkeypatch):
+    fresh, seen = setup_bot(tmp_path, monkeypatch)
+    seed_stats(fresh)
+    # Currency named in the request itself.
+    ctx = ask(monkeypatch, {
+        "action": "ad_price_review", "channel_name": "كهربيديا",
+        "currency": "USD"},
+        "راجع أسعار إعلاناتي بالدولار")
+    assert "دولار أمريكي" in seen[-1][0]
+    confirm(ctx)
+    body = seen[-1][0]
+    assert "دولار أمريكي للمنشور الإعلاني" in body
+    assert "ريال للمنشور" not in body
+    assert "التحويل من الريال تقريبي" in body
+    # Saved setting applies when the request names none.
+    bot.update_user_setting(UID, "ad_currency", "EGP")
+    ctx = ask(monkeypatch, {
+        "action": "ad_price_review", "channel_name": "كهربيديا"},
+        "راجع أسعار إعلاناتي")
+    confirm(ctx)
+    assert "جنيه مصري للمنشور الإعلاني" in seen[-1][0]
+    # Advertiser profile shows the chosen currency price.
+    ctx = ask(monkeypatch, {
+        "action": "channel_profile", "channel_name": "كهربيديا",
+        "currency": "KWD"},
+        "جهز ملف تعريف قناتي للمعلنين بالدينار الكويتي")
+    assert "دينار كويتي" in seen[-1][0]
+    confirm(ctx)
+    profile = [m[1] for m in ctx.bot.messages
+               if "ملف تعريف قناة" in m[1]][-1]
+    assert "سعر إعلان مقترح" in profile
+    assert "دينار كويتي" in profile
+    # Normalisation and defaults.
+    assert contest_ads_actions.normalize_currency(
+        "بالدولار") == "USD"
+    assert contest_ads_actions.normalize_currency("EUR") == "EUR"
+    assert contest_ads_actions.normalize_currency("xyz") == ""
+    bot.update_user_setting(UID, "ad_currency", "")
+    assert contest_ads_actions.resolve_currency(
+        bot, UID, {}, "ar") == "SAR"
+    assert contest_ads_actions.resolve_currency(
+        bot, UID, {}, "en") == "USD"
+    # Settings screen offers the currency choice, no emojis.
+    markup = bot.settings_menu(UID, bot.get_user_settings(UID))
+    labels = [b.text for row in markup.inline_keyboard
+              for b in row]
+    assert "عملة أسعار الإعلانات" in labels

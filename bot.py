@@ -59,7 +59,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-invite-reward-posts"
+BUILD_ID = "2027-01-01-ad-price-currency"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -327,6 +327,7 @@ DEFAULT_USER_SETTINGS = {
     "owner_notify_payment": True,
     "owner_notify_referral": True,
     "auto_backup": True,
+    "ad_currency": "",  # "" auto: SAR Arabic, USD English
 }
 
 # Exact Arabic UI button labels -> English. Dynamic labels are handled
@@ -458,6 +459,7 @@ BUTTON_TRANSLATIONS_EN = {
     "أخّر ساعة": "Move 1 hour later",
     "تأكيد الحذف": "Confirm delete",
     "مشاركة رابط الدعوة": "Share invite link",
+    "عملة أسعار الإعلانات": "Ad price currency",
 }
 # Common UI headings/phrases in screen text. Longest first when applied.
 TEXT_TRANSLATIONS_EN = {
@@ -515,6 +517,9 @@ def get_user_settings(user_id: int) -> dict:
         settings["appearance_style"] = "organized"
     if settings.get("label_style") not in ("short", "clear"):
         settings["label_style"] = "short"
+    if settings.get("ad_currency") not in \
+            ("",) + tuple(contest_ads_actions.CURRENCIES):
+        settings["ad_currency"] = ""
     if cache is not None:
         cache["settings"][user_id] = (_store_version("users"),
                                       dict(settings))
@@ -1431,7 +1436,7 @@ async def show_invite(update, context, back: str = "plans"):
                  "مدير قناتك في تلجرام بالكلام: قول للبوت وش تبي "
                  "وهو يجدول منشوراتك، يكتب الوصف والهاشتاقات، "
                  "ينشر في قناة أو عدة قنوات، ويتابع إحصائيات "
-                 "قناتك. ادخل من رابطي وابدأ تستخدمه، وكل واحد "
+                 "قناتك. ادخل من رابطي وابدأ استخدامه، وكل واحد "
                  f"منا يأخذ {INVITE_REWARD} طلبًا مجانيًا و"
                  f"{INVITE_POSTS_REWARD} سعة جدولة إضافية دائمة.",
                  "Manage your Telegram channel just by asking: "
@@ -5034,8 +5039,9 @@ FEATURE_CATEGORIES = [
      "مثال: /log\n\n"
      "5. سعر إعلان مقترح\n"
      "نطاق سعري من المشتركين والتفاعل المرصود فقط، مع السبب "
-     "وتصريح إن قلّت البيانات.\n"
-     "مثال: «راجع أسعار إعلاناتي»\n\n"
+     "وتصريح إن قلّت البيانات، وبالعملة اللي تختارها من "
+     "الإعدادات أو تذكرها في الطلب.\n"
+     "مثال: «راجع أسعار إعلاناتي بالدولار»\n\n"
      "6. ملف تعريف للمعلنين\n"
      "نص جاهز للإرسال بأرقام حقيقية مرصودة، بلا مشاهدات مدعاة.\n"
      "مثال: «جهز ملف تعريف قناتي للمعلنين»",
@@ -5302,6 +5308,11 @@ def _setting_value_label(key: str, value, lang: str) -> str:
     if key == "label_style":
         return tr(lang, "واضح وطويل", "Clear and descriptive") \
             if value == "clear" else tr(lang, "مختصر", "Short")
+    if key == "ad_currency":
+        if not value:
+            return tr(lang, "تلقائي حسب اللغة",
+                      "Automatic by language")
+        return contest_ads_actions.currency_label(value, lang)
     if isinstance(value, bool):
         return tr(lang, "مفعّل", "On") if value else tr(lang, "معطّل", "Off")
     return str(value if value not in ("", None)
@@ -5334,7 +5345,9 @@ def settings_menu(uid: int, settings: dict) -> InlineKeyboardMarkup:
                               callback_data="settings:delete")],
         [InlineKeyboardButton("رابط دعوتي",
                               callback_data="invite:settings"),
-         InlineKeyboardButton("إعادة تعيين الإعدادات",
+         InlineKeyboardButton("عملة أسعار الإعلانات",
+                              callback_data="settings:ad_currency")],
+        [InlineKeyboardButton("إعادة تعيين الإعدادات",
                               callback_data="settings:reset")],
     ]
     # Help, terms/privacy, log and statistics have their own "/"
@@ -5423,6 +5436,9 @@ async def show_settings(update, context, notice: str = "",
                                settings["appearance_style"], lang),
         tr(lang, "أسماء الأزرار: ", "Button labels: ")
         + _setting_value_label("label_style", settings["label_style"], lang),
+        tr(lang, "عملة أسعار الإعلانات: ", "Ad price currency: ")
+        + _setting_value_label("ad_currency",
+                               settings.get("ad_currency", ""), lang),
     ]
     if user_role(uid) in ("owner", "admin"):
         lines += [
@@ -5499,6 +5515,25 @@ async def show_setting_choices(update, context, section: str):
                     _setting_value_label("dedup_days", value, lang))
                    for value in (0, 7, 14, 30, 90, 180, 365)]
         current = f"dedup_days:{settings['dedup_days']}"
+    elif section == "ad_currency":
+        title = tr(lang, "عملة أسعار الإعلانات",
+                   "Ad price currency")
+        body = tr(lang,
+                  "العملة اللي يظهر بها سعر إعلان قناتك وملف "
+                  "المعلنين. التحويل من الريال تقريبي. وتقدر "
+                  "تذكر عملة ثانية في طلبك نفسه، مثل: راجع "
+                  "أسعار إعلاناتي بالدولار.",
+                  "Currency for your channel ad price and "
+                  "advertiser profile. Conversion from SAR is "
+                  "approximate. You can also name another "
+                  "currency in the request itself.")
+        choices = [("ad_currency:",
+                    _setting_value_label("ad_currency", "", lang))]
+        choices += [(f"ad_currency:{code}",
+                     contest_ads_actions.currency_label(code, lang)
+                     + f" ({code})")
+                    for code in contest_ads_actions.CURRENCIES]
+        current = f"ad_currency:{settings.get('ad_currency', '')}"
     elif section == "default_template":
         title = tr(lang, "القالب الافتراضي", "Default template")
         body = tr(lang,
@@ -8012,6 +8047,7 @@ async def ai_request_received(update, context, text: str):
             if not pack5_actions.enrich(bot_module(), uid, plan):
                 raise ValueError("bad_channel")
         if plan and plan["action"] in contest_ads_actions.ACTIONS:
+            plan["reply_lang"] = lang
             if not contest_ads_actions.enrich(
                     bot_module(), uid, plan):
                 raise ValueError("bad_channel")
