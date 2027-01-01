@@ -18,7 +18,7 @@ def callbacks(markup):
 
 
 EXPECTED = ["start", "help", "terms", "privacy", "settings",
-            "language", "log", "stats", "plans", "ai", "myid"]
+            "language", "log", "stats", "plans", "myid"]
 
 
 def test_command_menu_entries_ar_en_no_emoji():

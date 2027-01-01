@@ -53,7 +53,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-suspicious-link-warning"
+BUILD_ID = "2027-01-01-invite-weekly-copy-search"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -309,6 +309,7 @@ DEFAULT_USER_SETTINGS = {
     "notify_failure": True,
     "notify_low": True,
     "notify_before_publish": False,
+    "weekly_report": True,
     "low_threshold": 3,
     "dedup_days": 30,
     "appearance_layout": "balanced",   # balanced | compact | list
@@ -442,6 +443,14 @@ BUTTON_TRANSLATIONS_EN = {
     "الرجوع للمجدولة": "Back to scheduled",
     "تأكيد إعادة التعيين": "Confirm reset",
     "العربية": "Arabic",
+    "رابط دعوتي": "My invite link",
+    "بحث في المجدولة": "Search scheduled",
+    "انشره في قناة ثانية": "Post it to another channel",
+    "تعديل الوصف": "Edit caption",
+    "قدّم ساعة": "Move 1 hour earlier",
+    "أخّر ساعة": "Move 1 hour later",
+    "تأكيد الحذف": "Confirm delete",
+    "مشاركة رابط الدعوة": "Share invite link",
 }
 # Common UI headings/phrases in screen text. Longest first when applied.
 TEXT_TRANSLATIONS_EN = {
@@ -1131,6 +1140,133 @@ def _plan_button(key: str, current: str) -> InlineKeyboardButton:
                                 callback_data=f"plan_detail:{key}")
 
 
+
+# ------------------------------------------------------- personal invites
+# Distinct from marketer referral codes (commission on paid sales):
+# every user gets a personal invite link; both sides earn free smart
+# requests once the invited person actually uses the bot (adds a
+# channel or schedules a post), which blunts fake-account farming.
+INVITE_REWARD = 20
+INVITE_REWARD_CAP = 100  # max rewarded invitees per inviter
+
+
+def invite_link(uid: int, bot_username: str = "") -> str:
+    username = (bot_username or os.environ.get(
+        "AUTOMATION_BOT_USERNAME", "") or "Quizyourself_bot").lstrip("@")
+    return f"https://t.me/{username}?start=inv_{uid}"
+
+
+def parse_invite_arg(args) -> int | None:
+    for arg in args or []:
+        match = re.fullmatch(r"inv_(\d+)", str(arg).strip())
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def invite_stats(uid: int) -> dict:
+    invited = [u for u in store.list("users")
+               if u.get("invited_by") == uid]
+    rewarded = [u for u in invited if u.get("invite_rewarded")]
+    return {"invited": len(invited), "activated": len(rewarded),
+            "earned": len(rewarded) * INVITE_REWARD}
+
+
+def _grant_invite_requests(uid: int, invitee_id: int) -> bool:
+    """+INVITE_REWARD smart requests once per invitee (charge-id
+    idempotency, same addons balance as purchased packs)."""
+    charge_id = f"invite:{invitee_id}:{uid}"
+    doc = store.get("addons", str(uid)) or {
+        "id": str(uid), "user_id": uid, "extra_channels": 0,
+        "posts_balance": 0, "ai_balance": 0, "purchases": []}
+    if any(x.get("charge_id") == charge_id
+           for x in doc.get("purchases") or []):
+        return False
+    doc["ai_balance"] = int(doc.get("ai_balance") or 0) + INVITE_REWARD
+    doc["purchases"] = list(doc.get("purchases") or []) + [{
+        "addon": "invite_reward", "charge_id": charge_id,
+        "at": core.iso(datetime.now(timezone.utc))}]
+    store.put("addons", str(uid), doc)
+    return True
+
+
+async def maybe_reward_invite(context, uid: int) -> bool:
+    """Reward inviter+invitee on the invitee's first real use:
+    a channel added or a post scheduled/published. Once only."""
+    doc = store.get("users", str(uid)) or {}
+    inviter = doc.get("invited_by")
+    if not inviter or doc.get("invite_rewarded") or inviter == uid:
+        return False
+    used = any(c.get("added_by") == uid for c in store.list("channels")) \
+        or any(x.get("created_by") == uid for x in store.list("posts"))
+    if not used:
+        return False
+    if invite_stats(int(inviter))["activated"] >= INVITE_REWARD_CAP:
+        doc["invite_rewarded"] = True
+        store.put("users", str(uid), doc)
+        return False
+    doc["invite_rewarded"] = True
+    store.put("users", str(uid), doc)
+    _grant_invite_requests(int(inviter), uid)
+    _grant_invite_requests(uid, uid)
+    bot = getattr(context, "bot", None)
+    if bot is not None:
+        for target, text in (
+                (int(inviter),
+                 f"انضم صديق دعوته وبدأ يستخدم البوت. "
+                 f"أضفت لك {INVITE_REWARD} طلب ذكي مجاني."),
+                (uid,
+                 f"أهلًا بك. أضفت لك {INVITE_REWARD} طلب ذكي "
+                 "مجاني هدية الدعوة.")):
+            try:
+                await bot.send_message(target, text)
+            except Exception:
+                pass
+    return True
+
+
+async def show_invite(update, context, back: str = "plans"):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    username = getattr(getattr(context, "bot", None), "username", "") or ""
+    link = invite_link(uid, username)
+    stats = invite_stats(uid)
+    if lang == "en":
+        lines = ["My invite link", "",
+                 "Invite friends to the bot. When a friend joins "
+                 "through your link and actually starts using it "
+                 "(adds a channel or schedules a post), you both "
+                 f"get {INVITE_REWARD} free smart requests.", "",
+                 "Your link (tap to copy):", link, "",
+                 f"Invited: {stats['invited']}",
+                 f"Activated: {stats['activated']}",
+                 f"Requests earned: {stats['earned']}"]
+    else:
+        lines = ["رابط دعوتي", "",
+                 "ادعُ أصحابك للبوت. إذا انضم صديقك من رابطك وبدأ "
+                 "يستخدمه فعلًا (أضاف قناة أو جدول منشورًا)، "
+                 f"تأخذان أنت وهو {INVITE_REWARD} طلب ذكي مجاني "
+                 "لكل واحد.", "",
+                 "رابطك (اضغطه للنسخ):", link, "",
+                 f"عدد المدعوين: {stats['invited']}",
+                 f"فعّلوا واستخدموا البوت: {stats['activated']}",
+                 f"طلبات كسبتها: {stats['earned']}"]
+    from urllib.parse import quote as _quote
+    share = ("https://t.me/share/url?url=" + _quote(link)
+             + "&text=" + _quote(tr(
+                 lang,
+                 "بوت النشر التلقائي لقنوات تلجرام: جدول منشوراتك "
+                 "مرة وحدة وخله ينشر عنك كل يوم.",
+                 "Automatic posting bot for Telegram channels.")))
+    rows = [[InlineKeyboardButton(
+                tr(lang, "مشاركة رابط الدعوة", "Share invite link"),
+                url=share)],
+            [InlineKeyboardButton(tr(lang, "الرجوع", "Back"),
+                                  callback_data=back)]]
+    await render(update, context, "\n".join(lines),
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
 async def show_plans(update: Update, context):
     clear_if_command(update, context)
     uid = update.effective_user.id
@@ -1197,7 +1333,9 @@ async def show_plans(update: Update, context):
                   InlineKeyboardButton("My current plan",
                                        callback_data="plan_detail:current")]]
         rows.append([InlineKeyboardButton(
-            "Add-on packs", callback_data="addons")])
+            "Add-on packs", callback_data="addons"),
+            InlineKeyboardButton("My invite link",
+                                 callback_data="invite:plans")])
         rows.append([InlineKeyboardButton("Back",
                                           callback_data="home")])
         await render(update, context, "\n".join(lines),
@@ -1277,7 +1415,9 @@ async def show_plans(update: Update, context):
                               callback_data="plan_detail:current")],
     ]
     rows.append([InlineKeyboardButton(
-        "الباقات الإضافية", callback_data="addons")])
+        "الباقات الإضافية", callback_data="addons"),
+        InlineKeyboardButton("رابط دعوتي",
+                             callback_data="invite:plans")])
     rows.append([InlineKeyboardButton("الرجوع",
                                       callback_data="home")])
     await render(update, context, "\n".join(lines),
@@ -4259,6 +4399,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _record_ui_update(update, context):
         return  # a newer tap/screen already superseded this /start
     doc, _is_new = await track_and_notify(update, context)
+    inviter = parse_invite_arg(getattr(context, "args", None))
+    if _is_new and inviter and inviter != update.effective_user.id \
+            and not doc.get("invited_by"):
+        doc["invited_by"] = inviter
+        store.put("users", str(update.effective_user.id), doc)
     if is_banned(update.effective_user.id):
         await show_banned(update, context)
         return
@@ -4645,7 +4790,9 @@ def settings_menu(uid: int, settings: dict) -> InlineKeyboardMarkup:
                               callback_data="settings:export"),
          InlineKeyboardButton("حذف بياناتي",
                               callback_data="settings:delete")],
-        [InlineKeyboardButton("إعادة تعيين الإعدادات",
+        [InlineKeyboardButton("رابط دعوتي",
+                              callback_data="invite:settings"),
+         InlineKeyboardButton("إعادة تعيين الإعدادات",
                               callback_data="settings:reset")],
     ]
     # Help, terms/privacy, log and statistics have their own "/"
@@ -4849,6 +4996,9 @@ async def show_notification_settings(update, context):
         [toggle("notify_before_publish",
                 "تنبيه قبل النشر بساعة",
                 "Alert 1 hour before publishing")],
+        [toggle("weekly_report",
+                "التقرير الأسبوعي كل جمعة",
+                "Weekly report every Friday")],
     ]
     for value in (0, 1, 2, 3, 5, 10, 20):
         rows.append([InlineKeyboardButton(
@@ -5201,6 +5351,7 @@ async def add_channel(update: Update, context, ref: str):
         return
     invalidate_owner_snapshot()
     clear_state(context)
+    await maybe_reward_invite(context, uid)
     await render(update, context,
         f"أضفت القناة: {doc['title']} ({doc['username'] or doc['chat_id']})",
         reply_markup=main_menu_for(update.effective_user.id))
@@ -5645,6 +5796,7 @@ async def confirm_schedule(update: Update, context):
         store.list("logs"), ch["chat_id"], post["content_hash"],
         float(dedup_days) * 24)
     store.put("posts", post["id"], post)
+    await maybe_reward_invite(context, update.effective_user.id)
     clear_state(context)
     immediate = when <= datetime.now(timezone.utc) + timedelta(seconds=30)
     note = "\nتنبيه: نفس المحتوى نُشر قبل في هذي القناة." if dup else ""
@@ -6180,6 +6332,9 @@ async def show_pending(update: Update, context, notice: str = ""):
     posts = pending_posts(update.effective_user.id)
     rows = []
     if posts:
+        rows.append([InlineKeyboardButton(
+            tr(lang, "بحث في المجدولة", "Search scheduled"),
+            callback_data="pending_search")])
         rows.append([
             InlineKeyboardButton(
                 tr(lang, "تحديد منشورات", "Select posts"),
@@ -6411,8 +6566,8 @@ async def execute_pending_cancel(update: Update, context):
 
 
 # ---------------------------------------------------------------- AI assistant
-# Entry points: /ai command and a Settings button, so the /start menu
-# keeps exactly its eight publishing buttons. Gemini interprets the
+# Entry points: direct chat requests and the main-menu button
+# «اوصف للبوت ما تريد». There is no /ai command (removed by owner). Gemini interprets the
 # request into one allow-listed action (ai_assistant.py); nothing runs
 # until the user confirms the exact summary. The assistant only ever
 # sees and touches the requesting user's own pending posts, owner
@@ -7013,6 +7168,11 @@ async def ai_request_received(update, context, text: str):
         return
     if is_stats_request(request_text):
         await show_stats_by_words(update, context, request_text)
+        return
+    word_request = parse_pending_word_request(request_text)
+    if word_request:
+        await handle_pending_word_request(
+            update, context, word_request[0], word_request[1])
         return
     if ai_assistant.is_forbidden_request(request_text):
         await show_ai(update, context, notice=tr(
@@ -8463,10 +8623,385 @@ async def ai_link_schedule(update, context, channel_id: str):
     context.user_data.pop("template_body", None)
     await show_when(update, context, back_target="ai")
 
-async def cmd_ai(update, context):
-    if not await ensure_access(update, context):
+
+# ------------------------------------------- search scheduled posts
+def _search_norm(text: str) -> str:
+    """Arabic-insensitive matching: hamza/taa-marbuta/alef-maqsura
+    and diacritics do not block finding a post."""
+    text = _normalize_ar(str(text or ""))
+    for a, b in (("إ", "ا"), ("أ", "ا"), ("آ", "ا"), ("ة", "ه"),
+                 ("ى", "ي"), ("ؤ", "و"), ("ئ", "ي")):
+        text = text.replace(a, b)
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def search_pending_posts(uid: int, query: str) -> list[dict]:
+    needle = _search_norm(query)
+    if not needle:
+        return []
+    words = [w for w in needle.split() if len(w) > 1] or [needle]
+    out = []
+    for post in pending_posts(uid):
+        content = post.get("content") or {}
+        hay = _search_norm(" ".join(str(x or "") for x in (
+            post.get("caption"), content.get("text"),
+            content.get("file_name"), post.get("channel_title"))))
+        tokens = hay.split()
+        def word_hit(w):
+            return any(w in t or t.removeprefix("ال").startswith(w)
+                       for t in tokens)
+        if needle in hay or all(word_hit(w) for w in words):
+            out.append(post)
+    return out
+
+
+async def show_pending_search(update, context):
+    context.user_data["state"] = "pending_search"
+    lang = user_language(update.effective_user.id)
+    await render(update, context, tr(
+        lang,
+        "بحث في المنشورات المجدولة\n\n"
+        "اكتب كلمة من وصف المنشور أو نصه أو اسم قناته، "
+        "وأعرض لك المطابق بأزرار تعديل وحذف وتقديم وتأخير "
+        "ونشر الآن.",
+        "Search scheduled posts\n\nType a word from the caption, "
+        "text, or channel name."),
+        reply_markup=back_markup("pending"))
+
+
+async def show_search_results(update, context, query: str,
+                              notice: str = ""):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    context.user_data["pending_search_query"] = query
+    context.user_data["post_back"] = "pending_search_results"
+    context.user_data.pop("state", None)
+    results = search_pending_posts(uid, query)
+    rows = [[InlineKeyboardButton(
+                _post_label(update, post),
+                callback_data=f"post:{post['id']}")]
+            for post in results[:20]]
+    rows.append([InlineKeyboardButton(
+        tr(lang, "بحث ثاني", "Search again"),
+        callback_data="pending_search"),
+        InlineKeyboardButton(tr(lang, "الرجوع", "Back"),
+                             callback_data="pending")])
+    if results:
+        text = tr(lang,
+                  f"نتائج البحث عن «{query}»: {len(results)} منشور\n\n"
+                  "اضغط المنشور لتعديله أو حذفه أو تقديمه أو "
+                  "تأخيره أو نشره الآن.",
+                  f"Results for '{query}': {len(results)} post(s). "
+                  "Tap one to edit, delete, move, or publish it.")
+    else:
+        text = tr(lang,
+                  f"ما لقيت منشورًا مجدولًا يطابق «{query}».\n\n"
+                  "جرّب كلمة ثانية من الوصف أو اسم القناة.",
+                  f"No scheduled post matches '{query}'.")
+    if notice:
+        text = notice + "\n\n" + text
+    await render(update, context, text,
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+_WORD_ACTIONS = (
+    ("delete", ("احذف", "حذف", "امسح", "شيل", "delete", "remove")),
+    ("edit", ("عدل", "عدّل", "غير وصف", "غيّر وصف", "edit")),
+    ("earlier", ("قدم", "قدّم", "بكر", "earlier")),
+    ("later", ("اخر", "أخر", "أخّر", "later")),
+    ("search", ("ابحث", "دور", "دوّر", "وين", "search", "find")),
+)
+
+
+def parse_pending_word_request(text: str):
+    """«احذف منشور المحرك» -> (delete, المحرك). Deterministic, no
+    Gemini and no credit; only clear verb+منشور phrasing matches,
+    so scheduling requests are never stolen."""
+    raw = (text or "").strip()
+    low = raw.lower()
+    if "منشور" not in raw and "post" not in low:
+        return None
+    for action, verbs in _WORD_ACTIONS:
+        for verb in verbs:
+            if re.search(r"(?<![\w\u0600-\u06FF])" + re.escape(verb)
+                         + r"(?![\w\u0600-\u06FF])", low):
+                query = raw
+                for token in (verb, "منشور", "المنشور", "post",
+                              "المجدول", "مجدول", "ساعة", "ساعه",
+                              "عن", "لي", "the", "scheduled"):
+                    query = re.sub(re.escape(token), " ", query,
+                                   flags=re.IGNORECASE)
+                query = re.sub(r"\s+", " ", query).strip(" ؟?.،")
+                # Pronoun-only queries («عدّل ذاك المنشور») belong to
+                # Gemini's clarify flow, not deterministic search.
+                stop = {"ذاك", "هذا", "ذلك", "ال", "هو", "هي",
+                        "that", "this", "it"}
+                if query and not all(
+                        w in stop for w in query.split()):
+                    return action, query
+    if ("انشر" in raw or "publish" in low) and \
+            ("الآن" in raw or "الحين" in raw or "now" in low) \
+            and "عن" not in raw.split():
+        query = raw
+        for token in ("انشر", "منشور", "المنشور", "الآن", "الحين",
+                      "publish", "post", "now", "the"):
+            query = re.sub(re.escape(token), " ", query,
+                           flags=re.IGNORECASE)
+        query = re.sub(r"\s+", " ", query).strip(" ؟?.،")
+        if query:
+            return "publish", query
+    return None
+
+
+async def handle_pending_word_request(update, context,
+                                      action: str, query: str) -> bool:
+    uid = update.effective_user.id
+    lang = ai_reply_language(uid, context)
+    results = search_pending_posts(uid, query)
+    if not results:
+        await render(update, context, tr(
+            lang,
+            f"ما لقيت منشورًا مجدولًا يطابق «{query}»، "
+            "فما نفذت شيئًا.",
+            f"No scheduled post matches '{query}'; nothing ran."),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(
+                    tr(lang, "بحث في المجدولة", "Search scheduled"),
+                    callback_data="pending_search")],
+                [InlineKeyboardButton(tr(lang, "الرجوع", "Back"),
+                                      callback_data="home")]]))
+        return True
+    if len(results) > 1 or action == "search":
+        await show_search_results(update, context, query, notice=tr(
+            lang, "اختر المنشور المقصود بزر:",
+            "Pick the post you mean:"))
+        return True
+    post = results[0]
+    if action == "delete":
+        await show_post_delete_confirm(update, context, post["id"])
+    elif action == "publish":
+        await show_post_publish_confirm(update, context, post["id"])
+    elif action in ("earlier", "later"):
+        await shift_post(update, context, post["id"],
+                         -60 if action == "earlier" else 60)
+    else:  # edit
+        context.user_data["post_back"] = "pending"
+        await post_detail(update, context, post["id"])
+    return True
+
+
+async def show_post_delete_confirm(update, context, post_id: str):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    post = store.get("posts", post_id)
+    if not post or not visible(post, uid, "created_by"):
+        await render(update, context, "غير موجود.", reply_markup=BACK)
         return
-    await show_ai(update, context)
+    body = (post.get("caption")
+            or (post.get("content") or {}).get("text") or "")
+    rows = [[InlineKeyboardButton(
+                tr(lang, "تأكيد الحذف", "Confirm delete"),
+                callback_data=f"post_del_do:{post_id}"),
+             InlineKeyboardButton(tr(lang, "الرجوع", "Back"),
+                                  callback_data=f"post:{post_id}")]]
+    await render(update, context, tr(
+        lang,
+        f"تحذف هذا المنشور المجدول؟\n\n{_post_label(update, post)}\n"
+        f"{body[:300]}\n\nتقدر تسترجعه من سلة المحذوفات خلال "
+        "7 أيام.",
+        f"Delete this scheduled post?\n\n{_post_label(update, post)}"),
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_post_publish_confirm(update, context, post_id: str):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    post = store.get("posts", post_id)
+    if not post or not visible(post, uid, "created_by"):
+        await render(update, context, "غير موجود.", reply_markup=BACK)
+        return
+    rows = [[InlineKeyboardButton(
+                tr(lang, "تأكيد النشر الآن", "Confirm publish now"),
+                callback_data=f"post_now:{post_id}"),
+             InlineKeyboardButton(tr(lang, "الرجوع", "Back"),
+                                  callback_data=f"post:{post_id}")]]
+    await render(update, context, tr(
+        lang,
+        f"تنشر هذا المنشور الآن في {post.get('channel_title')}؟\n\n"
+        f"{_post_label(update, post)}",
+        f"Publish this post now to {post.get('channel_title')}?"),
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def shift_post(update, context, post_id: str, minutes: int):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    post = store.get("posts", post_id)
+    if not post or not visible(post, uid, "created_by"):
+        await render(update, context, "غير موجود.", reply_markup=BACK)
+        return
+    when = core.parse_iso(post.get("scheduled_at")) \
+        or datetime.now(timezone.utc)
+    when = when + timedelta(minutes=minutes)
+    post["scheduled_at"] = core.iso(when)
+    post["next_retry_at"] = None
+    post["status"] = "pending"
+    store.put("posts", post_id, post)
+    label = "قدّمت" if minutes < 0 else "أخّرت"
+    await post_detail(update, context, post_id, notice=tr(
+        lang,
+        f"{label} المنشور ساعة. موعده الحين: "
+        + core.format_dt(post["scheduled_at"], user_timezone(uid)),
+        "Moved by one hour. New time: "
+        + core.format_dt(post["scheduled_at"], user_timezone(uid))))
+    if when <= datetime.now(timezone.utc) + timedelta(seconds=30):
+        await publish_due(context.application)
+
+
+# --------------------------------- copy a post to another channel
+async def show_copy_to_channel(update, context, post_id: str):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    post = store.get("posts", post_id)
+    if not post or not visible(post, uid, "created_by"):
+        await render(update, context, "غير موجود.", reply_markup=BACK)
+        return
+    targets = [c for c in channels_for(uid)
+               if c.get("id") != post.get("channel_doc")]
+    if not targets:
+        await render(update, context, tr(
+            lang,
+            "ما عندك قناة ثانية تنسخ لها. أضف قناة ثانية من "
+            "«القنوات» أولًا.",
+            "You have no other channel to copy to yet."),
+            reply_markup=back_markup("log"))
+        return
+    rows = [[InlineKeyboardButton(
+                core.strip_emojis(c.get("title") or "قناة") or "قناة",
+                callback_data=f"copy_ch:{post_id}:{c['id']}")]
+            for c in targets]
+    rows.append([InlineKeyboardButton(tr(lang, "الرجوع", "Back"),
+                                      callback_data="log")])
+    body = (post.get("caption")
+            or (post.get("content") or {}).get("text") or "")
+    await render(update, context, tr(
+        lang,
+        "انشره في قناة ثانية\n\n"
+        f"من: {post.get('channel_title')}\n{body[:300]}\n\n"
+        "اختر القناة الثانية بزر:",
+        "Post it to another channel\n\nPick the target channel:"),
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_copy_preview(update, context, post_id: str,
+                            channel_doc_id: str):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    post = store.get("posts", post_id)
+    channel = store.get("channels", channel_doc_id)
+    if not post or not visible(post, uid, "created_by") \
+            or not channel or not visible(channel, uid, "added_by"):
+        await render(update, context, "غير موجود.", reply_markup=BACK)
+        return
+    context.user_data.update({"copy_post_id": post_id,
+                              "copy_channel_id": channel_doc_id})
+    body = (post.get("caption")
+            or (post.get("content") or {}).get("text") or "")
+    rows = [
+        [InlineKeyboardButton(tr(lang, "انشر الآن", "Publish now"),
+                              callback_data="copy_when:now"),
+         InlineKeyboardButton(tr(lang, "بكرة 8 مساءً",
+                                  "Tomorrow 8 PM"),
+                              callback_data="copy_when:tomorrow")],
+        [InlineKeyboardButton(tr(lang, "وقتي الافتراضي",
+                                  "My default time"),
+                              callback_data="copy_when:default")],
+        [InlineKeyboardButton(tr(lang, "الرجوع", "Back"),
+                              callback_data=f"copy_to:{post_id}")],
+    ]
+    await render(update, context, tr(
+        lang,
+        "معاينة النسخ\n\n"
+        f"القناة الثانية: {channel.get('title')}\n"
+        f"المحتوى: {body[:500] or 'وسائط بدون وصف'}\n\n"
+        "متى ينشر فيها؟ اختر بزر، وبعدها يطلب تأكيدك.",
+        f"Copy preview\n\nTarget: {channel.get('title')}\n"
+        "When should it publish there?"),
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_copy_confirm(update, context, when_key: str):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    post_id = context.user_data.get("copy_post_id", "")
+    channel_doc_id = context.user_data.get("copy_channel_id", "")
+    post = store.get("posts", post_id)
+    channel = store.get("channels", channel_doc_id)
+    if not post or not channel:
+        await show_log(update, context)
+        return
+    if when_key == "now":
+        when = datetime.now(timezone.utc)
+        when_label = tr(lang, "الآن", "now")
+    elif when_key == "tomorrow":
+        when = preset_when("tom20", user_timezone(uid))
+        when_label = core.format_dt(core.iso(when), user_timezone(uid))
+    else:
+        when = default_when(uid)
+        when_label = core.format_dt(core.iso(when), user_timezone(uid))
+    context.user_data["copy_when"] = core.iso(when)
+    body = (post.get("caption")
+            or (post.get("content") or {}).get("text") or "")
+    rows = [[InlineKeyboardButton(
+                tr(lang, "تأكيد", "Confirm"),
+                callback_data="copy_confirm"),
+             InlineKeyboardButton(
+                tr(lang, "الرجوع", "Back"),
+                callback_data=f"copy_ch:{post_id}:{channel_doc_id}")]]
+    await render(update, context, tr(
+        lang,
+        "تأكيد النسخ لقناة ثانية\n\n"
+        f"إلى: {channel.get('title')}\nمتى: {when_label}\n"
+        f"المحتوى: {body[:500] or 'وسائط بدون وصف'}",
+        f"Confirm copy to {channel.get('title')} at {when_label}?"),
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def execute_copy_to_channel(update, context):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    post = store.get("posts", context.user_data.get("copy_post_id", ""))
+    channel = store.get("channels",
+                        context.user_data.get("copy_channel_id", ""))
+    when = core.parse_iso(context.user_data.get("copy_when")) \
+        or datetime.now(timezone.utc)
+    for key in ("copy_post_id", "copy_channel_id", "copy_when"):
+        context.user_data.pop(key, None)
+    if not post or not visible(post, uid, "created_by") \
+            or not channel or not visible(channel, uid, "added_by"):
+        await render(update, context, "غير موجود.", reply_markup=BACK)
+        return
+    if await limit_hit(update, context, "posts"):
+        return
+    clone = make_post(channel, dict(post.get("content") or {}), when,
+                      post.get("caption", ""), post.get("buttons"),
+                      None, post.get("template_id", ""),
+                      created_by=uid)
+    store.put("posts", clone["id"], clone)
+    await maybe_reward_invite(context, uid)
+    if when <= datetime.now(timezone.utc) + timedelta(seconds=30):
+        await publish_due(context.application)
+        notice = tr(lang,
+                    f"نشرت نسخة المنشور في {channel.get('title')} الآن.",
+                    f"Published a copy to {channel.get('title')} now.")
+    else:
+        notice = tr(lang,
+                    f"جدولت نسخة المنشور في {channel.get('title')} "
+                    "بتاريخ " + core.format_dt(
+                        clone["scheduled_at"], user_timezone(uid)) + ".",
+                    f"Scheduled a copy to {channel.get('title')}.")
+    await show_pending(update, context, notice=notice)
+
 
 async def post_detail(update: Update, context, post_id: str,
                       notice: str = ""):
@@ -8481,16 +9016,25 @@ async def post_detail(update: Update, context, post_id: str,
             f"القناة: {p.get('channel_title')}\n"
             f"النوع: {kind}\n"
             f"{p['content'].get('text') or p.get('caption') or ''}")
+    back = context.user_data.get("post_back") or "pending"
     rows = [
         [InlineKeyboardButton("انشر الآن",
                               callback_data=f"post_now:{post_id}"),
          InlineKeyboardButton("تغيير موعد النشر",
                               callback_data=f"post_resched:{post_id}"),
-         InlineKeyboardButton("إلغاء",
+         InlineKeyboardButton("حذف",
                               callback_data=f"post_del:{post_id}")],
+        [InlineKeyboardButton("قدّم ساعة",
+                              callback_data=f"post_shift:{post_id}:-60"),
+         InlineKeyboardButton("أخّر ساعة",
+                              callback_data=f"post_shift:{post_id}:60"),
+         InlineKeyboardButton("تعديل الوصف",
+                              callback_data=f"post_caption:{post_id}")],
         [InlineKeyboardButton("نسخ المنشور وتعديله",
-                              callback_data=f"post_copy:{post_id}")],
-        [InlineKeyboardButton("الرجوع", callback_data="pending")],
+                              callback_data=f"post_copy:{post_id}"),
+         InlineKeyboardButton("انشره في قناة ثانية",
+                              callback_data=f"copy_to:{post_id}")],
+        [InlineKeyboardButton("الرجوع", callback_data=back)],
     ]
     await render(update, context,
         text[:3500], reply_markup=InlineKeyboardMarkup(rows))
@@ -8808,9 +9352,43 @@ async def show_log(update: Update, context):
         _visible_logs(update.effective_user.id), status_filter,
         channel_id, page, tz_name=user_timezone(update.effective_user.id))
     data["log_page"] = result["page"]
+    markup = log_markup(status_filter, result["page"], result["pages"])
+    # One-tap copy to another channel for published posts on this
+    # page (old logs resolve by channel+message id).
+    uid = update.effective_user.id
+    logs = _visible_logs(uid)
+    ordered = sorted(logs, key=lambda l: l.get("published_at") or "",
+                     reverse=True)
+    filtered = [l for l in ordered
+                if (status_filter == "all"
+                    or l.get("status") == status_filter)
+                and (not channel_id
+                     or str(l.get("channel_id")) == str(channel_id))]
+    page_items = filtered[(result["page"] - 1) * LOG_PAGE_SIZE:
+                          result["page"] * LOG_PAGE_SIZE]
+    posts_by_id = {x["id"]: x for x in posts_for(uid)}
+    copy_rows = []
+    for log in page_items:
+        if log.get("status") != "published":
+            continue
+        post = posts_by_id.get(log.get("post_id") or "")
+        if post is None and log.get("message_id"):
+            post = next((x for x in posts_by_id.values()
+                         if x.get("message_id") == log.get("message_id")
+                         and x.get("channel_id")
+                         == log.get("channel_id")), None)
+        if post is None:
+            continue
+        copy_rows.append([InlineKeyboardButton(
+            core.strip_emojis(
+                "انشره في قناة ثانية: "
+                + str(log.get("channel_title") or "قناة"))[:60],
+            callback_data=f"copy_to:{post['id']}")])
+    if copy_rows:
+        rows = copy_rows + [list(r) for r in markup.inline_keyboard]
+        markup = InlineKeyboardMarkup(rows)
     await render(update, context, result["text"],
-                 reply_markup=log_markup(status_filter, result["page"],
-                                         result["pages"]),
+                 reply_markup=markup,
                  fresh=update.callback_query is None)
 
 
@@ -8949,7 +9527,9 @@ async def publish_post(app: Application, post: dict) -> bool:
         post["attempts"] = int(post.get("attempts", 0)) + 1
         if post["attempts"] >= MAX_ATTEMPTS:
             post["status"] = "failed"
-            store.put("logs", core.new_id("log_"), {
+            _log_id = core.new_id("log_")
+            store.put("logs", _log_id, {
+                "id": _log_id, "post_id": post.get("id"),
                 "channel_id": post["channel_id"],
                 "channel_title": post.get("channel_title"),
                 "type": content["type"], "status": "failed",
@@ -8975,7 +9555,9 @@ async def publish_post(app: Application, post: dict) -> bool:
     post["published_at"] = core.iso(datetime.now(timezone.utc))
     post["message_id"] = msg.message_id
     store.put("posts", post["id"], post)
-    store.put("logs", core.new_id("log_"), {
+    _log_id = core.new_id("log_")
+    store.put("logs", _log_id, {
+        "id": _log_id, "post_id": post.get("id"),
         "channel_id": post["channel_id"],
         "channel_title": post.get("channel_title"),
         "type": content["type"], "status": "published",
@@ -9115,6 +9697,125 @@ async def low_stock_check(app: Application):
     if changed:
         marker["sent"] = sent
         store.put("settings", "low_alerts", marker)
+
+
+
+# ------------------------------------------------ weekly Friday report
+def weekly_report_text(uid: int, channels_data: list[dict],
+                       lang: str = "ar") -> str:
+    """channels_data: [{title, published_week, pending, subscribers,
+    growth}] with growth None when snapshots are too few."""
+    if lang == "en":
+        lines = ["Your weekly channel report", ""]
+        for ch in channels_data:
+            lines.append(str(ch.get("title") or "Channel"))
+            lines.append(f"Published this week: {ch['published_week']}")
+            lines.append(f"Scheduled ahead: {ch['pending']}")
+            subs = ch.get("subscribers")
+            lines.append("Subscribers: "
+                         + (str(subs) if subs is not None
+                            else "unavailable"))
+            growth = ch.get("growth")
+            lines.append("Subscriber growth (7 days): "
+                         + (f"{growth:+d}" if growth is not None
+                            else "not enough data yet"))
+            lines.append("")
+        lines.append("Turn this off in Settings, Notifications.")
+        return "\n".join(lines).strip()
+    lines = ["تقرير قناتك الأسبوعي", ""]
+    for ch in channels_data:
+        lines.append(str(ch.get("title") or "قناة"))
+        lines.append(f"نُشر هذا الأسبوع: {ch['published_week']}")
+        lines.append(f"المجدول الجاي: {ch['pending']}")
+        subs = ch.get("subscribers")
+        lines.append("المشتركون: "
+                     + (str(subs) if subs is not None else "غير متاح"))
+        growth = ch.get("growth")
+        lines.append("نمو المشتركين (7 أيام): "
+                     + (f"{growth:+d}" if growth is not None
+                        else "بيانات غير كافية بعد"))
+        lines.append("")
+    lines.append("تقدر توقف التقرير من الإعدادات، التنبيهات.")
+    return "\n".join(lines).strip()
+
+
+async def weekly_reports_check(app, now: datetime | None = None):
+    """Every Friday (user timezone, from 10am) one report per user
+    with channels: published, scheduled, subscriber growth.
+    Marker on the user doc prevents duplicates within the week."""
+    now = now or datetime.now(timezone.utc)
+    users = {u.get("user_id"): u for u in store.list("users")
+             if u.get("user_id")}
+    by_owner: dict[int, list[dict]] = {}
+    for channel in channels():
+        owner = channel.get("added_by")
+        if owner:
+            by_owner.setdefault(int(owner), []).append(channel)
+    posts = store.list("posts")
+    sent = 0
+    for uid, mine in by_owner.items():
+        if is_banned(uid):
+            continue
+        settings = get_user_settings(uid)
+        if not settings.get("weekly_report", True):
+            continue
+        local = now.astimezone(core.tz(settings["timezone"]))
+        if local.weekday() != 4 or local.hour < 10:  # Friday
+            continue
+        week_key = local.strftime("%G-W%V")
+        doc = users.get(uid) or {}
+        if doc.get("weekly_report_week") == week_key:
+            continue
+        week_ago = now - timedelta(days=7)
+        data = []
+        for channel in mine:
+            own = [x for x in posts
+                   if x.get("channel_doc") == channel.get("id")
+                   or x.get("channel_id") == channel.get("chat_id")]
+            published_week = sum(
+                1 for x in own if x.get("status") == "published"
+                and (core.parse_iso(x.get("published_at"))
+                     or now) >= week_ago)
+            pending = sum(1 for x in own
+                          if x.get("status") == "pending")
+            subscribers = None
+            try:
+                subscribers = await app.bot.get_chat_member_count(
+                    channel["chat_id"])
+            except Exception:
+                subscribers = None
+            history = list(channel.get("stats_history") or [])
+            today = local.strftime("%Y-%m-%d")
+            if subscribers is not None and (
+                    not history or history[-1].get("date") != today):
+                history.append({"date": today,
+                                "subscribers": subscribers})
+                channel["stats_history"] = history[-60:]
+                store.put("channels", channel["id"], channel)
+            growth = None
+            if subscribers is not None:
+                cutoff = (local - timedelta(days=7)).strftime("%Y-%m-%d")
+                past = [h for h in history
+                        if isinstance(h.get("subscribers"), int)
+                        and h.get("date", "") <= cutoff]
+                if past:
+                    growth = subscribers - past[-1]["subscribers"]
+            data.append({"title": channel.get("title"),
+                         "published_week": published_week,
+                         "pending": pending,
+                         "subscribers": subscribers,
+                         "growth": growth})
+        try:
+            await app.bot.send_message(
+                uid, weekly_report_text(uid, data,
+                                        settings["language"]))
+        except TelegramError:
+            continue
+        doc = store.get("users", str(uid)) or doc
+        doc["weekly_report_week"] = week_key
+        store.put("users", str(uid), doc)
+        sent += 1
+    return sent
 
 
 async def auto_backup_check(app: Application):
@@ -9552,6 +10253,7 @@ async def _on_callback_inner(update: Update,
               "legal_privacy", "language", "lang", "settings", "set",
               "toggle", "appearance", "updates",
               "contact", "ads", "join_check", "dev", "discount_enter",
+              "invite",
               "discount_clear", "discount_free_confirm",
               "discount_free_do")
     if head.startswith("owner_"):
@@ -10030,6 +10732,9 @@ async def _on_callback_inner(update: Update,
         await show_plans(update, context)
     elif data == "addons":
         await show_addons(update, context)
+    elif data.startswith("invite:"):
+        await show_invite(update, context,
+                          back=data.split(":", 1)[1] or "plans")
     elif data.startswith("plan_detail:"):
         await show_plan_detail(update, context, data.split(":", 1)[1])
     elif data.startswith("plan_buy:"):
@@ -10404,7 +11109,14 @@ async def _on_callback_inner(update: Update,
     elif data.startswith("media:"):
         await media_detail(update, context, data.split(":", 1)[1])
     elif data == "pending":
+        context.user_data.pop("post_back", None)
         await show_pending(update, context)
+    elif data == "pending_search":
+        await show_pending_search(update, context)
+    elif data == "pending_search_results":
+        await show_search_results(
+            update, context,
+            context.user_data.get("pending_search_query", ""))
     elif data in ("pending_select", "pending_select_all",
                   "pending_select_none", "pending_cancel_selected",
                   "pending_cancel_all", "pending_cancel_confirm",
@@ -10486,16 +11198,61 @@ async def _on_callback_inner(update: Update,
             store.put("posts", p["id"], p)
             await publish_due(context.application)
         await show_pending(update, context)
-    elif data.startswith("post_del:"):
+    elif data.startswith("post_del_do:"):
         if not allowed(uid, "delete_post"):
             return await deny(update, context)
         p = store.get("posts", data.split(":", 1)[1])
         if p and visible(p, uid, "created_by"):
             trash_posts([p], uid)
-        await show_pending(update, context, notice=tr(
+        query = context.user_data.get("pending_search_query")
+        if query and context.user_data.get("post_back") == \
+                "pending_search_results":
+            await show_search_results(update, context, query, notice=tr(
+                user_language(uid),
+                "حذفت المنشور. تقدر تسترجعه من سلة المحذوفات "
+                "خلال 7 أيام.",
+                "Deleted. Restore it from Trash within 7 days."))
+        else:
+            await show_pending(update, context, notice=tr(
+                user_language(uid),
+                "حذفت المنشور. تقدر تسترجعه من سلة المحذوفات "
+                "خلال 7 أيام.",
+                "Deleted. Restore it from Trash within 7 days."))
+    elif data.startswith("post_del:"):
+        if not allowed(uid, "delete_post"):
+            return await deny(update, context)
+        await show_post_delete_confirm(
+            update, context, data.split(":", 1)[1])
+    elif data.startswith("post_shift:"):
+        if not allowed(uid, "schedule"):
+            return await deny(update, context)
+        _tag, post_id, minutes = data.split(":", 2)
+        await shift_post(update, context, post_id, int(minutes))
+    elif data.startswith("post_caption:"):
+        if not allowed(uid, "schedule"):
+            return await deny(update, context)
+        post_id = data.split(":", 1)[1]
+        context.user_data.update(
+            {"state": "post_caption_edit",
+             "caption_edit_post_id": post_id})
+        await render(update, context, tr(
             user_language(uid),
-            "حذفت المنشور. تقدر تسترجعه من سلة المحذوفات خلال 7 أيام.",
-            "Deleted. Restore it from Trash within 7 days."))
+            "اكتب الوصف الجديد للمنشور في رسالة، أو اكتب «بدون» "
+            "لحذف الوصف.",
+            "Type the new caption, or 'none' to clear it."),
+            reply_markup=back_markup(f"post:{post_id}"))
+    elif data.startswith("copy_to:"):
+        await show_copy_to_channel(update, context,
+                                   data.split(":", 1)[1])
+    elif data.startswith("copy_ch:"):
+        _tag, post_id, channel_doc_id = data.split(":", 2)
+        await show_copy_preview(update, context, post_id,
+                                channel_doc_id)
+    elif data.startswith("copy_when:"):
+        await show_copy_confirm(update, context,
+                                data.split(":", 1)[1])
+    elif data == "copy_confirm":
+        await execute_copy_to_channel(update, context)
     elif data.startswith("post_resched:"):
         if not allowed(uid, "schedule"):
             return await deny(update, context)
@@ -10732,6 +11489,17 @@ async def _on_message_inner(update: Update,
     if is_banned(uid):
         await show_banned(update, context)
         return
+    if (msg.text or "").strip().split("@")[0].lower() == "/ai":
+        # /ai was removed: guide to direct chat instead of silence.
+        lang = user_language(uid)
+        await render(update, context,
+            "اكتب طلبك هنا مباشرة، أو اضغط زر «اوصف للبوت ما تريد» "
+            "في القائمة الرئيسية." if lang == "ar" else
+            "Just write your request here directly, or tap the "
+            "describe-it button in the main menu.",
+            reply_markup=back_markup("home",
+                "الرجوع" if lang == "ar" else "Back"))
+        return
     if context.user_data.get("state") == "discount_code":
         await discount_code_received(update, context, msg.text or "")
         return
@@ -10966,6 +11734,29 @@ async def _on_message_inner(update: Update,
                     parts.append(" ")
                 parts.append(typed)
             await show_template_builder(update, context)
+        elif state == "pending_search":
+            await show_search_results(update, context,
+                                      (msg.text or "").strip())
+        elif state == "post_caption_edit":
+            post_id = context.user_data.pop("caption_edit_post_id", "")
+            context.user_data.pop("state", None)
+            post = store.get("posts", post_id)
+            if post and visible(post, uid, "created_by"):
+                new_caption = (msg.text or "").strip()
+                if new_caption in ("بدون", "none"):
+                    new_caption = ""
+                if (post.get("content") or {}).get("type") == "text":
+                    post["content"] = {**post["content"],
+                                       "text": new_caption}
+                    post["caption"] = ""
+                else:
+                    post["caption"] = new_caption[:1024]
+                store.put("posts", post_id, post)
+                await post_detail(update, context, post_id, notice=tr(
+                    user_language(uid), "عدّلت وصف المنشور.",
+                    "Caption updated."))
+            else:
+                await show_pending(update, context)
         elif state == "media_search":
             query = (msg.text or "").strip()
             context.user_data.update({"media_query": query,
@@ -11102,7 +11893,6 @@ BOT_COMMANDS = {
         ("log", "سجل النشر"),
         ("stats", "الإحصائيات"),
         ("plans", "الاشتراك والخطط"),
-        ("ai", "المساعد الذكي"),
         ("myid", "رقم حسابي"),
     ],
     "en": [
@@ -11115,7 +11905,6 @@ BOT_COMMANDS = {
         ("log", "Publishing log"),
         ("stats", "Statistics"),
         ("plans", "Subscription and plans"),
-        ("ai", "AI assistant"),
         ("myid", "My account ID"),
     ],
 }
@@ -11206,6 +11995,7 @@ async def scheduler_loop(app: Application):
             tick += 1
             if tick % 120 == 0:  # hourly checks
                 await low_stock_check(app)
+                await weekly_reports_check(app)
                 await auto_backup_check(app)
                 purge_expired_trash()
         except Exception as exc:
@@ -11353,7 +12143,6 @@ def register_handlers(app):
     app.add_handler(CommandHandler("log", _current_command(cmd_log)))
     app.add_handler(CommandHandler("stats", _current_command(cmd_stats)))
     app.add_handler(CommandHandler("plans", _current_command(show_plans)))
-    app.add_handler(CommandHandler("ai", _current_command(cmd_ai)))
     app.add_handler(CommandHandler(
         "devtools", _current_command(cmd_devtools)))
     app.add_handler(CommandHandler(
@@ -11366,7 +12155,9 @@ def register_handlers(app):
         on_message_reaction_count,
         message_reaction_types=(
             MessageReactionHandler.MESSAGE_REACTION_COUNT_UPDATED)))
-    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, on_message))
+    app.add_handler(MessageHandler(
+        filters.ALL & (~filters.COMMAND | filters.Command("ai")),
+        on_message))
     app.add_error_handler(on_error)
 
 

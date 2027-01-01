@@ -311,13 +311,14 @@ def test_entry_points_direct_button_on_start(tmp_path, monkeypatch):
     assert menu.inline_keyboard[-1][0].callback_data == "ai"
     assert len(menu.inline_keyboard[-1]) == 1
     assert all(core.strip_emojis(x) == x for x in labels(menu))
-    # Duplicate settings entry removed; /ai still works if typed.
+    # Duplicate settings entry removed; /ai command deleted too:
+    # direct chat and the start button are the only entries.
     settings = bot.settings_menu(UID, dict(bot.DEFAULT_USER_SETTINGS))
     assert "ai" not in callbacks(settings)
-    assert ("ai", "المساعد الذكي") in bot.BOT_COMMANDS["ar"]
+    assert "ai" not in [c for c, _ in bot.BOT_COMMANDS["ar"]]
     # Back from the assistant screen returns home.
     assert bot.ai_menu("ar").inline_keyboard[-1][0].callback_data == "home"
-    assert bot.BUILD_ID == "2027-01-01-suspicious-link-warning"
+    assert bot.BUILD_ID == "2027-01-01-invite-weekly-copy-search"
     assert bot.BUILD_ID in bot.dev_status_text()
 
 

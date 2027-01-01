@@ -112,12 +112,12 @@ def test_plans_screen_comparison_current_and_neat_buttons(monkeypatch):
     assert [[b.text for b in row] for row in markup.inline_keyboard] == [
         ["الأساسية - 150 نجمة", "الاحترافية - 400 نجمة - الأكثر اختيارًا"],
         ["الفرق - 1000 نجمة", "خطتي الحالية"],
-        ["الباقات الإضافية"],
+        ["الباقات الإضافية", "رابط دعوتي"],
         ["الرجوع"],
     ]
     assert _callbacks(markup) == [
         "plan_detail:basic", "plan_detail:pro", "plan_detail:teams",
-        "plan_detail:current", "addons", "home"]
+        "plan_detail:current", "addons", "invite:plans", "home"]
     assert _no_emoji(markup)
 
 
