@@ -105,12 +105,12 @@ def test_plans_screen_comparison_current_and_neat_buttons(monkeypatch):
     assert "خطتك الحالية\n\nالمجانية" in text
     assert "القنوات: 1 من 1" in text and "المنشورات المجدولة: 4 من 10" in text
     for needle in ("مقارنة الخطط", "الأساسية - 150 نجمة",
-                   "الاحترافية - 400 نجمة", "الأكثر اختيارًا",
+                   "الاحترافية - 400 نجمة",
                    "الفرق - 1000 نجمة", "ليش ترقّي؟",
                    "التفعيل مباشرة بعد الدفع"):
         assert needle in text
     assert [[b.text for b in row] for row in markup.inline_keyboard] == [
-        ["الأساسية - 150 نجمة", "الاحترافية - 400 نجمة - الأكثر اختيارًا"],
+        ["الأساسية - 150 نجمة", "الاحترافية - 400 نجمة"],
         ["الفرق - 1000 نجمة", "خطتي الحالية"],
         ["الباقات الإضافية", "رابط دعوتي"],
         ["الرجوع"],
@@ -133,7 +133,7 @@ def test_plans_screen_paid_current_has_renew_button(monkeypatch):
     assert "خطتك الحالية\n\nالاحترافية" in text and "تنتهي:" in text
     assert _labels(markup)[0] == "تجديد خطتي الحالية - 400 نجمة"
     assert _callbacks(markup)[0] == "plan_buy:pro"
-    assert "خطتك الحالية: الاحترافية - 400 نجمة - الأكثر اختيارًا" in _labels(markup)
+    assert "خطتك الحالية: الاحترافية - 400 نجمة" in _labels(markup)
     assert _no_emoji(markup)
 
 
@@ -144,7 +144,7 @@ def test_plan_detail_buy_renew_and_back(monkeypatch):
     asyncio.run(bot.show_plan_detail(
         _update(), SimpleNamespace(user_data={}), "pro"))
     text, markup = seen[-1]
-    assert "الخطة الاحترافية - الأكثر اختيارًا" in text
+    assert "الخطة الاحترافية" in text and "الأكثر اختيارًا" not in text
     assert "10 قنوات" in text and "1000 منشور مجدول" in text
     assert _labels(markup) == ["اشترك الآن - 400 نجمة",
                                "عندي كود خصم",

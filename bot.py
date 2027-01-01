@@ -57,7 +57,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-contest-ads-profile"
+BUILD_ID = "2027-01-01-day-simulation-fixes"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -604,8 +604,6 @@ def localize_button_label(label: str, lang: str) -> str:
          r"Renew my plan - \1 Stars"),
         (r"^اشترك الآن - (\d+) نجمة$", r"Subscribe now - \1 Stars"),
         (r"^جدد الآن - (\d+) نجمة$", r"Renew now - \1 Stars"),
-        (r"^(.+) - (\d+) نجمة - الأكثر اختيارًا$",
-         r"\1 - \2 Stars - Most popular"),
         (r"^(.+) - (\d+) نجمة$", r"\1 - \2 Stars"),
         (r"^(.+) \(الحالية\)$", r"\1 (current)"),
         (r"^تنبيه نجاح النشر: مفعّل$", r"Publish success alerts: On"),
@@ -1137,8 +1135,6 @@ PLAN_COPY_EN = {
 def _plan_button(key: str, current: str) -> InlineKeyboardButton:
     info = core.PLANS[key]
     label = f"{info['name']} - {info['stars']} نجمة"
-    if key == "pro":
-        label += " - الأكثر اختيارًا"
     if key == current:
         label = f"خطتك الحالية: {label}"
     return InlineKeyboardButton(core.strip_emojis(label),
@@ -1300,8 +1296,6 @@ async def show_plans(update: Update, context):
             info = core.PLANS[key]
             price = "Free" if key == "free" else f"{info['stars']} Stars"
             tags = []
-            if key == "pro":
-                tags.append("Most popular")
             if key == plan:
                 tags.append("Current plan")
             suffix = f" ({', '.join(tags)})" if tags else ""
@@ -1373,8 +1367,6 @@ async def show_plans(update: Update, context):
         info = core.PLANS[key]
         price = "مجانية" if key == "free" else f"{info['stars']} نجمة"
         tags = []
-        if key == "pro":
-            tags.append("الأكثر اختيارًا")
         if key == plan:
             tags.append("خطتك الحالية")
         suffix = f" ({'، '.join(tags)})" if tags else ""
@@ -1441,8 +1433,6 @@ async def show_plan_detail(update: Update, context, plan_key: str):
     if user_language(uid) == "en":
         copy_en = PLAN_COPY_EN[plan_key]
         title = f"{PLAN_NAMES_EN[plan_key]} plan"
-        if plan_key == "pro":
-            title += " - Most popular"
         lines = [title, "", copy_en["audience"], "",
                  "Price: Free" if plan_key == "free" else
                  f"Price: {info['stars']} Stars for 30 days",
@@ -1487,8 +1477,6 @@ async def show_plan_detail(update: Update, context, plan_key: str):
         return
     copy = PLAN_COPY[plan_key]
     title = f"الخطة {info['name']}"
-    if plan_key == "pro":
-        title += " - الأكثر اختيارًا"
     lines = [title, "", copy["audience"], ""]
     if plan_key == "free":
         lines.append("السعر: مجانية")
@@ -7737,6 +7725,16 @@ async def ai_request_received(update, context, text: str):
             user_timezone(uid), None, None, published,
             ai_own_stats_text(uid),
             [c.get("title") or "" for c in ai_own_channels(uid)])
+        # Plan gate before validation (day simulation 2027-01-01):
+        # a paid feature with a malformed payload must answer with
+        # the upgrade gate, not a confusing validation error.
+        _kind = (action or {}).get("action") \
+            if isinstance(action, dict) else None
+        if _kind and not ai_assistant.feature_allowed(
+                user_plan(uid), _kind,
+                unlimited=is_unlimited(uid)):
+            await ai_gate(update, context, _kind)
+            return
         plan = ai_assistant.validate_content_action(
             action, posts, published, user_timezone(uid))
         if plan is None:
@@ -10002,6 +10000,12 @@ def parse_pending_word_request(text: str):
     raw = (text or "").strip()
     low = raw.lower()
     if "منشور" not in raw and "post" not in low:
+        return None
+    # «عدل وصف المنشور الأول خليه كبسة لحم» carries the new
+    # caption: that is Gemini's set_caption job, not a search
+    # (day simulation 2027-01-01; the query came out garbled).
+    if any(w in raw for w in ("وصف", "خليه", "خليها", "خله")) \
+            and any(v in low for v in ("عدل", "عدّل", "غير", "غيّر")):
         return None
     for action, verbs in _WORD_ACTIONS:
         for verb in verbs:
