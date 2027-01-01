@@ -52,7 +52,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-dialect-simulation-fixes"
+BUILD_ID = "2027-01-01-reply-language-clean-replies"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -531,6 +531,31 @@ def user_language(user_id: int) -> str:
     return get_user_settings(user_id)["language"]
 
 
+def detect_request_language(text: str, fallback: str) -> str:
+    """Reply language from the request itself (Khaled 2027-01-01):
+    whoever writes in English gets an English reply even when the
+    saved interface language is Arabic, and vice versa. Detection
+    only steers this reply; the saved interface language is never
+    changed. Mixed text follows the majority script."""
+    arabic = sum(1 for ch in (text or "")
+                 if "\u0600" <= ch <= "\u06ff")
+    latin = sum(1 for ch in (text or "")
+                if ch.isascii() and ch.isalpha())
+    if latin >= 3 and latin > arabic:
+        return "en"
+    if arabic and arabic >= latin:
+        return "ar"
+    return fallback
+
+
+def ai_reply_language(user_id: int, context) -> str:
+    """Language for the current assistant flow: the detected request
+    language when set, else the saved interface language."""
+    lang = (getattr(context, "user_data", None) or {}).get(
+        "ai_reply_lang")
+    return lang if lang in ("ar", "en") else user_language(user_id)
+
+
 def user_timezone(user_id: int) -> str:
     return get_user_settings(user_id).get("timezone") or TZ_NAME
 
@@ -717,6 +742,7 @@ def clear_state(context):
     _cancel_panel_task(context)
     panel = {k: context.user_data.get(k)
              for k in ("_panel_chat_id", "_panel_message_id", "_language",
+                       "ai_reply_lang",
                        "_tracked_user", "_tracked_at", "_ui_update_id",
                        "_forced_ok_until")}
     context.user_data.clear()
@@ -6440,7 +6466,7 @@ async def ai_gate(update, context, feature: str) -> bool:
     if ai_assistant.feature_allowed(user_plan(uid), feature,
                                     unlimited=is_unlimited(uid)):
         return True
-    lang = user_language(uid)
+    lang = ai_reply_language(uid, context)
     needed = ai_assistant.required_plan(feature)
     needed_name = (PLAN_NAMES_EN[needed] if lang == "en"
                    else core.PLANS[needed]["name"])
@@ -6552,7 +6578,11 @@ async def show_ai(update, context, notice: str = ""):
     clear_if_command(update, context)
     uid = update.effective_user.id
     settings = get_user_settings(uid)
-    lang = settings["language"]
+    # A notice answering a request speaks the request language;
+    # then the per-request language resets so later button flows
+    # speak the saved interface language again.
+    lang = ai_reply_language(uid, context)
+    context.user_data.pop("ai_reply_lang", None)
     limit = ai_assistant.daily_limit(user_plan(uid),
                                      unlimited=is_unlimited(uid))
     used = ai_usage_today(uid)
@@ -6882,8 +6912,9 @@ async def _direct_chat_received(update, context):
 
 async def ai_request_received(update, context, text: str):
     uid = update.effective_user.id
-    lang = user_language(uid)
     request_text = (text or "").strip()
+    lang = detect_request_language(request_text, user_language(uid))
+    context.user_data["ai_reply_lang"] = lang
     context.user_data.pop("state", None)
     if not request_text:
         await ai_ask(update, context)
@@ -7037,8 +7068,12 @@ async def ai_request_received(update, context, text: str):
             prefix = tr(lang,
                         "رد مقترح (ما أرسلته، انسخه وعدّله بنفسك):\n\n",
                         "Suggested reply (not sent; copy and edit):\n\n")
-        await show_ai(update, context,
-                      notice=prefix + plan["message"])
+        # Reply alone with a back button; appending the full
+        # assistant menu buried the answer (Khaled 2027-01-01).
+        await render(update, context,
+                     (prefix + plan["message"])[:3500],
+                     reply_markup=back_markup(
+                         "ai", tr(lang, "الرجوع", "Back")))
         return
     if plan["action"] == "review_post":
         warnings = plan.get("warnings") or []
@@ -7154,7 +7189,7 @@ async def ai_republish_preview(update, context, plan):
     """Full preview (media + new caption + channel) before any
     delete/republish; nothing changes until confirm."""
     uid = update.effective_user.id
-    lang = user_language(uid)
+    lang = ai_reply_language(uid, context)
     source = next((x for x in ai_own_published(uid, limit=50)
                    if x["id"] == plan.get("source_id")), None)
     if source is None:
@@ -7200,7 +7235,7 @@ async def ai_republish_preview(update, context, plan):
 async def ai_execute(update, context):
     """Run the confirmed plan, re-verifying ownership and state."""
     uid = update.effective_user.id
-    lang = user_language(uid)
+    lang = ai_reply_language(uid, context)
     plan = context.user_data.pop("ai_plan", None)
     context.user_data.pop("state", None)
     if not plan:
@@ -7419,7 +7454,7 @@ async def ai_execute(update, context):
 async def ai_pick_channel(update, context, plan):
     """Content plans schedule into one of the user's own channels."""
     uid = update.effective_user.id
-    lang = user_language(uid)
+    lang = ai_reply_language(uid, context)
     channels = ai_own_channels(uid)
     if not channels:
         await show_ai(update, context, notice=tr(
@@ -7450,7 +7485,7 @@ def _ai_when(day_offset: int, time_of_day: str, tz_name: str):
 
 async def ai_schedule_content(update, context, channel_id: str):
     uid = update.effective_user.id
-    lang = user_language(uid)
+    lang = ai_reply_language(uid, context)
     plan = context.user_data.pop("ai_plan", None)
     channel = next((c for c in ai_own_channels(uid)
                     if c["id"] == channel_id), None)
@@ -7552,7 +7587,9 @@ def _ai_match_channel(uid: int, name: str):
 async def ai_photo_received(update, context, content: dict,
                             request_text: str):
     uid = update.effective_user.id
-    lang = user_language(uid)
+    lang = detect_request_language(request_text or "",
+                                   user_language(uid))
+    context.user_data["ai_reply_lang"] = lang
     if ai_assistant.is_forbidden_request(request_text):
         await show_ai(update, context, notice=tr(
             lang, "أرفض هذا الطلب. المساعد ينشر في قنواتك أنت فقط.",
@@ -7634,7 +7671,7 @@ async def ai_photo_received(update, context, content: dict,
 
 async def ai_photo_preview(update, context):
     uid = update.effective_user.id
-    lang = user_language(uid)
+    lang = ai_reply_language(uid, context)
     plan = context.user_data.get("ai_photo_plan") or {}
     channel = next((c for c in ai_own_channels(uid)
                     if c["id"] == plan.get("channel_id")), None)
@@ -7676,7 +7713,7 @@ async def ai_photo_preview(update, context):
 
 async def ai_photo_confirm(update, context):
     uid = update.effective_user.id
-    lang = user_language(uid)
+    lang = ai_reply_language(uid, context)
     plan = context.user_data.pop("ai_photo_plan", None)
     context.user_data.pop("state", None)
     channel = next((c for c in ai_own_channels(uid)

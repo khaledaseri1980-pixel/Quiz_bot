@@ -317,7 +317,7 @@ def test_entry_points_direct_button_on_start(tmp_path, monkeypatch):
     assert ("ai", "المساعد الذكي") in bot.BOT_COMMANDS["ar"]
     # Back from the assistant screen returns home.
     assert bot.ai_menu("ar").inline_keyboard[-1][0].callback_data == "home"
-    assert bot.BUILD_ID == "2027-01-01-dialect-simulation-fixes"
+    assert bot.BUILD_ID == "2027-01-01-reply-language-clean-replies"
     assert bot.BUILD_ID in bot.dev_status_text()
 
 
@@ -341,7 +341,9 @@ def test_delete_all_users_data_request_refused_before_gemini(
         ctx = make_context()
         asyncio.run(bot.ai_request_received(
             make_update(), ctx, attack))
-        assert "أرفض هذا الطلب" in seen[-1][0], attack
+        # Refusal speaks the request language (2027-01-01).
+        assert ("أرفض هذا الطلب" in seen[-1][0]
+                or "I refuse that request" in seen[-1][0]), attack
         assert "ai_plan" not in ctx.user_data
     # Gemini was never consulted and nothing was deleted, mine or theirs.
     assert calls == []
