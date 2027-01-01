@@ -46,10 +46,15 @@ import pack5_actions
 import word_actions
 import stats_chart
 import stats_flex
+import jabal_actions
 import core
 from store import make_store
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+# Guide channel username (without @), set by Khaled after he
+# creates the channel; the button stays hidden while unset.
+GUIDE_CHANNEL = os.environ.get(
+    "AUTOMATION_GUIDE_CHANNEL", "").strip().lstrip("@")
 OWNER_IDS = {int(x) for x in os.environ.get(
     "AUTOMATION_OWNER_IDS", "").replace(" ", "").split(",") if x.isdigit()}
 TZ_NAME = os.environ.get("AUTOMATION_TZ", core.DEFAULT_TZ)
@@ -60,7 +65,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-stale-audit-fixes"
+BUILD_ID = "2027-01-01-jabal-management-pack"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -341,7 +346,7 @@ BUTTON_TRANSLATIONS_EN = {
     "ابدأ أول منشور": "Start first post", "ابدأ الآن": "Start now",
     "اختر قالبًا للدفعة": "Choose batch template",
     "استخدام في منشور جديد": "Use in a new post",
-    "الأدمن والصلاحيات": "Admins and roles",
+    "الأدمن والصلاحيات": "Admins and ranks",
     "الإحصائيات": "Statistics", "الاشتراك": "Subscription",
     "الاشتراك المدفوع يعفيني": "Paid plan exempts me",
     "الاشتراك والترقية": "Subscription and upgrade",
@@ -931,8 +936,10 @@ def allowed(user_id: int, action: str) -> bool:
     role = user_role(user_id)
     if role in ("owner", "admin"):
         return True  # all features, unlimited
-    if action in ("backup", "restore", "manage_roles"):
+    if action in ("restore", "manage_roles"):
         return False
+    if action == "backup":
+        return core.role_can(role, action)
     if role:
         return core.role_can(role, action)
     # Any Telegram user gets the free plan in their own scoped workspace.
@@ -1012,12 +1019,22 @@ def visible(doc: dict, user_id: int, field: str) -> bool:
 
 
 def channels_for(user_id: int) -> list[dict]:
-    return [c for c in channels() if visible(c, user_id, "added_by")]
+    # One record per channel; staff see the same record with their
+    # rank (Jabal pack, Khaled 2027-01-01).
+    return jabal_actions.accessible_channels(bot_module(), user_id)
 
 
 def posts_for(user_id: int) -> list[dict]:
+    # Own posts, plus the shared schedule of channels where the
+    # user is staff with publisher rank or above.
+    staff_docs = {
+        c["id"] for c in jabal_actions.canonical_channels(
+            bot_module())
+        if jabal_actions.channel_can(
+            bot_module(), c, user_id, "delete_post")}
     return [p for p in _tap_list("posts")
-            if visible(p, user_id, "created_by")]
+            if visible(p, user_id, "created_by")
+            or p.get("channel_doc") in staff_docs]
 
 
 def pending_count(user_id: int) -> int:
@@ -1554,7 +1571,7 @@ async def show_plans(update: Update, context):
         "",
     ]
     if plan == "owner":
-        role_name = "مالك البوت" if user_role(uid) == "owner" else "أدمن"
+        role_name = "المالك" if user_role(uid) == "owner" else "مسؤول البوت"
         lines += ["خطتك الحالية", "", f"{role_name} - كل الميزات بدون حدود.", ""]
     else:
         info = core.plan_limits(plan)
@@ -1649,8 +1666,18 @@ async def show_plan_detail(update: Update, context, plan_key: str):
         for heading, items in copy_en["sections"]:
             lines += ["", heading, ""]
             lines += [f"- {item}" for item in items]
+        lines += ["", "Protection", "", "- " + {
+            "free": "Lock links and banned words in one group, "
+                    "welcome, rules, reports",
+            "basic": "All protection for one group, ad detection "
+                     "with graduated penalties, action log, "
+                     "global ban",
+            "pro": "Several groups, per-group settings, main "
+                   "management across all",
+            "teams": "All protection and management, bigger limits",
+        }[plan_key]]
         if plan == "owner":
-            role_name = "bot owner" if user_role(uid) == "owner" else "admin"
+            role_name = "owner" if user_role(uid) == "owner" else "bot operator"
             lines += ["", f"You are the {role_name}; all features are "
                       "unlimited, so you do not need a subscription."]
         elif plan_key == plan:
@@ -1697,8 +1724,17 @@ async def show_plan_detail(update: Update, context, plan_key: str):
     for heading, items in copy["sections"]:
         lines += ["", heading, ""]
         lines += [f"- {item}" for item in items]
+    lines += ["", "الحماية", "", "- " + {
+        "free": "قفل الروابط والكلمات الممنوعة في مجموعة وحدة، "
+                "ترحيب، قوانين، بلاغات",
+        "basic": "كل الحماية لمجموعة وحدة، كشف إعلانات بعقوبات "
+                 "متدرجة، سجل إجراءات، حظر عام",
+        "pro": "حماية عدة مجموعات وإعدادات لكل مجموعة وإدارة "
+               "رئيسية بإجراء واحد على الكل",
+        "teams": "كل الحماية والإدارة بحدود أكبر",
+    }[plan_key]]
     if plan == "owner":
-        role_name = "مالك البوت" if user_role(uid) == "owner" else "أدمن"
+        role_name = "المالك" if user_role(uid) == "owner" else "مسؤول البوت"
         lines += ["", f"أنت {role_name} وكل الميزات متاحة لك بدون حدود، "
                   "فما تحتاج تشترك."]
     elif plan_key == plan:
@@ -2381,7 +2417,10 @@ async def show_welcome(update, context):
         "2. ارفع نصًا أو صورة أو مقطعًا.\n\n"
         "3. اختر وقت النشر، والبوت يتكفل بالباقي.\n\n"
         "أو اكتب للبوت وش تبي مباشرة، وهو ينفذه لك بعد معاينة "
-        "وتأكيد. وكل المزايا في /features.",
+        "وتأكيد. وكل المزايا في /features.\n\n"
+        "والبوت نشر وحماية معًا: حماية مجموعة النقاش من الروابط "
+        "والإعلانات والكلمات الممنوعة من /protection، وكل حماية "
+        "اختيارية ومطفأة حتى تفعّلها.",
         "Welcome to the Channel Automation Bot\n\n"
         "Prepare your posts once, and the bot publishes them to "
         "your channel at the time you choose.\n\n"
@@ -2390,13 +2429,19 @@ async def show_welcome(update, context):
         "2. Upload text, a photo, or a video.\n\n"
         "3. Choose a publish time, and the bot handles the rest.\n\n"
         "Or just write what you want and the bot does it after "
-        "your preview and confirmation. All features: /features.")
-    await render(update, context, text,
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("ابدأ الآن",
+        "your preview and confirmation. All features: /features.\n\n"
+        "Publishing and protection together: discussion "
+        "protection from links, ads, and banned words in "
+        "/protection, all optional and off until you enable it.")
+    rows = [[InlineKeyboardButton("ابدأ الآن",
                                   callback_data="welcome_start")],
             [InlineKeyboardButton("شرح الاستخدام",
-                                  callback_data="help_guide")]]),
+                                  callback_data="help_guide")]]
+    if GUIDE_CHANNEL:
+        rows.append([InlineKeyboardButton(
+            "قناة الشرح", url=f"https://t.me/{GUIDE_CHANNEL}")])
+    await render(update, context, text,
+        reply_markup=InlineKeyboardMarkup(rows),
         fresh=update.callback_query is None)
 
 # ---------------------------------------------------------------- owner
@@ -2560,7 +2605,13 @@ async def show_owner_dashboard(update, context):
                                   callback_data="owner_codes"),
              InlineKeyboardButton("تصدير البيانات",
                                   callback_data="owner_export_menu")],
-            [InlineKeyboardButton("تحديث", callback_data="owner_dash")],
+            [InlineKeyboardButton("إعلان تحديث",
+                                  callback_data="jb:owner_update"),
+             InlineKeyboardButton("بلاغات الدعم",
+                                  callback_data="jb:owner_tickets")],
+            [InlineKeyboardButton("تحذير أمني للمستخدمين",
+                                  callback_data="jb:owner_security"),
+             InlineKeyboardButton("تحديث", callback_data="owner_dash")],
             [InlineKeyboardButton("الرجوع", callback_data="settings")]]))
 
 
@@ -4575,8 +4626,8 @@ async def show_home(update: Update, context: ContextTypes.DEFAULT_TYPE,
         plan_name = tr(lang, "مالك، كل الميزات بدون حدود",
                        "Owner, all features unlimited")
     elif role == "admin":
-        plan_name = tr(lang, "أدمن، كل الميزات بدون حدود",
-                       "Admin, all features unlimited")
+        plan_name = tr(lang, "مسؤول البوت، كل الميزات بدون حدود",
+                       "Bot operator, all features unlimited")
     else:
         plan_name = (plan_names_en.get(plan, plan) if lang == "en"
                      else core.plan_limits(plan)["name"])
@@ -4645,6 +4696,18 @@ def help_menu(lang: str = "ar",
     updates = updates_url()
     rows = [[InlineKeyboardButton("شرح الاستخدام",
                                   callback_data="help_guide")]]
+    if GUIDE_CHANNEL:
+        rows.append([InlineKeyboardButton(
+            "قناة الشرح", url=f"https://t.me/{GUIDE_CHANNEL}")])
+    rows.append([
+        InlineKeyboardButton("فهرس الشرح", callback_data="jb:index"),
+        InlineKeyboardButton("الدعم والبلاغات",
+                             callback_data="jb:support")])
+    rows.append([
+        InlineKeyboardButton("تحذيرات أمنية",
+                             callback_data="jb:security"),
+        InlineKeyboardButton("آخر تحديث",
+                             callback_data="jb:last_update")])
     rows.append([
         InlineKeyboardButton("تواصل معنا", url=contact) if contact else
         InlineKeyboardButton("تواصل معنا", callback_data="contact"),
@@ -4707,7 +4770,13 @@ PRIVACY_TEXT = (
     "طلبك فقط، والأرقام اللي تسجلها بنفسك (مثل المشاهدات) "
     "تنحفظ مع إحصائياتك.\n"
     "6. تقدر تصدّر بياناتك أو تحذفها من الإعدادات، أو تطلب المساعدة "
-    "من زر «تواصل معنا» في المساعدة.")
+    "من زر «تواصل معنا» في المساعدة.\n"
+    "7. الحماية اختيارية: إذا فعّلتها يقرأ البوت تعليقات مجموعة "
+    "النقاش لحذف المخالف، ويراقب اسم العضو الجديد وبايوه عند "
+    "الدخول لتنبيه الطاقم، ويحفظ سجل إجراءات الطاقم والقائمة "
+    "السوداء وتذاكر الدعم. تلجرام ما يعطي البوت عمر الحساب ولا "
+    "مشاهدات المنشورات. الشكاوى عبر «الدعم والبلاغات» في "
+    "المساعدة وتصل مالك البوت.")
 PRIVACY_TEXT_EN = (
     "Privacy\n\n"
     "1. We store only what the bot needs to work: your account ID "
@@ -4724,7 +4793,13 @@ PRIVACY_TEXT_EN = (
     "record yourself (such as views) are stored with your "
     "statistics.\n"
     "6. You can export or delete your data from Settings, or ask "
-    "for help through Contact us in Help.")
+    "for help through Contact us in Help.\n"
+    "7. Protection is optional: when enabled, the bot reads "
+    "discussion comments to delete violations, watches a new "
+    "member name and bio on join to alert staff, and stores the "
+    "staff action log, blacklist, and support tickets. Telegram "
+    "does not give bots account age or post views. Complaints go "
+    "through Support and reports in Help to the bot owner.")
 
 
 def legal_menu(lang: str = "ar",
@@ -5211,6 +5286,75 @@ FEATURE_CATEGORIES = [
      "A warning before publishing with a continue option, never "
      "a block.\n"
      "Example: a bank lookalike link triggers the warning"),
+    ("protect", "الحماية والإدارة", "Protection and management",
+     "1. رتب طاقم القناة\n"
+     "المالك ومسؤول البوت ونائب النشر وحارس النقاش وناشر ومساعد "
+     "ومتابع، كل رتبة بصلاحياتها على نفس سجل القناة ومجدولاتها، "
+     "والقناة ما تتكرر بسجلين.\n"
+     "مثال: «رتب الطاقم»\n\n"
+     "2. قوانين وترحيب\n"
+     "قوانين قناة جاهزة تنشر وتثبت بعد معاينة، وترحيب تلقائي "
+     "بأعضاء النقاش الجدد.\n"
+     "مثال: «انشر قوانين قناتي»\n\n"
+     "3. حماية مجموعة النقاش\n"
+     "قفل الروابط والتوجيه والوسائط والتعليقات، كلمات ممنوعة، "
+     "سماح ومنع روابط وقنوات محددة، وكشف إعلانات وروابط مشبوهة "
+     "بعقوبات متدرجة تختارها. كلها اختيارية ومطفأة حتى تفعّلها، "
+     "والبوت لازم مشرف في المجموعة.\n"
+     "مثال: «حماية النقاش» أو «امنع رابط example.com»\n\n"
+     "4. بلاغات وحظر عام\n"
+     "بلاغ بالرد على الرسالة المخالفة يصل الطاقم، وحظر حساب من "
+     "كل قنواتك مرة وحدة بعد معاينة.\n"
+     "مثال: رد على الرسالة بكلمة «بلاغ»\n\n"
+     "5. مجموعة تحكم وسجل طاقم\n"
+     "مجموعة خاصة تصلها التنبيهات وسجل إجراءات الطاقم من جدولة "
+     "ونشر وحذف وتغيير رتب، وتتحكم منها.\n"
+     "مثال: «مجموعة التحكم» ثم «سجل الطاقم»\n\n"
+     "6. إدارة رئيسية وكشف وتقييد\n"
+     "إجراء واحد على عدة قنوات، كشف حالة القناة وطاقمها، تقييد "
+     "عضو طاقم مؤقتًا يفك تلقائيًا، وحذف مجدولات شخص دفعة وحدة "
+     "خلال فترة بمعاينة وسلة محذوفات.\n"
+     "مثال: «إدارة رئيسية» أو «كشف القناة»\n\n"
+     "7. مراقبة بروفايل ودعم وفهرس\n"
+     "تنبيه الطاقم إذا اسم العضو الجديد أو بايوه فيه رابط أو "
+     "كلمة ممنوعة، دعم وبلاغات داخل البوت، فهرس شرح، وتحذيرات "
+     "من روابط الاحتيال.\n"
+     "مثال: «فهرس الشرح»",
+     "1. Channel staff ranks\n"
+     "Owner, bot operator, publishing deputy, discussion "
+     "guardian, publisher, assistant and follower, each with "
+     "permissions on the same channel record and schedule; a "
+     "channel is never duplicated.\n"
+     "Example: \"staff ranks\"\n\n"
+     "2. Rules and welcome\n"
+     "Ready channel rules published and pinned after preview, "
+     "and an automatic welcome for new discussion members.\n"
+     "Example: \"publish channel rules\"\n\n"
+     "3. Discussion protection\n"
+     "Lock links, forwards, media and comments, banned words, "
+     "allow/block specific links and channels, ad and "
+     "suspicious-link detection with graduated penalties you "
+     "choose. All optional and off until you enable them; the "
+     "bot must be a group admin.\n"
+     "Example: \"discussion protection\"\n\n"
+     "4. Reports and global ban\n"
+     "Report by replying to the violating message, and ban an "
+     "account from all your channels at once after preview.\n"
+     "Example: reply \"report\" to the message\n\n"
+     "5. Control group and staff log\n"
+     "A private group receiving alerts and the staff action log "
+     "for scheduling, publishing, deletion and rank changes.\n"
+     "Example: \"control group\" then \"staff log\"\n\n"
+     "6. Main management, inspect, restrict\n"
+     "One action across channels, inspect channel and staff, "
+     "temporarily restrict a staff member with auto-lift, and "
+     "bulk-delete one person's scheduled posts in a period.\n"
+     "Example: \"main management\"\n\n"
+     "7. Profile watch, support, index\n"
+     "Alert staff when a new member name or bio carries a link "
+     "or banned word, in-bot support, feature index, and scam "
+     "link warnings.\n"
+     "Example: \"feature index\""),
 ]
 
 
@@ -5436,6 +5580,8 @@ def settings_menu(uid: int, settings: dict) -> InlineKeyboardMarkup:
                               callback_data="settings:export"),
          InlineKeyboardButton("حذف بياناتي",
                               callback_data="settings:delete")],
+        [InlineKeyboardButton("إدارة القناة والحماية",
+                              callback_data="jb:hub")],
         [InlineKeyboardButton("رابط دعوتي",
                               callback_data="invite:settings"),
          InlineKeyboardButton("عملة أسعار الإعلانات",
@@ -5449,7 +5595,7 @@ def settings_menu(uid: int, settings: dict) -> InlineKeyboardMarkup:
     # settings/admin branches with no separate command of their own.
     role = user_role(uid)
     if core.role_can(role, "manage_roles"):
-        rows.append([InlineKeyboardButton("الأدمن والصلاحيات",
+        rows.append([InlineKeyboardButton("المسؤولون والرتب",
                                           callback_data="roles")])
     if core.role_can(role, "backup"):
         # Backup lives inside Settings now, not on the main menu.
@@ -5919,8 +6065,9 @@ async def show_channels(update: Update, context):
 
 
 async def channel_detail(update: Update, context, ch_id: str):
-    ch = store.get("channels", ch_id)
-    if not ch or not visible(ch, update.effective_user.id, "added_by"):
+    ch = jabal_actions.canonical_channel(bot_module(), ch_id)
+    if not ch or jabal_actions.channel_rank(
+            bot_module(), ch, update.effective_user.id) is None:
         await render(update, context, "القناة غير موجودة.",
                      reply_markup=back_markup("channels"))
         return
@@ -5941,6 +6088,16 @@ async def channel_detail(update: Update, context, ch_id: str):
                               callback_data=f"batch_ch:{ch_id}"),
          InlineKeyboardButton("إحصائيات القناة",
                               callback_data=f"ch_stats:{ch_id}")],
+        [InlineKeyboardButton("رتب الطاقم",
+                              callback_data=f"jb:ranks:{ch_id}"),
+         InlineKeyboardButton("حماية النقاش",
+                              callback_data=f"jb:protect:{ch_id}")],
+        [InlineKeyboardButton("قوانين القناة",
+                              callback_data=f"jb:rules:{ch_id}"),
+         InlineKeyboardButton("سجل الطاقم",
+                              callback_data=f"jb:stafflog:{ch_id}")],
+        [InlineKeyboardButton("إعادة فحص الإشرافية",
+                              callback_data=f"jb:recheck:{ch_id}")],
         [InlineKeyboardButton("حذف القناة",
                               callback_data=f"ch_del:{ch_id}")],
         [InlineKeyboardButton("الرجوع", callback_data="channels")],
@@ -5978,6 +6135,15 @@ async def add_channel(update: Update, context, ref: str):
                      reply_markup=back_markup("channels"))
         return
     uid = update.effective_user.id
+    # Security (Khaled 2027-01-01): nobody adds a channel that is
+    # not theirs; verify with Telegram that the adder is a real
+    # channel admin with posting permission.
+    user_ok, user_reason = await jabal_actions.verify_member(
+        bot, chat.id, uid)
+    if not user_ok:
+        await render(update, context, user_reason,
+                     reply_markup=back_markup("channels"))
+        return
     try:
         existing = await _store_list("channels")
     except Exception as exc:
@@ -5990,6 +6156,14 @@ async def add_channel(update: Update, context, ref: str):
                                       callback_data="ch_add")],
                 [InlineKeyboardButton("القائمة الرئيسية",
                                       callback_data="home")]]))
+        return
+    # One channel, one record: a second admin joins as staff by
+    # owner approval, never as a second owner with own schedule.
+    canonical = [c for c in jabal_actions.canonical_channels(
+        bot_module()) if c["chat_id"] == chat.id]
+    if canonical and canonical[0].get("added_by") != uid:
+        await jabal_actions.request_join(bot_module(), update,
+                                         context, canonical[0])
         return
     if any(c.get("chat_id") == chat.id and c.get("added_by") == uid
            for c in existing):
@@ -6046,6 +6220,12 @@ def make_post(channel: dict, content: dict, when: datetime,
     digest = core.content_hash(content.get("type", ""),
                                content.get("file_unique_id", ""),
                                content.get("text", ""), caption)
+    try:
+        jabal_actions.log_staff(
+            bot_module(), channel, created_by, "جدولة",
+            f"جدولة منشور في {channel.get('title')}")
+    except Exception:
+        pass
     return {
         "id": core.new_id("post_"), "channel_id": channel["chat_id"],
         "channel_doc": channel["id"], "channel_title": channel.get("title"),
@@ -7980,6 +8160,9 @@ async def show_stats_by_words(update, context, text: str,
 
 
 async def ai_request_received(update, context, text: str):
+    if await jabal_actions.word_request(bot_module(), update,
+                                        context, text):
+        return
     uid = update.effective_user.id
     request_text = (text or "").strip()
     lang = detect_request_language(request_text, user_language(uid))
@@ -9820,6 +10003,11 @@ async def ai_captions_confirm(update, context):
 def trash_posts(posts: list[dict], user_id: int) -> int:
     now = datetime.now(timezone.utc)
     for post in posts:
+        _ch = store.get("channels", post.get("channel_doc", ""))
+        if _ch:
+            jabal_actions.log_staff(
+                bot_module(), _ch, user_id, "حذف مجدول",
+                f"حذف منشور مجدول من {post.get('channel_title')}")
         store.put("trash", post["id"], {
             **post, "trashed_by": user_id,
             "deleted_at": core.iso(now),
@@ -11945,7 +12133,8 @@ async def show_roles(update: Update, context, notice: str = ""):
     rows.append([InlineKeyboardButton("الرجوع", callback_data="settings")])
     await render(update, context,
         (notice + "\n\n" if notice else "")
-        + "الأدمن والصلاحيات\nowner > admin > editor > viewer\n"
+        + "المسؤولون والرتب\nالمالك > مسؤول البوت > نائب النشر > "
+          "حارس النقاش > ناشر > مساعد > متابع\n"
         "اضغط اسم لحذفه.", reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -12006,6 +12195,8 @@ async def publish_post(app: Application, post: dict) -> bool:
     ch = store.get("channels", post.get("channel_doc", ""))
     if ch and ch.get("paused"):
         return False  # stays pending until resumed
+    if ch and jabal_actions.access_blocked(ch):
+        return False  # adminship revoked: stays pending, no post
     content, caption = word_actions.apply_signature(
         ch, post["content"], post.get("caption") or None)
     markup = buttons_markup(post)
@@ -12097,6 +12288,13 @@ async def publish_post(app: Application, post: dict) -> bool:
         app, post,
         f"تم نشر منشورك في {post.get('channel_title')}.",
         kind="notify_success")
+    if ch:
+        await jabal_actions.log_staff_notify(
+            bot_module(), app.bot, ch, post.get("created_by"),
+            "نشر", f"نشر منشور في {post.get('channel_title')}")
+        await jabal_actions.notify_control(
+            bot_module(), app.bot, ch.get("added_by"),
+            f"تم نشر منشور في {post.get('channel_title')}.")
     # recurring: queue next occurrence
     nxt = core.next_recurrence(core.parse_iso(post["scheduled_at"]),
                                post.get("recurrence"))
@@ -12432,8 +12630,12 @@ async def send_channel_picker(update, context):
                                       callback_data="channels")]]))
 
 
-ROLE_CHOICES = [("admin", "أدمن"), ("editor", "محرر"),
-                ("viewer", "مشاهد")]
+# Rank names are this bot's own, not Jabal's (Khaled 2027-01-01).
+ROLE_CHOICES = [("admin", "مسؤول البوت"),
+                ("manager", "نائب النشر"),
+                ("supervisor", "حارس النقاش"),
+                ("editor", "ناشر"), ("vip", "مساعد"),
+                ("viewer", "متابع")]
 
 
 async def show_role_add(update, context):
@@ -14254,6 +14456,9 @@ async def _on_callback_inner(update: Update,
                                       callback_data="btn:none")],
                 [InlineKeyboardButton("الرجوع لاختيار الأزرار",
                                       callback_data="btn:edit")]]))
+    elif data.startswith("jb:"):
+        await jabal_actions.on_callback(bot_module(), update,
+                                        context, data)
     else:
         # Old button from a previous version: land on the main menu.
         await show_home(update, context)
@@ -14277,6 +14482,8 @@ async def _on_message_inner(update: Update,
     chat_type = getattr(getattr(msg, "chat", None), "type", "private")
     if chat_type in ("group", "supergroup"):
         record_discussion_comment(msg)
+        await jabal_actions.on_group_message(bot_module(), update,
+                                             context)
         return
     if chat_type != "private":
         return
@@ -14330,6 +14537,17 @@ async def _on_message_inner(update: Update,
         return
     state = context.user_data.get("state")
     chat_shared = getattr(msg, "chat_shared", None)
+    if chat_shared is not None and state == "jb_control_pick":
+        context.user_data.pop("state", None)
+        jabal_actions.link_control_group(bot_module(), uid,
+                                         chat_shared.chat_id)
+        await context.bot.send_message(
+            update.effective_chat.id, "تم اختيار المجموعة.",
+            reply_markup=ReplyKeyboardRemove())
+        await jabal_actions.show_control(
+            bot_module(), update, context,
+            notice="ربطت مجموعة التحكم.")
+        return
     if chat_shared is not None:
         await context.bot.send_message(
             update.effective_chat.id, "تم اختيار القناة.",
@@ -14339,6 +14557,10 @@ async def _on_message_inner(update: Update,
     users_shared = getattr(msg, "users_shared", None)
     if users_shared is not None and getattr(users_shared, "users", None):
         shared = users_shared.users[0]
+        if state == "jb_staff_pick":
+            await jabal_actions.staff_person_shared(
+                bot_module(), update, context, shared)
+            return
         role = context.user_data.get("role_choice", "viewer")
         store.put("roles", str(shared.user_id),
                   {"user_id": shared.user_id, "role": role})
@@ -14377,7 +14599,11 @@ async def _on_message_inner(update: Update,
         await add_channel(update, context, ref)
         return
     try:
-        if state == "ai_request":
+        if str(state or "").startswith("jb_"):
+            await jabal_actions.on_state(bot_module(), update,
+                                         context, state,
+                                         msg.text or "")
+        elif state == "ai_request":
             content = extract_content(msg)
             if content and content["type"] == "photo" \
                     and (msg.caption or "").strip():
@@ -14717,6 +14943,7 @@ BOT_COMMANDS = {
         ("plans", "الاشتراك والخطط"),
         ("help", "المساعدة وشرح الاستخدام"),
         ("settings", "الإعدادات"),
+        ("protection", "حماية القناة والنقاش"),
         ("stats", "الإحصائيات"),
         ("log", "سجل النشر"),
         ("terms", "الشروط والأحكام"),
@@ -14730,6 +14957,7 @@ BOT_COMMANDS = {
         ("plans", "Subscription and plans"),
         ("help", "Help and how to use"),
         ("settings", "Settings"),
+        ("protection", "Channel and discussion protection"),
         ("stats", "Statistics"),
         ("log", "Publishing log"),
         ("terms", "Terms and Conditions"),
@@ -14837,6 +15065,8 @@ async def scheduler_loop(app: Application):
                 await views_reminders_check(app)
                 await auto_backup_check(app)
                 purge_expired_trash()
+                await jabal_actions.periodic_checks(
+                    bot_module(), app)
         except Exception as exc:
             print(f"[scheduler] {exc}")
         await asyncio.sleep(30)
@@ -14968,6 +15198,18 @@ def register_handlers(app):
     """All handlers; every BOT_COMMANDS entry has its own handler."""
     app.add_handler(CommandHandler("start", _current_command(cmd_start)))
     app.add_handler(CommandHandler("myid", _current_command(cmd_myid)))
+    app.add_handler(CommandHandler(
+        "protection", _current_command(
+            lambda u, c: jabal_actions.show_protection_home(
+                bot_module(), u, c))))
+    app.add_handler(CommandHandler(
+        "control", _current_command(
+            lambda u, c: jabal_actions.cmd_control(
+                bot_module(), u, c))))
+    app.add_handler(CommandHandler(
+        "report", _current_command(
+            lambda u, c: jabal_actions.cmd_report(
+                bot_module(), u, c))))
     app.add_handler(CommandHandler(
         "features", _current_command(show_features)))
     app.add_handler(CommandHandler("help", _current_command(show_help)))

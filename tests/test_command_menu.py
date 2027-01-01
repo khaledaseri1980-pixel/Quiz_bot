@@ -18,7 +18,8 @@ def callbacks(markup):
 
 
 EXPECTED = ["start", "features", "language", "plans", "help",
-            "settings", "stats", "log", "terms", "privacy", "myid"]
+            "settings", "protection", "stats", "log", "terms",
+            "privacy", "myid"]
 
 
 def test_command_menu_entries_ar_en_no_emoji():
@@ -186,7 +187,7 @@ def test_start_menu_core_only_moved_sections(tmp_path, monkeypatch):
         assert labels(bot.main_menu(role)) == core_labels
     moved = {"المساعدة", "الشروط والخصوصية", "الإعدادات",
              "تغيير اللغة", "سجل النشر", "الإحصائيات",
-             "لوحة المالك", "الأدمن والصلاحيات", "نسخة احتياطية"}
+             "لوحة المالك", "المسؤولون والرتب", "نسخة احتياطية"}
     assert not moved & set(labels(bot.main_menu("owner")))
     # Moved sections remain reachable from their own commands.
     commands = [c.command for c in bot.bot_commands("ar")]
@@ -197,7 +198,7 @@ def test_start_menu_core_only_moved_sections(tmp_path, monkeypatch):
     monkeypatch.setattr(bot, "OWNER_IDS", {owner_id})
     settings = labels(bot.settings_menu(
         owner_id, bot.get_user_settings(owner_id)))
-    for label in ("اللغة", "لوحة المالك", "الأدمن والصلاحيات"):
+    for label in ("اللغة", "لوحة المالك", "المسؤولون والرتب"):
         assert label in settings
     for label in ("المساعدة", "الشروط والخصوصية", "سجل النشر",
                   "الإحصائيات"):

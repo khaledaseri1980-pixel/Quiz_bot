@@ -24,7 +24,11 @@ COLLECTIONS = ("channels", "templates", "posts", "media", "roles", "logs",
                "settings", "subscriptions", "payments", "users",
                "discount_codes", "ai_usage", "addons", "trash",
                "reactions", "comments", "reminders",
-               "conditional_posts", "milestones", "contests")
+               "conditional_posts", "milestones", "contests",
+               "channel_join_requests", "blacklist", "staff_log",
+               "support_tickets", "bot_updates", "staff_tasks",
+               "protection_backups", "protection_strikes",
+               "weekly_checks", "owner_log")
 
 
 class JsonStore:

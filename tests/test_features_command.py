@@ -27,12 +27,13 @@ def test_features_in_command_menu_ar_en():
 def test_features_categories_menu_ar_en():
     keys = [c[0] for c in bot.FEATURE_CATEGORIES]
     assert keys == ["word", "multi", "schedule", "content",
-                    "stats", "plans", "safety"]
+                    "stats", "plans", "safety", "protect"]
     ar_menu = bot.features_menu("ar")
     assert labels(ar_menu) == [
         "النشر بالكلام", "الإدارة", "الأتمتة",
         "الكتابة والمحتوى", "الإحصائيات والتقارير",
-        "الخطط والمكافآت", "الأمان والتحكم", "الرجوع"]
+        "الخطط والمكافآت", "الأمان والتحكم", "الحماية والإدارة",
+        "الرجوع"]
     assert callbacks(ar_menu) == \
         [f"features:{k}" for k in keys] + ["home"]
     en_menu = bot.features_menu("en")

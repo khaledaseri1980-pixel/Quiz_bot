@@ -188,7 +188,7 @@ def test_owner_and_admin_all_features_unlimited(monkeypatch):
     seen = _capture(monkeypatch)
     asyncio.run(bot.show_plans(_update(2), SimpleNamespace(user_data={})))
     text, markup = seen[-1]
-    assert "أدمن - كل الميزات بدون حدود" in text
+    assert "مسؤول البوت - كل الميزات بدون حدود" in text
     assert not any(c.startswith("plan_buy:") for c in _callbacks(markup))
     assert _no_emoji(markup)
 

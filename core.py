@@ -17,20 +17,33 @@ from zoneinfo import ZoneInfo
 
 DEFAULT_TZ = "Asia/Riyadh"
 
-ROLES = ("owner", "admin", "editor", "viewer")
+# Bot ranks (Jabal-inspired, Khaled 2027-01-01). One channel is ONE
+# record: the first adder is its owner in the bot; later adders join
+# as staff with a rank the owner approves. Ranks, strongest first:
+# owner (المالك) > admin (مسؤول البوت) > manager
+# (نائب النشر) > supervisor (حارس النقاش) > editor (ناشر) >
+# vip (مساعد) > viewer (متابع). Names are this bot's own
+# (Khaled 2027-01-01: not Jabal's rank names).
+ROLES = ("owner", "admin", "manager", "supervisor", "editor",
+         "vip", "viewer")
 # action -> minimum role rank allowed
-_ROLE_RANK = {"viewer": 0, "editor": 1, "admin": 2, "owner": 3}
+_ROLE_RANK = {"viewer": 0, "vip": 1, "editor": 2, "supervisor": 3,
+              "manager": 4, "admin": 5, "owner": 6}
 _ACTION_MIN = {
     "view": "viewer",
-    "schedule": "editor",
-    "publish_now": "editor",
+    "schedule": "vip",
+    "publish_now": "vip",
     "manage_media": "editor",
     "manage_templates": "editor",
-    "manage_channels": "admin",
+    "manage_channels": "manager",
     "manage_roles": "owner",
-    "backup": "admin",
+    "backup": "manager",
     "restore": "owner",
     "delete_post": "editor",
+    "moderate": "supervisor",
+    "manage_rules": "supervisor",
+    "control_group": "manager",
+    "manage_blacklist": "manager",
 }
 
 

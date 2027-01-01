@@ -46,9 +46,11 @@ def test_each_command_screen_only_own_branches(tmp_path, monkeypatch):
         bot, "store", store_module.JsonStore(str(tmp_path / "d.json")))
 
     help_menu = bot.help_menu()
-    assert callbacks(help_menu) == [
-        "help_guide", "updates", "home"] or callbacks(help_menu) == [
-        "help_guide", "home"]
+    assert callbacks(help_menu) in (
+        ["help_guide", "jb:index", "jb:support", "jb:security",
+         "jb:last_update", "updates", "home"],
+        ["help_guide", "jb:index", "jb:support", "jb:security",
+         "jb:last_update", "home"])
     assert not {"settings", "language", "legal", "plans", "log",
                 "stats"} & set(callbacks(help_menu))
 
@@ -141,8 +143,10 @@ def test_owner_dashboard_only_owner_export(tmp_path, monkeypatch):
     assert callbacks(captured["markup"]) == [
         "owner_users:0", "owner_plans", "owner_stats",
         "owner_payments:0", "owner_broadcast", "owner_alerts",
-        "owner_codes", "owner_export_menu", "owner_dash", "settings"]
-    for forbidden in ("نسخة احتياطية الآن", "الأدمن والصلاحيات"):
+        "owner_codes", "owner_export_menu", "jb:owner_update",
+        "jb:owner_tickets", "jb:owner_security", "owner_dash",
+        "settings"]
+    for forbidden in ("نسخة احتياطية الآن", "المسؤولون والرتب"):
         assert forbidden not in labels(captured["markup"])
     assert_no_emoji(captured["markup"])
 

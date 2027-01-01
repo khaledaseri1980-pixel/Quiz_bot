@@ -42,16 +42,16 @@ def test_owner_dashboard_in_settings_not_main(tmp_path, monkeypatch):
                         store_module.JsonStore(str(tmp_path / "d.json")))
     for role in ("owner", "admin", None):
         assert "لوحة المالك" not in labels(bot.main_menu(role))
-        assert "الأدمن والصلاحيات" not in labels(bot.main_menu(role))
+        assert "المسؤولون والرتب" not in labels(bot.main_menu(role))
     owner_id = next(iter(bot.OWNER_IDS), 424242)
     monkeypatch.setattr(bot, "OWNER_IDS", {owner_id})
     labs = labels(bot.settings_menu(owner_id,
                                     bot.get_user_settings(owner_id)))
-    assert "لوحة المالك" in labs and "الأدمن والصلاحيات" in labs
+    assert "لوحة المالك" in labs and "المسؤولون والرتب" in labs
     regular = labels(bot.settings_menu(987654,
                                        bot.get_user_settings(987654)))
     assert "لوحة المالك" not in regular
-    assert "الأدمن والصلاحيات" not in regular
+    assert "المسؤولون والرتب" not in regular
 
 def test_rate_limiter_and_fair_limits():
     rl = core.RateLimiter()

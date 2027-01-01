@@ -255,7 +255,9 @@ def test_owner_dashboard_buttons_and_users_pagination(tmp_path,
     assert callbacks(captured["markup"]) == [
         "owner_users:0", "owner_plans", "owner_stats",
         "owner_payments:0", "owner_broadcast", "owner_alerts",
-        "owner_codes", "owner_export_menu", "owner_dash", "settings"]
+        "owner_codes", "owner_export_menu", "jb:owner_update",
+        "jb:owner_tickets", "jb:owner_security", "owner_dash",
+        "settings"]
     assert all(core.strip_emojis(x) == x
                for x in labels(captured["markup"]))
     asyncio.run(bot.show_owner_users(make_update(OWNER), ctx(), page=2))

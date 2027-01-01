@@ -1,0 +1,3612 @@
+"""Jabal-inspired channel management pack (Khaled 2027-01-01,
+«سويها كلها» عن أفكار بوت جبل العشر، مع توضيحين: القناة سجل
+واحد لا يتكرر وأول من يضيفها مالكها في البوت ومن بعده عضو طاقم
+برتبة يوافق عليها المالك؛ ولا أحد يضيف قناة ليست له: لازم يكون
+مشرفًا فعليًا فيها بصلاحية نشر والبوت مشرفًا فيها، ومن أُزيلت
+إشرافيته يفقد التحكم عند الفحص التالي).
+
+Ten features: channel staff ranks, ready channel rules published
+and pinned after preview, a private control group, a global
+blacklist across all the user's channels, suspicious-link comment
+moderation in the discussion group, automatic welcome, owner
+update announcements, in-bot support tickets to the owner, an
+indexed feature guide, and security warnings with a link checker.
+Everything by buttons and by words, Arabic and English, no emojis
+on buttons, preview and confirmation before publishing, banning,
+or deleting. Honest limits are stated on each screen.
+"""
+from __future__ import annotations
+
+import re
+from datetime import datetime, timezone
+from urllib.parse import urlparse
+
+from telegram import (ChatPermissions, InlineKeyboardButton,
+                      InlineKeyboardMarkup,
+                      KeyboardButton, KeyboardButtonRequestChat,
+                      KeyboardButtonRequestUsers, ReplyKeyboardMarkup,
+                      ReplyKeyboardRemove)
+from telegram.error import TelegramError
+
+import core
+
+RANKS = ("manager", "supervisor", "editor", "vip", "viewer")
+# Rank names are this publishing bot's own, not Jabal's
+# (Khaled 2027-01-01: «الرتب غير اساميهم مو تخليها نفس جبل»).
+RANK_LABELS = {
+    "owner": ("المالك", "Owner"),
+    "admin": ("مسؤول البوت", "Bot operator"),
+    "manager": ("نائب النشر", "Publishing deputy"),
+    "supervisor": ("حارس النقاش", "Discussion guardian"),
+    "editor": ("ناشر", "Publisher"), "vip": ("مساعد", "Assistant"),
+    "viewer": ("متابع", "Follower"),
+}
+# Ranks that must be real Telegram admins with posting permission in
+# the channel itself. VIP/viewer are bot-internal ranks the channel
+# owner grants for scheduling/viewing only; they never manage the
+# channel, its staff, or its protection settings.
+TELEGRAM_ADMIN_RANKS = ("owner", "admin", "manager", "supervisor")
+
+
+def rank_label(rank, lang="ar"):
+    ar, en = RANK_LABELS.get(rank, (str(rank), str(rank)))
+    return en if lang == "en" else ar
+
+
+def rank_can(rank, action):
+    return core.role_can(rank, action)
+
+
+def _now():
+    return core.iso(datetime.now(timezone.utc))
+
+
+def _lang(B, uid):
+    return B.user_language(uid)
+
+
+def _t(B, lang, ar, en):
+    return en if lang == "en" else ar
+
+
+def _btn(text, data):
+    return InlineKeyboardButton(core.strip_emojis(text) or text,
+                                callback_data=data)
+
+
+def _back(B, lang, target="jb:hub"):
+    return [_btn(_t(B, lang, "الرجوع", "Back"), target)]
+
+
+# ------------------------------------------------------------ channels
+def canonical_channels(B):
+    """One record per Telegram channel, earliest adder wins.
+
+    Legacy duplicate records (same chat_id added by two people
+    before this rule) collapse to the first record so a channel is
+    never listed, scheduled, or published from two records."""
+    seen, out = set(), []
+    for ch in B.channels():
+        key = ch.get("chat_id")
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(ch)
+    return out
+
+
+def canonical_channel(B, ch_id):
+    ch = B.store.get("channels", ch_id)
+    if not ch:
+        return None
+    for cand in canonical_channels(B):
+        if cand.get("chat_id") == ch.get("chat_id"):
+            return cand
+    return ch
+
+
+def staff_of(ch):
+    return list((ch or {}).get("staff") or [])
+
+
+def staff_rank(ch, uid):
+    for entry in staff_of(ch):
+        if int(entry.get("user_id") or 0) == int(uid):
+            if entry.get("access_ok", True) is False:
+                return None
+            expires = core.parse_iso(entry.get("expires_at"))
+            if expires and expires <= datetime.now(timezone.utc):
+                return None  # temporary permission ended
+            return entry.get("rank") or "viewer"
+    return None
+
+
+def channel_rank(B, ch, uid):
+    """The user's rank on this one channel record, or None."""
+    if not ch:
+        return None
+    if ch.get("added_by") == uid:
+        return "owner"
+    global_role = B.user_role(uid)
+    if global_role in ("owner", "admin"):
+        return global_role
+    return staff_rank(ch, uid)
+
+
+def channel_can(B, ch, uid, action):
+    entry = next((e for e in staff_of(ch)
+                  if int(e.get("user_id") or 0) == int(uid)), None)
+    if entry is not None and staff_restricted(entry) \
+            and action != "view":
+        return False
+    rank = channel_rank(B, ch, uid)
+    if rank is None:
+        return False
+    if rank == "owner":
+        return True
+    return core.role_can(rank, action)
+
+
+def accessible_channels(B, uid):
+    return [c for c in canonical_channels(B)
+            if channel_rank(B, c, uid) is not None]
+
+
+def own_channels(B, uid):
+    return [c for c in canonical_channels(B)
+            if c.get("added_by") == uid]
+
+
+async def verify_member(bot, chat_id, user_id):
+    """(ok, reason): real Telegram admin with posting permission.
+
+    Creator counts. A plain member, an admin without posting
+    permission, or someone Telegram cannot confirm is refused."""
+    try:
+        member = await bot.get_chat_member(chat_id, user_id)
+    except TelegramError as exc:
+        return False, f"تعذر التحقق من إشرافيتك في القناة: {exc}"
+    status = getattr(member, "status", "")
+    if status == "creator":
+        return True, ""
+    if status != "administrator":
+        return False, "أنت مو مشرف في هذي القناة."
+    if getattr(member, "can_post_messages", None) is False:
+        return False, "أنت مشرف لكن بدون صلاحية نشر الرسائل."
+    return True, ""
+
+
+async def verify_bot_member(bot, chat_id):
+    try:
+        bot_id = getattr(bot, "id", None) or (await bot.get_me()).id
+    except TelegramError as exc:
+        return False, f"تعذر التحقق من البوت: {exc}"
+    return await verify_member(bot, chat_id, bot_id)
+
+
+async def recheck_channel_access(B, bot, ch, notify=True):
+    """Re-verify owner (and manager/supervisor staff) still admins.
+
+    Losing Telegram adminship loses bot control at this check: the
+    channel is marked revoked, publishing pauses, and staff who
+    lost adminship are suspended until the owner re-approves them.
+    Returns the updated channel doc."""
+    changed = []
+    ok, _reason = await verify_member(bot, ch["chat_id"],
+                                      ch.get("added_by"))
+    bot_ok, _breason = await verify_bot_member(bot, ch["chat_id"])
+    was_ok = ch.get("owner_access_ok", True)
+    was_bot_ok = ch.get("bot_access_ok", True)
+    ch["owner_access_ok"] = ok
+    ch["bot_access_ok"] = bot_ok
+    ch["access_checked_at"] = _now()
+    staff = staff_of(ch)
+    for entry in staff:
+        if entry.get("rank") in TELEGRAM_ADMIN_RANKS:
+            sok, _ = await verify_member(
+                bot, ch["chat_id"], int(entry.get("user_id") or 0))
+            if entry.get("access_ok", True) and not sok:
+                changed.append(entry)
+            entry["access_ok"] = sok
+    if staff:
+        ch["staff"] = staff
+    B.store.put("channels", ch["id"], ch)
+    if notify and was_ok and not ok:
+        await _send(B, bot, ch.get("added_by"),
+                    f"فقدت التحكم في قناة {ch.get('title')} في البوت: "
+                    "ما عادك مشرفًا فيها بصلاحية نشر، فأوقفت النشر "
+                    "فيها. إذا رجعت مشرفًا افتح القناة في البوت "
+                    "لإعادة الفحص.")
+    if notify and was_bot_ok and not bot_ok:
+        await _send(B, bot, ch.get("added_by"),
+                    f"البوت ما عاد مشرفًا بصلاحية نشر في قناة "
+                    f"{ch.get('title')}، فتوقف النشر فيها حتى ترجعه "
+                    "أدمن بصلاحية نشر.")
+    for entry in changed:
+        await _send(B, bot, ch.get("added_by"),
+                    f"عضو الطاقم {entry.get('user_id')} "
+                    f"({rank_label(entry.get('rank'))}) ما عاد مشرفًا "
+                    f"في قناة {ch.get('title')}، فعُلّقت صلاحيته "
+                    "حتى تعيد اعتماده.")
+    return ch
+
+
+async def recheck_all_access(B, app):
+    for ch in canonical_channels(B):
+        try:
+            await recheck_channel_access(B, app.bot, ch)
+        except Exception as exc:  # never break the scheduler
+            print(f"[jabal] access recheck failed: {exc!r}")
+
+
+async def _send(B, bot, chat_id, text, reply_markup=None):
+    if not chat_id:
+        return None
+    try:
+        if reply_markup is not None:
+            return await bot.send_message(chat_id, text,
+                                          reply_markup=reply_markup)
+        return await bot.send_message(chat_id, text)
+    except TelegramError:
+        return None
+
+
+def access_blocked(ch):
+    return ch.get("owner_access_ok") is False \
+        or ch.get("bot_access_ok") is False
+
+
+# ------------------------------------------------------------- texts
+def ranks_explanation(lang="ar"):
+    if lang == "en":
+        return (
+            "How channel ranks work\n\n"
+            "One Telegram channel is ONE record in the bot, never "
+            "duplicated. The first person who adds it is its owner "
+            "in the bot. If a second channel admin adds the same "
+            "channel, they do not become a second owner: they send "
+            "a join request, and the owner approves them with a "
+            "rank. Everyone then works on the same channel and the "
+            "same scheduled posts, each with their rank's powers, "
+            "so nothing is scheduled twice.\n\n"
+            "Security: nobody can add a channel that is not "
+            "theirs. The adder must be a real Telegram admin of "
+            "the channel with posting permission, and the bot must "
+            "be an admin too. If adminship is removed later, "
+            "control is lost at the next check and publishing "
+            "pauses.\n\n"
+            "Ranks, strongest first:\n"
+            "- Owner: everything, approves staff and "
+            "ranks.\n"
+            "- Publishing deputy: channels, blacklist, control "
+            "group, backup. Must be a real channel admin.\n"
+            "- Discussion guardian: moderation, rules, welcome. "
+            "Must be a real channel admin.\n"
+            "- Publisher: schedule, media, templates, delete "
+            "posts.\n"
+            "- Assistant: schedule and publish own posts only.\n"
+            "- Follower: view only.")
+    return (
+        "كيف تشتغل رتب القناة\n\n"
+        "القناة الوحدة سجل واحد في البوت، ما تتكرر أبدًا. أول من "
+        "يضيفها هو مالكها في البوت. إذا أضافها مشرف ثانٍ في نفس "
+        "القناة ما يصير مالكًا ثانيًا: يرسل طلب انضمام، والمالك "
+        "يوافق عليه برتبة يحددها. بعدها الكل يشتغل على نفس "
+        "القناة ونفس المنشورات المجدولة، كل واحد بصلاحيات رتبته، "
+        "فما تنجدول الأشياء مرتين.\n\n"
+        "الأمان: ما أحد يقدر يضيف قناة ماهي له. لازم يكون مشرفًا "
+        "فعليًا في القناة بصلاحية نشر، والبوت نفسه مشرف فيها. "
+        "وإذا أُزيلت إشرافيته بعدين يفقد التحكم عند الفحص التالي "
+        "ويتوقف النشر.\n\n"
+        "الرتب من الأقوى:\n"
+        "- المالك: كل شيء، ويوافق على الطاقم والرتب.\n"
+        "- نائب النشر: القنوات والقائمة السوداء ومجموعة التحكم "
+        "والنسخة الاحتياطية. لازم مشرف فعلي في القناة.\n"
+        "- حارس النقاش: الحماية والقوانين والترحيب. لازم مشرف "
+        "فعلي في القناة.\n"
+        "- ناشر: جدولة ووسائط وقوالب وحذف منشورات.\n"
+        "- مساعد: يجدول وينشر منشوراته فقط.\n"
+        "- متابع: عرض فقط.")
+
+
+def rules_text(ch, lang="ar"):
+    title = (ch or {}).get("title") or "القناة"
+    custom = (ch or {}).get("rules_text") or ""
+    if custom:
+        return custom
+    if lang == "en":
+        return (f"Rules of {title}\n\n"
+                "1. Respect everyone; no insults or harassment.\n"
+                "2. No spam, ads, or suspicious links.\n"
+                "3. Never share verification codes or passwords; "
+                "admins never ask for them.\n"
+                "4. Stay on the channel topic.\n"
+                "5. Repeated violations may lead to a ban.")
+    return (f"قوانين {title}\n\n"
+            "1. الاحترام للجميع، بدون إساءة أو مضايقة.\n"
+            "2. ممنوع السبام والإعلانات والروابط المشبوهة.\n"
+            "3. لا تشارك رمز التحقق أو كلمة المرور أبدًا، "
+            "والمشرفون ما يطلبونها.\n"
+            "4. خلك في موضوع القناة.\n"
+            "5. تكرار المخالفة قد يؤدي للحظر.")
+
+
+def security_text(lang="ar"):
+    if lang == "en":
+        return (
+            "Security warnings\n\n"
+            "- Links imitating TikTok, Snapchat, Instagram, banks, "
+            "or Telegram that ask for camera access or a code are "
+            "scams. Do not open them and never grant camera access.\n"
+            "- Real support never asks for your verification code, "
+            "password, or bot token. Anyone who asks is a scammer.\n"
+            "- Check the username letter by letter; fake support "
+            "accounts copy names and photos.\n"
+            "- Shortened or lookalike links hide their real "
+            "destination. Use the link checker below before "
+            "opening a link you do not trust.\n"
+            "- If you shared a code, end other sessions from "
+            "Telegram Settings, Devices, immediately.")
+    return (
+        "تحذيرات أمنية\n\n"
+        "- روابط تشبه تيك توك وسناب شات وإنستقرام والبنوك "
+        "وتلجرام وتطلب وصولًا للكاميرا أو رمز تحقق هي احتيال. "
+        "لا تفتحها ولا تمنح وصول الكاميرا أبدًا.\n"
+        "- الدعم الحقيقي ما يطلب رمز التحقق ولا كلمة المرور ولا "
+        "توكن البوت. أي أحد يطلبها محتال.\n"
+        "- تأكد من اسم المستخدم حرفًا حرفًا؛ حسابات الدعم "
+        "المزيفة تنسخ الأسماء والصور.\n"
+        "- الروابط المختصرة أو المشابهة تخفي وجهتها الحقيقية. "
+        "افحص أي رابط ما تثق فيه بزر فحص الرابط تحت قبل فتحه.\n"
+        "- إذا شاركت رمزًا، أنهِ الجلسات الأخرى فورًا من إعدادات "
+        "تلجرام، الأجهزة.")
+
+
+_URL_RE = re.compile(r"(https?://[^\s<>\"']+|www\.[^\s<>\"']+|"
+                     r"t\.me/[A-Za-z0-9_+/]+)", re.I)
+
+
+def extract_urls(text, entities=None):
+    urls = []
+    for ent in entities or []:
+        url = getattr(ent, "url", None)
+        if url:
+            urls.append(url)
+    for match in _URL_RE.findall(text or ""):
+        urls.append(match if "://" in match else "https://" + match)
+    seen, out = set(), []
+    for url in urls:
+        url = url.rstrip(").,،؛")
+        if url.lower() not in seen:
+            seen.add(url.lower())
+            out.append(url)
+    return out
+
+
+def link_verdict(url, lang="ar"):
+    reasons = core.suspicious_link_reasons(url)
+    if not reasons:
+        return _t(None, lang,
+                  "ما لقيت علامات تصيد واضحة في ذا الرابط، لكن ذا "
+                  "مو ضمان أمان كامل. تأكد من النطاق بنفسك قبل "
+                  "إدخال أي بيانات.",
+                  "No clear phishing signs in this link, but that "
+                  "is not a full safety guarantee. Check the domain "
+                  "yourself before entering any data.")
+    head = _t(None, lang, "تحذير: الرابط يبدو مريبًا:",
+              "Warning: this link looks suspicious:")
+    return head + "\n" + "\n".join("- " + r for r in reasons)
+
+
+def parse_ban_target(text):
+    raw = (text or "").strip()
+    if raw.isdigit():
+        return int(raw), ""
+    if raw.startswith("@") and re.fullmatch(r"@[A-Za-z0-9_]{4,}", raw):
+        return None, raw
+    return None, ""
+
+
+def index_text(B, lang="ar"):
+    lines = [_t(B, lang, "فهرس شرح البوت", "Bot feature index"), ""]
+    for _key, ar, en, ar_body, en_body in B.FEATURE_CATEGORIES:
+        lines.append(en if lang == "en" else ar)
+        body = en_body if lang == "en" else ar_body
+        for line in body.splitlines():
+            if re.match(r"^\d+\. ", line):
+                lines.append("- " + line.split(". ", 1)[1])
+        lines.append("")
+    lines.append(_t(B, lang, "الأوامر:", "Commands:"))
+    for command, desc in B.BOT_COMMANDS[lang if lang in ("ar", "en")
+                                        else "ar"]:
+        lines.append(f"/{command} - {desc}")
+    return "\n".join(lines).strip()
+
+
+# ---------------------------------------------------------- staff log
+def log_staff(B, ch, actor_id, action, detail=""):
+    """Record a staff action; mirrored to the control group."""
+    if not ch:
+        return None
+    doc_id = core.new_id("slog_")
+    doc = {"id": doc_id, "channel_doc": ch.get("id"),
+           "chat_id": ch.get("chat_id"),
+           "channel_title": ch.get("title") or "",
+           "actor_id": actor_id, "action": action,
+           "detail": str(detail or "")[:300], "at": _now()}
+    B.store.put("staff_log", doc_id, doc)
+    return doc
+
+
+async def log_staff_notify(B, bot, ch, actor_id, action, detail=""):
+    doc = log_staff(B, ch, actor_id, action, detail)
+    group = control_group_of(B, (ch or {}).get("added_by"))
+    if group and doc:
+        await _send(B, bot, group,
+                    f"سجل الطاقم | {doc['channel_title']}\n"
+                    f"{action} | بواسطة {actor_id}"
+                    + (f"\n{doc['detail']}" if doc["detail"] else ""))
+    return doc
+
+
+def control_group_of(B, uid):
+    if not uid:
+        return None
+    doc = B.store.get("users", str(uid)) or {}
+    return doc.get("control_group_id")
+
+
+async def notify_control(B, bot, uid, text, reply_markup=None):
+    group = control_group_of(B, uid)
+    if group:
+        return await _send(B, bot, group, text, reply_markup)
+    return None
+
+
+# --------------------------------------------------------------- hub
+async def show_hub(B, update, context, notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    rows = [
+        [_btn(_t(B, lang, "رتب الطاقم", "Staff ranks"), "jb:ranks"),
+         _btn(_t(B, lang, "إدارة رئيسية", "Main management"),
+              "jb:multi")],
+        [_btn(_t(B, lang, "قوانين القناة", "Channel rules"),
+              "jb:rules_pick"),
+         _btn(_t(B, lang, "مجموعة التحكم", "Control group"),
+              "jb:control")],
+        [_btn(_t(B, lang, "القائمة السوداء", "Blacklist"),
+              "jb:blacklist"),
+         _btn(_t(B, lang, "حماية النقاش", "Discussion protection"),
+              "jb:protect_pick")],
+        [_btn(_t(B, lang, "سجل إجراءات الطاقم", "Staff action log"),
+              "jb:stafflog_pick"),
+         _btn(_t(B, lang, "فهرس الشرح", "Feature index"), "jb:index")],
+        [_btn(_t(B, lang, "الدعم والبلاغات", "Support and reports"),
+              "jb:support"),
+         _btn(_t(B, lang, "تحذيرات أمنية", "Security warnings"),
+              "jb:security")],
+        [_btn(_t(B, lang, "قسم الحماية", "Protection section"),
+              "jb:protection"),
+         _btn(_t(B, lang, "كشف القناة", "Inspect channel"),
+              "jb:inspect_pick")],
+        [_btn(_t(B, lang, "لوحة الطاقم", "Staff board"),
+              "jb:staff_board"),
+         _btn(_t(B, lang, "الجدول الموحد", "Unified schedule"),
+              "jb:unified")],
+        _back(B, lang, "settings"),
+    ]
+    body = _t(B, lang,
+              "إدارة قناتك وحمايتها: رتب الطاقم، القوانين، مجموعة "
+              "التحكم، القائمة السوداء، حماية مجموعة النقاش، "
+              "سجل الطاقم، والإدارة الرئيسية لعدة قنوات مرة وحدة.",
+              "Manage and protect your channel: staff ranks, "
+              "rules, control group, blacklist, discussion "
+              "protection, staff log, and main management across "
+              "channels at once.")
+    if notice:
+        body = notice + "\n\n" + body
+    await B.render(update, context,
+                   B.styled_text(_t(B, lang, "إدارة القناة والحماية",
+                                    "Channel management and "
+                                    "protection"),
+                                 body, B.get_user_settings(uid)),
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def _channel_picker(B, update, context, purpose, notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    mine = accessible_channels(B, uid)
+    if not mine:
+        await B.render(update, context, _t(
+            B, lang,
+            "ما عندك قنوات بعد. أضف قناة من «القنوات» أولًا، ولازم "
+            "تكون مشرفًا فعليًا فيها بصلاحية نشر والبوت مشرفًا فيها.",
+            "No channels yet. Add one from Channels first; you "
+            "must be a real admin with posting permission and the "
+            "bot must be an admin too."),
+            reply_markup=InlineKeyboardMarkup([_back(B, lang)]))
+        return None
+    if len(mine) == 1:
+        return mine[0]
+    rows = [[_btn(core.strip_emojis(c.get("title") or "قناة")
+                  or "قناة", f"jb:{purpose}:{c['id']}")]
+            for c in mine]
+    rows.append(_back(B, lang))
+    await B.render(update, context,
+                   (notice + "\n\n" if notice else "")
+                   + _t(B, lang, "اختر القناة:", "Pick a channel:"),
+                   reply_markup=InlineKeyboardMarkup(rows))
+    return None
+
+
+async def show_ranks(B, update, context, ch_id=None, notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    if ch_id is None:
+        ch = await _channel_picker(B, update, context, "ranks")
+        if ch is None:
+            return
+        ch_id = ch["id"]
+    ch = canonical_channel(B, ch_id)
+    if not ch or channel_rank(B, ch, uid) is None:
+        await show_hub(B, update, context)
+        return
+    lines = [ranks_explanation(lang), "",
+             _t(B, lang, f"قناة: {ch.get('title')}",
+                f"Channel: {ch.get('title')}"),
+             _t(B, lang,
+                f"المالك في البوت: {ch.get('added_by')}",
+                f"Owner in the bot: {ch.get('added_by')}"),
+             _t(B, lang,
+                f"رتبتك: {rank_label(channel_rank(B, ch, uid), lang)}",
+                f"Your rank: "
+                f"{rank_label(channel_rank(B, ch, uid), lang)}")]
+    rows = []
+    for entry in staff_of(ch):
+        state = "" if entry.get("access_ok", True) else _t(
+            B, lang, " (معلّقة: ما عاد مشرفًا)",
+            " (suspended: no longer an admin)")
+        lines.append(
+            f"- {entry.get('name') or entry.get('user_id')} "
+            f"{entry.get('username') or ''} | "
+            f"{rank_label(entry.get('rank'), lang)}{state}")
+        if channel_can(B, ch, uid, "manage_roles") or \
+                ch.get("added_by") == uid:
+            rows.append([_btn(
+                _t(B, lang,
+                   f"حذف {entry.get('user_id')} من الطاقم",
+                   f"Remove {entry.get('user_id')} from staff"),
+                f"jb:staff_del:{ch['id']}:{entry.get('user_id')}")])
+    # Pending join requests for the owner to approve with a rank.
+    for req in B.store.list("channel_join_requests"):
+        if req.get("channel_doc") == ch["id"] \
+                and req.get("status") == "pending":
+            lines.append(_t(
+                B, lang,
+                f"طلب انضمام معلق: {req.get('name') or ''} "
+                f"({req.get('user_id')})",
+                f"Pending join request: {req.get('name') or ''} "
+                f"({req.get('user_id')})"))
+            if ch.get("added_by") == uid:
+                rows.append([
+                    _btn(_t(B, lang, "موافقة برتبة",
+                            "Approve with rank"),
+                         f"jb:join_rank:{req['id']}"),
+                    _btn(_t(B, lang, "رفض", "Reject"),
+                         f"jb:join_no:{req['id']}")])
+    if ch.get("added_by") == uid:
+        rows.append([_btn(_t(B, lang, "إضافة عضو طاقم",
+                             "Add staff member"),
+                          f"jb:staff_add:{ch['id']}")])
+    rows.append(_back(B, lang))
+    await B.render(update, context,
+                   (notice + "\n\n" if notice else "")
+                   + "\n".join(lines),
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_staff_add(B, update, context, ch_id):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    ch = canonical_channel(B, ch_id)
+    if not ch or ch.get("added_by") != uid:
+        await show_hub(B, update, context)
+        return
+    rows = [[_btn(rank_label(rank, lang),
+                  f"jb:staff_rank:{ch_id}:{rank}")]
+            for rank in RANKS]
+    rows.append(_back(B, lang, f"jb:ranks:{ch_id}"))
+    await B.render(update, context, _t(
+        B, lang,
+        "اختر رتبة عضو الطاقم، وبعدها اختر الشخص من تلجرام. "
+        "نائب النشر وحارس النقاش لازم يكونان مشرفين فعليين في "
+        "القناة بصلاحية نشر، وإلا يُرفضان.",
+        "Pick the staff rank, then pick the person from Telegram. "
+        "Publishing deputy and discussion guardian must be real "
+        "channel admins with posting permission, or they are "
+        "refused."),
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def send_staff_picker(B, update, context, ch_id, rank):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    context.user_data.update({"state": "jb_staff_pick",
+                              "jb_channel": ch_id, "jb_rank": rank})
+    markup = ReplyKeyboardMarkup(
+        [[KeyboardButton(
+            _t(B, lang, "اختر الشخص", "Pick the person"),
+            request_users=KeyboardButtonRequestUsers(
+                request_id=7, user_is_bot=False, max_quantity=1,
+                request_name=True, request_username=True))],
+         [KeyboardButton(_t(B, lang, "إلغاء", "Cancel"))]],
+        resize_keyboard=True, one_time_keyboard=True)
+    await context.bot.send_message(
+        update.effective_chat.id,
+        _t(B, lang,
+           f"اضغط زر «اختر الشخص» واختر من تريد إضافته برتبة "
+           f"{rank_label(rank, lang)}.",
+           f"Tap Pick the person and choose who gets the "
+           f"{rank_label(rank, lang)} rank."),
+        reply_markup=markup)
+
+
+async def staff_person_shared(B, update, context, shared):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    ch_id = context.user_data.pop("jb_channel", "")
+    rank = context.user_data.pop("jb_rank", "viewer")
+    context.user_data.pop("state", None)
+    ch = canonical_channel(B, ch_id)
+    await context.bot.send_message(
+        update.effective_chat.id,
+        _t(B, lang, "تم اختيار الشخص.", "Person picked."),
+        reply_markup=ReplyKeyboardRemove())
+    if not ch or ch.get("added_by") != uid:
+        await show_hub(B, update, context)
+        return
+    target = int(shared.user_id)
+    if target == uid:
+        await show_ranks(B, update, context, ch["id"], notice=_t(
+            B, lang, "أنت المالك أصلًا.", "You are already the owner."))
+        return
+    if rank in TELEGRAM_ADMIN_RANKS:
+        ok, reason = await verify_member(context.bot, ch["chat_id"],
+                                         target)
+        if not ok:
+            await show_ranks(B, update, context, ch["id"], notice=_t(
+                B, lang,
+                f"رفضت الإضافة: {reason} رتبة "
+                f"{rank_label(rank, lang)} تحتاج مشرفًا فعليًا "
+                "بصلاحية نشر.",
+                "Refused: this rank needs a real channel admin "
+                "with posting permission."))
+            return
+    staff = [e for e in staff_of(ch)
+             if int(e.get("user_id") or 0) != target]
+    staff.append({
+        "user_id": target, "rank": rank,
+        "name": (getattr(shared, "first_name", "") or "")[:80],
+        "username": ("@" + shared.username
+                     if getattr(shared, "username", None) else ""),
+        "access_ok": True, "added_at": _now()})
+    ch["staff"] = staff
+    B.store.put("channels", ch["id"], ch)
+    await log_staff_notify(B, context.bot, ch, uid, "تغيير رتبة",
+                           f"{target} صار {rank_label(rank)}")
+    await _send(B, context.bot, target, _t(
+        B, lang,
+        f"صرت {rank_label(rank)} في قناة {ch.get('title')} في "
+        "البوت. افتح البوت واشتغل على نفس القناة ونفس مجدولاتها "
+        "حسب رتبتك.",
+        f"You are now {rank_label(rank, 'en')} on "
+        f"{ch.get('title')} in the bot."))
+    await show_ranks(B, update, context, ch["id"], notice=_t(
+        B, lang,
+        f"أضفت {target} برتبة {rank_label(rank, lang)}.",
+        f"Added {target} as {rank_label(rank, lang)}."))
+
+
+async def request_join(B, update, context, ch):
+    """Second admin adds an already-owned channel: join request."""
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    if staff_rank(ch, uid):
+        await B.render(update, context, _t(
+            B, lang,
+            f"أنت أصلًا عضو طاقم في {ch.get('title')} برتبة "
+            f"{rank_label(staff_rank(ch, uid), lang)}، وتشتغل على "
+            "نفس سجل القناة ومجدولاتها.",
+            f"You are already staff on {ch.get('title')} as "
+            f"{rank_label(staff_rank(ch, uid), lang)}, on the same "
+            "channel record and schedule."),
+            reply_markup=InlineKeyboardMarkup([_back(B, lang, "home")]))
+        return
+    req_id = f"{ch['id']}_{uid}"
+    existing = B.store.get("channel_join_requests", req_id)
+    if not existing or existing.get("status") != "pending":
+        user = update.effective_user
+        B.store.put("channel_join_requests", req_id, {
+            "id": req_id, "channel_doc": ch["id"],
+            "chat_id": ch.get("chat_id"), "user_id": uid,
+            "name": (getattr(user, "first_name", "") or "")[:80],
+            "username": ("@" + user.username
+                         if getattr(user, "username", None) else ""),
+            "status": "pending", "at": _now()})
+        rows = [[_btn("موافقة برتبة", f"jb:join_rank:{req_id}"),
+                 _btn("رفض", f"jb:join_no:{req_id}")]]
+        await _send(
+            B, context.bot, ch.get("added_by"),
+            f"طلب انضمام لطاقم قناة {ch.get('title')}: "
+            f"{getattr(user, 'first_name', '')} ({uid}) أضاف القناة "
+            "وهو مشرف فيها، لكنها مسجلة عندك أنت المالك في البوت، "
+            "فما صار مالكًا ثانيًا. وافق عليه برتبة تحددها أو "
+            "ارفصه.",
+            InlineKeyboardMarkup(rows))
+    await B.render(update, context, _t(
+        B, lang,
+        f"قناة {ch.get('title')} مسجلة في البوت عند مالكها، فما "
+        "أنشأت لك سجلًا ثانيًا ولا مجدولات منفصلة. أرسلت طلب "
+        "انضمام للمالك، وإذا وافق عليك برتبة تشتغل على نفس "
+        "القناة ونفس مجدولاتها حسب رتبتك.",
+        f"{ch.get('title')} is already registered to its owner "
+        "in the bot, so no second record or separate schedule "
+        "was created. A join request was sent to the owner; if "
+        "approved with a rank, you work on the same channel and "
+        "schedule."),
+        reply_markup=InlineKeyboardMarkup([_back(B, lang, "home")]))
+
+
+async def approve_join(B, update, context, req_id, rank):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    req = B.store.get("channel_join_requests", req_id)
+    if not req or req.get("status") != "pending":
+        await show_hub(B, update, context)
+        return
+    ch = canonical_channel(B, req.get("channel_doc"))
+    if not ch or ch.get("added_by") != uid:
+        await B.deny(update, context)
+        return
+    target = int(req["user_id"])
+    if rank in TELEGRAM_ADMIN_RANKS:
+        ok, reason = await verify_member(context.bot, ch["chat_id"],
+                                         target)
+        if not ok:
+            await show_ranks(B, update, context, ch["id"], notice=_t(
+                B, lang, f"ما وافقت: {reason}",
+                "Not approved: not a real channel admin with "
+                "posting permission."))
+            return
+    staff = [e for e in staff_of(ch)
+             if int(e.get("user_id") or 0) != target]
+    staff.append({"user_id": target, "rank": rank,
+                  "name": req.get("name") or "",
+                  "username": req.get("username") or "",
+                  "access_ok": True, "added_at": _now()})
+    ch["staff"] = staff
+    B.store.put("channels", ch["id"], ch)
+    req["status"] = "approved"
+    req["rank"] = rank
+    B.store.put("channel_join_requests", req_id, req)
+    await log_staff_notify(B, context.bot, ch, uid, "تغيير رتبة",
+                           f"{target} صار {rank_label(rank)}")
+    await _send(B, context.bot, target, _t(
+        B, lang,
+        f"وافق مالك قناة {ch.get('title')} على انضمامك برتبة "
+        f"{rank_label(rank, lang)}. تشتغل على نفس القناة ونفس "
+        "مجدولاتها حسب رتبتك.",
+        f"Approved as {rank_label(rank, 'en')} on "
+        f"{ch.get('title')}."))
+    await show_ranks(B, update, context, ch["id"], notice=_t(
+        B, lang, f"وافقت على {target} برتبة {rank_label(rank, lang)}.",
+        f"Approved {target} as {rank_label(rank, lang)}."))
+
+
+# -------------------------------------------------------------- rules
+async def show_rules(B, update, context, ch_id=None, notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    if ch_id is None:
+        ch = await _channel_picker(B, update, context, "rules")
+        if ch is None:
+            return
+        ch_id = ch["id"]
+    ch = canonical_channel(B, ch_id)
+    if not ch or not channel_can(B, ch, uid, "manage_rules"):
+        await show_hub(B, update, context, notice=_t(
+            B, lang,
+            "نشر القوانين يحتاج رتبة حارس نقاش وفوق على القناة.",
+            "Publishing rules needs discussion guardian rank or "
+            "above on the channel."))
+        return
+    text = rules_text(ch, lang)
+    rows = [[_btn(_t(B, lang, "انشر وثبّت القوانين",
+                     "Publish and pin rules"),
+                  f"jb:rules_do:{ch['id']}")],
+            [_btn(_t(B, lang, "تعديل نص القوانين",
+                     "Edit rules text"),
+                  f"jb:rules_edit:{ch['id']}")],
+            _back(B, lang)]
+    await B.render(update, context,
+                   (notice + "\n\n" if notice else "")
+                   + _t(B, lang, "معاينة قوانين القناة قبل النشر:",
+                        "Preview channel rules before publishing:")
+                   + "\n\n" + text,
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def publish_rules(B, update, context, ch_id):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    ch = canonical_channel(B, ch_id)
+    if not ch or not channel_can(B, ch, uid, "manage_rules"):
+        await show_hub(B, update, context)
+        return
+    if access_blocked(ch):
+        await show_rules(B, update, context, ch_id, notice=_t(
+            B, lang,
+            "النشر موقوف: الإشرافية غير مؤكدة. تأكد أنك والبوت "
+            "مشرفان بصلاحية نشر ثم أعد الفحص من صفحة القناة.",
+            "Publishing is paused: adminship is not confirmed."))
+        return
+    try:
+        msg = await context.bot.send_message(
+            ch["chat_id"], rules_text(ch, lang))
+        pinned = True
+        try:
+            await context.bot.pin_chat_message(
+                ch["chat_id"], msg.message_id)
+        except TelegramError:
+            pinned = False
+    except TelegramError as exc:
+        await show_rules(B, update, context, ch_id, notice=_t(
+            B, lang, f"ما قدرت أنشر القوانين: {exc}",
+            f"Could not publish rules: {exc}"))
+        return
+    ch["rules_message_id"] = msg.message_id
+    B.store.put("channels", ch["id"], ch)
+    await log_staff_notify(B, context.bot, ch, uid, "نشر قوانين",
+                           "نشر وثبّت قوانين القناة" if pinned
+                           else "نشر القوانين بدون تثبيت")
+    await show_rules(B, update, context, ch_id, notice=_t(
+        B, lang,
+        "نشرت القوانين وثبّتها في القناة." if pinned else
+        "نشرت القوانين، لكن التثبيت فشل: البوت يحتاج صلاحية "
+        "تثبيت الرسائل في القناة.",
+        "Rules published and pinned." if pinned else
+        "Rules published, but pinning failed: the bot needs pin "
+        "permission in the channel."))
+
+
+# ------------------------------------------------------- control group
+async def show_control(B, update, context, notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    group = control_group_of(B, uid)
+    rows = [[_btn(_t(B, lang, "اختر مجموعة التحكم",
+                     "Pick control group"), "jb:control_pick")]]
+    if group:
+        rows.append([_btn(_t(B, lang, "إلغاء ربط المجموعة",
+                             "Unlink group"), "jb:control_unlink")])
+    rows.append(_back(B, lang))
+    body = _t(
+        B, lang,
+        "مجموعة التحكم مجموعة خاصة تصلها تنبيهات البوت وسجل "
+        "إجراءات الطاقم وبلاغات النقاش، وتتحكم منها بأوامر مثل: "
+        "إحصائيات، المجدولة، أوقف النشر تأكيد، استأنف النشر.\n\n"
+        "الربط: أضف البوت في مجموعة خاصة، ثم اخترها بالزر تحت، "
+        "أو أرسل /control داخل المجموعة نفسها.\n"
+        "حدّها: من في المجموعة يشوف التنبيهات، فخلّها خاصة "
+        "بالطاقم فقط.",
+        "The control group is a private group that receives bot "
+        "alerts, the staff action log, and discussion reports; "
+        "control from it with commands like: stats, scheduled, "
+        "pause publishing confirm, resume publishing.\n\n"
+        "Link it: add the bot to a private group, pick it below, "
+        "or send /control inside the group. Keep it staff-only: "
+        "members see the alerts.")
+    if group:
+        body += "\n\n" + _t(B, lang, f"المجموعة المرتبطة: {group}",
+                           f"Linked group: {group}")
+    await B.render(update, context,
+                   (notice + "\n\n" if notice else "") + body,
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def send_control_picker(B, update, context):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    context.user_data["state"] = "jb_control_pick"
+    markup = ReplyKeyboardMarkup(
+        [[KeyboardButton(
+            _t(B, lang, "اختر مجموعة التحكم", "Pick control group"),
+            request_chat=KeyboardButtonRequestChat(
+                request_id=8, chat_is_channel=False,
+                chat_is_forum=False, bot_is_member=True))],
+         [KeyboardButton(_t(B, lang, "إلغاء", "Cancel"))]],
+        resize_keyboard=True, one_time_keyboard=True)
+    await context.bot.send_message(
+        update.effective_chat.id,
+        _t(B, lang,
+           "اضغط الزر واختر مجموعة خاصة البوت عضو فيها.",
+           "Tap the button and pick a private group the bot is in."),
+        reply_markup=markup)
+
+
+def link_control_group(B, uid, group_id):
+    doc = B.store.get("users", str(uid)) or {
+        "id": str(uid), "user_id": uid}
+    doc["control_group_id"] = group_id
+    B.store.put("users", str(uid), doc)
+    return doc
+
+
+# ---------------------------------------------------------- blacklist
+def blacklist_entries(B, uid):
+    return [d for d in B.store.list("blacklist")
+            if d.get("owner_id") == uid]
+
+
+def is_blacklisted(B, owner_id, target_id, username=""):
+    for entry in blacklist_entries(B, owner_id):
+        if target_id and int(entry.get("target_id") or 0) == int(
+                target_id):
+            return True
+        if username and (entry.get("username") or "").lower() == \
+                username.lower():
+            return True
+    return False
+
+
+async def show_blacklist(B, update, context, notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    entries = blacklist_entries(B, uid)
+    lines = [_t(B, lang,
+                "القائمة السوداء: حساب تحظره مرة وحدة فيُحظر من كل "
+                "قنواتك ومجموعات نقاشها، وتُحذف تعليقاته إذا وصلت "
+                "البوت. الحظر يحتاج البوت مشرفًا بصلاحية حظر في كل "
+                "قناة ومجموعة، والنتيجة تظهر لكل قناة على حدة.",
+                "Blacklist: ban an account once and it is banned "
+                "from all your channels and discussion groups; its "
+                "comments are deleted when they reach the bot. The "
+                "bot needs ban permission in each channel/group, "
+                "and results are shown per channel.")]
+    rows = []
+    for entry in entries:
+        label = entry.get("username") or entry.get("target_id")
+        lines.append(f"- {label}")
+        rows.append([_btn(_t(B, lang, f"رفع الحظر عن {label}",
+                             f"Unban {label}"),
+                          f"jb:unban:{entry['id']}")])
+    rows.append([_btn(_t(B, lang, "حظر حساب من كل قنواتي",
+                         "Ban an account from all my channels"),
+                      "jb:ban_add")])
+    rows.append(_back(B, lang))
+    await B.render(update, context,
+                   (notice + "\n\n" if notice else "")
+                   + "\n".join(lines),
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def ban_preview(B, update, context, target_id, username=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    context.user_data["jb_ban_target"] = {
+        "target_id": target_id, "username": username}
+    mine = own_channels(B, uid)
+    names = "، ".join(c.get("title") or "" for c in mine) or _t(
+        B, lang, "لا قنوات", "no channels")
+    label = username or target_id
+    rows = [[_btn(_t(B, lang, "تأكيد الحظر العام",
+                     "Confirm global ban"), "jb:ban_do")],
+            _back(B, lang, "jb:blacklist")]
+    await B.render(update, context, _t(
+        B, lang,
+        f"معاينة حظر عام: {label}\nسيُحظر من قنواتك: {names}\n"
+        "ومن مجموعات نقاشها المرتبطة إن عرفها البوت. إذا كان "
+        "الحساب باليوزر فقط بدون رقم، ينحفظ في القائمة وتُحذف "
+        "تعليقاته، والحظر الفعلي يحتاج رقمه.",
+        f"Global ban preview: {label}\nBanned from your "
+        f"channels: {names} and their linked discussion groups. "
+        "Username-only entries are stored and their comments "
+        "deleted; an actual ban needs the numeric ID."),
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def do_global_ban(B, update, context, target_id=None,
+                        username=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    if target_id is None and not username:
+        pending = context.user_data.pop("jb_ban_target", {}) or {}
+        target_id = pending.get("target_id")
+        username = pending.get("username") or ""
+    if not target_id and not username:
+        await show_blacklist(B, update, context)
+        return []
+    entry_id = f"{uid}_{target_id or username.lstrip('@').lower()}"
+    B.store.put("blacklist", entry_id, {
+        "id": entry_id, "owner_id": uid, "target_id": target_id,
+        "username": username, "at": _now()})
+    results = []
+    if target_id:
+        for ch in own_channels(B, uid):
+            chats = [ch["chat_id"]]
+            if ch.get("discussion_group_id"):
+                chats.append(ch["discussion_group_id"])
+            for chat_id in chats:
+                try:
+                    await context.bot.ban_chat_member(
+                        chat_id, int(target_id))
+                    results.append((ch.get("title"), chat_id, True, ""))
+                except TelegramError as exc:
+                    results.append((ch.get("title"), chat_id, False,
+                                    str(exc)[:120]))
+            await log_staff_notify(
+                B, context.bot, ch, uid, "حظر عام",
+                f"حظر {username or target_id} من كل القنوات")
+    lines = [_t(B, lang, f"أضفت {username or target_id} للقائمة "
+                "السوداء.", f"Added {username or target_id} to the "
+                "blacklist.")]
+    for title, chat_id, ok, err in results:
+        lines.append(f"- {title} ({chat_id}): "
+                     + (_t(B, lang, "انحظر", "banned") if ok
+                        else _t(B, lang, f"فشل: {err}",
+                                f"failed: {err}")))
+    if not target_id:
+        lines.append(_t(
+            B, lang,
+            "بدون رقم حساب ما يقدر البوت يحظر فعليًا؛ تعليقاته "
+            "تُحذف إذا وصلت مجموعة النقاش.",
+            "Without a numeric ID the bot cannot actually ban; "
+            "comments are deleted when they reach the discussion."))
+    await show_blacklist(B, update, context, notice="\n".join(lines))
+    return results
+
+
+async def do_unban(B, update, context, entry_id):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    entry = B.store.get("blacklist", entry_id)
+    if not entry or entry.get("owner_id") != uid:
+        await show_blacklist(B, update, context)
+        return
+    B.store.delete("blacklist", entry_id)
+    if entry.get("target_id"):
+        for ch in own_channels(B, uid):
+            chats = [ch["chat_id"]]
+            if ch.get("discussion_group_id"):
+                chats.append(ch["discussion_group_id"])
+            for chat_id in chats:
+                try:
+                    await context.bot.unban_chat_member(
+                        chat_id, int(entry["target_id"]),
+                        only_if_banned=True)
+                except TelegramError:
+                    pass
+    await show_blacklist(B, update, context, notice=_t(
+        B, lang, "رفعت الحظر وحذفته من القائمة السوداء.",
+        "Unbanned and removed from the blacklist."))
+
+
+# ------------------------------------------------- discussion protect
+LIST_FIELDS = {
+    "link_allow": ("روابط مسموحة", "Allowed links"),
+    "link_block": ("روابط ممنوعة", "Blocked links"),
+    "forward_allow": ("قنوات إعادة توجيه مسموحة",
+                      "Allowed forward sources"),
+    "forward_block": ("قنوات إعادة توجيه ممنوعة",
+                      "Blocked forward sources"),
+}
+
+
+def _norm_entry(value):
+    raw = (value or "").strip().lower()
+    raw = re.sub(r"^https?://", "", raw)
+    raw = raw.split("/")[0] if "." in raw.split("/")[0] \
+        and not raw.startswith("@") else raw
+    return raw.rstrip("/")
+
+
+def _entry_matches(entry, url):
+    entry = _norm_entry(entry)
+    host = (urlparse(url).hostname or "").lower()
+    return bool(entry) and (entry == host
+                            or entry == _norm_entry(url)
+                            or host.endswith("." + entry)
+                            or entry in url.lower())
+
+
+def moderation_verdict(B, ch, msg):
+    """(delete, reason) for a discussion-group message."""
+    if not ch:
+        return False, ""
+    author = getattr(msg, "from_user", None)
+    username = ("@" + author.username
+                if author is not None
+                and getattr(author, "username", None) else "")
+    if author is not None and is_blacklisted(
+            B, ch.get("added_by"), getattr(author, "id", None),
+            username):
+        return True, "blacklist"
+    origin = getattr(msg, "forward_origin", None)
+    origin_chat = getattr(origin, "chat", None) \
+        or getattr(msg, "forward_from_chat", None)
+    if origin_chat is not None:
+        source_id = str(getattr(origin_chat, "id", "") or "")
+        source_user = ("@" + origin_chat.username
+                       if getattr(origin_chat, "username", None)
+                       else "")
+        source_title = (getattr(origin_chat, "title", "") or "")
+        def _hit(entries):
+            return any(e and e.lower() in (
+                source_id.lower(), source_user.lower(),
+                source_title.lower()) for e in entries or [])
+        if _hit(ch.get("forward_block")):
+            return True, "forward_block"
+        if ch.get("forward_strict") and not _hit(
+                ch.get("forward_allow")):
+            return True, "forward_not_allowed"
+    text = getattr(msg, "text", None) or getattr(msg, "caption", "") \
+        or ""
+    is_staff = author is not None and channel_rank(
+        B, ch, getattr(author, "id", 0)) is not None
+    if not is_staff:
+        if ch.get("lock_comments"):
+            return True, "lock_comments"
+        if ch.get("lock_media") and any(
+                getattr(msg, kind, None) for kind in (
+                    "photo", "video", "animation", "document",
+                    "sticker", "voice", "video_note")):
+            return True, "lock_media"
+        if ch.get("lock_forwards") and (
+                getattr(msg, "forward_origin", None) is not None
+                or getattr(msg, "forward_from_chat", None)
+                is not None):
+            return True, "lock_forwards"
+        low_text = text.lower()
+        for word in ch.get("banned_words") or []:
+            if word and word.lower() in low_text:
+                return True, "banned_word"
+        for competitor in ch.get("competitor_usernames") or []:
+            if competitor and competitor.lower() in low_text:
+                return True, "competitor"
+        if ch.get("ad_detection") and re.search(
+                r"(اشترك|خصم|عرض خاص|رابط التسجيل|subscribe|"
+                r"discount|promo)", low_text) and (
+                extract_urls(text) or "@" in text):
+            return True, "advertisement"
+    entities = list(getattr(msg, "entities", None) or []) + list(
+        getattr(msg, "caption_entities", None) or [])
+    for url in extract_urls(text, entities):
+        if any(_entry_matches(e, url)
+               for e in ch.get("link_block") or []):
+            return True, "link_block"
+        if any(_entry_matches(e, url)
+               for e in ch.get("link_allow") or []):
+            continue
+        own = (ch.get("username") or "").lstrip("@").lower()
+        if own and url.lower().rstrip("/").endswith(
+                "t.me/" + own):
+            continue
+        if ch.get("lock_links"):
+            return True, "lock_links"
+        if ch.get("moderation_links") and \
+                core.suspicious_link_reasons(url):
+            return True, "suspicious_link"
+        if ch.get("link_strict"):
+            return True, "link_not_allowed"
+    return False, ""
+
+
+async def show_protect(B, update, context, ch_id=None, notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    if ch_id is None:
+        ch = await _channel_picker(B, update, context, "protect")
+        if ch is None:
+            return
+        ch_id = ch["id"]
+    ch = canonical_channel(B, ch_id)
+    if not ch or not channel_can(B, ch, uid, "moderate"):
+        await show_hub(B, update, context, notice=_t(
+            B, lang,
+            "حماية النقاش تحتاج رتبة حارس نقاش وفوق.",
+            "Discussion protection needs discussion guardian "
+            "rank or above."))
+        return
+    def state(key):
+        return _t(B, lang, "مفعّل", "On") if ch.get(key) else _t(
+            B, lang, "معطّل", "Off")
+    lines = [
+        _t(B, lang, f"حماية نقاش {ch.get('title')}",
+           f"Discussion protection: {ch.get('title')}"),
+        _t(B, lang,
+           "لازم البوت يكون مشرفًا في مجموعة النقاش المرتبطة "
+           "بالقناة عشان تصله التعليقات ويقدر يحذف. التعليقات "
+           "قبل تفعيل الحماية ما تنحذف، والرابط النظيف الشكل "
+           "قد يمر، والرابط السليم المريب الشكل قد ينحذف إذا "
+           "فعّلت حذف المشبوه. القائمة المسموحة تستثني روابطها، "
+           "والممنوعة تنحذف دائمًا.",
+           "The bot must be an admin in the linked discussion "
+           "group to receive and delete comments. Older comments "
+           "are not deleted, clean-looking scams may pass, and a "
+           "legitimate odd-looking link may be deleted if "
+           "suspicious deletion is on. Allowed entries are "
+           "exempt; blocked entries are always deleted."),
+        _t(B, lang,
+           f"مجموعة النقاش المعروفة: "
+           f"{ch.get('discussion_group_id') or 'ما عرفها البوت بعد'}",
+           f"Known discussion group: "
+           f"{ch.get('discussion_group_id') or 'not seen yet'}"),
+        _t(B, lang,
+           f"حذف الروابط المشبوهة: {state('moderation_links')}",
+           f"Delete suspicious links: {state('moderation_links')}"),
+        _t(B, lang,
+           f"الترحيب التلقائي: {state('welcome_enabled')}",
+           f"Automatic welcome: {state('welcome_enabled')}"),
+        _t(B, lang,
+           f"تعليقات انحذفت بالحماية: "
+           f"{int(ch.get('moderated_count') or 0)}",
+           f"Comments deleted by protection: "
+           f"{int(ch.get('moderated_count') or 0)}"),
+    ]
+    for field, (ar, en) in LIST_FIELDS.items():
+        entries = ch.get(field) or []
+        lines.append(f"{en if lang == 'en' else ar}: "
+                     + (", ".join(entries) if entries
+                        else _t(B, lang, "فاضية", "empty")))
+    rows = [
+        [_btn(_t(B, lang, "حذف المشبوه: ", "Suspicious deletion: ")
+              + state("moderation_links"),
+              f"jb:protect_toggle:{ch['id']}:moderation_links"),
+         _btn(_t(B, lang, "الترحيب: ", "Welcome: ")
+              + state("welcome_enabled"),
+              f"jb:protect_toggle:{ch['id']}:welcome_enabled")],
+        [_btn(_t(B, lang, "روابط مسموحة", "Allowed links"),
+              f"jb:list:{ch['id']}:link_allow"),
+         _btn(_t(B, lang, "روابط ممنوعة", "Blocked links"),
+              f"jb:list:{ch['id']}:link_block")],
+        [_btn(_t(B, lang, "إعادة توجيه مسموحة",
+                 "Allowed forwards"),
+              f"jb:list:{ch['id']}:forward_allow"),
+         _btn(_t(B, lang, "إعادة توجيه ممنوعة",
+                 "Blocked forwards"),
+              f"jb:list:{ch['id']}:forward_block")],
+        [_btn(_t(B, lang, "نص الترحيب", "Welcome text"),
+              f"jb:welcome_edit:{ch['id']}"),
+         _btn(_t(B, lang, "معاينة الترحيب", "Preview welcome"),
+              f"jb:welcome_preview:{ch['id']}")],
+        [_btn(_t(B, lang, "قفل الروابط: ", "Lock links: ")
+              + state("lock_links"),
+              f"jb:protect_toggle:{ch['id']}:lock_links"),
+         _btn(_t(B, lang, "قفل التوجيه: ", "Lock forwards: ")
+              + state("lock_forwards"),
+              f"jb:protect_toggle:{ch['id']}:lock_forwards")],
+        [_btn(_t(B, lang, "قفل الوسائط: ", "Lock media: ")
+              + state("lock_media"),
+              f"jb:protect_toggle:{ch['id']}:lock_media"),
+         _btn(_t(B, lang, "قفل التعليقات: ", "Lock comments: ")
+              + state("lock_comments"),
+              f"jb:protect_toggle:{ch['id']}:lock_comments")],
+        [_btn(_t(B, lang, "كلمات ممنوعة", "Banned words"),
+              f"jb:words:{ch['id']}:banned_words"),
+         _btn(_t(B, lang, "يوزرات منافسين", "Competitor usernames"),
+              f"jb:words:{ch['id']}:competitor_usernames")],
+        [_btn(_t(B, lang, "كشف الإعلانات: ", "Ad detection: ")
+              + state("ad_detection"),
+              f"jb:protect_toggle:{ch['id']}:ad_detection"),
+         _btn(_t(B, lang, "العقوبة المتدرجة", "Graduated penalty"),
+              f"jb:penalty:{ch['id']}")],
+        [_btn(_t(B, lang, "مراقبة البروفايل: ",
+                 "Profile watch: ") + state("profile_watch"),
+              f"jb:protect_toggle:{ch['id']}:profile_watch"),
+         _btn(_t(B, lang, "حسابات جديدة مشبوهة: ",
+                 "Suspicious new accounts: ")
+              + state("new_account_watch"),
+              f"jb:protect_toggle:{ch['id']}:new_account_watch")],
+        [_btn(_t(B, lang, "حد الإغراق بالدقيقة",
+                 "Flood limit per minute"),
+              f"jb:rate_limit:{ch['id']}"),
+         _btn(_t(B, lang, "ردود تلقائية", "Auto replies"),
+              f"jb:auto_replies:{ch['id']}")],
+        [_btn(_t(B, lang, "ترحيب دوري", "Periodic welcome"),
+              f"jb:periodic_welcome:{ch['id']}"),
+         _btn(_t(B, lang, "كشف القناة", "Inspect channel"),
+              f"jb:inspect:{ch['id']}")],
+        _back(B, lang, "jb:protection"),
+    ]
+    await B.render(update, context,
+                   (notice + "\n\n" if notice else "")
+                   + "\n\n".join(lines),
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_list(B, update, context, ch_id, field, notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    ch = canonical_channel(B, ch_id)
+    if not ch or field not in LIST_FIELDS or not channel_can(
+            B, ch, uid, "moderate"):
+        await show_hub(B, update, context)
+        return
+    ar, en = LIST_FIELDS[field]
+    entries = ch.get(field) or []
+    lines = [en if lang == "en" else ar, ""]
+    lines += [f"- {e}" for e in entries] or [
+        _t(B, lang, "القائمة فاضية.", "The list is empty.")]
+    if field.endswith("_allow"):
+        strict_key = ("link_strict" if field == "link_allow"
+                      else "forward_strict")
+        lines.append(_t(
+            B, lang,
+            "الوضع الصارم: " + ("مفعّل، غير المسموح ينحذف"
+                                 if ch.get(strict_key)
+                                 else "معطّل، المسموح مستثنى فقط"),
+            "Strict mode: " + ("on, anything not allowed is "
+                               "deleted" if ch.get(strict_key)
+                               else "off, allowed entries are "
+                               "only exempt")))
+    rows = [[_btn(_t(B, lang, f"حذف {e}", f"Remove {e}"),
+                  f"jb:list_del:{ch['id']}:{field}:{i}")]
+            for i, e in enumerate(entries)]
+    rows.append([_btn(_t(B, lang, "إضافة", "Add"),
+                      f"jb:list_add:{ch['id']}:{field}")])
+    if field.endswith("_allow"):
+        strict_key = ("link_strict" if field == "link_allow"
+                      else "forward_strict")
+        rows.append([_btn(
+            _t(B, lang, "الوضع الصارم: ", "Strict mode: ")
+            + (_t(B, lang, "مفعّل", "On") if ch.get(strict_key)
+               else _t(B, lang, "معطّل", "Off")),
+            f"jb:protect_toggle:{ch['id']}:{strict_key}")])
+    rows.append(_back(B, lang, f"jb:protect:{ch['id']}"))
+    await B.render(update, context,
+                   (notice + "\n\n" if notice else "")
+                   + "\n".join(lines),
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+def welcome_text(ch, name, lang="ar"):
+    custom = (ch or {}).get("welcome_text") or ""
+    if custom:
+        return custom.replace("{name}", name or "").replace(
+            "{channel}", (ch or {}).get("title") or "")
+    if lang == "en":
+        return (f"Welcome {name} to the discussion of "
+                f"{(ch or {}).get('title')}. Please read the "
+                "pinned rules and keep links clean.")
+    return (f"أهلًا بك {name} في نقاش {(ch or {}).get('title')}. "
+            "اقرأ القوانين المثبتة وخلك من الروابط المشبوهة.")
+
+
+# ------------------------------------------------------- staff log UI
+async def show_staff_log(B, update, context, ch_id=None):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    if ch_id is None:
+        ch = await _channel_picker(B, update, context, "stafflog")
+        if ch is None:
+            return
+        ch_id = ch["id"]
+    ch = canonical_channel(B, ch_id)
+    if not ch or channel_rank(B, ch, uid) is None:
+        await show_hub(B, update, context)
+        return
+    logs = [d for d in B.store.list("staff_log")
+            if d.get("channel_doc") == ch["id"]]
+    logs.sort(key=lambda d: d.get("at") or "", reverse=True)
+    lines = [_t(B, lang, f"سجل إجراءات طاقم {ch.get('title')}",
+                f"Staff action log: {ch.get('title')}"), ""]
+    for doc in logs[:20]:
+        lines.append(
+            f"- {str(doc.get('at') or '')[:16].replace('T', ' ')} | "
+            f"{doc.get('action')} | {doc.get('actor_id')}"
+            + (f" | {doc['detail']}" if doc.get("detail") else ""))
+    if not logs:
+        lines.append(_t(B, lang,
+                        "ما فيه إجراءات مسجلة بعد. الجدولة والنشر "
+                        "والحذف وتغيير الرتب والحظر تنسجل هنا "
+                        "وتصل مجموعة التحكم إن ربطتها.",
+                        "No actions logged yet. Scheduling, "
+                        "publishing, deletion, rank changes, and "
+                        "bans are logged here and sent to the "
+                        "control group when linked."))
+    await B.render(update, context, "\n".join(lines),
+                   reply_markup=InlineKeyboardMarkup(
+                       [_back(B, lang)]))
+
+
+# ------------------------------------------------------------- support
+SUPPORT_TYPES = (("problem", "مشكلة", "Problem"),
+                 ("report", "بلاغ", "Report"),
+                 ("idea", "اقتراح", "Suggestion"))
+
+
+async def show_support(B, update, context, notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    rows = [[_btn(en if lang == "en" else ar,
+                  f"jb:support_type:{key}")]
+            for key, ar, en in SUPPORT_TYPES]
+    rows.append(_back(B, lang, "help"))
+    await B.render(update, context,
+                   (notice + "\n\n" if notice else "") + _t(
+                       B, lang,
+                       "الدعم والبلاغات داخل هذا البوت نفسه، ما فيه "
+                       "بوت دعم منفصل: اكتب مشكلتك أو بلاغك وتصل "
+                       "مالك البوت برقم تذكرة، ويرد عليك هنا. لا "
+                       "ترسل رمز تحقق أو كلمة مرور أبدًا.",
+                       "Support and reports live inside this bot; "
+                       "there is no separate support bot. Write "
+                       "your problem or report and it reaches the "
+                       "bot owner with a ticket number; the reply "
+                       "comes here. Never send a verification code "
+                       "or password."),
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def support_preview(B, update, context, kind, text):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    context.user_data["jb_support"] = {"kind": kind, "text": text}
+    rows = [[_btn(_t(B, lang, "إرسال للمالك", "Send to owner"),
+                  "jb:support_do")],
+            _back(B, lang, "jb:support")]
+    await B.render(update, context, _t(
+        B, lang, f"معاينة رسالة الدعم:\n\n{text}",
+        f"Support message preview:\n\n{text}"),
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def support_send(B, update, context):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    pending = context.user_data.pop("jb_support", {}) or {}
+    text = (pending.get("text") or "").strip()
+    if not text:
+        await show_support(B, update, context)
+        return
+    open_tickets = [t for t in B.store.list("support_tickets")
+                    if t.get("user_id") == uid
+                    and t.get("status") == "open"]
+    if len(open_tickets) >= 3:
+        await show_support(B, update, context, notice=_t(
+            B, lang,
+            "عندك 3 تذاكر مفتوحة، انتظر رد المالك قبل فتح جديدة.",
+            "You have 3 open tickets; wait for the owner's reply "
+            "before opening another."))
+        return
+    ticket_id = core.new_id("sup_")
+    user = update.effective_user
+    B.store.put("support_tickets", ticket_id, {
+        "id": ticket_id, "user_id": uid,
+        "name": (getattr(user, "first_name", "") or "")[:80],
+        "username": ("@" + user.username
+                     if getattr(user, "username", None) else ""),
+        "kind": pending.get("kind") or "problem", "text": text,
+        "status": "open", "at": _now()})
+    await B.notify_owners(
+        context.bot,
+        f"تذكرة دعم جديدة {ticket_id}\nمن {uid}: {text}",
+        "owner_alerts")
+    await show_support(B, update, context, notice=_t(
+        B, lang,
+        f"وصلت رسالتك للمالك. رقم التذكرة: {ticket_id}",
+        f"Sent to the owner. Ticket: {ticket_id}"))
+
+
+async def show_owner_tickets(B, update, context):
+    if B.user_role(update.effective_user.id) != "owner":
+        await B.deny(update, context)
+        return
+    tickets = [t for t in B.store.list("support_tickets")
+               if t.get("status") == "open"]
+    tickets.sort(key=lambda t: t.get("at") or "", reverse=True)
+    rows = [[_btn(f"{t['id']} | {t.get('user_id')}",
+                  f"jb:ticket:{t['id']}")] for t in tickets[:20]]
+    rows.append(_back(B, "ar", "owner_dash"))
+    await B.render(update, context,
+                   "بلاغات الدعم المفتوحة: "
+                   + (str(len(tickets)) if tickets else
+                      "ما فيه تذاكر مفتوحة."),
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_ticket(B, update, context, ticket_id):
+    if B.user_role(update.effective_user.id) != "owner":
+        await B.deny(update, context)
+        return
+    ticket = B.store.get("support_tickets", ticket_id)
+    if not ticket:
+        await show_owner_tickets(B, update, context)
+        return
+    rows = [[_btn("رد على المستخدم", f"jb:ticket_reply:{ticket_id}"),
+             _btn("إغلاق التذكرة", f"jb:ticket_close:{ticket_id}")],
+            _back(B, "ar", "jb:owner_tickets")]
+    await B.render(
+        update, context,
+        f"تذكرة {ticket_id}\nمن {ticket.get('name')} "
+        f"{ticket.get('username')} ({ticket.get('user_id')})\n"
+        f"النوع: {ticket.get('kind')} | الحالة: "
+        f"{ticket.get('status')}\n\n{ticket.get('text')}",
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+# -------------------------------------------------- updates/security
+async def owner_announce_preview(B, update, context, kind, text):
+    if B.user_role(update.effective_user.id) != "owner":
+        await B.deny(update, context)
+        return
+    context.user_data["jb_announce"] = {"kind": kind, "text": text}
+    title = ("تحذير أمني" if kind == "security"
+             else "تحديث جديد في البوت")
+    rows = [[_btn("إرسال لكل المستخدمين", "jb:announce_do")],
+            _back(B, "ar", "owner_dash")]
+    await B.render(update, context,
+                   f"معاينة {title}:\n\n{title}\n\n{text}",
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def owner_announce_send(B, update, context):
+    if B.user_role(update.effective_user.id) != "owner":
+        await B.deny(update, context)
+        return
+    pending = context.user_data.pop("jb_announce", {}) or {}
+    text = (pending.get("text") or "").strip()
+    if not text:
+        await B.show_owner_dashboard(update, context)
+        return
+    kind = pending.get("kind") or "update"
+    title = ("تحذير أمني" if kind == "security"
+             else "تحديث جديد في البوت")
+    recipients = core.broadcast_audience(
+        B.owner_users_data(), "all", B.OWNER_IDS)
+    sent = failed = 0
+    for target in recipients:
+        if await _send(B, context.bot, target,
+                       f"{title}\n\n{text}"):
+            sent += 1
+        else:
+            failed += 1
+    doc_id = core.new_id("upd_")
+    B.store.put("bot_updates", doc_id, {
+        "id": doc_id, "kind": kind, "text": text, "at": _now(),
+        "sent": sent, "failed": failed})
+    await B.render(update, context,
+                   f"أرسلت {title}. نجح: {sent} | فشل: {failed}",
+                   reply_markup=InlineKeyboardMarkup(
+                       [_back(B, "ar", "owner_dash")]))
+
+
+async def show_security(B, update, context, notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    rows = [[_btn(_t(B, lang, "افحص رابطًا", "Check a link"),
+                  "jb:link_check")],
+            _back(B, lang, "help")]
+    await B.render(update, context,
+                   (notice + "\n\n" if notice else "")
+                   + security_text(lang),
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_index(B, update, context):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    rows = [[_btn(_t(B, lang, "مزايا البوت بفئاتها",
+                     "Features by category"), "features")],
+            [_btn(_t(B, lang, "انشر الفهرس في قناتي",
+                     "Publish index to my channel"),
+                  "jb:index_publish_pick")],
+            _back(B, lang, "help")]
+    await B.render(update, context, index_text(B, lang),
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_last_update(B, update, context):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    updates = sorted(B.store.list("bot_updates"),
+                     key=lambda d: d.get("at") or "", reverse=True)
+    if not updates:
+        text = _t(B, lang, "ما فيه إعلان تحديث منشور بعد.",
+                  "No update announcement published yet.")
+    else:
+        latest = updates[0]
+        title = _t(B, lang,
+                   "تحذير أمني" if latest.get("kind") == "security"
+                   else "آخر تحديث",
+                   "Security warning"
+                   if latest.get("kind") == "security"
+                   else "Latest update")
+        text = f"{title}\n\n{latest.get('text')}"
+    await B.render(update, context, text,
+                   reply_markup=InlineKeyboardMarkup(
+                       [_back(B, lang, "help")]))
+
+
+# --------------------------------------------------- main management
+async def show_multi(B, update, context, notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    mine = [c for c in accessible_channels(B, uid)
+            if channel_can(B, c, uid, "manage_channels")]
+    if not mine:
+        await show_hub(B, update, context, notice=_t(
+            B, lang,
+            "الإدارة الرئيسية تحتاج قناة أنت مالكها أو نائب نشر "
+            "فيها.",
+            "Main management needs a channel you own or are "
+            "publishing deputy on."))
+        return
+    selected = set(context.user_data.get("jb_multi_selected") or [])
+    rows = []
+    for ch in mine:
+        mark = "[x] " if ch["id"] in selected else "[ ] "
+        rows.append([_btn(mark + (ch.get("title") or "قناة"),
+                          f"jb:multi_toggle:{ch['id']}")])
+    rows.append([_btn(_t(B, lang, "اختيار الكل", "Select all"),
+                      "jb:multi_all")])
+    rows.append([
+        _btn(_t(B, lang, "إعلان واحد", "One announcement"),
+             "jb:multi_action:announce"),
+        _btn(_t(B, lang, "إيقاف النشر", "Pause publishing"),
+             "jb:multi_action:pause")])
+    rows.append([
+        _btn(_t(B, lang, "استئناف النشر", "Resume publishing"),
+             "jb:multi_action:resume"),
+        _btn(_t(B, lang, "حظر عام", "Global ban"),
+             "jb:multi_action:ban")])
+    rows.append(_back(B, lang))
+    await B.render(update, context,
+                   (notice + "\n\n" if notice else "") + _t(
+                       B, lang,
+                       "إدارة رئيسية: اختر قنواتك، ثم إجراء واحد "
+                       "ينطبق عليها كلها بنفس الوقت بعد معاينة "
+                       "وتأكيد، والنتيجة لكل قناة على حدة.",
+                       "Main management: pick your channels, then "
+                       "one action applies to all of them at once "
+                       "after preview and confirmation, with a "
+                       "result per channel."),
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+def _multi_channels(B, uid, context):
+    selected = set(context.user_data.get("jb_multi_selected") or [])
+    return [c for c in accessible_channels(B, uid)
+            if c["id"] in selected
+            and channel_can(B, c, uid, "manage_channels")]
+
+
+async def multi_preview(B, update, context, action, text="",
+                        target_id=None, username=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    channels = _multi_channels(B, uid, context)
+    if not channels:
+        await show_multi(B, update, context, notice=_t(
+            B, lang, "اختر قناة وحدة على الأقل أولًا.",
+            "Pick at least one channel first."))
+        return
+    context.user_data["jb_multi_pending"] = {
+        "action": action, "text": text, "target_id": target_id,
+        "username": username,
+        "channels": [c["id"] for c in channels]}
+    names = "، ".join(c.get("title") or "" for c in channels)
+    label = {"announce": _t(B, lang, "إعلان", "Announcement"),
+             "pause": _t(B, lang, "إيقاف نشر", "Pause"),
+             "resume": _t(B, lang, "استئناف نشر", "Resume"),
+             "ban": _t(B, lang, "حظر عام", "Global ban")}[action]
+    detail = text or username or (
+        str(target_id) if target_id else "")
+    rows = [[_btn(_t(B, lang, "تأكيد التنفيذ على الكل",
+                     "Confirm for all"), "jb:multi_do")],
+            _back(B, lang, "jb:multi")]
+    await B.render(update, context, _t(
+        B, lang,
+        f"معاينة إدارة رئيسية: {label}\nالقنوات: {names}\n"
+        + (f"النص/الهدف: {detail}\n" if detail else "")
+        + "ما ينفذ شيء إلا بعد تأكيدك.",
+        f"Main management preview: {label}\nChannels: {names}\n"
+        + (f"Text/target: {detail}\n" if detail else "")
+        + "Nothing runs until you confirm."),
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def multi_execute(B, update, context):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    pending = context.user_data.pop("jb_multi_pending", {}) or {}
+    action = pending.get("action")
+    channels = [canonical_channel(B, cid)
+                for cid in pending.get("channels") or []]
+    channels = [c for c in channels if c
+                and channel_can(B, c, uid, "manage_channels")]
+    if not action or not channels:
+        await show_multi(B, update, context)
+        return
+    results = []
+    for ch in channels:
+        try:
+            if action == "announce":
+                await context.bot.send_message(
+                    ch["chat_id"], pending.get("text") or "")
+            elif action == "pause":
+                ch["paused"] = True
+                B.store.put("channels", ch["id"], ch)
+            elif action == "resume":
+                ch["paused"] = False
+                B.store.put("channels", ch["id"], ch)
+            elif action == "ban":
+                target = pending.get("target_id")
+                if not target:
+                    raise ValueError(_t(
+                        B, lang, "الحظر يحتاج رقم حساب",
+                        "Ban needs a numeric ID"))
+                await context.bot.ban_chat_member(
+                    ch["chat_id"], int(target))
+                if ch.get("discussion_group_id"):
+                    await context.bot.ban_chat_member(
+                        ch["discussion_group_id"], int(target))
+            results.append((ch.get("title"), True, ""))
+            await log_staff_notify(
+                B, context.bot, ch, uid, "إدارة رئيسية",
+                f"{action} على {len(channels)} قناة")
+        except Exception as exc:
+            results.append((ch.get("title"), False, str(exc)[:120]))
+    if action == "ban" and pending.get("target_id"):
+        entry_id = f"{uid}_{pending['target_id']}"
+        B.store.put("blacklist", entry_id, {
+            "id": entry_id, "owner_id": uid,
+            "target_id": pending["target_id"],
+            "username": pending.get("username") or "", "at": _now()})
+    lines = [_t(B, lang, "نتيجة الإدارة الرئيسية:",
+                "Main management result:")]
+    for title, ok, err in results:
+        lines.append(f"- {title}: "
+                     + (_t(B, lang, "تم", "done") if ok
+                        else _t(B, lang, f"فشل: {err}",
+                                f"failed: {err}")))
+    await show_multi(B, update, context, notice="\n".join(lines))
+
+
+# ------------------------------------------------------------ callback
+async def on_callback(B, update, context, data):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    parts = data.split(":")
+    head = parts[1] if len(parts) > 1 else ""
+    arg = parts[2] if len(parts) > 2 else ""
+    arg2 = parts[3] if len(parts) > 3 else ""
+    if head == "hub":
+        await show_hub(B, update, context)
+    elif head == "ranks":
+        await show_ranks(B, update, context, arg or None)
+    elif head == "staff_add":
+        await show_staff_add(B, update, context, arg)
+    elif head == "staff_rank":
+        await send_staff_picker(B, update, context, arg, arg2)
+    elif head == "staff_del":
+        ch = canonical_channel(B, arg)
+        if ch and ch.get("added_by") == uid:
+            target = int(arg2)
+            ch["staff"] = [e for e in staff_of(ch)
+                           if int(e.get("user_id") or 0) != target]
+            B.store.put("channels", ch["id"], ch)
+            await log_staff_notify(B, context.bot, ch, uid,
+                                   "تغيير رتبة",
+                                   f"حذف {target} من الطاقم")
+            await show_ranks(B, update, context, ch["id"], notice=_t(
+                B, lang, "حذفته من الطاقم.",
+                "Removed from staff."))
+        else:
+            await show_hub(B, update, context)
+    elif head == "join_rank":
+        rows = [[_btn(rank_label(rank, lang),
+                      f"jb:join_ok:{arg}:{rank}")]
+                for rank in RANKS]
+        rows.append(_back(B, lang))
+        await B.render(update, context, _t(
+            B, lang, "اختر رتبة طالب الانضمام:",
+            "Pick the join requester's rank:"),
+            reply_markup=InlineKeyboardMarkup(rows))
+    elif head == "join_ok":
+        await approve_join(B, update, context, arg, arg2)
+    elif head == "join_no":
+        req = B.store.get("channel_join_requests", arg)
+        if req:
+            ch = canonical_channel(B, req.get("channel_doc"))
+            if ch and ch.get("added_by") == uid:
+                req["status"] = "rejected"
+                B.store.put("channel_join_requests", arg, req)
+                await _send(B, context.bot, req.get("user_id"), _t(
+                    B, lang,
+                    f"رفض مالك قناة {ch.get('title')} طلب انضمامك "
+                    "للطاقم.",
+                    f"The owner of {ch.get('title')} rejected "
+                    "your staff join request."))
+                await show_ranks(B, update, context, ch["id"],
+                                 notice=_t(B, lang, "رفضت الطلب.",
+                                           "Request rejected."))
+                return
+        await show_hub(B, update, context)
+    elif head == "rules_pick":
+        await show_rules(B, update, context)
+    elif head == "rules":
+        await show_rules(B, update, context, arg)
+    elif head == "rules_do":
+        await publish_rules(B, update, context, arg)
+    elif head == "rules_edit":
+        context.user_data.update({"state": "jb_rules_text",
+                                  "jb_channel": arg})
+        await B.render(update, context, _t(
+            B, lang,
+            "اكتب نص قوانين قناتك بنفسك، وبعدها تظهر لك معاينة "
+            "قبل النشر.",
+            "Write your channel rules; you will preview before "
+            "publishing."),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, f"jb:rules:{arg}")]))
+    elif head == "control":
+        await show_control(B, update, context)
+    elif head == "control_pick":
+        await send_control_picker(B, update, context)
+    elif head == "control_unlink":
+        doc = B.store.get("users", str(uid)) or {}
+        doc.pop("control_group_id", None)
+        if doc:
+            B.store.put("users", str(uid), doc)
+        await show_control(B, update, context, notice=_t(
+            B, lang, "ألغيت ربط مجموعة التحكم.",
+            "Control group unlinked."))
+    elif head == "blacklist":
+        await show_blacklist(B, update, context)
+    elif head == "ban_add":
+        context.user_data["state"] = "jb_ban_target"
+        await B.render(update, context, _t(
+            B, lang,
+            "اكتب رقم حساب من تريد حظره من كل قنواتك، أو يوزره "
+            "مثل @name. تظهر لك معاينة قبل الحظر.",
+            "Write the numeric ID or @username to ban from all "
+            "your channels. You preview before banning."),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, "jb:blacklist")]))
+    elif head == "ban_do":
+        await do_global_ban(B, update, context)
+    elif head == "unban":
+        await do_unban(B, update, context, arg)
+    elif head == "protect_pick":
+        await show_protect(B, update, context)
+    elif head == "protect":
+        await show_protect(B, update, context, arg)
+    elif head == "protect_toggle":
+        ch = canonical_channel(B, arg)
+        if ch and channel_can(B, ch, uid, "moderate") \
+                and arg2 in ("moderation_links", "welcome_enabled",
+                             "link_strict", "forward_strict",
+                             "lock_links", "lock_forwards",
+                             "lock_media", "lock_comments",
+                             "ad_detection", "profile_watch",
+                             "new_account_watch"):
+            if not ch.get(arg2):
+                ok, gate_msg = protection_gate(
+                    B, ch.get("added_by"), arg2, ch)
+                if not ok:
+                    await show_protect(B, update, context,
+                                       ch["id"], notice=gate_msg)
+                    return
+                ch["protection_on"] = True
+            ch[arg2] = not ch.get(arg2)
+            B.store.put("channels", ch["id"], ch)
+            await log_staff_notify(
+                B, context.bot, ch, uid, "حماية النقاش",
+                f"{arg2}: {'مفعّل' if ch[arg2] else 'معطّل'}")
+            if arg2 in ("link_strict", "forward_strict"):
+                field = ("link_allow" if arg2 == "link_strict"
+                         else "forward_allow")
+                await show_list(B, update, context, ch["id"], field)
+            else:
+                await show_protect(B, update, context, ch["id"])
+        else:
+            await show_hub(B, update, context)
+    elif head == "list":
+        await show_list(B, update, context, arg, arg2)
+    elif head == "list_add":
+        context.user_data.update({"state": "jb_list_add",
+                                  "jb_channel": arg,
+                                  "jb_field": arg2})
+        hint = _t(B, lang,
+                  "اكتب الرابط أو النطاق، مثل example.com"
+                  if arg2.startswith("link") else
+                  "اكتب يوزر القناة مثل @channel أو رقمها",
+                  "Write the link or domain, e.g. example.com"
+                  if arg2.startswith("link") else
+                  "Write the channel @username or numeric ID")
+        await B.render(update, context, hint,
+                       reply_markup=InlineKeyboardMarkup(
+                           [_back(B, lang,
+                                  f"jb:list:{arg}:{arg2}")]))
+    elif head == "list_del":
+        ch = canonical_channel(B, arg)
+        field = arg2
+        index = int(parts[4]) if len(parts) > 4 \
+            and parts[4].isdigit() else -1
+        if ch and field in LIST_FIELDS and channel_can(
+                B, ch, uid, "moderate"):
+            entries = list(ch.get(field) or [])
+            if 0 <= index < len(entries):
+                removed = entries.pop(index)
+                ch[field] = entries
+                B.store.put("channels", ch["id"], ch)
+                await log_staff_notify(
+                    B, context.bot, ch, uid, "حماية النقاش",
+                    f"حذف {removed} من {LIST_FIELDS[field][0]}")
+            await show_list(B, update, context, ch["id"], field)
+        else:
+            await show_hub(B, update, context)
+    elif head == "welcome_edit":
+        context.user_data.update({"state": "jb_welcome_text",
+                                  "jb_channel": arg})
+        await B.render(update, context, _t(
+            B, lang,
+            "اكتب نص الترحيب. تقدر تستخدم {name} لاسم العضو و"
+            "{channel} لاسم القناة.",
+            "Write the welcome text. Use {name} for the member "
+            "and {channel} for the channel."),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, f"jb:protect:{arg}")]))
+    elif head == "welcome_preview":
+        ch = canonical_channel(B, arg)
+        await show_protect(B, update, context, arg, notice=_t(
+            B, lang, "معاينة الترحيب:\n",
+            "Welcome preview:\n")
+            + welcome_text(ch, _t(B, lang, "عضو جديد", "new member"),
+                           lang))
+    elif head == "stafflog_pick":
+        await show_staff_log(B, update, context)
+    elif head == "stafflog":
+        await show_staff_log(B, update, context, arg)
+    elif head == "support":
+        await show_support(B, update, context)
+    elif head == "support_type":
+        context.user_data.update({"state": "jb_support_text",
+                                  "jb_support_kind": arg})
+        await B.render(update, context, _t(
+            B, lang, "اكتب رسالتك للمالك في رسالة وحدة.",
+            "Write your message to the owner in one message."),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, "jb:support")]))
+    elif head == "support_do":
+        await support_send(B, update, context)
+    elif head == "owner_tickets":
+        await show_owner_tickets(B, update, context)
+    elif head == "ticket":
+        await show_ticket(B, update, context, arg)
+    elif head == "ticket_close":
+        if B.user_role(uid) != "owner":
+            await B.deny(update, context)
+            return
+        ticket = B.store.get("support_tickets", arg)
+        if ticket:
+            ticket["status"] = "closed"
+            B.store.put("support_tickets", arg, ticket)
+        await show_owner_tickets(B, update, context)
+    elif head == "ticket_reply":
+        if B.user_role(uid) != "owner":
+            await B.deny(update, context)
+            return
+        context.user_data.update({"state": "jb_ticket_reply",
+                                  "jb_ticket": arg})
+        await B.render(update, context,
+                       "اكتب ردك على المستخدم.",
+                       reply_markup=InlineKeyboardMarkup(
+                           [_back(B, "ar", f"jb:ticket:{arg}")]))
+    elif head == "owner_update":
+        if B.user_role(uid) != "owner":
+            await B.deny(update, context)
+            return
+        context.user_data.update({"state": "jb_announce_text",
+                                  "jb_announce_kind": "update"})
+        await B.render(update, context,
+                       "اكتب إعلان التحديث: وش الجديد ومثال عليه. "
+                       "تظهر معاينة قبل الإرسال لكل المستخدمين.",
+                       reply_markup=InlineKeyboardMarkup(
+                           [_back(B, "ar", "owner_dash")]))
+    elif head == "owner_security":
+        if B.user_role(uid) != "owner":
+            await B.deny(update, context)
+            return
+        await owner_announce_preview(
+            B, update, context, "security", security_text("ar"))
+    elif head == "announce_do":
+        await owner_announce_send(B, update, context)
+    elif head == "security":
+        await show_security(B, update, context)
+    elif head == "link_check":
+        context.user_data["state"] = "jb_link_check"
+        await B.render(update, context, _t(
+            B, lang, "الصق الرابط اللي تبغى تفحصه.",
+            "Paste the link to check."),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, "jb:security")]))
+    elif head == "index":
+        await show_index(B, update, context)
+    elif head == "last_update":
+        await show_last_update(B, update, context)
+    elif head == "index_publish_pick":
+        ch = await _channel_picker(B, update, context,
+                                   "index_publish")
+        if ch is not None:
+            await index_publish_preview(B, update, context, ch["id"])
+    elif head == "index_publish":
+        await index_publish_preview(B, update, context, arg)
+    elif head == "index_publish_do":
+        ch = canonical_channel(B, arg)
+        if ch and channel_can(B, ch, uid, "manage_rules") \
+                and not access_blocked(ch):
+            try:
+                msg = await context.bot.send_message(
+                    ch["chat_id"], index_text(B, lang)[:4096])
+                try:
+                    await context.bot.pin_chat_message(
+                        ch["chat_id"], msg.message_id)
+                except TelegramError:
+                    pass
+                await log_staff_notify(B, context.bot, ch, uid,
+                                       "نشر فهرس",
+                                       "نشر فهرس الشرح في القناة")
+                await show_index(B, update, context)
+                return
+            except TelegramError as exc:
+                await show_hub(B, update, context, notice=str(exc))
+                return
+        await show_hub(B, update, context)
+    elif head == "multi":
+        await show_multi(B, update, context)
+    elif head == "multi_toggle":
+        selected = set(context.user_data.get(
+            "jb_multi_selected") or [])
+        selected.symmetric_difference_update({arg})
+        context.user_data["jb_multi_selected"] = list(selected)
+        await show_multi(B, update, context)
+    elif head == "multi_all":
+        context.user_data["jb_multi_selected"] = [
+            c["id"] for c in accessible_channels(B, uid)
+            if channel_can(B, c, uid, "manage_channels")]
+        await show_multi(B, update, context)
+    elif head == "multi_action":
+        if arg in ("pause", "resume"):
+            await multi_preview(B, update, context, arg)
+        elif arg == "announce":
+            context.user_data["state"] = "jb_multi_announce"
+            await B.render(update, context, _t(
+                B, lang,
+                "اكتب نص الإعلان الواحد للقنوات المختارة.",
+                "Write the one announcement for the selected "
+                "channels."),
+                reply_markup=InlineKeyboardMarkup(
+                    [_back(B, lang, "jb:multi")]))
+        elif arg == "ban":
+            context.user_data["state"] = "jb_multi_ban"
+            await B.render(update, context, _t(
+                B, lang,
+                "اكتب رقم حساب من تريد حظره من القنوات المختارة.",
+                "Write the numeric ID to ban from the selected "
+                "channels."),
+                reply_markup=InlineKeyboardMarkup(
+                    [_back(B, lang, "jb:multi")]))
+    elif head == "multi_do":
+        await multi_execute(B, update, context)
+    elif head == "rep_del":
+        # Report action from control group / owner: delete reported.
+        chat_id, msg_id = int(arg), int(arg2)
+        ch = _channel_by_discussion(B, chat_id)
+        if ch and channel_can(B, ch, uid, "moderate"):
+            try:
+                await context.bot.delete_message(chat_id, msg_id)
+                await log_staff_notify(
+                    B, context.bot, ch, uid, "بلاغ نقاش",
+                    f"حذف رسالة مبلغ عنها {msg_id}")
+            except TelegramError:
+                pass
+    elif head == "rep_ban":
+        chat_id, target = int(arg), int(arg2)
+        ch = _channel_by_discussion(B, chat_id)
+        if ch and channel_can(B, ch, uid, "moderate"):
+            rows = [[_btn(_t(B, lang, "تأكيد حظر صاحب الرسالة",
+                             "Confirm ban"),
+                          f"jb:rep_ban_do:{chat_id}:{target}")],
+                    _back(B, lang, "jb:hub")]
+            await B.render(update, context, _t(
+                B, lang,
+                f"معاينة حظر {target} من مجموعة نقاش "
+                f"{ch.get('title')} وقنواتك كلها؟",
+                f"Ban preview for {target} from the discussion "
+                f"of {ch.get('title')} and all your channels?"),
+                reply_markup=InlineKeyboardMarkup(rows))
+    elif head == "rep_ban_do":
+        chat_id, target = int(arg), int(arg2)
+        ch = _channel_by_discussion(B, chat_id)
+        if ch and channel_can(B, ch, uid, "moderate"):
+            context.user_data["jb_ban_target"] = {
+                "target_id": target, "username": ""}
+            # Ban as the channel owner scope, whoever confirms.
+            owner = ch.get("added_by")
+            entry_id = f"{owner}_{target}"
+            B.store.put("blacklist", entry_id, {
+                "id": entry_id, "owner_id": owner,
+                "target_id": target, "username": "", "at": _now()})
+            for own in own_channels(B, owner):
+                for chat in [own["chat_id"],
+                             own.get("discussion_group_id")]:
+                    if chat:
+                        try:
+                            await context.bot.ban_chat_member(
+                                chat, target)
+                        except TelegramError:
+                            pass
+            await log_staff_notify(B, context.bot, ch, uid,
+                                   "بلاغ نقاش",
+                                   f"حظر {target} بعد بلاغ")
+            await show_hub(B, update, context, notice=_t(
+                B, lang, "انحظر صاحب الرسالة.",
+                "The reported user was banned."))
+    elif await on_callback_extra(B, update, context, data):
+        return
+    else:
+        await show_hub(B, update, context)
+
+
+async def index_publish_preview(B, update, context, ch_id):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    ch = canonical_channel(B, ch_id)
+    if not ch or not channel_can(B, ch, uid, "manage_rules"):
+        await show_hub(B, update, context)
+        return
+    rows = [[_btn(_t(B, lang, "انشر وثبّت الفهرس",
+                     "Publish and pin index"),
+                  f"jb:index_publish_do:{ch['id']}")],
+            _back(B, lang, "jb:index")]
+    await B.render(update, context, _t(
+        B, lang,
+        f"معاينة نشر فهرس الشرح في {ch.get('title')}:\n\n",
+        f"Index publish preview for {ch.get('title')}:\n\n")
+        + index_text(B, lang)[:3000],
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+def _channel_by_discussion(B, group_id):
+    for ch in canonical_channels(B):
+        if ch.get("discussion_group_id") == group_id:
+            return ch
+    return None
+
+
+# --------------------------------------------------------------- state
+async def on_state(B, update, context, state, text):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    text = (text or "").strip()
+    if state == "jb_rules_text":
+        ch_id = context.user_data.pop("jb_channel", "")
+        context.user_data.pop("state", None)
+        ch = canonical_channel(B, ch_id)
+        if ch and text:
+            ch["rules_text"] = text[:3500]
+            B.store.put("channels", ch["id"], ch)
+        await show_rules(B, update, context, ch_id)
+    elif state == "jb_welcome_text":
+        ch_id = context.user_data.pop("jb_channel", "")
+        context.user_data.pop("state", None)
+        ch = canonical_channel(B, ch_id)
+        if ch and text:
+            ch["welcome_text"] = text[:1000]
+            ch["welcome_enabled"] = True
+            B.store.put("channels", ch["id"], ch)
+        await show_protect(B, update, context, ch_id)
+    elif state == "jb_ban_target":
+        context.user_data.pop("state", None)
+        target_id, username = parse_ban_target(text)
+        if not target_id and not username:
+            await show_blacklist(B, update, context, notice=_t(
+                B, lang,
+                "ما فهمت الحساب. اكتب رقمه أو يوزره مثل @name.",
+                "Write the numeric ID or @username."))
+            return
+        await ban_preview(B, update, context, target_id, username)
+    elif state == "jb_list_add":
+        ch_id = context.user_data.pop("jb_channel", "")
+        field = context.user_data.pop("jb_field", "")
+        context.user_data.pop("state", None)
+        ch = canonical_channel(B, ch_id)
+        if ch and field in LIST_FIELDS and text and channel_can(
+                B, ch, uid, "moderate"):
+            entry = _norm_entry(text) if field.startswith("link") \
+                else text.strip()
+            entries = list(ch.get(field) or [])
+            if entry and entry not in entries:
+                entries.append(entry[:200])
+                ch[field] = entries[-100:]
+                B.store.put("channels", ch["id"], ch)
+                await log_staff_notify(
+                    B, context.bot, ch, uid, "حماية النقاش",
+                    f"إضافة {entry} إلى {LIST_FIELDS[field][0]}")
+        await show_list(B, update, context, ch_id, field)
+    elif state == "jb_support_text":
+        kind = context.user_data.pop("jb_support_kind", "problem")
+        context.user_data.pop("state", None)
+        if text:
+            await support_preview(B, update, context, kind, text[:2000])
+        else:
+            await show_support(B, update, context)
+    elif state == "jb_ticket_reply":
+        ticket_id = context.user_data.pop("jb_ticket", "")
+        context.user_data.pop("state", None)
+        ticket = B.store.get("support_tickets", ticket_id)
+        if ticket and text and B.user_role(uid) == "owner":
+            await _send(B, context.bot, ticket.get("user_id"),
+                        f"رد الدعم على تذكرتك {ticket_id}:\n\n{text}")
+            ticket["status"] = "answered"
+            ticket["reply"] = text[:2000]
+            B.store.put("support_tickets", ticket_id, ticket)
+        await show_owner_tickets(B, update, context)
+    elif state == "jb_announce_text":
+        kind = context.user_data.pop("jb_announce_kind", "update")
+        context.user_data.pop("state", None)
+        if text:
+            await owner_announce_preview(B, update, context, kind,
+                                         text[:3000])
+        else:
+            await B.show_owner_dashboard(update, context)
+    elif state == "jb_link_check":
+        context.user_data.pop("state", None)
+        urls = extract_urls(text)
+        verdict = link_verdict(urls[0], lang) if urls else _t(
+            B, lang, "ما لقيت رابطًا في رسالتك.",
+            "No link found in your message.")
+        await show_security(B, update, context, notice=verdict)
+    elif state == "jb_multi_announce":
+        context.user_data.pop("state", None)
+        await multi_preview(B, update, context, "announce",
+                            text=text[:3500])
+    elif state == "jb_multi_ban":
+        context.user_data.pop("state", None)
+        target_id, username = parse_ban_target(text)
+        if not target_id:
+            await show_multi(B, update, context, notice=_t(
+                B, lang, "الحظر بالإدارة الرئيسية يحتاج رقم حساب.",
+                "Main-management ban needs a numeric ID."))
+            return
+        await multi_preview(B, update, context, "ban",
+                            target_id=target_id, username=username)
+    elif await on_state_extra(B, update, context, state, text):
+        return
+    else:
+        context.user_data.pop("state", None)
+        await show_hub(B, update, context)
+
+
+# ---------------------------------------------------------------- words
+async def word_request(B, update, context, text):
+    """Clear Jabal-pack phrases handled without Gemini/credit."""
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    raw = (text or "").strip()
+    low = raw.lower()
+    if not raw:
+        return False
+    def has(*words):
+        return any(w in low for w in words)
+    # Link check with a pasted link.
+    urls = extract_urls(raw)
+    if urls and has("افحص", "فحص الرابط", "ذا الرابط آمن",
+                    "check this link", "is this link"):
+        await show_security(B, update, context,
+                            notice=link_verdict(urls[0], lang))
+        return True
+    if has("تحذير أمني", "تحذيرات أمنية", "احتيال", "روابط مشبوهة",
+           "security warning", "scam links"):
+        await show_security(B, update, context)
+        return True
+    if has("فهرس الشرح", "فهرس المزايا", "feature index"):
+        await show_index(B, update, context)
+        return True
+    if has("رتب الطاقم", "رتب القناة", "صلاحيات الطاقم",
+           "staff ranks", "channel ranks"):
+        await show_ranks(B, update, context)
+        return True
+    if has("قوانين قناتي", "انشر القوانين", "قوانين القناة",
+           "channel rules", "publish rules"):
+        await show_rules(B, update, context)
+        return True
+    if has("مجموعة التحكم", "control group"):
+        await show_control(B, update, context)
+        return True
+    if has("القائمة السوداء", "blacklist"):
+        await show_blacklist(B, update, context)
+        return True
+    if has("حماية النقاش", "روابط ممنوعة", "روابط مسموحة",
+           "discussion protection", "blocked links",
+           "allowed links"):
+        await show_protect(B, update, context)
+        return True
+    if has("سجل الطاقم", "سجل إجراءات", "staff log",
+           "staff action log"):
+        await show_staff_log(B, update, context)
+        return True
+    if has("إدارة رئيسية", "ادارة رئيسية", "main management"):
+        await show_multi(B, update, context)
+        return True
+    if has("عندي مشكلة", "أبغى أبلغ", "ابغى ابلغ", "بلاغ للمالك",
+           "support ticket", "report to owner"):
+        await show_support(B, update, context)
+        return True
+    # Allow/block a specific link or forward source.
+    list_match = re.search(
+        r"(اسمح|امنع|احظر)\s+(?:ب)?(رابط|إعادة توجيه|اعادة توجيه|"
+        r"توجيه)\s+(?:من\s+)?(\S+)", raw)
+    if list_match:
+        verb, kind, entry = list_match.groups()
+        field = ("link_allow" if verb == "اسمح" else "link_block") \
+            if kind == "رابط" else (
+                "forward_allow" if verb == "اسمح"
+                else "forward_block")
+        ch = await _channel_picker(B, update, context, "protect")
+        if ch is None:
+            context.user_data["jb_pending_list"] = (field, entry)
+            return True
+        await _apply_list_entry(B, update, context, ch, field, entry)
+        return True
+    en_match = re.search(
+        r"(allow|block)\s+(link|forward(?:s)?(?:\s+from)?)\s+(\S+)",
+        low)
+    if en_match:
+        verb, kind, entry = en_match.groups()
+        field = ("link_allow" if verb == "allow" else "link_block") \
+            if kind == "link" else (
+                "forward_allow" if verb == "allow"
+                else "forward_block")
+        ch = await _channel_picker(B, update, context, "protect")
+        if ch is None:
+            context.user_data["jb_pending_list"] = (field, entry)
+            return True
+        await _apply_list_entry(B, update, context, ch, field, entry)
+        return True
+    ban_match = re.search(
+        r"(?:احظر|حظر)\s+(@[A-Za-z0-9_]+|\d+)\s+من كل قنواتي", raw) \
+        or re.search(r"ban\s+(@[A-Za-z0-9_]+|\d+)\s+from all my "
+                     r"channels", low)
+    if ban_match:
+        target_id, username = parse_ban_target(ban_match.group(1))
+        await ban_preview(B, update, context, target_id, username)
+        return True
+    if await word_request_extra(B, update, context, raw):
+        return True
+    if B.user_role(uid) == "owner" and has(
+            "أعلن تحديث", "اعلن تحديث", "announce update"):
+        body = re.sub(r"^.*?(أعلن تحديث|اعلن تحديث|"
+                      r"announce update)[:：]?\s*", "", raw,
+                      flags=re.I)
+        if body:
+            await owner_announce_preview(B, update, context,
+                                         "update", body[:3000])
+        else:
+            context.user_data.update(
+                {"state": "jb_announce_text",
+                 "jb_announce_kind": "update"})
+            await B.render(update, context,
+                           "اكتب إعلان التحديث.",
+                           reply_markup=InlineKeyboardMarkup(
+                               [_back(B, "ar", "owner_dash")]))
+        return True
+    return False
+
+
+async def _apply_list_entry(B, update, context, ch, field, entry):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    if not channel_can(B, ch, uid, "moderate"):
+        await show_hub(B, update, context, notice=_t(
+            B, lang, "تحتاج رتبة حارس نقاش وفوق.",
+            "Discussion guardian rank or above is needed."))
+        return
+    value = _norm_entry(entry) if field.startswith("link") \
+        else entry.strip()
+    entries = list(ch.get(field) or [])
+    if value and value not in entries:
+        entries.append(value[:200])
+        ch[field] = entries[-100:]
+        B.store.put("channels", ch["id"], ch)
+        await log_staff_notify(
+            B, context.bot, ch, uid, "حماية النقاش",
+            f"إضافة {value} إلى {LIST_FIELDS[field][0]}")
+    await show_list(B, update, context, ch["id"], field, notice=_t(
+        B, lang, f"أضفت {value} إلى {LIST_FIELDS[field][0]}.",
+        f"Added {value} to {LIST_FIELDS[field][1]}."))
+
+
+# --------------------------------------------------------- group side
+async def on_group_message(B, update, context):
+    """Discussion moderation, welcome, report, control commands.
+
+    Returns True when handled. Discussion comments are still
+    counted by bot.record_discussion_comment in the caller."""
+    msg = update.message
+    if msg is None:
+        return False
+    chat_id = msg.chat.id
+    uid = update.effective_user.id if update.effective_user else None
+    text = (getattr(msg, "text", None) or "").strip()
+    # Learn the discussion group of a channel from its auto-forward.
+    if getattr(msg, "is_automatic_forward", False):
+        origin = getattr(msg, "forward_origin", None)
+        origin_chat = getattr(origin, "chat", None) \
+            or getattr(msg, "sender_chat", None)
+        if origin_chat is not None:
+            for ch in canonical_channels(B):
+                if ch.get("chat_id") == origin_chat.id and \
+                        ch.get("discussion_group_id") != chat_id:
+                    ch["discussion_group_id"] = chat_id
+                    B.store.put("channels", ch["id"], ch)
+        return False
+    ch = _channel_by_discussion(B, chat_id)
+    # Control group commands (owner of the linked group only).
+    control_owner = None
+    for user in B.store.list("users"):
+        if user.get("control_group_id") == chat_id:
+            control_owner = user.get("user_id")
+            break
+    if control_owner is not None and uid == control_owner and text:
+        low = text.lower()
+        if low in ("إحصائيات", "احصائيات", "stats", "/stats"):
+            mine = own_channels(B, uid)
+            lines = ["إحصائيات قنواتك:"]
+            for c in mine:
+                pending = sum(
+                    1 for p in B.store.list("posts")
+                    if p.get("channel_doc") == c["id"]
+                    and p.get("status") == "pending")
+                lines.append(
+                    f"- {c.get('title')}: مجدول {pending} | "
+                    f"{'موقوفة' if c.get('paused') else 'شغالة'}")
+            await _send(B, context.bot, chat_id, "\n".join(lines))
+            return True
+        if low in ("المجدولة", "scheduled", "/scheduled"):
+            pending = [p for p in B.store.list("posts")
+                       if p.get("created_by") == uid
+                       and p.get("status") == "pending"]
+            pending.sort(key=lambda p: p.get("scheduled_at") or "")
+            lines = [f"المجدولة: {len(pending)}"]
+            for p in pending[:10]:
+                lines.append(
+                    f"- {p.get('channel_title')} | "
+                    f"{str(p.get('scheduled_at') or '')[:16]}")
+            await _send(B, context.bot, chat_id, "\n".join(lines))
+            return True
+        if low in ("أوقف النشر تأكيد", "اوقف النشر تاكيد",
+                   "pause publishing confirm"):
+            for c in own_channels(B, uid):
+                c["paused"] = True
+                B.store.put("channels", c["id"], c)
+                await log_staff_notify(B, context.bot, c, uid,
+                                       "إدارة رئيسية",
+                                       "إيقاف نشر من مجموعة التحكم")
+            await _send(B, context.bot, chat_id,
+                        "أوقفت النشر في كل قنواتك.")
+            return True
+        rank_match = re.match(
+            r"(رقّي|رقي|نزّل|نزل|قيّد|قيد)\s+(\d+)\s*(.*)", text)
+        if rank_match:
+            verb, target, rest = rank_match.groups()
+            target = int(target)
+            for c in own_channels(B, uid):
+                for entry in staff_of(c):
+                    if int(entry.get("user_id") or 0) != target:
+                        continue
+                    if verb.startswith(("قي", "قيد")):
+                        hours = int(re.search(r"\d+", rest).group()) \
+                            if re.search(r"\d+", rest) else 24
+                        entry["restricted_until"] = core.iso(
+                            datetime.now(timezone.utc)
+                            + timedelta(hours=hours))
+                        note = f"قيّدت {target} {hours} ساعة"
+                    else:
+                        order = list(RANKS)
+                        idx = order.index(entry.get("rank")
+                                          or "viewer")
+                        idx = max(1, idx - 1) if verb.startswith(
+                            "رق") else min(len(order) - 1, idx + 1)
+                        entry["rank"] = order[idx]
+                        note = (f"صارت رتبة {target}: "
+                                f"{rank_label(order[idx])}")
+                    B.store.put("channels", c["id"], c)
+                    await log_staff_notify(B, context.bot, c, uid,
+                                           "تغيير رتبة", note)
+                    await _send(B, context.bot, chat_id, note)
+                    return True
+            await _send(B, context.bot, chat_id,
+                        "ما لقيته في طاقم قنواتك.")
+            return True
+        if low in ("استأنف النشر", "resume publishing"):
+            for c in own_channels(B, uid):
+                if not access_blocked(c):
+                    c["paused"] = False
+                    B.store.put("channels", c["id"], c)
+            await _send(B, context.bot, chat_id,
+                        "استأنفت النشر في قنواتك المؤكدة الإشرافية.")
+            return True
+    if ch is None:
+        return False
+    # Welcome new discussion members.
+    new_members = getattr(msg, "new_chat_members", None) or []
+    if new_members and (ch.get("profile_watch")
+                        or ch.get("new_account_watch")):
+        for member in new_members:
+            if getattr(member, "is_bot", False):
+                continue
+            signals = []
+            name = " ".join(filter(None, [
+                getattr(member, "first_name", ""),
+                getattr(member, "last_name", "")]))
+            if extract_urls(name) or "@" in name:
+                signals.append("اسمه فيه رابط أو يوزر")
+            for word in ch.get("banned_words") or []:
+                if word and word.lower() in name.lower():
+                    signals.append(f"اسمه فيه كلمة ممنوعة: {word}")
+            if not getattr(member, "username", None):
+                signals.append("بدون يوزر")
+            bio = ""
+            try:
+                chat_info = await context.bot.get_chat(member.id)
+                bio = getattr(chat_info, "bio", "") or ""
+            except Exception:
+                bio = ""
+            if bio and (extract_urls(bio) or "@" in bio):
+                signals.append("بايوه فيه رابط أو يوزر")
+            for word in ch.get("banned_words") or []:
+                if word and word.lower() in bio.lower():
+                    signals.append(f"بايوه فيه كلمة ممنوعة: {word}")
+            if ch.get("new_account_watch"):
+                try:
+                    photos = await context.bot.get_user_profile_photos(
+                        member.id, limit=1)
+                    if not getattr(photos, "total_count", 0):
+                        signals.append("بدون صورة بروفايل")
+                except Exception:
+                    pass
+            # Bot API gives no account age or join history; these
+            # are signals for staff, never an automatic ban.
+            if signals:
+                note = (f"تنبيه عضو جديد في نقاش {ch.get('title')}: "
+                        f"{name} ({member.id})\n"
+                        + "، ".join(signals)
+                        + "\nتلجرام ما يعطي البوت عمر الحساب، فذي "
+                          "إشارات للمراجعة مو حكم.")
+                sent = await notify_control(
+                    B, context.bot, ch.get("added_by"), note)
+                if not sent:
+                    await _send(B, context.bot,
+                                ch.get("added_by"), note)
+    if new_members and ch.get("welcome_enabled"):
+        for member in new_members:
+            if getattr(member, "is_bot", False):
+                continue
+            await _send(B, context.bot, chat_id, welcome_text(
+                ch, getattr(member, "first_name", "") or "",
+                B.user_language(ch.get("added_by"))))
+        return True
+    # Report by replying to the violating message.
+    reply = getattr(msg, "reply_to_message", None)
+    if reply is not None and text.lower() in (
+            "بلاغ", "!بلاغ", "/report", "report"):
+        author = getattr(reply, "from_user", None)
+        excerpt = (getattr(reply, "text", None)
+                   or getattr(reply, "caption", "") or "")[:300]
+        rows = [[_btn("حذف الرسالة المبلغ عنها",
+                      f"jb:rep_del:{chat_id}:{reply.message_id}")]]
+        if author is not None and getattr(author, "id", None):
+            rows.append([_btn(
+                "حظر صاحب الرسالة",
+                f"jb:rep_ban:{chat_id}:{author.id}")])
+        note = (f"بلاغ نقاش في {ch.get('title')}\n"
+                f"المبلّغ: {uid}\n"
+                f"صاحب الرسالة: "
+                f"{getattr(author, 'id', 'غير معروف')}\n"
+                f"الرسالة: {excerpt}")
+        markup = InlineKeyboardMarkup(rows)
+        sent = await notify_control(B, context.bot,
+                                    ch.get("added_by"), note, markup)
+        if not sent:
+            await _send(B, context.bot, ch.get("added_by"), note,
+                        markup)
+        await log_staff_notify(B, context.bot, ch, uid, "بلاغ نقاش",
+                               f"بلاغ على رسالة {reply.message_id}")
+        await _send(B, context.bot, chat_id,
+                    "وصل بلاغك لطاقم القناة.")
+        return True
+    # Rate limit against flooding (per user, per group, minute).
+    limit = int(ch.get("rate_limit_per_minute") or 0)
+    if limit and uid:
+        now_ts = datetime.now(timezone.utc).timestamp()
+        bucket = _RATE.setdefault((chat_id, uid), [])
+        bucket[:] = [t for t in bucket if now_ts - t < 60]
+        bucket.append(now_ts)
+        if len(bucket) > limit:
+            try:
+                await context.bot.delete_message(chat_id,
+                                                 msg.message_id)
+            except TelegramError:
+                pass
+            return True
+    # Keyword auto-replies in the discussion group.
+    if text:
+        for rule in ch.get("auto_replies") or []:
+            if rule.get("keyword") and rule["keyword"].lower() \
+                    in text.lower():
+                await _send(B, context.bot, chat_id,
+                            rule.get("reply") or "")
+                break
+    # Moderation: blacklist, blocked links/forwards, suspicious.
+    delete, reason = moderation_verdict(B, ch, msg)
+    if delete:
+        try:
+            await context.bot.delete_message(chat_id, msg.message_id)
+        except TelegramError:
+            return False
+        ch["moderated_count"] = int(
+            ch.get("moderated_count") or 0) + 1
+        B.store.put("channels", ch["id"], ch)
+        # Graduated penalties chosen by the owner: delete+warn,
+        # then restrict, then ban (mode caps the maximum).
+        mode = ch.get("penalty_mode") or "warn"
+        if uid and reason != "blacklist":
+            strike_id = f"{ch['id']}_{uid}"
+            strike = B.store.get("protection_strikes", strike_id) \
+                or {"id": strike_id, "count": 0}
+            strike["count"] = int(strike.get("count") or 0) + 1
+            strike["at"] = _now()
+            B.store.put("protection_strikes", strike_id, strike)
+            count = strike["count"]
+            if count == 1 or mode == "warn":
+                await _send(B, context.bot, chat_id,
+                            "حذفت رسالتك لمخالفة حماية النقاش. "
+                            "التكرار يعرضك للتقييد ثم الحظر.")
+            elif count == 2 or mode == "restrict":
+                try:
+                    await context.bot.restrict_chat_member(
+                        chat_id, uid,
+                        permissions=ChatPermissions(
+                            can_send_messages=False),
+                        until_date=datetime.now(timezone.utc)
+                        + timedelta(hours=1))
+                    await _send(B, context.bot, chat_id,
+                                "قيّدتك ساعة لتكرار المخالفة.")
+                except TelegramError:
+                    pass
+            else:
+                try:
+                    await context.bot.ban_chat_member(chat_id, uid)
+                except TelegramError:
+                    pass
+        await log_staff_notify(
+            B, context.bot, ch, uid, "حماية النقاش",
+            f"حذف تعليق ({reason}) من {uid}")
+        return True
+    return False
+
+
+async def cmd_control(B, update, context):
+    """Send /control inside a private group to link it."""
+    msg = update.message
+    uid = update.effective_user.id
+    chat_type = getattr(getattr(msg, "chat", None), "type", "")
+    if chat_type not in ("group", "supergroup"):
+        await show_control(B, update, context)
+        return
+    link_control_group(B, uid, msg.chat.id)
+    await _send(B, context.bot, msg.chat.id,
+                "ربطت هذي المجموعة كمجموعة تحكم لك. بتصلها "
+                "تنبيهات البوت وسجل الطاقم وبلاغات النقاش. "
+                "أوامر التحكم: إحصائيات، المجدولة، أوقف النشر "
+                "تأكيد، استأنف النشر.")
+
+
+async def cmd_report(B, update, context):
+    """Reply /report to a violating discussion message."""
+    await on_group_message(B, update, context)
+
+
+# ------------------------------------------- protection plan gates
+# Khaled approved 2027-01-01: Free = lock links + banned words in
+# one group, welcome, rules, reports. Basic = all protection for
+# one group, ad detection with graduated penalties, staff log,
+# global ban. Pro = several groups, per-group settings, main
+# management. Teams = everything with bigger limits.
+PLAN_RANK = {"free": 0, "basic": 1, "pro": 2, "teams": 3}
+FREE_PROTECTION = ("lock_links", "moderation_links", "banned_words",
+                   "welcome_enabled", "rules", "reports")
+PROTECTION_GROUPS = {"free": 1, "basic": 1, "pro": 10, "teams": 25}
+PRO_ONLY = ("profile_watch", "new_account_watch", "shared_ban_log",
+            "staff_board", "temp_permissions", "protection_backup",
+            "weekly_meeting", "best_repost", "engagement_alert",
+            "multi")
+
+
+def plan_rank(B, uid):
+    if B.user_role(uid) in ("owner", "admin"):
+        return 3
+    return PLAN_RANK.get(B.user_plan(uid), 0)
+
+
+def protection_gate(B, uid, feature, ch=None):
+    """(allowed, message) for a protection feature."""
+    rank = plan_rank(B, uid)
+    if feature in PRO_ONLY and rank < 2:
+        return False, ("هذي الميزة في الاحترافية وفوق. خطتك "
+                       "الحالية ما تشملها.")
+    if rank == 0 and feature not in FREE_PROTECTION:
+        return False, ("المجانية تشمل قفل الروابط والكلمات "
+                       "الممنوعة في مجموعة وحدة والترحيب والقوانين "
+                       "والبلاغات. باقي الحماية من الأساسية وفوق.")
+    if ch is not None:
+        limit = PROTECTION_GROUPS[
+            "teams" if rank == 3 else
+            ("pro" if rank == 2 else
+             "basic" if rank == 1 else "free")]
+        protected = [c for c in own_channels(B, uid)
+                     if c.get("protection_on")]
+        if ch.get("id") not in [c["id"] for c in protected] \
+                and len(protected) >= limit:
+            return False, (f"خطتك تحمي {limit} مجموعة. حماية عدة "
+                           "مجموعات في الاحترافية وفوق.")
+    return True, ""
+
+
+async def show_protection_home(B, update, context, notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    rows = [
+        [_btn(_t(B, lang, "حماية مجموعة النقاش",
+                 "Discussion protection"), "jb:protect_pick"),
+         _btn(_t(B, lang, "قوانين القناة", "Channel rules"),
+              "jb:rules_pick")],
+        [_btn(_t(B, lang, "القائمة السوداء المشتركة",
+                 "Shared blacklist"), "jb:blacklist"),
+         _btn(_t(B, lang, "سجل الطاقم", "Staff log"),
+              "jb:stafflog_pick")],
+        [_btn(_t(B, lang, "لوحة الطاقم", "Staff board"),
+              "jb:staff_board"),
+         _btn(_t(B, lang, "مهام الطاقم", "Staff tasks"),
+              "jb:tasks")],
+        [_btn(_t(B, lang, "الجدول الموحد", "Unified schedule"),
+              "jb:unified"),
+         _btn(_t(B, lang, "إدارة رئيسية", "Main management"),
+              "jb:multi")],
+        [_btn(_t(B, lang, "نسخة إعدادات الحماية",
+                 "Protection settings backup"), "jb:prot_backup"),
+         _btn(_t(B, lang, "الدعم والشكاوى", "Support and complaints"),
+              "jb:support")],
+        _back(B, lang, "home"),
+    ]
+    body = _t(
+        B, lang,
+        "قسم الحماية: نشر وحماية معًا. كل حماية اختيارية ومطفأة "
+        "حتى تفعّلها بنفسك، والبوت لازم يكون مشرفًا في مجموعة "
+        "النقاش بصلاحيات الحذف والتقييد والحظر عشان يقدر يتصرف، "
+        "وما يتصرف إلا على رسائل توصله.\n\n"
+        "المجانية: قفل الروابط والكلمات الممنوعة في مجموعة وحدة، "
+        "ترحيب، قوانين، بلاغات.\n"
+        "الأساسية: كل الحماية لمجموعة وحدة، كشف إعلانات بعقوبات "
+        "متدرجة، سجل إجراءات، حظر عام.\n"
+        "الاحترافية: حماية عدة مجموعات وإعدادات لكل مجموعة "
+        "وإدارة رئيسية.\n"
+        "الفرق: كل شيء بحدود أكبر.",
+        "Protection section: publishing and protection together. "
+        "Every protection is optional and off until you enable "
+        "it; the bot must be an admin in the discussion group "
+        "with delete/restrict/ban permissions, and it only acts "
+        "on messages Telegram delivers to it.\n\n"
+        "Free: lock links and banned words in one group, welcome, "
+        "rules, reports.\n"
+        "Basic: all protection for one group, ad detection with "
+        "graduated penalties, action log, global ban.\n"
+        "Professional: several groups, per-group settings, main "
+        "management.\nTeams: everything with bigger limits.")
+    await B.render(update, context,
+                   (notice + "\n\n" if notice else "") + body,
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+# ------------------------------------------------ inspect/restrict
+async def show_inspect(B, update, context, ch_id=None):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    if ch_id is None:
+        ch = await _channel_picker(B, update, context, "inspect")
+        if ch is None:
+            return
+        ch_id = ch["id"]
+    ch = canonical_channel(B, ch_id)
+    if not ch or channel_rank(B, ch, uid) is None:
+        await show_hub(B, update, context)
+        return
+    pending = sum(1 for p in B.store.list("posts")
+                  if p.get("channel_doc") == ch["id"]
+                  and p.get("status") == "pending")
+    lines = [_t(B, lang, f"كشف قناة {ch.get('title')}",
+                f"Channel inspection: {ch.get('title')}"),
+             _t(B, lang,
+                f"المعرف: {ch.get('username') or ch['chat_id']}",
+                f"ID: {ch.get('username') or ch['chat_id']}"),
+             _t(B, lang,
+                "الحالة: " + ("موقوفة" if ch.get("paused")
+                              else "شغالة")
+                + (" | الإشرافية غير مؤكدة والنشر موقوف"
+                   if access_blocked(ch) else " | الإشرافية مؤكدة"),
+                "State: " + ("paused" if ch.get("paused")
+                             else "running")),
+             _t(B, lang, f"مجدول معلق: {pending}",
+                f"Pending scheduled: {pending}"),
+             _t(B, lang,
+                f"مجموعة النقاش: "
+                f"{ch.get('discussion_group_id') or 'غير معروفة'}",
+                f"Discussion group: "
+                f"{ch.get('discussion_group_id') or 'unknown'}"),
+             _t(B, lang,
+                f"المالك في البوت: {ch.get('added_by')} "
+                f"({rank_label('owner', lang)})",
+                f"Owner in bot: {ch.get('added_by')}")]
+    for entry in staff_of(ch):
+        lines.append(
+            f"- {entry.get('name') or ''} {entry.get('user_id')} | "
+            f"{rank_label(entry.get('rank'), lang)} | "
+            + _t(B, lang, "صلاحياته: ", "can: ")
+            + ", ".join(a for a in ACTION_MIN
+                        if rank_can(entry.get("rank"), a))
+            + (f" | مقيد حتى {entry['restricted_until']}"
+               if entry.get("restricted_until") else "")
+            + (f" | تنتهي رتبته {entry['expires_at']}"
+               if entry.get("expires_at") else ""))
+    await B.render(update, context, "\n".join(lines),
+                   reply_markup=InlineKeyboardMarkup(
+                       [_back(B, lang)]))
+
+
+def staff_restricted(entry):
+    until = core.parse_iso((entry or {}).get("restricted_until"))
+    return bool(until and until > datetime.now(timezone.utc))
+
+
+async def restrict_staff(B, update, context, ch_id, target, hours):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    ch = canonical_channel(B, ch_id)
+    if not ch or ch.get("added_by") != uid:
+        await show_hub(B, update, context)
+        return
+    until = datetime.now(timezone.utc) + timedelta(hours=hours)
+    for entry in staff_of(ch):
+        if int(entry.get("user_id") or 0) == int(target):
+            entry["restricted_until"] = core.iso(until)
+    B.store.put("channels", ch["id"], ch)
+    await log_staff_notify(B, context.bot, ch, uid, "تقييد طاقم",
+                           f"{target} مقيد {hours} ساعة")
+    await show_ranks(B, update, context, ch_id, notice=_t(
+        B, lang,
+        f"قيّدت {target} لمدة {hours} ساعة، وينفك تلقائيًا بعدها "
+        "ويرجع يشتغل برتبته.",
+        f"Restricted {target} for {hours} hours; it lifts "
+        "automatically."))
+
+
+async def bulk_delete_person_preview(B, update, context, target,
+                                     days=7):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    cutoff = datetime.now(timezone.utc) + timedelta(days=days)
+    mine = {c["id"] for c in own_channels(B, uid)}
+    posts = [p for p in B.store.list("posts")
+             if p.get("created_by") == int(target)
+             and p.get("channel_doc") in mine
+             and p.get("status") == "pending"
+             and (core.parse_iso(p.get("scheduled_at"))
+                  or cutoff) <= cutoff]
+    context.user_data["jb_bulk_delete"] = [p["id"] for p in posts]
+    lines = [_t(B, lang,
+                f"معاينة حذف مجدولات {target} خلال {days} أيام: "
+                f"{len(posts)} منشور. تروح سلة المحذوفات وترجع "
+                "خلال 7 أيام.",
+                f"Bulk-delete preview for {target} within {days} "
+                f"days: {len(posts)} posts, to trash for 7 days.")]
+    lines += [f"- {p.get('channel_title')} | "
+              f"{str(p.get('scheduled_at'))[:16]}"
+              for p in posts[:15]]
+    rows = [[_btn(_t(B, lang, "تأكيد الحذف الجماعي",
+                     "Confirm bulk delete"), "jb:bulk_delete_do")],
+            _back(B, lang)]
+    await B.render(update, context, "\n".join(lines),
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def bulk_delete_person_do(B, update, context):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    ids = context.user_data.pop("jb_bulk_delete", []) or []
+    posts = [p for p in B.store.list("posts") if p["id"] in ids]
+    count = B.trash_posts(posts, uid)
+    for ch in own_channels(B, uid):
+        await log_staff_notify(B, context.bot, ch, uid,
+                               "حذف جماعي",
+                               f"حذف {count} مجدول لسلة المحذوفات")
+    await show_hub(B, update, context, notice=_t(
+        B, lang,
+        f"حذفت {count} منشور مجدول لسلة المحذوفات، تقدر ترجعها "
+        "خلال 7 أيام.",
+        f"Moved {count} scheduled posts to trash; restore "
+        "within 7 days."))
+
+
+# ---------------------------------------------- staff board and tasks
+async def show_staff_board(B, update, context):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    ok, msg = protection_gate(B, uid, "staff_board")
+    if not ok:
+        await show_protection_home(B, update, context, notice=msg)
+        return
+    lines = [_t(B, lang, "لوحة الطاقم لكل قنواتك ومجموعاتك:",
+                "Staff board for all your channels and groups:")]
+    for ch in own_channels(B, uid):
+        lines.append(f"\n{ch.get('title')} | "
+                     f"{_t(B, lang, 'نقاش', 'discussion')} "
+                     f"{ch.get('discussion_group_id') or '-'}")
+        lines.append(f"- {ch.get('added_by')} | "
+                     f"{rank_label('owner', lang)}")
+        for entry in staff_of(ch):
+            lines.append(
+                f"- {entry.get('name') or ''} "
+                f"{entry.get('user_id')} | "
+                f"{rank_label(entry.get('rank'), lang)}")
+    await B.render(update, context, "\n".join(lines),
+                   reply_markup=InlineKeyboardMarkup(
+                       [_back(B, lang, "jb:protection")]))
+
+
+async def show_tasks(B, update, context, notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    tasks = [t for t in B.store.list("staff_tasks")
+             if t.get("owner_id") == uid]
+    tasks.sort(key=lambda t: t.get("due_at") or "")
+    lines = [_t(B, lang, "مهام الطاقم ومواعيدها ومتابعة إنجازها:",
+                "Staff tasks, due dates and completion:")]
+    rows = []
+    for task in tasks[:20]:
+        lines.append(
+            f"- {task.get('title')} | لـ{task.get('assignee')} | "
+            f"موعد {str(task.get('due_at'))[:16]} | "
+            f"{task.get('status')}")
+        if task.get("status") == "open":
+            rows.append([_btn(
+                _t(B, lang, f"أنجزت: {task.get('title')}",
+                   f"Done: {task.get('title')}"),
+                f"jb:task_done:{task['id']}")])
+    rows.append([_btn(_t(B, lang, "مهمة جديدة", "New task"),
+                      "jb:task_add")])
+    rows.append(_back(B, lang, "jb:protection"))
+    await B.render(update, context,
+                   (notice + "\n\n" if notice else "")
+                   + "\n".join(lines),
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def weekly_meeting_report(B, app, uid):
+    lines = ["اجتماع الطاقم الأسبوعي: تقرير الأسبوع"]
+    week_ago = datetime.now(timezone.utc) - timedelta(days=7)
+    for ch in own_channels(B, uid):
+        published = sum(
+            1 for log in B.store.list("logs")
+            if log.get("channel_id") == ch["chat_id"]
+            and log.get("status") == "published"
+            and (core.parse_iso(log.get("published_at"))
+                 or week_ago) >= week_ago)
+        pending = sum(1 for p in B.store.list("posts")
+                      if p.get("channel_doc") == ch["id"]
+                      and p.get("status") == "pending")
+        lines.append(f"- {ch.get('title')}: منشور {published} | "
+                     f"مجدول {pending} | محذوف بالحماية "
+                     f"{int(ch.get('moderated_count') or 0)}")
+    open_tasks = [t for t in B.store.list("staff_tasks")
+                  if t.get("owner_id") == uid
+                  and t.get("status") == "open"]
+    lines.append(f"مهام مفتوحة: {len(open_tasks)}")
+    lines.append("وش خطة الأسبوع الجاي؟ رد بخطتك أو وزع مهام من "
+                 "قسم الحماية.")
+    text = "\n".join(lines)
+    sent = await notify_control(B, app.bot, uid, text)
+    if not sent:
+        await _send(B, app.bot, uid, text)
+    return text
+
+
+# --------------------------------------- protection backup/restore
+PROTECTION_FIELDS = (
+    "moderation_links", "welcome_enabled", "welcome_text",
+    "rules_text", "link_allow", "link_block", "forward_allow",
+    "forward_block", "link_strict", "forward_strict",
+    "lock_comments", "lock_media", "lock_links", "lock_forwards",
+    "banned_words", "competitor_usernames", "ad_detection",
+    "penalty_mode", "profile_watch", "new_account_watch",
+    "rate_limit_per_minute", "auto_replies",
+    "periodic_welcome_days", "protection_on")
+
+
+async def protection_backup(B, update, context):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    ok, msg = protection_gate(B, uid, "protection_backup")
+    if not ok:
+        await show_protection_home(B, update, context, notice=msg)
+        return
+    snapshot = {str(c["chat_id"]): {
+        field: c.get(field) for field in PROTECTION_FIELDS}
+        for c in own_channels(B, uid)}
+    doc_id = f"prot_{uid}"
+    B.store.put("protection_backups", doc_id, {
+        "id": doc_id, "owner_id": uid, "snapshot": snapshot,
+        "at": _now()})
+    rows = [[_btn(_t(B, lang, "استعادة النسخة",
+                     "Restore backup"), "jb:prot_restore")],
+            _back(B, lang, "jb:protection")]
+    await B.render(update, context, _t(
+        B, lang,
+        f"حفظت نسخة إعدادات حماية {len(snapshot)} قناة. "
+        "الاستعادة ترجع الإعدادات كما كانت وقت النسخة.",
+        f"Saved protection settings for {len(snapshot)} "
+        "channels. Restore brings them back as saved."),
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def protection_restore(B, update, context):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    doc = B.store.get("protection_backups", f"prot_{uid}") or {}
+    snapshot = doc.get("snapshot") or {}
+    restored = 0
+    for ch in own_channels(B, uid):
+        saved = snapshot.get(str(ch["chat_id"]))
+        if saved:
+            for field in PROTECTION_FIELDS:
+                if field in saved:
+                    ch[field] = saved[field]
+            B.store.put("channels", ch["id"], ch)
+            restored += 1
+    await show_protection_home(B, update, context, notice=_t(
+        B, lang, f"استعدت إعدادات حماية {restored} قناة.",
+        f"Restored protection settings for {restored} channels."))
+
+
+# ------------------------------------------------ unified schedule
+async def show_unified(B, update, context):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    docs = {c["id"] for c in accessible_channels(B, uid)}
+    posts = [p for p in B.store.list("posts")
+             if p.get("channel_doc") in docs
+             and p.get("status") == "pending"]
+    posts.sort(key=lambda p: p.get("scheduled_at") or "")
+    lines = [_t(B, lang,
+                f"الجدول الموحد لكل قنواتك: {len(posts)} مجدول",
+                f"Unified schedule: {len(posts)} pending")]
+    for post in posts[:30]:
+        lines.append(
+            f"- {str(post.get('scheduled_at'))[:16].replace('T', ' ')}"
+            f" | {post.get('channel_title')} | "
+            f"{(post.get('caption') or '')[:40]}")
+    await B.render(update, context, "\n".join(lines),
+                   reply_markup=InlineKeyboardMarkup(
+                       [_back(B, lang, "jb:protection")]))
+
+
+# ------------------------------------------- owner emergency stop
+async def owner_emergency_preview(B, update, context, kind, target):
+    if B.user_role(update.effective_user.id) != "owner":
+        await B.deny(update, context)
+        return
+    context.user_data["jb_emergency"] = {"kind": kind,
+                                        "target": target}
+    rows = [[_btn("تأكيد الإيقاف الطارئ", "jb:emergency_do")],
+            _back(B, "ar", "owner_dash")]
+    label = "قناة" if kind == "channel" else "مستخدم"
+    await B.render(update, context,
+                   f"معاينة تدخل طارئ: إيقاف {label} {target} عن "
+                   "النشر في البوت. ما ينحذف شيء، وينسجل الإجراء.",
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def owner_emergency_do(B, update, context):
+    uid = update.effective_user.id
+    if B.user_role(uid) != "owner":
+        await B.deny(update, context)
+        return
+    pending = context.user_data.pop("jb_emergency", {}) or {}
+    kind, target = pending.get("kind"), pending.get("target")
+    if kind == "channel":
+        for ch in canonical_channels(B):
+            if str(ch["chat_id"]) == str(target) \
+                    or ch["id"] == target:
+                ch["paused"] = True
+                ch["emergency_stopped"] = True
+                B.store.put("channels", ch["id"], ch)
+                await log_staff_notify(
+                    B, context.bot, ch, uid, "تدخل طارئ",
+                    "أوقف مالك البوت القناة")
+    elif kind == "user":
+        doc = B.store.get("users", str(target)) or {
+            "id": str(target), "user_id": int(target)}
+        doc["banned"] = True
+        B.store.put("users", str(target), doc)
+        B.store.put("owner_log", core.new_id("olog_"), {
+            "id": core.new_id("olog_"), "action": "emergency_ban",
+            "target": target, "by": uid, "at": _now()})
+    await B.render(update, context,
+                   "نفذت الإيقاف الطارئ وسجلته.",
+                   reply_markup=InlineKeyboardMarkup(
+                       [_back(B, "ar", "owner_dash")]))
+
+
+# ------------------------------------------------ extra callbacks
+async def on_callback_extra(B, update, context, data):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    parts = data.split(":")
+    head = parts[1] if len(parts) > 1 else ""
+    arg = parts[2] if len(parts) > 2 else ""
+    arg2 = parts[3] if len(parts) > 3 else ""
+    if head == "protection":
+        await show_protection_home(B, update, context)
+    elif head == "inspect_pick":
+        await show_inspect(B, update, context)
+    elif head == "inspect":
+        await show_inspect(B, update, context, arg)
+    elif head == "recheck":
+        ch = canonical_channel(B, arg)
+        if ch and channel_rank(B, ch, uid) is not None:
+            await recheck_channel_access(B, context.bot, ch)
+            await B.channel_detail(update, context, ch["id"])
+        else:
+            await show_hub(B, update, context)
+    elif head == "staff_board":
+        await show_staff_board(B, update, context)
+    elif head == "tasks":
+        await show_tasks(B, update, context)
+    elif head == "task_add":
+        context.user_data["state"] = "jb_task_add"
+        await B.render(update, context, _t(
+            B, lang,
+            "اكتب المهمة بصيغة: العنوان | رقم العضو | عدد الأيام. "
+            "مثال: مراجعة المجدولة | 123456 | 2",
+            "Write: title | member ID | days. Example: review "
+            "schedule | 123456 | 2"),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, "jb:tasks")]))
+    elif head == "task_done":
+        task = B.store.get("staff_tasks", arg)
+        if task and (task.get("owner_id") == uid
+                     or task.get("assignee") == uid):
+            task["status"] = "done"
+            task["done_at"] = _now()
+            B.store.put("staff_tasks", arg, task)
+        await show_tasks(B, update, context)
+    elif head == "unified":
+        await show_unified(B, update, context)
+    elif head == "prot_backup":
+        await protection_backup(B, update, context)
+    elif head == "prot_restore":
+        await protection_restore(B, update, context)
+    elif head == "bulk_delete_do":
+        await bulk_delete_person_do(B, update, context)
+    elif head == "words":
+        ch = canonical_channel(B, arg)
+        if not ch or arg2 not in ("banned_words",
+                                  "competitor_usernames"):
+            await show_hub(B, update, context)
+            return True
+        entries = ch.get(arg2) or []
+        title = _t(B, lang,
+                   "كلمات ممنوعة" if arg2 == "banned_words"
+                   else "يوزرات منافسين",
+                   "Banned words" if arg2 == "banned_words"
+                   else "Competitor usernames")
+        rows = [[_btn(_t(B, lang, f"حذف {e}", f"Remove {e}"),
+                      f"jb:words_del:{arg}:{arg2}:{i}")]
+                for i, e in enumerate(entries)]
+        rows.append([_btn(_t(B, lang, "إضافة", "Add"),
+                          f"jb:words_add:{arg}:{arg2}")])
+        rows.append(_back(B, lang, f"jb:protect:{arg}"))
+        await B.render(update, context,
+                       title + "\n\n" + ("\n".join(
+                           f"- {e}" for e in entries) or _t(
+                               B, lang, "فاضية.", "Empty."))
+                       + _t(B, lang,
+                            "\n\nأي تعليق في مجموعة النقاش فيه "
+                            "وحدة منها ينحذف تلقائيًا إذا البوت "
+                            "مشرف في المجموعة.",
+                            "\n\nAny discussion comment containing "
+                            "one is deleted automatically when "
+                            "the bot is a group admin."),
+                       reply_markup=InlineKeyboardMarkup(rows))
+    elif head == "words_add":
+        context.user_data.update({"state": "jb_words_add",
+                                  "jb_channel": arg,
+                                  "jb_field": arg2})
+        await B.render(update, context, _t(
+            B, lang, "اكتب الكلمة أو اليوزر، كل واحد في سطر.",
+            "Write the word or username, one per line."),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, f"jb:words:{arg}:{arg2}")]))
+    elif head == "words_del":
+        ch = canonical_channel(B, arg)
+        index = int(parts[4]) if len(parts) > 4 \
+            and parts[4].isdigit() else -1
+        if ch and arg2 in ("banned_words", "competitor_usernames"):
+            entries = list(ch.get(arg2) or [])
+            if 0 <= index < len(entries):
+                entries.pop(index)
+                ch[arg2] = entries
+                B.store.put("channels", ch["id"], ch)
+        await on_callback_extra(B, update, context,
+                                f"jb:words:{arg}:{arg2}")
+    elif head == "penalty":
+        ch = canonical_channel(B, arg)
+        if not ch:
+            await show_hub(B, update, context)
+            return True
+        rows = [[_btn(_t(B, lang, label_ar, label_en),
+                      f"jb:penalty_set:{arg}:{mode}")]
+                for mode, label_ar, label_en in (
+                    ("warn", "حذف وتحذير فقط", "Delete and warn"),
+                    ("restrict", "حذف ثم تقييد",
+                     "Delete then restrict"),
+                    ("ban", "حذف ثم تقييد ثم حظر",
+                     "Delete, restrict, then ban"))]
+        rows.append(_back(B, lang, f"jb:protect:{arg}"))
+        await B.render(update, context, _t(
+            B, lang,
+            "العقوبة المتدرجة لمخالفات الحماية والإعلانات: اختر "
+            "أقصى عقوبة. الأولى حذف وتحذير، الثانية تقييد ساعة، "
+            "الثالثة حظر إذا اخترتها. الحظر والتقييد يحتاجان "
+            "صلاحيات البوت في المجموعة.",
+            "Graduated penalty: pick the maximum. First delete "
+            "and warn, second restrict one hour, third ban if "
+            "chosen. Restrict/ban need bot permissions."),
+            reply_markup=InlineKeyboardMarkup(rows))
+    elif head == "penalty_set":
+        ch = canonical_channel(B, arg)
+        if ch and channel_can(B, ch, uid, "moderate"):
+            ok, gate_msg = protection_gate(
+                B, ch.get("added_by"), "ad_detection", ch)
+            if not ok and arg2 != "warn":
+                await show_protect(B, update, context, arg,
+                                   notice=gate_msg)
+                return True
+            ch["penalty_mode"] = arg2
+            ch["protection_on"] = True
+            B.store.put("channels", ch["id"], ch)
+        await show_protect(B, update, context, arg)
+    elif head == "rate_limit":
+        context.user_data.update({"state": "jb_rate_limit",
+                                  "jb_channel": arg})
+        await B.render(update, context, _t(
+            B, lang,
+            "اكتب حد رسائل العضو بالدقيقة ضد الإغراق، مثل 5. "
+            "اكتب 0 للإلغاء.",
+            "Write the per-member messages-per-minute flood "
+            "limit, e.g. 5. Write 0 to disable."),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, f"jb:protect:{arg}")]))
+    elif head == "auto_replies":
+        ch = canonical_channel(B, arg)
+        rules = (ch or {}).get("auto_replies") or []
+        rows = [[_btn(_t(B, lang, "إضافة رد تلقائي",
+                         "Add auto reply"),
+                      f"jb:auto_reply_add:{arg}")],
+                _back(B, lang, f"jb:protect:{arg}")]
+        await B.render(update, context, _t(
+            B, lang, "الردود التلقائية على كلمات مفتاحية في "
+            "النقاش:\n", "Keyword auto-replies:\n")
+            + ("\n".join(f"- {r.get('keyword')} ← "
+                         f"{r.get('reply')}" for r in rules)
+               or _t(B, lang, "ما فيه ردود.", "None yet.")),
+            reply_markup=InlineKeyboardMarkup(rows))
+    elif head == "auto_reply_add":
+        context.user_data.update({"state": "jb_auto_reply",
+                                  "jb_channel": arg})
+        await B.render(update, context, _t(
+            B, lang,
+            "اكتب بصيغة: الكلمة | الرد. مثال: السعر | الأسعار في "
+            "المنشور المثبت",
+            "Write: keyword | reply."),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, f"jb:auto_replies:{arg}")]))
+    elif head == "periodic_welcome":
+        context.user_data.update({"state": "jb_periodic_welcome",
+                                  "jb_channel": arg})
+        await B.render(update, context, _t(
+            B, lang,
+            "اكتب كل كم يوم ينشر البوت منشور ترحيبي للأعضاء "
+            "الجدد في القناة، مثل 7. اكتب 0 للإلغاء.",
+            "Every how many days should the welcome post "
+            "publish? e.g. 7. Write 0 to disable."),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, f"jb:protect:{arg}")]))
+    elif head == "restrict":
+        # jb:restrict:<ch>:<target>:<hours>
+        await restrict_staff(B, update, context, arg, int(arg2),
+                             int(parts[4]) if len(parts) > 4 else 24)
+    elif head == "emergency_channel":
+        await owner_emergency_preview(B, update, context,
+                                      "channel", arg)
+    elif head == "emergency_user":
+        await owner_emergency_preview(B, update, context,
+                                      "user", arg)
+    elif head == "emergency_do":
+        await owner_emergency_do(B, update, context)
+    else:
+        return False
+    return True
+
+
+async def on_state_extra(B, update, context, state, text):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    text = (text or "").strip()
+    if state == "jb_words_add":
+        ch_id = context.user_data.pop("jb_channel", "")
+        field = context.user_data.pop("jb_field", "")
+        context.user_data.pop("state", None)
+        ch = canonical_channel(B, ch_id)
+        if ch and field in ("banned_words",
+                            "competitor_usernames"):
+            ok, gate_msg = protection_gate(
+                B, ch.get("added_by"),
+                "banned_words" if field == "banned_words"
+                else "competitor", ch)
+            if not ok:
+                await show_protect(B, update, context, ch_id,
+                                   notice=gate_msg)
+                return True
+            entries = list(ch.get(field) or [])
+            for line in text.splitlines():
+                value = line.strip()
+                if value and value not in entries:
+                    entries.append(value[:100])
+            ch[field] = entries[-100:]
+            ch["protection_on"] = True
+            B.store.put("channels", ch["id"], ch)
+            await log_staff_notify(B, context.bot, ch, uid,
+                                   "حماية النقاش",
+                                   f"تحديث {field}")
+        await on_callback_extra(B, update, context,
+                                f"jb:words:{ch_id}:{field}")
+        return True
+    if state == "jb_rate_limit":
+        ch_id = context.user_data.pop("jb_channel", "")
+        context.user_data.pop("state", None)
+        ch = canonical_channel(B, ch_id)
+        if ch and text.isdigit():
+            ok, gate_msg = protection_gate(
+                B, ch.get("added_by"), "rate_limit", ch)
+            if not ok and int(text):
+                await show_protect(B, update, context, ch_id,
+                                   notice=gate_msg)
+                return True
+            ch["rate_limit_per_minute"] = int(text)
+            ch["protection_on"] = True
+            B.store.put("channels", ch["id"], ch)
+        await show_protect(B, update, context, ch_id)
+        return True
+    if state == "jb_auto_reply":
+        ch_id = context.user_data.pop("jb_channel", "")
+        context.user_data.pop("state", None)
+        ch = canonical_channel(B, ch_id)
+        if ch and "|" in text:
+            keyword, reply = [x.strip() for x in text.split("|", 1)]
+            rules = list(ch.get("auto_replies") or [])
+            rules.append({"keyword": keyword[:80],
+                          "reply": reply[:500]})
+            ch["auto_replies"] = rules[-50:]
+            B.store.put("channels", ch["id"], ch)
+        await on_callback_extra(B, update, context,
+                                f"jb:auto_replies:{ch_id}")
+        return True
+    if state == "jb_periodic_welcome":
+        ch_id = context.user_data.pop("jb_channel", "")
+        context.user_data.pop("state", None)
+        ch = canonical_channel(B, ch_id)
+        if ch and text.isdigit():
+            ch["periodic_welcome_days"] = int(text)
+            B.store.put("channels", ch["id"], ch)
+        await show_protect(B, update, context, ch_id)
+        return True
+    if state == "jb_task_add":
+        context.user_data.pop("state", None)
+        parts = [x.strip() for x in text.split("|")]
+        if len(parts) == 3 and parts[1].isdigit() \
+                and parts[2].isdigit():
+            task_id = core.new_id("task_")
+            due = datetime.now(timezone.utc) + timedelta(
+                days=int(parts[2]))
+            B.store.put("staff_tasks", task_id, {
+                "id": task_id, "owner_id": uid,
+                "title": parts[0][:120],
+                "assignee": int(parts[1]), "due_at": core.iso(due),
+                "status": "open", "at": _now()})
+            await _send(B, context.bot, int(parts[1]),
+                        f"مهمة جديدة من طاقم قناتك: {parts[0]} "
+                        f"| موعدها {core.iso(due)[:16]}")
+        await show_tasks(B, update, context)
+        return True
+    return False
+
+
+async def word_request_extra(B, update, context, text):
+    uid = update.effective_user.id
+    raw = (text or "").strip()
+    low = raw.lower()
+    def has(*words):
+        return any(w in low for w in words)
+    if has("قسم الحماية", "حماية قناتي", "protection section",
+           "/protection"):
+        await show_protection_home(B, update, context)
+        return True
+    if has("كشف القناة", "inspect channel"):
+        await show_inspect(B, update, context)
+        return True
+    if has("لوحة الطاقم", "staff board"):
+        await show_staff_board(B, update, context)
+        return True
+    if has("مهام الطاقم", "staff tasks"):
+        await show_tasks(B, update, context)
+        return True
+    if has("الجدول الموحد", "unified schedule"):
+        await show_unified(B, update, context)
+        return True
+    match = re.search(
+        r"احذف مجدولات\s+(\d+)(?:\s+خلال\s+(\d+)\s*يوم)?", raw) \
+        or re.search(r"delete scheduled of\s+(\d+)", low)
+    if match:
+        days = int(match.group(2)) if match.lastindex \
+            and match.group(2) else 7
+        await bulk_delete_person_preview(
+            B, update, context, int(match.group(1)), days)
+        return True
+    match = re.search(
+        r"(امنع|احظر)\s+كلمة\s+(\S+)", raw)
+    if match:
+        ch = await _channel_picker(B, update, context, "protect")
+        if ch is not None:
+            words = list(ch.get("banned_words") or [])
+            if match.group(2) not in words:
+                words.append(match.group(2))
+                ch["banned_words"] = words
+                ch["protection_on"] = True
+                B.store.put("channels", ch["id"], ch)
+            await on_callback_extra(
+                B, update, context,
+                f"jb:words:{ch['id']}:banned_words")
+        return True
+    if B.user_role(uid) == "owner":
+        match = re.search(r"أوقف قناة\s+(-?\d+)\s+طارئ", raw)
+        if match:
+            await owner_emergency_preview(B, update, context,
+                                          "channel", match.group(1))
+            return True
+        match = re.search(r"أوقف مستخدم\s+(\d+)\s+طارئ", raw)
+        if match:
+            await owner_emergency_preview(B, update, context,
+                                          "user", match.group(1))
+            return True
+    return False
+
+
+# ------------------------------------------------ periodic checks
+async def periodic_checks(B, app):
+    """Hourly: access recheck, periodic welcome, weekly meeting,
+    best-post repost preview, engagement-drop alert, task due."""
+    await recheck_all_access(B, app)
+    now = datetime.now(timezone.utc)
+    for ch in canonical_channels(B):
+        days = int(ch.get("periodic_welcome_days") or 0)
+        if days and not access_blocked(ch) and not ch.get("paused"):
+            last = core.parse_iso(ch.get("periodic_welcome_at"))
+            if not last or now - last >= timedelta(days=days):
+                try:
+                    await app.bot.send_message(
+                        ch["chat_id"],
+                        welcome_text(ch, "أعضاءنا الجدد",
+                                     B.user_language(
+                                         ch.get("added_by"))))
+                    ch["periodic_welcome_at"] = core.iso(now)
+                    B.store.put("channels", ch["id"], ch)
+                except TelegramError:
+                    pass
+    # Weekly (Friday) meeting + best repost + engagement check,
+    # once per owner per week.
+    if now.weekday() == 4:
+        week_key = now.strftime("%Y-%W")
+        owners = {c.get("added_by") for c in canonical_channels(B)}
+        for uid in owners:
+            if not uid or plan_rank(B, uid) < 2:
+                continue
+            marker = B.store.get("weekly_checks", str(uid)) or {}
+            if marker.get("week") == week_key:
+                continue
+            B.store.put("weekly_checks", str(uid), {
+                "id": str(uid), "week": week_key, "at": _now()})
+            await weekly_meeting_report(B, app, uid)
+            await best_repost_preview(B, app, uid)
+            await engagement_drop_check(B, app, uid)
+    # Task due reminders.
+    for task in B.store.list("staff_tasks"):
+        if task.get("status") == "open" \
+                and not task.get("reminded"):
+            due = core.parse_iso(task.get("due_at"))
+            if due and due <= now + timedelta(hours=24):
+                task["reminded"] = True
+                B.store.put("staff_tasks", task["id"], task)
+                await _send(B, app.bot, task.get("assignee"),
+                            f"تذكير مهمة: {task.get('title')} "
+                            f"موعدها {str(task.get('due_at'))[:16]}")
+
+
+async def best_repost_preview(B, app, uid):
+    """Preview the best observed post of the week for reposting."""
+    week_ago = datetime.now(timezone.utc) - timedelta(days=7)
+    logs = [log for log in B.store.list("logs")
+            if log.get("created_by") == uid
+            and log.get("status") == "published"
+            and (core.parse_iso(log.get("published_at"))
+                 or week_ago) >= week_ago]
+    if not logs:
+        return None
+    # Observed reactions only; no invented views.
+    def score(log):
+        return int(log.get("reactions") or 0)
+    best = max(logs, key=score)
+    await _send(B, app.bot, uid,
+                "إعادة نشر أفضل منشور أسبوعيًا (معاينة): أفضل "
+                f"منشور مرصود في {best.get('channel_title')} "
+                f"بتفاعل مرصود {score(best)}. رد «أعد نشر الأفضل» "
+                "لإعادة جدولته بعد معاينة، أو تجاهل. التفاعل "
+                "المرصود فقط، تلجرام ما يعطي البوت المشاهدات.")
+    return best
+
+
+async def engagement_drop_check(B, app, uid):
+    """Alert on a sudden drop in observed publishing/reactions."""
+    now = datetime.now(timezone.utc)
+    def observed(days_from, days_to):
+        start = now - timedelta(days=days_from)
+        end = now - timedelta(days=days_to)
+        return sum(int(log.get("reactions") or 0)
+                   for log in B.store.list("logs")
+                   if log.get("created_by") == uid
+                   and start <= (core.parse_iso(
+                       log.get("published_at")) or start) < end)
+    this_week = observed(7, 0)
+    last_week = observed(14, 7)
+    if last_week >= 20 and this_week < last_week * 0.5:
+        await _send(B, app.bot, uid,
+                    f"تنبيه توقف تفاعل مفاجئ: التفاعل المرصود "
+                    f"نزل من {last_week} الأسبوع الماضي إلى "
+                    f"{this_week} هذا الأسبوع. ذي بيانات مرصودة "
+                    "فقط، مو مشاهدات.")
+        return True
+    return False
