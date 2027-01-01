@@ -149,6 +149,24 @@ def next_recurrence(current: datetime, rule: dict | None) -> datetime | None:
             cand = current + timedelta(days=step)
             if cand.weekday() in days:
                 return cand
+    if kind == "times":
+        # Advanced (Basic+): specific weekdays + several times a day.
+        # rule: {weekdays: [0..6] or [], times: ["08:00", "20:00"]}
+        times = sorted(rule.get("times") or [])
+        if not times:
+            return None
+        days = {int(d) % 7 for d in rule.get("weekdays", [])}
+        for step in range(0, 8):
+            day = current + timedelta(days=step)
+            if days and day.weekday() not in days:
+                continue
+            for hhmm in times:
+                hour, minute = (int(x) for x in hhmm.split(":"))
+                cand = day.replace(hour=hour, minute=minute,
+                                   second=0, microsecond=0)
+                if cand > current:
+                    return cand
+        return None
     return None
 
 
@@ -164,9 +182,15 @@ def parse_recurrence(text: str) -> dict | None:
     m = re.search(r"كل\s*(\d+)\s*(يوم|أيام|ايام)", s)
     if m:
         return {"kind": "interval", "days": int(m.group(1))}
+    time_hits = re.findall(r"(\d{1,2})\s*[:：]\s*(\d{2})", s)
     names = {"الاثنين": 0, "الثلاثاء": 1, "الأربعاء": 2, "الاربعاء": 2,
              "الخميس": 3, "الجمعة": 4, "السبت": 5, "الأحد": 6, "الاحد": 6}
     found = [v for k, v in names.items() if k in s]
+    if time_hits:
+        times = sorted({f"{int(h) % 24:02d}:{int(m) % 60:02d}"
+                        for h, m in time_hits})
+        return {"kind": "times", "weekdays": sorted(set(found)),
+                "times": times}
     if found:
         return {"kind": "weekdays", "weekdays": sorted(set(found))}
     raise ValueError("تكرار غير مفهوم: يوميًا / أسبوعيًا / كل 3 أيام / "
@@ -438,13 +462,15 @@ SUBSCRIPTION_DAYS = 30
 # end and are used after the plan allowance.
 ADDONS = {
     "channel1": {"name": "قناة إضافية دائمة", "name_en": "Permanent extra channel",
-                 "stars": 100, "kind": "channels", "amount": 1},
+                 "stars": 100, "kind": "channels", "amount": 1, "desc": "تضيف قناة فوق حد خطتك للأبد، حتى لو رجعت للمجاني.", "desc_en": "Adds one channel above your plan limit, forever."},
     "posts100": {"name": "100 منشور مجدول إضافي", "name_en": "100 extra scheduled posts",
-                 "stars": 50, "kind": "posts", "amount": 100},
+                 "stars": 50, "kind": "posts", "amount": 100, "desc": "ترفع سعة منشوراتك المجدولة 100 فوق خطتك، ما تنتهي.", "desc_en": "Raises scheduled-post capacity by 100 above your plan; never expires."},
     "posts500": {"name": "500 منشور مجدول إضافي", "name_en": "500 extra scheduled posts",
-                 "stars": 200, "kind": "posts", "amount": 500},
+                 "stars": 200, "kind": "posts", "amount": 500, "desc": "ترفع سعة منشوراتك المجدولة 500 فوق خطتك، ما تنتهي.", "desc_en": "Raises scheduled-post capacity by 500 above your plan; never expires."},
     "ai100": {"name": "100 طلب ذكي إضافي", "name_en": "100 extra smart requests",
-              "stars": 50, "kind": "ai", "amount": 100},
+              "stars": 50, "kind": "ai", "amount": 100, "desc": "100 طلب ذكي إضافي، ما ينتهي ويُستهلك بعد رصيد خطتك الشهري.", "desc_en": "100 extra smart requests; never expire, used after your monthly plan allowance."},
+    "ai500": {"name": "500 طلب ذكي إضافي", "name_en": "500 extra smart requests",
+              "stars": 200, "kind": "ai", "amount": 500, "desc": "500 طلب ذكي إضافي، ما ينتهي ويُستهلك بعد رصيد خطتك الشهري.", "desc_en": "500 extra smart requests; never expire, used after your monthly plan allowance."},
 }
 
 

@@ -112,16 +112,12 @@ def test_plans_screen_comparison_current_and_neat_buttons(monkeypatch):
     assert [[b.text for b in row] for row in markup.inline_keyboard] == [
         ["الأساسية - 150 نجمة", "الاحترافية - 400 نجمة - الأكثر اختيارًا"],
         ["الفرق - 1000 نجمة", "خطتي الحالية"],
-        ["قناة إضافية دائمة - 100 نجمة", "100 طلب ذكي إضافي - 50 نجمة"],
-        ["100 منشور مجدول إضافي - 50 نجمة",
-         "500 منشور مجدول إضافي - 200 نجمة"],
+        ["الباقات الإضافية"],
         ["الرجوع"],
     ]
     assert _callbacks(markup) == [
         "plan_detail:basic", "plan_detail:pro", "plan_detail:teams",
-        "plan_detail:current", "addon_detail:channel1",
-        "addon_detail:ai100", "addon_detail:posts100",
-        "addon_detail:posts500", "home"]
+        "plan_detail:current", "addons", "home"]
     assert _no_emoji(markup)
 
 

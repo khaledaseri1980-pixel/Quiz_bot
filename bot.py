@@ -37,6 +37,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 from telegram.request import HTTPXRequest
 
 import ai_assistant
+import stats_chart
 import core
 from store import make_store
 
@@ -51,7 +52,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-plan-tiers"
+BUILD_ID = "2027-01-01-basic-plus-stats"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -1025,7 +1026,8 @@ PLAN_COPY = {
         "benefits": ["3 قنوات", "100 منشور مجدول",
                      "مساعد ذكي: إدارة وجدولة بالكلام ووصف صور",
                      "300 طلب ذكي بالشهر",
-                     "سلة محذوفات وتنبيه قبل النشر",
+                     "سلة محذوفات وتنبيه قبل النشر وتنبيه فشل فوري مع إعادة محاولة",
+                     "لين 4 أزرار روابط وقوالب متعددة وتكرار متقدم ونسخ منشور",
                      "إعفاء من الاشتراك الإجباري في القنوات ومن الإعلانات"],
     },
     "pro": {
@@ -1067,6 +1069,7 @@ PLAN_COPY_EN = {
         "benefits": ["3 channels", "100 scheduled posts",
                      "AI assistant: manage/schedule by words, photo captions",
                      "300 smart requests/month, trash, pre-publish alert",
+                     "Up to 4 link buttons, multiple templates, advanced recurrence, post copy, instant failure alert",
                      "Exempt from forced channel joining and ads"],
     },
     "pro": {
@@ -1166,7 +1169,8 @@ async def show_plans(update: Update, context):
                  [_plan_button("teams", plan),
                   InlineKeyboardButton("My current plan",
                                        callback_data="plan_detail:current")]]
-        rows += addon_rows("en")
+        rows.append([InlineKeyboardButton(
+            "Add-on packs", callback_data="addons")])
         rows.append([InlineKeyboardButton("Back",
                                           callback_data="home")])
         await render(update, context, "\n".join(lines),
@@ -1245,7 +1249,8 @@ async def show_plans(update: Update, context):
          InlineKeyboardButton("خطتي الحالية",
                               callback_data="plan_detail:current")],
     ]
-    rows += addon_rows()
+    rows.append([InlineKeyboardButton(
+        "الباقات الإضافية", callback_data="addons")])
     rows.append([InlineKeyboardButton("الرجوع",
                                       callback_data="home")])
     await render(update, context, "\n".join(lines),
@@ -1542,6 +1547,52 @@ def addon_rows(lang: str = "ar"):
             [btn("posts100"), btn("posts500")]]
 
 
+ADDON_SECTIONS = (
+    ("قنوات إضافية", "Extra channels", ("channel1",)),
+    ("منشورات مجدولة إضافية", "Extra scheduled posts",
+     ("posts100", "posts500")),
+    ("طلبات ذكية إضافية", "Extra smart requests",
+     ("ai100", "ai500")),
+)
+
+
+async def show_addons(update, context):
+    """Organized add-on packs: balance on top, clear sections, one
+    explained pack per block, one buy button each."""
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    lines = [tr(lang, "الباقات الإضافية", "Add-on packs"), "",
+             tr(lang,
+                "باقات تُشترى مرة وحدة بالنجوم وتنضاف فوق خطتك "
+                "الحالية، حتى لو مجانية، وما تنتهي بنهاية الشهر.",
+                "One-time Stars packs added on top of your current "
+                "plan, even free. They never expire at month end."),
+             "", tr(lang, "رصيدك الحالي", "Your current balance"), ""]
+    lines += addon_balance_lines(uid, lang)
+    rows = []
+    for title_ar, title_en, keys in ADDON_SECTIONS:
+        lines += ["", tr(lang, title_ar, title_en), ""]
+        for key in keys:
+            info = core.ADDONS[key]
+            name = info["name_en"] if lang == "en" else info["name"]
+            desc = info.get("desc_en") if lang == "en" \
+                else info.get("desc")
+            unit = "Stars" if lang == "en" else "نجمة"
+            lines.append(f"{name} - {info['stars']} {unit}")
+            lines.append(desc or "")
+            lines.append("")
+            rows.append([InlineKeyboardButton(
+                core.strip_emojis(tr(
+                    lang, f"شراء: {name} - {info['stars']} نجمة",
+                    f"Buy: {name} - {info['stars']} Stars")),
+                callback_data=f"addon_detail:{key}")])
+    rows.append([InlineKeyboardButton(
+        tr(lang, "الرجوع للاشتراك", "Back to subscription"),
+        callback_data="plans")])
+    await render(update, context, "\n".join(lines).strip(),
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
 async def show_addon_detail(update, context, addon_key: str):
     uid = update.effective_user.id
     lang = user_language(uid)
@@ -1553,6 +1604,9 @@ async def show_addon_detail(update, context, addon_key: str):
     applied = applied_discount(context, uid, f"addon:{addon_key}")
     price = applied[1] if applied else info["stars"]
     lines = [name, "",
+             (info.get("desc_en") if lang == "en"
+              else info.get("desc")) or "",
+             "",
              tr(lang,
                 "باقة تُشترى مرة وحدة بالنجوم وتنضاف فوق خطتك "
                 "الحالية، حتى لو مجانية. ما تنتهي بنهاية الشهر.",
@@ -1585,8 +1639,8 @@ async def show_addon_detail(update, context, addon_key: str):
                 tr(lang, "إلغاء الكود", "Remove code"),
                 callback_data=f"discount_clear:addon:{addon_key}")])
     rows.append([InlineKeyboardButton(
-        tr(lang, "الرجوع للاشتراك", "Back to subscription"),
-        callback_data="plans")])
+        tr(lang, "الرجوع للباقات", "Back to packs"),
+        callback_data="addons")])
     await render(update, context, "\n".join(lines),
                  reply_markup=InlineKeyboardMarkup(rows))
 
@@ -6357,6 +6411,33 @@ async def ai_gate(update, context, feature: str) -> bool:
     return False
 
 
+def is_paid(uid: int) -> bool:
+    return user_plan(uid) != "free" or is_unlimited(uid)
+
+
+def max_post_buttons(uid: int) -> int:
+    return 4 if is_paid(uid) else 1
+
+
+def template_limit(uid: int) -> int:
+    return 20 if is_paid(uid) else 1
+
+
+async def upgrade_notice(update, context, feature_ar: str,
+                         back: str = "home"):
+    lang = user_language(update.effective_user.id)
+    await render(update, context, tr(
+        lang,
+        f"{feature_ar} من الخطة الأساسية وفوق.\n\n"
+        "رقّ خطتك من شاشة الاشتراك عشان تستخدمها.",
+        "This needs the Basic plan or above. Upgrade from "
+        "Subscription."),
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("الاشتراك والترقية",
+                                  callback_data="plans")],
+            [InlineKeyboardButton("الرجوع", callback_data=back)]]))
+
+
 def ai_own_channels(user_id: int) -> list[dict]:
     return [c for c in _tap_list("channels")
             if c.get("added_by") == user_id and not c.get("paused")]
@@ -7443,6 +7524,8 @@ async def pre_publish_alerts(app):
 
 # ------------------------------------------- channel stats page
 async def show_channel_stats(update, context, ch_id: str):
+    """Pro/Teams: neat tables + generated chart image. Only real
+    data; unavailable metrics are declared, never invented."""
     uid = update.effective_user.id
     lang = user_language(uid)
     ch = store.get("channels", ch_id)
@@ -7469,47 +7552,94 @@ async def show_channel_stats(update, context, ch_id: str):
             ch["chat_id"])
     except Exception:
         subscribers = None
+    # Record one subscriber snapshot per day so growth becomes real
+    # data over time instead of invented numbers.
+    history = list(ch.get("stats_history") or [])
+    today = core.now_tz(user_timezone(uid)).strftime("%Y-%m-%d")
+    if subscribers is not None and (
+            not history or history[-1].get("date") != today):
+        history.append({"date": today, "subscribers": subscribers})
+        ch["stats_history"] = history[-60:]
+        store.put("channels", ch_id, ch)
     mine = [p for p in _tap_list("posts")
             if p.get("channel_doc") == ch_id
             or p.get("channel_id") == ch.get("chat_id")]
     published = [p for p in mine if p.get("status") == "published"]
     pending = [p for p in mine if p.get("status") == "pending"]
-    by_hour = {}
+    failed = [p for p in mine if p.get("status") == "failed"]
+    tz = core.tz(user_timezone(uid))
+    by_hour = [0] * 24
+    per_day = {}
     for post in published:
-        when = core.parse_iso(post.get("scheduled_at"))
+        when = core.parse_iso(post.get("published_at")
+                              or post.get("scheduled_at"))
         if when:
-            hour = when.astimezone(
-                core.tz(user_timezone(uid))).hour
-            by_hour[hour] = by_hour.get(hour, 0) + 1
-    best_hour = max(by_hour, key=by_hour.get) if by_hour else None
-    lines = [tr(lang, f"إحصائيات قناة {ch.get('title')}",
-                f"Channel statistics: {ch.get('title')}"), "",
-             tr(lang, "المشتركون الآن: ", "Subscribers now: ")
-             + (str(subscribers) if subscribers is not None
-                else tr(lang, "غير متاح من تلجرام حاليًا",
-                        "not available from Telegram")),
-             tr(lang, f"منشورات منشورة: {len(published)} | "
-                      f"مجدولة: {len(pending)}",
-                f"Published: {len(published)} | "
-                f"Scheduled: {len(pending)}"),
-             tr(lang, "أكثر ساعة نشرًا عندك: ",
-                "Your most-used posting hour: ")
-             + (f"{best_hour}:00" if best_hour is not None
-                else tr(lang, "ما فيه بيانات نشر كافية بعد",
-                        "not enough publishing data yet")),
-             "",
-             tr(lang,
-                "نمو المشتركين عبر الوقت ومشاهدات كل منشور وأفضل "
-                "منشور بالتفاعل: تلجرام ما يوفرها للبوت، فما "
-                "أخترع أرقامًا. المتاح فوق هو الفعلي.",
-                "Subscriber growth over time, per-post views and "
-                "best post by engagement are not available to bots "
-                "from Telegram, so no invented numbers.")]
+            local = when.astimezone(tz)
+            by_hour[local.hour] += 1
+            key = local.strftime("%Y-%m-%d")
+            per_day[key] = per_day.get(key, 0) + 1
+    best_hour = max(range(24), key=lambda h: by_hour[h]) \
+        if any(by_hour) else None
+    days = [(core.now_tz(user_timezone(uid))
+             - timedelta(days=13 - i)) for i in range(14)]
+    day_counts = [per_day.get(d.strftime("%Y-%m-%d"), 0)
+                  for d in days]
+    day_labels = [d.strftime("%d") for d in days]
+    sub_history = [h.get("subscribers") for h in history
+                   if isinstance(h.get("subscribers"), int)]
+    growth = (sub_history[-1] - sub_history[0]
+              if len(sub_history) >= 2 else None)
+
+    def table(rows):
+        if not rows:
+            return ""
+        width = max(len(str(r[0])) for r in rows)
+        return "\n".join(f"{str(a):<{width}} | {b}" for a, b in rows)
+
+    summary = table([
+        ("المشتركون الآن",
+         subscribers if subscribers is not None else "غير متاح"),
+        ("نمو المشتركين",
+         f"{growth:+d} منذ {history[0]['date']}"
+         if growth is not None
+         else "يبدأ التسجيل من اليوم، يظهر بعد ثاني قياس"),
+        ("منشورات منشورة", len(published)),
+        ("منشورات مجدولة", len(pending)),
+        ("منشورات فاشلة", len(failed)),
+        ("أكثر ساعة نشرًا",
+         f"{best_hour}:00" if best_hour is not None
+         else "ما فيه بيانات بعد"),
+    ])
+    week = table([(d.strftime("%d-%m"), c)
+                  for d, c in zip(days[-7:], day_counts[-7:])])
+    top_hours = sorted(range(24), key=lambda h: -by_hour[h])[:5]
+    hours_table = table([(f"{h:02d}:00", by_hour[h])
+                         for h in top_hours if by_hour[h]])
+    lines = [f"إحصائيات قناة {ch.get('title')}", "",
+             "الملخص", summary, "",
+             "المنشورات آخر 7 أيام", week]
+    if hours_table:
+        lines += ["", "أكثر ساعات النشر", hours_table]
+    lines += ["",
+              "الصورة فوق: "
+              + ("نمو المشتركين، ثم " if len(sub_history) >= 2
+                 else "")
+              + "المنشورات آخر 14 يوم، ثم توزيع النشر على ساعات "
+                "اليوم. الأرقام فوق الأعمدة هي القيم الفعلية.",
+              "",
+              "مشاهدات كل منشور وأفضل منشور بالتفاعل: تلجرام ما "
+              "يوفرها للبوت، فما أخترع أرقامًا."]
+    try:
+        chart = stats_chart.channel_chart(
+            day_counts, day_labels, by_hour, sub_history)
+        await context.bot.send_photo(
+            update.effective_chat.id, photo=io.BytesIO(chart),
+            caption=f"إحصائيات {ch.get('title')}")
+    except Exception:
+        pass  # tables below still carry every number
     await render(update, context, "\n".join(lines),
-                 reply_markup=back_markup(f"ch:{ch_id}"))
+                 reply_markup=back_markup(f"ch:{ch_id}"), fresh=True)
 
-
-# ------------------------------------------- schedule from link
 async def ai_link_received(update, context, url: str):
     uid = update.effective_user.id
     lang = user_language(uid)
@@ -7614,10 +7744,39 @@ async def post_detail(update: Update, context, post_id: str,
                               callback_data=f"post_resched:{post_id}"),
          InlineKeyboardButton("إلغاء",
                               callback_data=f"post_del:{post_id}")],
+        [InlineKeyboardButton("نسخ المنشور وتعديله",
+                              callback_data=f"post_copy:{post_id}")],
         [InlineKeyboardButton("الرجوع", callback_data="pending")],
     ]
     await render(update, context,
         text[:3500], reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def copy_post(update, context, post_id: str):
+    """Duplicate a scheduled post (Basic+) ready to edit/reschedule."""
+    uid = update.effective_user.id
+    if not is_paid(uid):
+        await upgrade_notice(update, context, "نسخ المنشور المجدول",
+                             back=f"post:{post_id}")
+        return
+    p = store.get("posts", post_id)
+    if not p or not visible(p, uid, "created_by"):
+        await render(update, context, "غير موجود.", reply_markup=BACK)
+        return
+    if await limit_hit(update, context, "posts"):
+        return
+    clone = dict(p)
+    clone["id"] = core.new_id("post_")
+    clone["status"] = "pending"
+    clone["attempts"] = 0
+    clone["next_retry_at"] = None
+    clone.pop("message_id", None)
+    clone.pop("published_at", None)
+    clone["created_at"] = core.iso(datetime.now(timezone.utc))
+    store.put("posts", clone["id"], clone)
+    await post_detail(update, context, clone["id"], notice=(
+        "نسخت المنشور. غيّر موعده أو عدّل وصفه من المساعد الذكي، "
+        "والأصلي مثل ما هو."))
 
 
 async def post_reschedule_screen(update: Update, context, post_id: str):
@@ -8126,6 +8285,10 @@ async def notify_creator(app: Application, post: dict, text: str,
     creator = post.get("created_by")
     if not creator:
         return
+    # Instant failure alert with retry is Basic+; free users see the
+    # failure in the publishing log only.
+    if kind == "notify_failure" and not is_paid(int(creator)):
+        return
     settings = get_user_settings(creator)
     if not settings.get(kind, True):
         return
@@ -8139,8 +8302,17 @@ async def notify_creator(app: Application, post: dict, text: str,
             "notify_success": f"Your post was published in {title}.",
             "notify_failure": f"Publishing update for {title}: {text}",
         }.get(kind, text)
+    markup = None
+    if kind == "notify_failure" and post.get("id"):
+        markup = InlineKeyboardMarkup([[InlineKeyboardButton(
+            "إعادة المحاولة الآن",
+            callback_data=f"post_retry:{post['id']}")]])
     try:
-        await app.bot.send_message(creator, text)
+        if markup is not None:
+            await app.bot.send_message(creator, text,
+                                       reply_markup=markup)
+        else:
+            await app.bot.send_message(creator, text)
     except TelegramError:
         pass
 
@@ -8362,6 +8534,14 @@ async def show_template_body_choices(update, context):
 
 async def save_template(update, context, body: str):
     uid = update.effective_user.id
+    own = [t for t in store.list("templates")
+           if visible(t, uid, "added_by")]
+    if len(own) >= template_limit(uid):
+        await upgrade_notice(
+            update, context,
+            "قوالب وصف متعددة (المجاني قالب واحد)",
+            back="templates")
+        return
     doc = {"id": core.new_id("tpl_"),
            "name": context.user_data.get("template_name", "قالب"),
            "body": body, "added_by": uid,
@@ -8493,11 +8673,23 @@ async def show_link_choices(update, context, key: str):
 
 
 async def apply_post_button(update, context, rows):
-    if context.user_data.get("buttons_building"):
-        existing = context.user_data.get("buttons") or []
-        context.user_data["buttons"] = existing + rows
-    else:
-        context.user_data["buttons"] = rows
+    uid = update.effective_user.id
+    cap = max_post_buttons(uid)
+    existing = (context.user_data.get("buttons") or []
+                if context.user_data.get("buttons_building") else [])
+    total = sum(len(r) for r in existing) + sum(len(r) for r in rows)
+    if total > cap:
+        await render(update, context,
+            f"خطتك تسمح بـ {cap} زر رابط تحت المنشور"
+            + ("، والأساسي وفوق لين 4 أزرار. رقّ من شاشة الاشتراك."
+               if cap == 1 else "."),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("الاشتراك والترقية",
+                                      callback_data="plans")],
+                [InlineKeyboardButton("الرجوع",
+                                      callback_data="btn:edit")]]))
+        return
+    context.user_data["buttons"] = existing + rows
     await preview_buttons(update, context)
 
 
@@ -9043,6 +9235,8 @@ async def _on_callback_inner(update: Update,
                                      data.split(":", 1)[1])
     elif data == "plans":
         await show_plans(update, context)
+    elif data == "addons":
+        await show_addons(update, context)
     elif data.startswith("plan_detail:"):
         await show_plan_detail(update, context, data.split(":", 1)[1])
     elif data.startswith("plan_buy:"):
@@ -9508,6 +9702,19 @@ async def _on_callback_inner(update: Update,
                                         preset_when(key, user_timezone(uid)))
     elif data.startswith("post:"):
         await post_detail(update, context, data.split(":", 1)[1])
+    elif data.startswith("post_copy:"):
+        await copy_post(update, context, data.split(":", 1)[1])
+    elif data.startswith("post_retry:"):
+        post_id = data.split(":", 1)[1]
+        p = store.get("posts", post_id)
+        if p and visible(p, update.effective_user.id, "created_by"):
+            p["status"] = "pending"
+            p["attempts"] = 0
+            p["next_retry_at"] = None
+            p["scheduled_at"] = core.iso(datetime.now(timezone.utc))
+            store.put("posts", post_id, p)
+            await publish_due(context.application)
+        await show_pending(update, context)
     elif data == "stats":
         await show_stats(update, context)
     elif data == "log":
@@ -9901,8 +10108,15 @@ async def _on_message_inner(update: Update,
             context.user_data["when"] = core.parse_when(msg.text or "", user_timezone(uid))
             await ask_recurrence(update, context)
         elif state == "sched_recurrence":
-            context.user_data["recurrence"] = core.parse_recurrence(
-                msg.text or "")
+            rule = core.parse_recurrence(msg.text or "")
+            if rule and rule.get("kind") in ("weekdays", "times") \
+                    and not is_paid(uid):
+                await upgrade_notice(
+                    update, context,
+                    "التكرار المتقدم بأيام محددة وأوقات متعددة",
+                    back="home")
+                return
+            context.user_data["recurrence"] = rule
             await ask_buttons(update, context)
         elif state == "sched_button_link":
             await apply_post_button(update, context, core.preset_button(

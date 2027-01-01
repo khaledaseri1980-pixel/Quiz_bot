@@ -309,7 +309,7 @@ def test_entry_points_keep_start_menu_unchanged(tmp_path, monkeypatch):
     assert "المساعد الذكي" in labels(settings)
     assert all(core.strip_emojis(x) == x for x in labels(settings))
     assert ("ai", "المساعد الذكي") in bot.BOT_COMMANDS["ar"]
-    assert bot.BUILD_ID == "2027-01-01-plan-tiers"
+    assert bot.BUILD_ID == "2027-01-01-basic-plus-stats"
     assert bot.BUILD_ID in bot.dev_status_text()
 
 
@@ -948,3 +948,137 @@ def test_plan_tiers_gates_and_limits(tmp_path, monkeypatch):
     grant_plan(fresh, "basic")
     asyncio.run(bot.show_channel_stats(make_update(), ctx, "ch1"))
     assert "الاحترافية" in seen[-1][0]
+
+
+def test_basic_plus_gates(tmp_path, monkeypatch):
+    fresh, seen = setup_bot(tmp_path, monkeypatch, make_posts())
+    assert bot.max_post_buttons(UID) == 1
+    assert bot.template_limit(UID) == 1
+    # Free: second link button refused with upgrade note.
+    ctx = make_context()
+    ctx.user_data["buttons_building"] = True
+    ctx.user_data["buttons"] = [[{"text": "أ", "url": "https://a.co"}]]
+    asyncio.run(bot.apply_post_button(
+        make_update(), ctx, [[{"text": "ب", "url": "https://b.co"}]]))
+    assert "الأساسي" in seen[-1][0]
+    # Free: second template refused.
+    fresh.put("templates", "tpl_1", {"id": "tpl_1", "name": "قالب",
+                                     "body": "x", "added_by": UID})
+    ctx = make_context()
+    ctx.user_data["template_name"] = "ثاني"
+    asyncio.run(bot.save_template(make_update(), ctx, "نص"))
+    assert "الأساسية" in seen[-1][0]
+    # Free: copy post refused.
+    asyncio.run(bot.copy_post(make_update(), make_context(),
+                              "post_1"))
+    assert "الأساسية" in seen[-1][0]
+    # Basic: 4 buttons, templates, copy all allowed.
+    grant_plan(fresh, "basic")
+    assert bot.max_post_buttons(UID) == 4
+    ctx2 = make_context()
+    ctx2.user_data["buttons_building"] = True
+    ctx2.user_data["buttons"] = [[{"text": "أ", "url": "https://a.co"}]]
+    asyncio.run(bot.apply_post_button(
+        make_update(), ctx2, [[{"text": "ب", "url": "https://b.co"}]]))
+    assert sum(len(r) for r in ctx2.user_data["buttons"]) == 2
+    asyncio.run(bot.copy_post(make_update(), make_context(),
+                              "post_1"))
+    assert len(fresh.list("posts")) == 7  # 6 originals + copy
+
+
+def test_advanced_recurrence_times():
+    rule = core.parse_recurrence("السبت والاثنين الساعة 08:00 و 20:00")
+    assert rule["kind"] == "times"
+    assert rule["times"] == ["08:00", "20:00"]
+    base = datetime(2027, 1, 2, 9, 0, tzinfo=timezone.utc)  # Saturday
+    nxt = core.next_recurrence(base, rule)
+    assert nxt.hour == 20 and nxt.weekday() == 5
+    nxt2 = core.next_recurrence(nxt, rule)
+    assert nxt2.weekday() == 0 and nxt2.hour == 8
+
+
+def test_failure_alert_basic_only_with_retry(tmp_path, monkeypatch):
+    fresh, seen = setup_bot(tmp_path, monkeypatch, make_posts(1))
+    sent = []
+
+    class NotifyBot:
+        async def send_message(self, chat_id, text, reply_markup=None):
+            sent.append((chat_id, text, reply_markup))
+
+    app = SimpleNamespace(bot=NotifyBot())
+    post = fresh.get("posts", "post_1")
+    asyncio.run(bot.notify_creator(app, post, "فشل: سبب",
+                                   kind="notify_failure"))
+    assert sent == []  # free: log only
+    grant_plan(fresh, "basic")
+    asyncio.run(bot.notify_creator(app, post, "فشل: سبب",
+                                   kind="notify_failure"))
+    assert len(sent) == 1
+    assert "إعادة المحاولة الآن" in labels(sent[0][2])
+
+
+def test_stats_tables_and_chart_image(tmp_path, monkeypatch):
+    import stats_chart
+    png = stats_chart.channel_chart(
+        [0, 2, 1, 3, 0, 0, 5, 2, 1, 0, 4, 2, 3, 6],
+        [str(i) for i in range(1, 15)], [0] * 24, [100, 130])
+    assert png.startswith(b"\x89PNG")
+    assert len(png) > 2000
+
+    posts = make_posts(2)
+    for p in posts:
+        p["channel_doc"] = "ch1"
+        p["status"] = "published"
+        p["published_at"] = core.iso(datetime.now(timezone.utc))
+    fresh, seen = setup_bot(tmp_path, monkeypatch, posts)
+    fresh.put("channels", "ch1", make_channel())
+    grant_plan(fresh, "pro")
+    ctx = make_context()
+    photos = []
+
+    class StatsBot:
+        async def send_photo(self, chat_id, photo=None, caption=None):
+            photos.append(photo.read())
+
+        async def get_chat_member_count(self, chat_id):
+            return 1500
+
+    ctx.bot = StatsBot()
+    asyncio.run(bot.show_channel_stats(make_update(), ctx, "ch1"))
+    text = seen[-1][0]
+    assert "المشتركون الآن" in text and "1500" in text
+    assert "المنشورات آخر 7 أيام" in text
+    assert "ما يوفرها للبوت" in text
+    assert photos and photos[0].startswith(b"\x89PNG")
+    # Snapshot recorded for real future growth.
+    history = fresh.get("channels", "ch1")["stats_history"]
+    assert history[-1]["subscribers"] == 1500
+
+
+def test_ai500_addon_pack(tmp_path, monkeypatch):
+    assert core.ADDONS["ai500"]["stars"] == 200
+    assert core.ADDONS["ai500"]["amount"] == 500
+    fresh, seen = setup_bot(tmp_path, monkeypatch, [])
+    assert bot.grant_addon(UID, "ai500", "charge_ai500") is True
+    assert bot.user_addons(UID)["ai_balance"] == 500
+    # Duplicate payment notification does not double-grant.
+    assert bot.grant_addon(UID, "ai500", "charge_ai500") is False
+    assert bot.user_addons(UID)["ai_balance"] == 500
+    assert bot.ai_credits_remaining(UID) == 10 + 500
+
+
+def test_addons_screen_organized_with_balance(tmp_path, monkeypatch):
+    fresh, seen = setup_bot(tmp_path, monkeypatch, [])
+    bot.grant_addon(UID, "ai100", "charge_screen")
+    asyncio.run(bot.show_addons(make_update(), make_context()))
+    text, markup = seen[-1]
+    for section in ("قنوات إضافية", "منشورات مجدولة إضافية",
+                    "طلبات ذكية إضافية", "رصيدك الحالي"):
+        assert section in text
+    assert "رصيد طلبات ذكية إضافي: 100" in text
+    assert "يُستهلك بعد رصيد خطتك الشهري" in text
+    assert "500 طلب ذكي إضافي - 200 نجمة" in text
+    cbs = callbacks(markup)
+    for key in ("channel1", "posts100", "posts500", "ai100", "ai500"):
+        assert f"addon_detail:{key}" in cbs
+    assert cbs[-1] == "plans"
