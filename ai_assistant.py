@@ -164,7 +164,8 @@ def usage_doc_id(user_id: int, day: str) -> str:
 
 def build_prompt(request_text: str, posts: list[dict], tz_name: str,
                  now: datetime, published: list[dict] | None = None,
-                 stats_text: str = "") -> str:
+                 stats_text: str = "",
+                 channel_titles: list[str] | None = None) -> str:
     """Prompt with the user's own pending posts as numbered context.
 
     Only scheduling metadata is sent (position, time, channel title,
@@ -206,6 +207,8 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         "(for recycling, or delete-and-republish of the last one):\n"
         f"{published_listing}\n\n"
         + (f"Own statistics: {stats_text}\n\n" if stats_text else "")
+        + ("The user's own channels: "
+           + (", ".join(channel_titles or []) or "(none)") + "\n\n")
         + "Allowed actions (return only these fields):\n"
         '- {"action":"list_pending"} show the scheduled posts.\n'
         '- {"action":"set_caption","position":N,"caption":"new text"} '
@@ -247,6 +250,15 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         "this caption. Base the caption on its current caption/text "
         "above; keep its meaning and add fitting hashtags when "
         "asked. delete_original false only if they want both.\n"
+        '- {"action":"delete_last_channels","channel_names":'
+        '["exact own channel name",...],"all_channels":false} '
+        "delete the last post THIS BOT published from each named "
+        "own channel, or from every own channel when "
+        "all_channels is true («احذف الصورة من قناتين», «احذف "
+        "آخر منشور من كل قنواتي»). «قناتين» with no names: both "
+        "channels when the own-channel list has exactly two, "
+        "otherwise clarify which. Only for deleting, never "
+        "republishing (that is republish_last).\n"
         '- {"action":"channel_stats","channel_name":"optional"} '
         "the user asks to SEE their channel statistics/numbers "
         "(e.g. «هات إحصائيات قناتي», show my channel stats): the "
@@ -301,7 +313,8 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
 def call_gemini(request_text: str, posts: list[dict], tz_name: str,
                 now: datetime | None = None,
                 opener=None, published: list[dict] | None = None,
-                stats_text: str = "") -> dict:
+                stats_text: str = "",
+                channel_titles: list[str] | None = None) -> dict:
     """Ask Gemini for one structured action. Raises ValueError with a
     user-safe message on any failure; never leaks the key."""
     key = api_key()
@@ -311,7 +324,7 @@ def call_gemini(request_text: str, posts: list[dict], tz_name: str,
     payload = {
         "contents": [{"parts": [{"text": build_prompt(
             request_text, posts, tz_name, now, published,
-            stats_text)}]}],
+            stats_text, channel_titles)}]}],
         "generationConfig": {
             "temperature": 0,
             "responseMimeType": "application/json",
@@ -527,7 +540,7 @@ def plan_cost(plan: dict) -> int:
 
 CONTENT_ACTIONS = ("create_post", "create_posts", "rewrite_post",
                    "analyze", "channel_stats", "recycle_post",
-                   "republish_last")
+                   "republish_last", "delete_last_channels")
 ALLOWED_ACTIONS = ALLOWED_ACTIONS + CONTENT_ACTIONS
 
 
@@ -591,6 +604,22 @@ def validate_content_action(action: dict, posts: list[dict],
                 "caption": _clean_text(action.get("caption"), 1024),
                 "delete_original": bool(
                     action.get("delete_original", True))}
+    if kind == "delete_last_channels":
+        raw = action.get("channel_names") or []
+        if not isinstance(raw, list) or len(raw) > 25:
+            raise ValueError("bad_channel")
+        names, seen = [], set()
+        for item in raw:
+            name = str(item or "").strip()[:200]
+            if name and name.lower() not in seen:
+                seen.add(name.lower())
+                names.append(name)
+        all_channels = bool(action.get("all_channels"))
+        if not all_channels and not names:
+            raise ValueError("bad_channel")
+        return {"action": "delete_last_channels",
+                "channel_names": names,
+                "all_channels": all_channels}
     if kind == "recycle_post":
         source = _post_at(published, action.get("position"))
         offset = action.get("day_offset", 1)
@@ -732,39 +761,94 @@ def call_gemini_captions(images: list, lang: str = "ar",
     return [c.strip() for c in captions]
 
 
+_ALL_CHANNELS_WORDS = (
+    "كل قنواتي", "جميع قنواتي", "كل القنوات", "جميع القنوات",
+    "all my channels", "all channels", "every channel")
+
+
+def wants_all_channels(request_text: str) -> bool:
+    low = (request_text or "").lower()
+    return any(w in low for w in _ALL_CHANNELS_WORDS)
+
+
 def call_gemini_photo_publish(image, request_text: str,
                               channel_titles: list[str],
                               tz_name: str, now: datetime,
                               opener=None) -> dict:
-    """Understand 'publish this photo in <channel> at <time> with a
-    fitting caption'. Returns caption/channel_name/new_time or
-    immediate, or clarify when the time/channel is ambiguous."""
+    """Understand publishing this photo to one, several named, or
+    ALL of the user's own channels, each with its own caption in
+    the language/style asked for (or fitting that channel).
+    Returns targets=[{channel_name, caption}, ...] plus
+    new_time/immediate, or clarify when ambiguous. caption and
+    channel_name mirror the first target for older callers."""
     mime, data = image
     prompt = (
         "The user sent this photo with a request in Arabic or "
-        "English to publish it to one of their own Telegram "
-        "channels with a fitting caption.\n"
+        "English to publish it to one, several, or all of their "
+        "own Telegram channels, each with its own fitting "
+        "caption.\n"
         f"Current time: {now.isoformat()} ({tz_name}).\n"
         "Their channels: " + (", ".join(channel_titles) or "(none)")
         + "\nReply JSON only, one of:\n"
-        '{"caption":"fitting caption in the request language, '
-        'based on what the photo shows","channel_name":"exact '
-        'channel name from the list, or empty if not named",'
+        '{"targets":[{"channel_name":"exact channel name from '
+        'the list","caption":"caption for THIS channel, based on '
+        'what the photo shows"}],'
         '"new_time":"YYYY-MM-DD HH:MM local time",'
         '"immediate":false}\n'
         '{"clarify":"question in the user language"} when the '
-        "time is ambiguous or missing (and not immediate), or the "
-        "named channel is not in the list.\n"
+        "time is ambiguous or missing (and not immediate), a "
+        "named channel is not in the list, or which channels "
+        "are meant is unclear.\n"
+        "Channel selection: named channels -> exactly those. "
+        "«كل قنواتي» / all my channels -> one target for EVERY "
+        "channel in the list. «قناتين» with no names -> both "
+        "channels when the list has exactly two, otherwise "
+        "clarify which two. No channel named and no count -> "
+        "one target with empty channel_name.\n"
+        "Captions: a DIFFERENT caption per channel, in the "
+        "language/style the user asked for each (e.g. one in "
+        "Arabic and one in English), or, when they say a "
+        "caption fitting each channel («وصف مناسب حسب "
+        "القناة»), tailored to that channel's name/audience. "
+        "Keep each caption concise (under 300 characters) when "
+        "there are several channels.\n"
         '"انشرها الحين" / publish now means immediate:true and '
-        "new_time empty. اليوم/بكرة with a clock time means that "
-        "day at that local time; if already past today, use "
-        "tomorrow only when the user said بكرة, otherwise clarify.\n"
+        "new_time empty; a publish request with no time at all "
+        "also means immediate:true. اليوم/بكرة with a clock "
+        "time means that day at that local time; if already "
+        "past today, use tomorrow only when the user said "
+        "بكرة, otherwise clarify.\n"
         f"User request: {request_text}")
     result = _gemini_json([{"text": prompt}, _image_part(mime, data)],
                           opener=opener)
     if result.get("clarify"):
         return {"clarify": _clean_text(result["clarify"], 500)}
-    caption = _clean_text(result.get("caption"), 1024)
+    raw_targets = result.get("targets")
+    if not isinstance(raw_targets, list) or not raw_targets:
+        # Older single-channel shape, still accepted.
+        raw_targets = [{"channel_name": result.get("channel_name"),
+                        "caption": result.get("caption")}]
+    if len(raw_targets) > max(1, len(channel_titles)):
+        return {"clarify": "عدد القنوات اللي فهمته أكبر من "
+                           "قنواتك. اكتب أسماء القنوات بالضبط."}
+    targets, seen = [], set()
+    for item in raw_targets:
+        if not isinstance(item, dict):
+            raise ValueError("gemini_unavailable")
+        name = str(item.get("channel_name") or "").strip()[:200]
+        caption = _clean_text(item.get("caption"), 1024)
+        key = name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        targets.append({"channel_name": name, "caption": caption})
+    if wants_all_channels(request_text):
+        wanted = {t.strip().lower() for t in channel_titles if t}
+        got = {t["channel_name"].lower() for t in targets}
+        if got != wanted:
+            return {"clarify": "طلبت كل قنواتك، بس ما قدرت "
+                               "أجهز وصفًا لكل قناة. جرّب مرة "
+                               "ثانية أو سمِّ القنوات."}
     immediate = bool(result.get("immediate"))
     new_time = ""
     if not immediate:
@@ -777,9 +861,9 @@ def call_gemini_photo_publish(image, request_text: str,
             return {"clarify": "الوقت اللي فهمته صار في الماضي. "
                                "اكتب وقتًا قادمًا بوضوح."}
         new_time = core.iso(when)
-    return {"caption": caption,
-            "channel_name": str(result.get("channel_name") or "")
-            .strip(),
+    return {"targets": targets,
+            "caption": targets[0]["caption"],
+            "channel_name": targets[0]["channel_name"],
             "new_time": new_time, "immediate": immediate}
 
 
@@ -952,7 +1036,8 @@ PLAN_FEATURES = {
              "reschedule_batch", "delete_posts", "clarify",
              "support", "review_post"},
     "basic": {"create_post", "rewrite_post", "analyze",
-              "batch_captions", "photo_publish", "republish_last"},
+              "batch_captions", "photo_publish", "republish_last",
+              "delete_last_channels"},
     "pro": {"create_posts", "translate_channel", "trend_ideas",
             "comment_reply", "recycle_post", "best_time",
             "copy_schedule", "link_repost", "seasonal",
