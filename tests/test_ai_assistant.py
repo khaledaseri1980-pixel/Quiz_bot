@@ -309,7 +309,7 @@ def test_entry_points_keep_start_menu_unchanged(tmp_path, monkeypatch):
     assert "المساعد الذكي" in labels(settings)
     assert all(core.strip_emojis(x) == x for x in labels(settings))
     assert ("ai", "المساعد الذكي") in bot.BOT_COMMANDS["ar"]
-    assert bot.BUILD_ID == "2027-01-01-assistant-extras"
+    assert bot.BUILD_ID == "2027-01-01-plan-tiers"
     assert bot.BUILD_ID in bot.dev_status_text()
 
 
@@ -368,10 +368,18 @@ def mock_gemini(monkeypatch, action):
                         lambda *a, **k: action)
 
 
+def grant_plan(fresh, plan="pro", uid=UID):
+    fresh.put("subscriptions", str(uid), {
+        "user_id": uid, "plan": plan,
+        "expires_at": core.iso(datetime.now(timezone.utc)
+                               + timedelta(days=30))})
+
+
 def test_monthly_credits_weighted_and_no_charge_on_failure(
         tmp_path, monkeypatch):
     setup_bot(tmp_path, monkeypatch, make_posts())
-    assert ai_assistant.monthly_limit("free") == 20
+    grant_plan(bot.store)
+    assert ai_assistant.monthly_limit("free") == 10
     assert ai_assistant.monthly_limit("basic") == 300
     assert ai_assistant.plan_cost(
         {"action": "create_posts", "posts": [1, 2, 3]}) == 3
@@ -399,7 +407,7 @@ def test_monthly_credits_weighted_and_no_charge_on_failure(
 def test_monthly_cap_blocks_with_upgrade_message(
         tmp_path, monkeypatch):
     _fresh, seen = setup_bot(tmp_path, monkeypatch, make_posts())
-    bot.ai_record_request(UID, credits=20)  # free cap exhausted
+    bot.ai_record_request(UID, credits=10)  # free cap exhausted
     mock_gemini(monkeypatch, {"action": "list_pending"})
     calls = []
     monkeypatch.setattr(ai_assistant, "call_gemini",
@@ -415,6 +423,7 @@ def test_monthly_cap_blocks_with_upgrade_message(
 def test_create_post_and_plan_schedule_after_confirm(
         tmp_path, monkeypatch):
     fresh, seen = setup_bot(tmp_path, monkeypatch, [])
+    grant_plan(fresh)
     fresh.put("channels", "ch1", make_channel())
     mock_gemini(monkeypatch, {"action": "create_posts", "posts": [
         {"text": "منشور الاثنين", "day_offset": 1, "time": "20:00"},
@@ -441,6 +450,7 @@ def test_rewrite_analyze_recycle(tmp_path, monkeypatch):
                          "content": {"type": "text",
                                      "text": "منشور قديم"}})
     fresh, seen = setup_bot(tmp_path, monkeypatch, posts + published)
+    grant_plan(fresh)
     fresh.put("channels", "ch1", make_channel())
     mock_gemini(monkeypatch, {"action": "rewrite_post", "position": 1,
                               "text": "صياغة جديدة #هاشتاق"})
@@ -661,6 +671,7 @@ def test_support_review_trend_comment_reply(tmp_path, monkeypatch):
     posts[0]["caption"] = "زوروا http موقعنا"
     posts[1]["caption"] = posts[0]["caption"]
     _fresh, seen = setup_bot(tmp_path, monkeypatch, posts)
+    grant_plan(_fresh)
     mock_gemini(monkeypatch, {"action": "support",
                               "message": "منشورك فشل لأن القناة موقوفة"})
     asyncio.run(bot.ai_request_received(
@@ -698,6 +709,7 @@ def test_translate_channel_same_times_after_confirm(
         tmp_path, monkeypatch):
     posts = make_posts(2)
     fresh, seen = setup_bot(tmp_path, monkeypatch, posts)
+    grant_plan(fresh)
     fresh.put("channels", "ch1", make_channel())
     fresh.put("channels", "ch2", make_channel("ch2", "Kahrabidia EN"))
     mock_gemini(monkeypatch, {
@@ -748,10 +760,10 @@ def test_addon_packs_limits_and_ai_balance(tmp_path, monkeypatch):
     assert not bot.grant_addon(UID, "channel1", "charge_a")
     assert bot.plan_limit(UID, "channels") == 2
     # AI: monthly free allowance (20) first, then purchased balance.
-    assert bot.ai_credits_remaining(UID) == 20 + 100
+    assert bot.ai_credits_remaining(UID) == 10 + 100
     bot.ai_record_request(UID, credits=25, feature="create_posts")
-    assert bot.user_addons(UID)["ai_balance"] == 95
-    assert bot.ai_credits_remaining(UID) == 95
+    assert bot.user_addons(UID)["ai_balance"] == 85
+    assert bot.ai_credits_remaining(UID) == 85
 
 
 def test_addon_payment_idempotent_and_discount(tmp_path, monkeypatch):
@@ -837,6 +849,7 @@ def test_seasonal_best_time_copy_schedule(tmp_path, monkeypatch):
     for p in posts:
         p["channel_doc"] = "ch1"
     fresh, seen = setup_bot(tmp_path, monkeypatch, posts)
+    grant_plan(fresh)
     fresh.put("channels", "ch1", make_channel())
     fresh.put("channels", "ch2", make_channel("ch2", "قناتي الثانية"))
     assert "ramadan" in ai_assistant.SEASONAL_TEMPLATES
@@ -876,6 +889,7 @@ def test_pre_publish_alert_and_channel_stats(tmp_path, monkeypatch):
         datetime.now(timezone.utc) + timedelta(minutes=60))
     posts[0]["channel_doc"] = "ch1"
     fresh, seen = setup_bot(tmp_path, monkeypatch, posts)
+    grant_plan(fresh)
     fresh.put("channels", "ch1", make_channel())
     bot.update_user_setting(UID, "notify_before_publish", True)
     sent = []
@@ -900,3 +914,37 @@ def test_pre_publish_alert_and_channel_stats(tmp_path, monkeypatch):
     text = seen[-1][0]
     assert "1234" in text
     assert "ما يوفرها للبوت" in text
+
+
+def test_plan_tiers_gates_and_limits(tmp_path, monkeypatch):
+    assert ai_assistant.MONTHLY_CREDIT_LIMITS == {
+        "free": 10, "basic": 300, "pro": 1500, "teams": 5000}
+    assert ai_assistant.feature_allowed("free", "delete_posts")
+    assert not ai_assistant.feature_allowed("free", "create_post")
+    assert ai_assistant.feature_allowed("basic", "photo_publish")
+    assert not ai_assistant.feature_allowed("basic", "create_posts")
+    assert ai_assistant.feature_allowed("pro", "translate_channel")
+    assert ai_assistant.feature_allowed("teams", "link_repost")
+    assert ai_assistant.feature_allowed(
+        "free", "create_posts", unlimited=True)
+
+    fresh, seen = setup_bot(tmp_path, monkeypatch, make_posts())
+    # Free user asking for a Pro feature: upgrade message, no charge.
+    mock_gemini(monkeypatch, {"action": "create_posts", "posts": [
+        {"text": "منشور", "day_offset": 1, "time": "20:00"}]})
+    asyncio.run(bot.ai_request_received(
+        make_update(), make_context(), "خطة محتوى أسبوع"))
+    assert "الاحترافية" in seen[-1][0]
+    assert bot.ai_credits_used_month(UID) == 0
+    # Trash works for free users.
+    bot.trash_posts([fresh.get("posts", "post_1")], UID)
+    assert len(bot.own_trash(UID)) == 1
+    # Channel stats gated below Pro.
+    fresh.put("channels", "ch1", make_channel())
+    ctx = make_context()
+    ctx.bot = FakeBot()
+    asyncio.run(bot.show_channel_stats(make_update(), ctx, "ch1"))
+    assert "الاحترافية" in seen[-1][0]
+    grant_plan(fresh, "basic")
+    asyncio.run(bot.show_channel_stats(make_update(), ctx, "ch1"))
+    assert "الاحترافية" in seen[-1][0]

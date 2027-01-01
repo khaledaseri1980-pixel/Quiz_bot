@@ -393,8 +393,8 @@ def summarize(plan: dict, posts: list[dict], tz_name: str,
 # batch photo captions = 1 per photo, bulk/content-plan writing =
 # 1 per resulting post. Caps keep worst-case Gemini cost far below
 # each plan's Stars price (see report): free is a small trial.
-MONTHLY_CREDIT_LIMITS = {"free": 20, "basic": 300, "pro": 800,
-                         "teams": 2000}
+MONTHLY_CREDIT_LIMITS = {"free": 10, "basic": 300, "pro": 1500,
+                         "teams": 5000}
 
 
 def monthly_limit(plan: str, unlimited: bool = False):
@@ -788,3 +788,37 @@ def fetch_telegram_post(url: str, opener=None) -> dict:
         raise ValueError("link_unavailable")
     return {"text": text[:3500], "photo_url": photo,
             "source": f"@{username}/{msg_id}"}
+
+
+# Plan tiers for assistant features (owner/admin unlimited).
+# Free: basic management by words. Basic: + writing, photo captions,
+# photo publish, analysis. Pro/Teams: everything else.
+PLAN_FEATURES = {
+    "free": {"list_pending", "set_caption", "reschedule_post",
+             "reschedule_batch", "delete_posts", "clarify",
+             "support", "review_post"},
+    "basic": {"create_post", "rewrite_post", "analyze",
+              "batch_captions", "photo_publish"},
+    "pro": {"create_posts", "translate_channel", "trend_ideas",
+            "comment_reply", "recycle_post", "best_time",
+            "copy_schedule", "link_repost", "seasonal"},
+}
+PLAN_ORDER = ("free", "basic", "pro", "teams")
+
+
+def feature_allowed(plan: str, feature: str,
+                    unlimited: bool = False) -> bool:
+    if unlimited or plan in ("pro", "teams"):
+        return True
+    allowed = set(PLAN_FEATURES["free"])
+    if plan == "basic":
+        allowed |= PLAN_FEATURES["basic"]
+    return feature in allowed
+
+
+def required_plan(feature: str) -> str:
+    if feature in PLAN_FEATURES["free"]:
+        return "free"
+    if feature in PLAN_FEATURES["basic"]:
+        return "basic"
+    return "pro"

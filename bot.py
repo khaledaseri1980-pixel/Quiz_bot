@@ -51,7 +51,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-assistant-extras"
+BUILD_ID = "2027-01-01-plan-tiers"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -1014,7 +1014,8 @@ PLAN_COPY = {
     "free": {
         "audience": "مناسبة لتجربة البوت وبدء جدولة قناة وحدة.",
         "benefits": ["قناة وحدة", "10 منشورات مجدولة",
-                     "تجربة الجدولة والقوالب ومكتبة الوسائط",
+                     "جدولة أساسية ودفعة صور وسلة محذوفات",
+                     "10 طلبات ذكية بالشهر لإدارة منشوراتك بالكلام",
                      "الخطة المجانية تتطلب الاشتراك في قناتي "
                      "@EnglishIdiomDaily و@Kahrabidia، وقد تظهر فيها إعلانات"],
     },
@@ -1022,24 +1023,28 @@ PLAN_COPY = {
         "audience": "مناسبة لصاحب قناة ينشر بانتظام ويبغى مساحة أكبر "
                     "بدون تعقيد.",
         "benefits": ["3 قنوات", "100 منشور مجدول",
-                     "مساحة مريحة لدفعات الصور والمنشورات اليومية",
-                     "قوالب وأزرار تحت المنشورات وتنبيهات",
+                     "مساعد ذكي: إدارة وجدولة بالكلام ووصف صور",
+                     "300 طلب ذكي بالشهر",
+                     "سلة محذوفات وتنبيه قبل النشر",
                      "إعفاء من الاشتراك الإجباري في القنوات ومن الإعلانات"],
     },
     "pro": {
         "audience": "مناسبة للي يدير قنوات نشطة وينشر محتوى كثير "
                     "ويريد يجهزه دفعة وحدة ويرتاح.",
         "benefits": ["10 قنوات", "1000 منشور مجدول",
-                     "مساحة كبيرة لدفعات الصور والمقاطع والملفات",
-                     "قوالب وأزرار وتنبيهات وإحصائيات وسجل نشر",
+                     "كل مزايا المساعد: خطة محتوى وترجمة قناة وأفكار "
+                     "مواضيع ورد على تعليقات وإعادة تدوير",
+                     "1500 طلب ذكي بالشهر",
+                     "إعادة نشر من رابط ومنشورات موسمية وأفضل وقت "
+                     "للنشر وإحصائيات قناة ونسخ جدولة وسلة محذوفات",
                      "إعفاء من الاشتراك الإجباري في القنوات ومن الإعلانات"],
     },
     "teams": {
         "audience": "مناسبة للفرق ومديري القنوات اللي عندهم محتوى "
                     "وقنوات كثيرة.",
         "benefits": ["25 قناة", "5000 منشور مجدول",
-                     "أكبر مساحة للجدولة والدفعات",
-                     "إدارة أوسع للقنوات والمحتوى من مكان واحد",
+                     "5000 طلب ذكي بالشهر وكل المزايا",
+                     "أولوية دعم وسلة محذوفات وإحصائيات قناة",
                      "إعفاء من الاشتراك الإجباري في القنوات ومن الإعلانات"],
     },
 }
@@ -1051,7 +1056,8 @@ PLAN_COPY_EN = {
     "free": {
         "audience": "For trying the bot and scheduling one channel.",
         "benefits": ["1 channel", "10 scheduled posts",
-                     "Try scheduling, templates, and the media library",
+                     "Basic scheduling, photo batches, trash",
+                     "10 smart requests/month to manage posts by words",
                      "The free plan requires joining "
                      "@EnglishIdiomDaily and @Kahrabidia and may show ads"],
     },
@@ -1059,25 +1065,26 @@ PLAN_COPY_EN = {
         "audience": "For a channel owner who publishes regularly and "
                     "wants more room without complexity.",
         "benefits": ["3 channels", "100 scheduled posts",
-                     "Comfortable room for photo batches and daily posts",
-                     "Templates, post buttons, and notifications",
+                     "AI assistant: manage/schedule by words, photo captions",
+                     "300 smart requests/month, trash, pre-publish alert",
                      "Exempt from forced channel joining and ads"],
     },
     "pro": {
         "audience": "For active channels with lots of content prepared "
                     "in batches.",
         "benefits": ["10 channels", "1000 scheduled posts",
-                     "Large room for photo, video, and file batches",
-                     "Templates, buttons, notifications, statistics, "
-                     "and publishing log",
+                     "All assistant features: content plans, channel "
+                     "translation, topic ideas, comment replies, recycling",
+                     "1500 smart requests/month, link repost, seasonal "
+                     "posts, best time, channel stats, copy schedule, trash",
                      "Exempt from forced channel joining and ads"],
     },
     "teams": {
         "audience": "For teams and channel managers with many channels "
                     "and lots of content.",
         "benefits": ["25 channels", "5000 scheduled posts",
-                     "The largest scheduling and batch capacity",
-                     "Broader channel and content management in one place",
+                     "5000 smart requests/month, everything included",
+                     "Priority support, trash, channel statistics",
                      "Exempt from forced channel joining and ads"],
     },
 }
@@ -1129,7 +1136,9 @@ async def show_plans(update: Update, context):
             suffix = f" ({', '.join(tags)})" if tags else ""
             lines.append(f"{PLAN_NAMES_EN[key]} - {price}{suffix}")
             lines.append(f"   {info['channels']} channels | "
-                         f"{info['posts']} scheduled posts")
+                         f"{info['posts']} scheduled posts | "
+                         f"{ai_assistant.MONTHLY_CREDIT_LIMITS[key]} "
+                         "smart requests/month")
             lines.append("")
         lines += ["Why upgrade?", "",
                   "- More channels and scheduled posts.",
@@ -1197,7 +1206,8 @@ async def show_plans(update: Update, context):
         suffix = f" ({'، '.join(tags)})" if tags else ""
         lines.append(f"{info['name']} - {price}{suffix}")
         lines.append(
-            f"   {info['channels']} قناة | {info['posts']} منشور مجدول")
+            f"   {info['channels']} قناة | {info['posts']} منشور مجدول"
+            f" | {ai_assistant.MONTHLY_CREDIT_LIMITS[key]} طلب ذكي/شهر")
         lines.append("")
     lines += [
         "ليش ترقّي؟",
@@ -6322,6 +6332,31 @@ def ai_credits_remaining(user_id: int):
             + user_addons(user_id)["ai_balance"])
 
 
+async def ai_gate(update, context, feature: str) -> bool:
+    """True when the user's plan includes this assistant feature."""
+    uid = update.effective_user.id
+    if ai_assistant.feature_allowed(user_plan(uid), feature,
+                                    unlimited=is_unlimited(uid)):
+        return True
+    lang = user_language(uid)
+    needed = ai_assistant.required_plan(feature)
+    needed_name = (PLAN_NAMES_EN[needed] if lang == "en"
+                   else core.PLANS[needed]["name"])
+    await render(update, context, tr(
+        lang,
+        f"هذي الميزة من الخطة {needed_name} وفوق.\n\n"
+        "رقّ خطتك من شاشة الاشتراك عشان تستخدمها، أو اشترِ باقة "
+        "إضافية لزيادة الرصيد.",
+        f"This feature needs the {needed_name} plan or above.\n\n"
+        "Upgrade from Subscription to use it."),
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton(
+                tr(lang, "الاشتراك والترقية", "Subscription"),
+                callback_data="plans")],
+            [InlineKeyboardButton("الرجوع", callback_data="ai")]]))
+    return False
+
+
 def ai_own_channels(user_id: int) -> list[dict]:
     return [c for c in _tap_list("channels")
             if c.get("added_by") == user_id and not c.get("paused")]
@@ -6593,6 +6628,11 @@ async def ai_request_received(update, context, text: str):
         ar, en = _AI_ERRORS.get(str(exc),
                                 _AI_ERRORS["gemini_unavailable"])
         await show_ai(update, context, notice=tr(lang, ar, en))
+        return
+    if not ai_assistant.feature_allowed(
+            user_plan(uid), plan["action"],
+            unlimited=is_unlimited(uid)):
+        await ai_gate(update, context, plan["action"])
         return
     cost = ai_assistant.extra_plan_cost(plan)
     if remaining is not None and cost > remaining:
@@ -6972,6 +7012,8 @@ async def ai_schedule_content(update, context, channel_id: str):
 async def ai_photo_start(update, context):
     uid = update.effective_user.id
     lang = user_language(uid)
+    if not await ai_gate(update, context, "photo_publish"):
+        return
     if not ai_assistant.api_key():
         await show_ai(update, context)
         return
@@ -7149,6 +7191,8 @@ async def ai_photo_confirm(update, context):
 async def ai_captions_start(update, context):
     uid = update.effective_user.id
     lang = user_language(uid)
+    if not await ai_gate(update, context, "batch_captions"):
+        return
     if not ai_assistant.api_key():
         await show_ai(update, context)
         return
@@ -7375,6 +7419,9 @@ async def pre_publish_alerts(app):
         if not uid or not get_user_settings(int(uid)).get(
                 "notify_before_publish"):
             continue
+        if user_plan(int(uid)) == "free" \
+                and not is_unlimited(int(uid)):
+            continue  # pre-publish alert is Basic and above
         post["pre_alert_sent"] = True
         store.put("posts", post["id"], post)
         try:
@@ -7402,6 +7449,20 @@ async def show_channel_stats(update, context, ch_id: str):
     if not ch or ch.get("added_by") != uid:
         await render(update, context, "القناة غير موجودة.",
                      reply_markup=back_markup("channels"))
+        return
+    if user_plan(uid) not in ("pro", "teams") \
+            and not is_unlimited(uid):
+        await render(update, context, tr(
+            lang,
+            "إحصائيات القناة من الخطة الاحترافية وفوق.\n\n"
+            "رقّ خطتك من شاشة الاشتراك عشان تشوفها.",
+            "Channel statistics need the Professional plan or "
+            "above. Upgrade from Subscription."),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("الاشتراك والترقية",
+                                      callback_data="plans")],
+                [InlineKeyboardButton(
+                    "الرجوع", callback_data=f"ch:{ch_id}")]]))
         return
     try:
         subscribers = await context.bot.get_chat_member_count(
@@ -7452,6 +7513,8 @@ async def show_channel_stats(update, context, ch_id: str):
 async def ai_link_received(update, context, url: str):
     uid = update.effective_user.id
     lang = user_language(uid)
+    if not await ai_gate(update, context, "link_repost"):
+        return
     try:
         fetched = await asyncio.to_thread(
             ai_assistant.fetch_telegram_post, url)
