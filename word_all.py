@@ -23,14 +23,10 @@ import re
 
 import word_nav
 
-CONSTRUCTIONS = 961
+CONSTRUCTIONS = 968
 
 # label -> tuple of callbacks (or url:/wordcmd: pseudo targets)
 STATIC = {
-    'تأكيد الاسترجاع': ('smart_undo_confirm',),
-    'Confirm restore': ('smart_undo_confirm',),
-    'تحسين فهم الطلبات المعقدة:': ('settings:strong_routing',),
-    'تحسين فهم الطلبات المعقدة': ('settings:strong_routing',),
     '(current)': ('batch_cycles:0', 'batch_cycles:1', 'batch_cycles:2', 'batch_cycles:3', 'batch_cycles:5', 'batch_order:ordered', 'batch_order:random', 'lang:en'),
     '(الحالي)': ('batch_cycles:0', 'batch_cycles:1', 'batch_cycles:2', 'batch_cycles:3', 'batch_cycles:5', 'batch_order:ordered', 'batch_order:random'),
     '(الحالية)': ('lang:ar',),
@@ -80,6 +76,7 @@ STATIC = {
     'Confirm for all': ('jb:multi_do',),
     'Confirm global ban': ('jb:ban_do',),
     'Confirm reset': ('settings:reset_confirm',),
+    'Confirm restore': ('smart_undo_confirm',),
     'Control group': ('jb:control',),
     'Discussion protection': ('jb:protect_pick',),
     'Edit caption': ('ai_link_edit', 'ai_photo_edit'),
@@ -289,6 +286,7 @@ STATIC = {
     'تأكيد الإصلاح': ('ai_confirm',),
     'تأكيد الإلغاء الكلي': ('smart_bulk_cancel',),
     'تأكيد الإيقاف الطارئ': ('jb:emergency_do',),
+    'تأكيد الاسترجاع': ('smart_undo_confirm',),
     'تأكيد التنفيذ على الكل': ('jb:multi_do',),
     'تأكيد الجدولة': ('batch_confirm', 'btn:confirm'),
     'تأكيد الحذف': ('ai_confirm',),
@@ -310,6 +308,7 @@ STATIC = {
     'تحديد الكل': ('pending_select_all',),
     'تحديد منشورات': ('pending_select',),
     'تحذيرات أمنية': ('jb:security',),
+    'تحسين فهم الطلبات المعقدة:': ('settings:strong_routing',),
     'تحققت من الاشتراك': ('join_check',),
     'تحويل 100 نقطة إلى 50 طلبًا ذكيًا': ('loyalty_convert',),
     'تخطي بدون معرف': ('owner_ref_identity_skip',),
@@ -439,7 +438,6 @@ STATIC = {
 # (label template, callback template) for item buttons whose
 # exact label/callback exist only on their screen (in-context).
 DYNAMIC_TEMPLATES = (
-    ('', 'support_rate:{}'),
     ('', ''),
     ('', 'ads'),
     ('', 'ai'),
@@ -510,6 +508,7 @@ DYNAMIC_TEMPLATES = (
     ('', 'set:{}'),
     ('', 'smart_clarify:{}'),
     ('', 'smart_suggest:{}'),
+    ('', 'support_rate:{}'),
     ('', 'templates'),
     ('', 'tpl:{}'),
     ('', 'tpl_body:{}'),
