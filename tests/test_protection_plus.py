@@ -390,3 +390,40 @@ def test_best_time_and_compare():
     ranked = jb.best_posting_hours(posts)
     assert ranked[0][0] == 20 and ranked[0][1] == 200
     assert jb.best_posting_hours([{"views": None}]) == []
+
+
+def test_sim_1658_protection_robustness():
+    # Innocent words must not fuse across a space into a banned word,
+    # while spaced letters still hit.
+    ch, _ = base_ch(banned_words=["كلب"])
+    assert not jb.moderation_verdict(
+        make_B(), ch, msg("أكل بالشوكة أطيب"))[0]
+    assert jb.moderation_verdict(make_B(), ch, msg("ك ل ب"))[0]
+    # Own-channel exemption only on a real t.me host.
+    ch, _ = base_ch(lock_links=True, username="@mychan")
+    assert jb.moderation_verdict(
+        make_B(), ch, msg("https://evil.com/t.me/mychan"))[0]
+    assert not jb.moderation_verdict(
+        make_B(), ch, msg("https://t.me/mychan/42"))[0]
+    # Forward allow-list: title is spoofable, @username/ID only.
+    ch, _ = base_ch(forward_strict=True,
+                    forward_allow=["قناة النادي الرسمية"])
+    fwd = msg("خبر", forward_from_chat=SimpleNamespace(
+        id=-9999, username="fakeclub", title="قناة النادي الرسمية"))
+    assert jb.moderation_verdict(make_B(), ch, fwd)[0]
+    # Owner with string added_by (restored) is still owner.
+    ch, _ = base_ch(lock_links=True, added_by="10")
+    assert jb.channel_rank(make_B(), ch, 10) == "owner"
+    assert not jb.moderation_verdict(
+        make_B(), ch, msg("https://x.com", uid=10))[0]
+    # Malformed restored fields never crash or delete innocents.
+    ch, _ = base_ch(lock_links=True, _protection_rank="x",
+                    competitor_usernames="@rival",
+                    forward_block=[123, None], link_block=[456],
+                    link_allow=[None])
+    assert not jb.moderation_verdict(
+        make_B(), ch, msg("hello everyone"))[0]
+    assert jb.moderation_verdict(
+        make_B(), ch, msg("check @rival out"))[0]
+    assert jb.moderation_verdict(
+        make_B(), ch, msg("https://example.com/page"))[0]

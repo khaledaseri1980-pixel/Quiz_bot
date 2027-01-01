@@ -318,7 +318,7 @@ def test_entry_points_direct_button_on_start(tmp_path, monkeypatch):
     assert "ai" not in [c for c, _ in bot.BOT_COMMANDS["ar"]]
     # Back from the assistant screen returns home.
     assert bot.ai_menu("ar").inline_keyboard[-1][0].callback_data == "home"
-    assert bot.BUILD_ID == "2027-01-01-ads-market"
+    assert bot.BUILD_ID == "2027-01-01-organized-plus"
     assert bot.BUILD_ID in bot.dev_status_text()
 
 
@@ -941,7 +941,8 @@ def test_pre_publish_alert_and_channel_stats(tmp_path, monkeypatch):
 
 def test_plan_tiers_gates_and_limits(tmp_path, monkeypatch):
     assert ai_assistant.MONTHLY_CREDIT_LIMITS == {
-        "free": 10, "basic": 300, "pro": 1500, "teams": 5000}
+        "free": 10, "basic": 300, "pro": 1500, "teams": 5000,
+        "agency": 15000}
     assert ai_assistant.feature_allowed("free", "delete_posts")
     assert not ai_assistant.feature_allowed("free", "create_post")
     assert ai_assistant.feature_allowed("basic", "photo_publish")

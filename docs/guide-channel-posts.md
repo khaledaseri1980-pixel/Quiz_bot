@@ -945,3 +945,33 @@ Clearer channel management: one dashboard, monthly publishing calendar, copy set
 وين تلقاها: لوحة القناة ثم نشر متقدم ومعاينة، أو جمهور وإعلانات، أو سوق الإعلانات المضمون.
 
 Publishing, audience, and a guaranteed ad marketplace: visual preview, scheduled pin/unpin/delete, auto-closing polls, seasonal templates, translation mirror, series links, ad exchange with both sides' consent, giveaways with documented draws, comment analysis, satisfaction surveys, public channel page, competitor alerts, and an escrow ad marketplace where Stars are held until the full verified period, owner approval comes before payment, early deletion refunds proportionally, bot fee 10% and owner share 90%.
+
+## تحديث 2027-01-01: سنوي مخفض ووكالات وإعداد قناة وشركاء
+
+تحديث جديد في البوت.
+
+وش الجديد: اشتراك سنوي مخفض لكل خطة مدفوعة بسعر يعادل 10 شهور بدل 12، وباقة وكالات 2500 نجمة شهريًا لإدارة قنوات عملاء كثيرين، وخدمة إعداد قناة كاملة مرة واحدة 500 نجمة تشمل الحماية والجدولة والقوالب مع متابعة حالة الطلب، وبرنامج شركاء بعمولة من اشتراك من يجلبهم الشريك في أول 3 شهور بسجل شفاف ومنع إحالة ذاتية.
+
+الأسعار: الأساسية 150 شهريًا أو 1500 سنويًا، الاحترافية 400 أو 4000، الفرق 1000 أو 10000، الوكالات 2500 أو 25000.
+
+وين تلقاها: الاشتراك ومقارنة الخطط.
+
+Yearly discounted plans at 10 months' price, an Agency plan at 2500 Stars monthly, a one-time full channel setup service at 500 Stars, and a partner program paying commission on referred subscriptions for their first 3 months with self-referral blocked.
+
+## تحديث 2027-01-01: هدية اشتراك ونقاط ولاء
+
+تحديث جديد في البوت.
+
+وش الجديد: إهداء اشتراك لغيرك بالنجوم مع كود هدية آمن يستخدم مرة واحدة، ونقاط ولاء عن كل شهر اشتراك مدفوع بحد أقصى 100 نقطة شهريًا تتحول إلى طلبات ذكية، بسجل واضح وبلا تحويل لنجوم.
+
+وين تلقاها: الاشتراك ومقارنة الخطط.
+
+Gift subscriptions with one-time secure codes, and loyalty points for each paid month capped at 100 points monthly, convertible to smart requests with a clear ledger.
+
+## تحديث 2027-01-01: ترقية فورية وتقسيمة أوضح
+
+تحديث جديد في البوت.
+
+وش الجديد: ترقية فورية بفرق السعر محسوبًا عن المدة الباقية فقط مع عرض الحساب قبل الدفع وتاريخ الانتهاء لا يتغير. وتقسيمة أوضح: لوحة القناة بثلاثة أبواب النشر والحماية والإدارة، وكل ميزة في مكانها بلا تكرار وزر الرجوع في كل شاشة.
+
+Instant prorated upgrades charging only the difference for remaining days, and a clearer layout: channel dashboard with Publishing, Protection and Management doors, each feature in one place with Back everywhere.

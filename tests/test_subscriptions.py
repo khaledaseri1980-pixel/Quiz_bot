@@ -115,13 +115,18 @@ def test_plans_screen_comparison_current_and_neat_buttons(monkeypatch):
     assert [[b.text for b in row] for row in markup.inline_keyboard] == [
         ["مزايا المجانية", "الأساسية - 150 نجمة"],
         ["الاحترافية - 400 نجمة", "الفرق - 1000 نجمة"],
+        ["الوكالات - 2500 نجمة", "خدمة إعداد قناة كاملة - 500 نجمة"],
         ["خطتي الحالية"],
+        ["إهداء اشتراك لغيري", "استبدال كود هدية"],
+        ["نقاط الولاء"],
         ["الباقات الإضافية", "رابط دعوتي"],
         ["الرجوع"],
     ]
     assert _callbacks(markup) == [
         "plan_detail:free", "plan_detail:basic", "plan_detail:pro",
-        "plan_detail:teams", "plan_detail:current", "addons",
+        "plan_detail:teams", "plan_detail:agency", "setup_service",
+        "plan_detail:current", "gift_buy", "gift_redeem",
+        "loyalty", "addons",
         "invite:plans", "home"]
     assert "الأكثر اختيارًا" not in text
     assert _no_emoji(markup)
@@ -153,9 +158,10 @@ def test_plan_detail_buy_renew_and_back(monkeypatch):
     assert "الخطة الاحترافية" in text and "الأكثر اختيارًا" not in text
     assert "10 قنوات" in text and "1000 منشور مجدول" in text
     assert _labels(markup) == ["اشترك الآن - 400 نجمة",
+                               "سنوي مخفض - 4000 نجمة (يعادل 10 شهور بدل 12)",
                                "لديّ رمز خصم",
                                "الرجوع لمقارنة الخطط"]
-    assert _callbacks(markup) == ["plan_buy:pro",
+    assert _callbacks(markup) == ["plan_buy:pro", "plan_buy_year:pro",
                                    "discount_enter:pro", "plans"]
     assert _no_emoji(markup)
 
@@ -167,6 +173,7 @@ def test_plan_detail_buy_renew_and_back(monkeypatch):
     assert "هذه خطتك الحالية" in text
     assert _labels(markup)[0] == "جدد الآن - 150 نجمة"
     assert _callbacks(markup) == ["plan_buy:basic",
+                                   "plan_buy_year:basic",
                                    "discount_enter:basic", "plans"]
 
 

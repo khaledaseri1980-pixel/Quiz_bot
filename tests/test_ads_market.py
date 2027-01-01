@@ -63,3 +63,39 @@ def test_completion_credits_owner_90():
     assert action == "credit_owner"
     assert d["owner_credited"] == 90
     assert len(d["history"]) >= 5
+
+
+def test_yearly_agency_partner_window():
+    import core
+    from datetime import datetime, timedelta, timezone
+    assert core.YEARLY_STARS["basic"] == 1500
+    assert core.PLANS["agency"]["stars"] == 2500
+    assert core.PLANS["agency"]["channels"] == 60
+    parsed = core.parse_invoice_payload_full(
+        core.sign_invoice_payload("sub:agency:7:year"))
+    assert parsed["period"] == "year" and parsed["plan"] == "agency"
+    sub = core.apply_payment(None, "basic", "c9", days=365)
+    expiry = core.parse_iso(sub["expires_at"])
+    assert expiry > datetime.now(timezone.utc) + timedelta(days=360)
+    code = {"type": "referral", "affiliate_user_id": 99,
+            "commission_type": "percent", "commission_value": 20,
+            "referral_sales": [{"charge_id": "a", "user_id": 5,
+                                "at": "2027-01-01T00:00:00+00:00"}]}
+    late = datetime(2027, 6, 1, tzinfo=timezone.utc)
+    _c, sale = core.record_referral_sale(
+        code, 5, "", "basic", 150, "b", base=late)
+    assert sale is None  # after first 3 months
+    _c, sale = core.record_referral_sale(
+        code, 99, "", "basic", 150, "c", base=late)
+    assert sale is None  # self-referral blocked
+
+
+def test_prorated_upgrade_only_remaining():
+    import core
+    from datetime import datetime, timedelta, timezone
+    expiry = core.iso(datetime.now(timezone.utc) + timedelta(days=15))
+    sub = {"plan": "basic", "expires_at": expiry}
+    up = core.prorated_upgrade(sub, "pro")
+    assert up["remaining_days"] == 15
+    assert up["amount"] == 125  # (400-150) * 15/30
+    assert core.prorated_upgrade(sub, "basic") is None

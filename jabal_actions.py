@@ -140,7 +140,8 @@ def channel_rank(B, ch, uid):
     """The user's rank on this one channel record, or None."""
     if not ch:
         return None
-    if ch.get("added_by") == uid:
+    if core.safe_int(ch.get("added_by")) == core.safe_int(uid) \
+            and core.safe_int(uid):
         return "owner"
     global_role = B.user_role(uid)
     if global_role in ("owner", "admin"):
@@ -1187,8 +1188,20 @@ LIST_FIELDS = {
 }
 
 
+def _entries(value):
+    """Stored list field as a list: a lone string is one entry,
+    anything else malformed is empty (sim 2027-01-01 16:58)."""
+    if isinstance(value, list):
+        return value
+    if isinstance(value, str) and value.strip():
+        return [value]
+    return []
+
+
 def _norm_entry(value):
-    raw = (value or "").strip().lower()
+    if not isinstance(value, str):
+        return ""
+    raw = value.strip().lower()
     raw = re.sub(r"^https?://", "", raw)
     raw = raw.split("/")[0] if "." in raw.split("/")[0] \
         and not raw.startswith("@") else raw
@@ -1363,9 +1376,21 @@ def _norm_word_text(text):
 
 def banned_word_hit(words, text):
     norm = _norm_word_text(text)
-    squashed = re.sub(r"(.)\1+", r"\1", re.sub(
-        r"[^\w]", "", norm, flags=re.UNICODE))
-    for word in words or []:
+    tokens = re.findall(r"\w+", norm, flags=re.UNICODE)
+    squashed_tokens = [re.sub(r"(.)\1+", r"\1", t) for t in tokens]
+    # Spaced-out letters ("ك ل ب") join only across short tokens, so
+    # innocent neighbours ("أكل بالشوكة") never fuse into a banned word.
+    joined, run = [], ""
+    for token, squashed in zip(tokens, squashed_tokens):
+        if len(token) <= 2:
+            run += squashed
+        else:
+            if run:
+                joined.append(run)
+            run = ""
+    if run:
+        joined.append(run)
+    for word in _entries(words):
         if not isinstance(word, str) or not word.strip():
             continue
         w = _norm_word_text(word)
@@ -1373,7 +1398,13 @@ def banned_word_hit(words, text):
             return True
         w_squashed = re.sub(r"(.)\1+", r"\1", re.sub(
             r"[^\w]", "", w, flags=re.UNICODE))
-        if len(w_squashed) >= 3 and w_squashed in squashed:
+        if len(w_squashed) < 3:
+            continue
+        if any(w_squashed in t for t in squashed_tokens + joined):
+            return True
+        # A banned phrase may be split across words; a single banned
+        # word may not fuse across a space (checked above per token).
+        if " " in w and w_squashed in "".join(squashed_tokens):
             return True
     return False
 
@@ -1481,7 +1512,7 @@ def moderation_verdict(B, ch, msg):
     username = ("@" + author.username
                 if author is not None
                 and getattr(author, "username", None) else "")
-    if int(ch.get("_protection_rank", 1)) >= 1 \
+    if core.safe_int(ch.get("_protection_rank"), 1) >= 1 \
             and author is not None and is_blacklisted(
             B, ch.get("added_by"), getattr(author, "id", None),
             username, channel_doc=ch.get("id")):
@@ -1495,11 +1526,15 @@ def moderation_verdict(B, ch, msg):
                        if getattr(origin_chat, "username", None)
                        else "")
         source_title = (getattr(origin_chat, "title", "") or "")
-        def _hit(entries):
-            return any(e and e.lower() in (
-                source_id.lower(), source_user.lower(),
-                source_title.lower()) for e in entries or [])
-        if _hit(ch.get("forward_block")):
+        def _hit(entries, by_title=False):
+            targets = [source_id.lower(), source_user.lower()]
+            if by_title:
+                targets.append(source_title.lower())
+            return any(isinstance(e, (str, int))
+                       and not isinstance(e, bool)
+                       and str(e).strip().lower() in targets
+                       for e in _entries(entries))
+        if _hit(ch.get("forward_block"), by_title=True):
             return True, "forward_block"
         if ch.get("forward_strict") and not _hit(
                 ch.get("forward_allow")):
@@ -1581,8 +1616,9 @@ def moderation_verdict(B, ch, msg):
                      if ln.strip()]
             if lines and len(set(lines)) <= max(1, len(lines) // 3):
                 return True, "long_repeat"
-        for competitor in ch.get("competitor_usernames") or []:
-            if competitor and competitor.lower() in low_text:
+        for competitor in _entries(ch.get("competitor_usernames")):
+            if isinstance(competitor, str) and competitor.strip() \
+                    and competitor.lower() in low_text:
                 return True, "competitor"
         if ch.get("ad_detection") and re.search(
                 r"(اشترك|خصم|عرض خاص|رابط التسجيل|subscribe|"
@@ -1599,14 +1635,19 @@ def moderation_verdict(B, ch, msg):
                      if u.lower() not in [x.lower() for x in urls]]
     for url in urls + disguised:
         if any(_entry_matches(e, url)
-               for e in ch.get("link_block") or []):
+               for e in _entries(ch.get("link_block"))):
             return True, "link_block"
         if any(_entry_matches(e, url)
-               for e in ch.get("link_allow") or []):
+               for e in _entries(ch.get("link_allow"))):
             continue
-        own = (ch.get("username") or "").lstrip("@").lower()
-        if own and url.lower().rstrip("/").endswith(
-                "t.me/" + own):
+        own = (ch.get("username") or "").lstrip("@").lower() \
+            if isinstance(ch.get("username"), str) else ""
+        parsed = urlparse(url)
+        own_path = parsed.path.lower().strip("/")
+        if own and (parsed.hostname or "").lower() in (
+                "t.me", "telegram.me") and (
+                own_path == own
+                or own_path.startswith(own + "/")):
             continue
         if ch.get("disguised_links") and not trusted and (
                 url in disguised
@@ -2462,7 +2503,7 @@ async def on_callback(B, update, context, data):
             and parts[4].isdigit() else -1
         if ch and field in LIST_FIELDS and channel_can(
                 B, ch, uid, "moderate"):
-            entries = list(ch.get(field) or [])
+            entries = list(_entries(ch.get(field)))
             if 0 <= index < len(entries):
                 removed = entries.pop(index)
                 ch[field] = entries
@@ -2771,7 +2812,7 @@ async def on_state(B, update, context, state, text):
                 B, ch, uid, "moderate"):
             entry = _norm_entry(text) if field.startswith("link") \
                 else text.strip()
-            entries = list(ch.get(field) or [])
+            entries = list(_entries(ch.get(field)))
             if entry and entry not in entries:
                 entries.append(entry[:200])
                 ch[field] = entries[-100:]
@@ -3224,7 +3265,7 @@ async def _apply_list_entry(B, update, context, ch, field, entry):
         return
     value = _norm_entry(entry) if field.startswith("link") \
         else entry.strip()
-    entries = list(ch.get(field) or [])
+    entries = list(_entries(ch.get(field)))
     if value and value not in entries:
         entries.append(value[:200])
         ch[field] = entries[-100:]
@@ -4554,64 +4595,92 @@ async def show_dashboard(B, update, context, ch_id=None, notice=""):
            f"Drafts awaiting approval: {len(drafts)}"),
     ]
     rows = [
-        [_btn(_t(B, lang, "تقويم النشر", "Publishing calendar"),
-              f"jb:calendar:{ch['id']}"),
-         _btn(_t(B, lang, "أرشيف المنشورات", "Post archive"),
-              f"jb:archive:{ch['id']}")],
-        [_btn(_t(B, lang, "نسخ الإعدادات لقناة أخرى",
-                 "Copy settings to another channel"),
-              f"jb:copy_settings:{ch['id']}"),
-         _btn(_t(B, lang, "تصدير بيانات القناة",
-                 "Export channel data"),
-              f"jb:export_channel:{ch['id']}")],
-        [_btn(_t(B, lang, "تنبيهات ذكية: ", "Smart alerts: ")
-              + _t(B, lang, "مفعّلة" if ch.get("smart_alerts")
-                   else "معطّلة",
-                   "On" if ch.get("smart_alerts") else "Off"),
-              f"jb:smart_alerts_toggle:{ch['id']}"),
-         _btn(_t(B, lang, "مهام الطاقم", "Staff tasks"),
-              "jb:tasks")],
-        [_btn(_t(B, lang, "مقارنة قنواتي", "Compare my channels"),
-              "jb:compare_channels"),
-         _btn(_t(B, lang, "أفضل وقت للنشر", "Best time to post"),
-              f"jb:best_time:{ch['id']}")],
-        [_btn(_t(B, lang, "إعادة نشر ذكية", "Smart repost"),
-              f"jb:smart_repost:{ch['id']}"),
-         _btn(_t(B, lang, "هدف شهري", "Monthly goal"),
-              f"jb:monthly_goal:{ch['id']}")],
-        [_btn(_t(B, lang, "نسخة احتياطية أسبوعية: ",
-                 "Weekly backup: ")
-              + _t(B, lang, "مفعّلة" if ch.get("weekly_backup")
-                   else "معطّلة",
-                   "On" if ch.get("weekly_backup") else "Off"),
-              f"jb:weekly_backup_toggle:{ch['id']}"),
-         _btn(_t(B, lang, "تنبيه غياب النشر: ",
-                 "Silence alert: ")
-              + _t(B, lang, "مفعّل" if ch.get("silence_alert")
-                   else "معطّل",
-                   "On" if ch.get("silence_alert") else "Off"),
-              f"jb:silence_toggle:{ch['id']}")],
+        [_btn(_t(B, lang, "النشر", "Publishing"),
+              f"jb:door_publish:{ch['id']}"),
+         _btn(_t(B, lang, "الحماية", "Protection"),
+              f"jb:door_protect:{ch['id']}")],
+        [_btn(_t(B, lang, "الإدارة", "Management"),
+              f"jb:door_manage:{ch['id']}"),
+         _btn(_t(B, lang, "جمهور وإعلانات", "Audience and ads"),
+              f"jb:audience:{ch['id']}")],
         [_btn(_t(B, lang, "سوق الإعلانات المضمون",
                  "Guaranteed ad marketplace"),
               f"jb:ads_market:{ch['id']}")],
-        [_btn(_t(B, lang, "جمهور وإعلانات", "Audience and ads"),
-              f"jb:audience:{ch['id']}")],
-        [_btn(_t(B, lang, "نشر متقدم ومعاينة",
-                 "Advanced publishing and preview"),
-              f"jb:publish_plus:{ch['id']}")],
-        [_btn(_t(B, lang, "سجل نشاط الطاقم", "Staff activity log"),
-              f"jb:stafflog:{ch['id']}"),
-         _btn(_t(B, lang, "وسوم المنشورات", "Post tags"),
-              f"jb:archive:{ch['id']}")],
-        [_btn(_t(B, lang, "حماية النقاش", "Discussion protection"),
-              f"jb:protect:{ch['id']}"),
-         _btn(_t(B, lang, "رتب الطاقم", "Staff ranks"),
-              "jb:ranks")],
         _back(B, lang, "jb:hub"),
     ]
     await B.render(update, context,
                    (notice + "\n\n" if notice else "")
                    + "\n".join(lines),
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_door(B, update, context, door, ch_id):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    ch = canonical_channel(B, ch_id)
+    if not ch or channel_rank(B, ch, uid) is None:
+        await show_hub(B, update, context)
+        return
+    cid = ch["id"]
+    groups = {
+        "publish": ("النشر", "Publishing", [
+            ("تقويم النشر", "Publishing calendar", f"jb:calendar:{cid}"),
+            ("أرشيف المنشورات والوسوم", "Post archive and tags",
+             f"jb:archive:{cid}"),
+            ("نشر متقدم ومعاينة", "Advanced publishing and preview",
+             f"jb:publish_plus:{cid}"),
+            ("أفضل وقت للنشر", "Best time to post",
+             f"jb:best_time:{cid}"),
+            ("إعادة نشر ذكية", "Smart repost",
+             f"jb:smart_repost:{cid}"),
+        ]),
+        "protect": ("الحماية", "Protection", [
+            ("حماية النقاش", "Discussion protection",
+             f"jb:protect:{cid}"),
+        ]),
+        "manage": ("الإدارة", "Management", [
+            ("نسخ الإعدادات لقناة أخرى",
+             "Copy settings to another channel",
+             f"jb:copy_settings:{cid}"),
+            ("تصدير بيانات القناة", "Export channel data",
+             f"jb:export_channel:{cid}"),
+            ("مهام الطاقم", "Staff tasks", "jb:tasks"),
+            ("مقارنة قنواتي", "Compare my channels",
+             "jb:compare_channels"),
+            ("هدف شهري", "Monthly goal", f"jb:monthly_goal:{cid}"),
+            ("سجل نشاط الطاقم", "Staff activity log",
+             f"jb:stafflog:{cid}"),
+            ("رتب الطاقم", "Staff ranks", "jb:ranks"),
+        ]),
+    }
+    title_ar, title_en, items = groups[door]
+    rows = []
+    for i in range(0, len(items), 2):
+        rows.append([_btn(_t(B, lang, ar, en), cb)
+                     for ar, en, cb in items[i:i + 2]])
+    if door == "manage":
+        rows.append([
+            _btn(_t(B, lang, "تنبيهات ذكية: ", "Smart alerts: ")
+                 + _t(B, lang, "مفعّلة" if ch.get("smart_alerts")
+                      else "معطّلة",
+                      "On" if ch.get("smart_alerts") else "Off"),
+                 f"jb:smart_alerts_toggle:{cid}"),
+            _btn(_t(B, lang, "نسخة أسبوعية: ", "Weekly backup: ")
+                 + _t(B, lang, "مفعّلة" if ch.get("weekly_backup")
+                      else "معطّلة",
+                      "On" if ch.get("weekly_backup") else "Off"),
+                 f"jb:weekly_backup_toggle:{cid}")])
+        rows.append([
+            _btn(_t(B, lang, "تنبيه غياب النشر: ",
+                    "Silence alert: ")
+                 + _t(B, lang, "مفعّل" if ch.get("silence_alert")
+                      else "معطّل",
+                      "On" if ch.get("silence_alert") else "Off"),
+                 f"jb:silence_toggle:{cid}")])
+    rows.append(_back(B, lang, f"jb:dashboard:{cid}"))
+    await B.render(update, context,
+                   _t(B, lang, f"{title_ar} - {ch.get('title')}",
+                      f"{title_en} - {ch.get('title')}"),
                    reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -5860,6 +5929,9 @@ async def on_callback_extra(B, update, context, data):
             await show_hub(B, update, context)
 
 
+    elif head in ("door_publish", "door_protect", "door_manage"):
+        await show_door(B, update, context,
+                        head.split("_", 1)[1], arg)
     elif head == "ads_market":
         ch = canonical_channel(B, arg)
         if not ch or channel_rank(B, ch, uid) is None:
@@ -6585,7 +6657,7 @@ async def on_state_extra(B, update, context, state, text):
                 await show_protect(B, update, context, ch_id,
                                    notice=gate_msg)
                 return True
-            entries = list(ch.get(field) or [])
+            entries = list(_entries(ch.get(field)))
             for line in text.splitlines():
                 value = line.strip()
                 if value and value not in entries:

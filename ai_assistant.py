@@ -32,7 +32,8 @@ GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
               "{model}:generateContent")
 
 # Daily request caps by plan. Owner/admin are unlimited (None).
-AI_DAILY_LIMITS = {"free": 5, "basic": 50, "pro": 100, "teams": 200}
+AI_DAILY_LIMITS = {"free": 5, "basic": 50, "pro": 100,
+                   "teams": 200, "agency": 400}
 
 ALLOWED_ACTIONS = ("list_pending", "set_caption", "reschedule_post",
                    "reschedule_batch", "delete_posts", "clarify")
@@ -628,7 +629,7 @@ def summarize(plan: dict, posts: list[dict], tz_name: str,
 # 1 per resulting post. Caps keep worst-case Gemini cost far below
 # each plan's Stars price (see report): free is a small trial.
 MONTHLY_CREDIT_LIMITS = {"free": 10, "basic": 300, "pro": 1500,
-                         "teams": 5000}
+                         "teams": 5000, "agency": 15000}
 
 
 def monthly_limit(plan: str, unlimited: bool = False):
@@ -1355,12 +1356,12 @@ PLAN_FEATURES = {
             "translate_all_scheduled",
             "comment_reply_publish"},
 }
-PLAN_ORDER = ("free", "basic", "pro", "teams")
+PLAN_ORDER = ("free", "basic", "pro", "teams", "agency")
 
 
 def feature_allowed(plan: str, feature: str,
                     unlimited: bool = False) -> bool:
-    if unlimited or plan in ("pro", "teams"):
+    if unlimited or plan in ("pro", "teams", "agency"):
         return True
     allowed = set(PLAN_FEATURES["free"])
     if plan == "basic":

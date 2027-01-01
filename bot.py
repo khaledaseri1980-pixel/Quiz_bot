@@ -98,7 +98,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-ads-market"
+BUILD_ID = "2027-01-01-organized-plus"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -1575,6 +1575,7 @@ PLAN_COPY = {
 
 
 PLAN_NAMES_EN = {"free": "Free", "basic": "Basic",
+                 "agency": "Agency",
                  "pro": "Professional", "teams": "Teams"}
 PLAN_COPY_EN = {
     "free": {
@@ -1963,6 +1964,12 @@ async def show_plans(update: Update, context):
                   InlineKeyboardButton(
                       f"Teams - {core.PLANS['teams']['stars']} Stars",
                       callback_data="plan_detail:teams")],
+                 [InlineKeyboardButton(
+                      f"Agency - {core.PLANS['agency']['stars']} Stars",
+                      callback_data="plan_detail:agency"),
+                  InlineKeyboardButton(
+                      "Channel setup service - 500 Stars",
+                      callback_data="setup_service")],
                  [InlineKeyboardButton("My current plan",
                                        callback_data="plan_detail:current")]]
         rows.append([InlineKeyboardButton(
@@ -2033,6 +2040,9 @@ async def show_plans(update: Update, context):
         "",
         "الدفع بالنجوم داخل تلجرام، والتفعيل مباشرة بعد الدفع.",
         "التجديد قبل الانتهاء يضيف 30 يومًا إلى المدة المتبقية.",
+        "السنوي المخفض يعادل 10 شهور بدل 12 لكل خطة مدفوعة، "
+        "وباقة الوكالات لقنوات عملاء كثيرين مع تقارير لكل عميل، "
+        "وخدمة إعداد قناة كاملة مرة واحدة 500 نجمة.",
         "",
         "باقات إضافية (دفعة واحدة، لا تنتهي)",
         "",
@@ -2053,8 +2063,18 @@ async def show_plans(update: Update, context):
                               callback_data="plan_detail:free"),
          _plan_button("basic", plan)],
         [_plan_button("pro", plan), _plan_button("teams", plan)],
+        [_plan_button("agency", plan),
+         InlineKeyboardButton(
+             "خدمة إعداد قناة كاملة - 500 نجمة",
+             callback_data="setup_service")],
         [InlineKeyboardButton("خطتي الحالية",
                              callback_data="plan_detail:current")],
+        [InlineKeyboardButton("إهداء اشتراك لغيري",
+                              callback_data="gift_buy"),
+         InlineKeyboardButton("استبدال كود هدية",
+                              callback_data="gift_redeem")],
+        [InlineKeyboardButton("نقاط الولاء",
+                              callback_data="loyalty")],
     ]
     rows.append([InlineKeyboardButton(
         "الباقات الإضافية", callback_data="addons"),
@@ -2189,6 +2209,18 @@ async def show_plan_detail(update: Update, context, plan_key: str):
         rows.append([InlineKeyboardButton(
             core.strip_emojis(buy_label),
             callback_data=f"plan_buy:{plan_key}")])
+        upgrade = core.prorated_upgrade(subscription(uid), plan_key)
+        if upgrade:
+            rows.append([InlineKeyboardButton(
+                core.strip_emojis(
+                    f"ترقية فورية بفرق السعر - {upgrade['amount']} "
+                    f"نجمة عن {upgrade['remaining_days']} يومًا باقيًا"),
+                callback_data=f"plan_upgrade:{plan_key}")])
+        rows.append([InlineKeyboardButton(
+            core.strip_emojis(
+                f"سنوي مخفض - {core.YEARLY_STARS[plan_key]} نجمة "
+                f"(يعادل 10 شهور بدل 12)"),
+            callback_data=f"plan_buy_year:{plan_key}")])
         rows.append([InlineKeyboardButton(
             "لديّ رمز خصم",
             callback_data=f"discount_enter:{plan_key}")])
@@ -2239,7 +2271,8 @@ async def buy_plan(update: Update, context, plan_key: str):
 
 
 def _process_payment(uid, username, charge, amount, code_name,
-                     discount_plan, base_price, grant_kind, grant_key):
+                     discount_plan, base_price, grant_kind, grant_key,
+                     days=core.SUBSCRIPTION_DAYS):
     """One atomic transaction: payment record + code consumption
     + grant. A crash or duplicate notification can never grant
     twice, and a discount code at its limit is consumed by
@@ -2310,7 +2343,8 @@ def _process_payment(uid, username, charge, amount, code_name,
                     referral_sale["commission"]
         if grant_kind == "plan":
             previous = current[("subscriptions", str(uid))]
-            sub = core.apply_payment(previous, grant_key, charge)
+            sub = core.apply_payment(previous, grant_key, charge,
+                                     days=days)
             sub["user_id"] = uid
             updates[("subscriptions", str(uid))] = sub
             result_doc = sub
@@ -2356,6 +2390,45 @@ async def _refund_pending(context, uid, charge):
 
 async def on_pre_checkout(update: Update, context):
     query = update.pre_checkout_query
+    unsigned = core._unsigned_invoice_payload(
+        query.invoice_payload) or ""
+    if unsigned.startswith("upgrade:"):
+        parts = unsigned.split(":", 4)
+        upgrade = core.prorated_upgrade(
+            subscription(query.from_user.id), parts[1]) \
+            if len(parts) == 5 else None
+        ok = bool(upgrade and int(parts[2]) == query.from_user.id
+                  and int(parts[3]) == upgrade["amount"]
+                  and parts[4] == upgrade["expiry"]
+                  and query.total_amount == upgrade["amount"]
+                  and query.currency == "XTR"
+                  and not is_banned(query.from_user.id))
+        await query.answer(ok=ok, error_message=None if ok else
+                           "فاتورة ترقية غير صالحة أو تغير الحساب.")
+        return
+    if unsigned.startswith("gift:"):
+        parts = unsigned.split(":")
+        info = core.PLANS.get(parts[1]) if len(parts) == 4 else None
+        ok = bool(info and int(parts[2]) == query.from_user.id
+                  and int(parts[3]) == info["stars"]
+                  and query.total_amount == info["stars"]
+                  and query.currency == "XTR"
+                  and not is_banned(query.from_user.id))
+        await query.answer(ok=ok, error_message=None if ok else
+                           "فاتورة هدية غير صالحة.")
+        return
+    if unsigned.startswith("setup:"):
+        parts = unsigned.split(":")
+        ok = bool(len(parts) == 3
+                  and int(parts[1]) == query.from_user.id
+                  and int(parts[2]) == core.SETUP_SERVICE_STARS
+                  and query.total_amount
+                  == core.SETUP_SERVICE_STARS
+                  and query.currency == "XTR"
+                  and not is_banned(query.from_user.id))
+        await query.answer(ok=ok, error_message=None if ok else
+                           "فاتورة إعداد غير صالحة.")
+        return
     if str(query.invoice_payload).startswith("admarket:"):
         parts = str(query.invoice_payload).split(":")
         deal = store.get("ad_deals", parts[1]) if len(parts) == 4 \
@@ -2400,13 +2473,94 @@ async def on_pre_checkout(update: Update, context):
         ok = bool(valid and final == parsed["amount"]
                   and query.total_amount == final and final > 0)
     elif ok:
-        ok = query.total_amount == core.PLANS[parsed["plan"]]["stars"]
+        ok = query.total_amount == (
+            core.YEARLY_STARS[parsed["plan"]]
+            if parsed.get("period") == "year"
+            else core.PLANS[parsed["plan"]]["stars"])
     await query.answer(ok=ok,
                        error_message=None if ok else "فاتورة غير صالحة، حاول من زر الاشتراك.")
 
 
 async def on_successful_payment(update: Update, context):
     payment = update.message.successful_payment
+    unsigned = core._unsigned_invoice_payload(
+        payment.invoice_payload) or ""
+    if unsigned.startswith("upgrade:"):
+        parts = unsigned.split(":", 4)
+        uid = update.effective_user.id
+        charge = payment.telegram_payment_charge_id
+        if store.get("payments", charge):
+            await show_plans(update, context)
+            return
+        upgrade = core.prorated_upgrade(subscription(uid), parts[1])
+        if not upgrade or int(parts[3]) != upgrade["amount"] \
+                or payment.total_amount != upgrade["amount"]:
+            await render(update, context,
+                         "تغير حساب الترقية، سجل الدفع للمراجعة.",
+                         reply_markup=BACK, fresh=True)
+            return
+        sub = subscription(uid) or {}
+        sub["plan"] = parts[1]
+        sub["last_charge_id"] = charge
+        store.put("subscriptions", str(uid), sub)
+        store.put("payments", charge, {
+            "id": charge, "user_id": uid, "type": "upgrade",
+            "plan": parts[1], "stars": payment.total_amount,
+            "paid_at": core.iso(datetime.now(timezone.utc))})
+        await render(update, context,
+                     f"تمت ترقيتك فورًا إلى "
+                     f"{core.PLANS[parts[1]]['name']} بفرق السعر "
+                     "عن المدة الباقية فقط.",
+                     reply_markup=BACK, fresh=True)
+        return
+    if unsigned.startswith("gift:"):
+        parts = unsigned.split(":")
+        uid = update.effective_user.id
+        charge = payment.telegram_payment_charge_id
+        existing = [d for d in store.list("gift_codes")
+                    if d.get("charge_id") == charge]
+        if existing:
+            await render(update, context,
+                         f"كود هديتك: {existing[0]['id']}",
+                         reply_markup=BACK, fresh=True)
+            return
+        import secrets as _secrets
+        code = "GIFT-" + _secrets.token_hex(6).upper()
+        store.put("gift_codes", code, {
+            "id": code, "plan": parts[1], "buyer": uid,
+            "charge_id": charge, "amount": payment.total_amount,
+            "redeemed_by": None,
+            "at": core.iso(datetime.now(timezone.utc))})
+        await render(update, context,
+                     f"تم شراء الهدية. كودها:\n{code}\n"
+                     "أرسله لمن تهديه، يستخدم مرة واحدة فقط.",
+                     reply_markup=BACK, fresh=True)
+        return
+    if unsigned.startswith("setup:"):
+        uid = update.effective_user.id
+        charge = payment.telegram_payment_charge_id
+        if store.get("setup_requests", charge):
+            await show_plans(update, context)
+            return
+        request = {"id": charge, "user_id": uid,
+                   "status": "received",
+                   "amount": payment.total_amount,
+                   "at": core.iso(datetime.now(timezone.utc)),
+                   "history": [{"status": "received",
+                                "at": core.iso(
+                                    datetime.now(timezone.utc))}]}
+        store.put("setup_requests", charge, request)
+        await notify_owners(
+            context.bot,
+            f"طلب خدمة إعداد قناة كاملة من {uid} بقيمة "
+            f"{payment.total_amount} نجمة. الحالة: مستلم.",
+            "owner_notify_payment", exclude_uid=uid)
+        await render(update, context,
+                     "استلمنا طلب إعداد قناتك. الحالة: مستلم، "
+                     "ونتواصل معك لإكمال الحماية والجدولة "
+                     "والقوالب.",
+                     reply_markup=BACK, fresh=True)
+        return
     if str(payment.invoice_payload).startswith("admarket:"):
         import ads_market
         parts = str(payment.invoice_payload).split(":")
@@ -2456,6 +2610,8 @@ async def on_successful_payment(update: Update, context):
     parsed = core.parse_invoice_payload_full(payment.invoice_payload)
     uid = update.effective_user.id
     expected = (parsed["amount"] if parsed and parsed["code"]
+                else core.YEARLY_STARS[parsed["plan"]]
+                if parsed and parsed.get("period") == "year"
                 else core.PLANS[parsed["plan"]]["stars"]
                 if parsed else None)
     if not parsed or parsed["user_id"] != uid \
@@ -2472,7 +2628,11 @@ async def on_successful_payment(update: Update, context):
     result = _process_payment(
         uid, getattr(update.effective_user, "username", "") or "",
         charge, payment.total_amount, parsed["code"], plan_key,
-        core.PLANS[plan_key]["stars"], "plan", plan_key)
+        core.YEARLY_STARS[plan_key]
+        if parsed.get("period") == "year"
+        else core.PLANS[plan_key]["stars"], "plan", plan_key,
+        days=365 if parsed.get("period") == "year"
+        else core.SUBSCRIPTION_DAYS)
     if result["status"] == "duplicate":
         await show_plans(update, context)
         return
@@ -2514,6 +2674,17 @@ async def on_successful_payment(update: Update, context):
             f"الدفع: {payment.total_amount} نجمة | "
             f"العمولة المستحقة: {referral_sale['commission']} نجمة",
             "owner_notify_referral", exclude_uid=uid)
+    loyalty = store.get("loyalty", str(uid)) or {
+        "id": str(uid), "points": 0, "ledger": []}
+    if charge not in [e.get("charge_id")
+                      for e in loyalty.get("ledger") or []]:
+        earned = min(100, payment.total_amount // 10)
+        loyalty["points"] = int(loyalty.get("points") or 0) + earned
+        loyalty.setdefault("ledger", []).append(
+            {"change": earned, "reason": "subscription",
+             "charge_id": charge,
+             "at": core.iso(datetime.now(timezone.utc))})
+        store.put("loyalty", str(uid), loyalty)
     await render(update, context,
         f"تم تفعيل اشتراك {core.PLANS[plan_key]['name']}.\n"
         f"ينتهي: {core.format_dt(sub['expires_at'], user_timezone(uid))}",
@@ -2689,7 +2860,8 @@ async def buy_addon(update, context, addon_key: str):
 
 
 def _process_payment(uid, username, charge, amount, code_name,
-                     discount_plan, base_price, grant_kind, grant_key):
+                     discount_plan, base_price, grant_kind, grant_key,
+                     days=core.SUBSCRIPTION_DAYS):
     """One atomic transaction: payment record + code consumption
     + grant. A crash or duplicate notification can never grant
     twice, and a discount code at its limit is consumed by
@@ -2760,7 +2932,8 @@ def _process_payment(uid, username, charge, amount, code_name,
                     referral_sale["commission"]
         if grant_kind == "plan":
             previous = current[("subscriptions", str(uid))]
-            sub = core.apply_payment(previous, grant_key, charge)
+            sub = core.apply_payment(previous, grant_key, charge,
+                                     days=days)
             sub["user_id"] = uid
             updates[("subscriptions", str(uid))] = sub
             result_doc = sub
@@ -2806,6 +2979,45 @@ async def _refund_pending(context, uid, charge):
 
 async def on_pre_checkout(update: Update, context):
     query = update.pre_checkout_query
+    unsigned = core._unsigned_invoice_payload(
+        query.invoice_payload) or ""
+    if unsigned.startswith("upgrade:"):
+        parts = unsigned.split(":", 4)
+        upgrade = core.prorated_upgrade(
+            subscription(query.from_user.id), parts[1]) \
+            if len(parts) == 5 else None
+        ok = bool(upgrade and int(parts[2]) == query.from_user.id
+                  and int(parts[3]) == upgrade["amount"]
+                  and parts[4] == upgrade["expiry"]
+                  and query.total_amount == upgrade["amount"]
+                  and query.currency == "XTR"
+                  and not is_banned(query.from_user.id))
+        await query.answer(ok=ok, error_message=None if ok else
+                           "فاتورة ترقية غير صالحة أو تغير الحساب.")
+        return
+    if unsigned.startswith("gift:"):
+        parts = unsigned.split(":")
+        info = core.PLANS.get(parts[1]) if len(parts) == 4 else None
+        ok = bool(info and int(parts[2]) == query.from_user.id
+                  and int(parts[3]) == info["stars"]
+                  and query.total_amount == info["stars"]
+                  and query.currency == "XTR"
+                  and not is_banned(query.from_user.id))
+        await query.answer(ok=ok, error_message=None if ok else
+                           "فاتورة هدية غير صالحة.")
+        return
+    if unsigned.startswith("setup:"):
+        parts = unsigned.split(":")
+        ok = bool(len(parts) == 3
+                  and int(parts[1]) == query.from_user.id
+                  and int(parts[2]) == core.SETUP_SERVICE_STARS
+                  and query.total_amount
+                  == core.SETUP_SERVICE_STARS
+                  and query.currency == "XTR"
+                  and not is_banned(query.from_user.id))
+        await query.answer(ok=ok, error_message=None if ok else
+                           "فاتورة إعداد غير صالحة.")
+        return
     if str(query.invoice_payload).startswith("admarket:"):
         parts = str(query.invoice_payload).split(":")
         deal = store.get("ad_deals", parts[1]) if len(parts) == 4 \
@@ -2850,13 +3062,94 @@ async def on_pre_checkout(update: Update, context):
         ok = bool(valid and final == parsed["amount"]
                   and query.total_amount == final and final > 0)
     elif ok:
-        ok = query.total_amount == core.PLANS[parsed["plan"]]["stars"]
+        ok = query.total_amount == (
+            core.YEARLY_STARS[parsed["plan"]]
+            if parsed.get("period") == "year"
+            else core.PLANS[parsed["plan"]]["stars"])
     await query.answer(ok=ok,
                        error_message=None if ok else "فاتورة غير صالحة، حاول من زر الاشتراك.")
 
 
 async def on_successful_payment(update: Update, context):
     payment = update.message.successful_payment
+    unsigned = core._unsigned_invoice_payload(
+        payment.invoice_payload) or ""
+    if unsigned.startswith("upgrade:"):
+        parts = unsigned.split(":", 4)
+        uid = update.effective_user.id
+        charge = payment.telegram_payment_charge_id
+        if store.get("payments", charge):
+            await show_plans(update, context)
+            return
+        upgrade = core.prorated_upgrade(subscription(uid), parts[1])
+        if not upgrade or int(parts[3]) != upgrade["amount"] \
+                or payment.total_amount != upgrade["amount"]:
+            await render(update, context,
+                         "تغير حساب الترقية، سجل الدفع للمراجعة.",
+                         reply_markup=BACK, fresh=True)
+            return
+        sub = subscription(uid) or {}
+        sub["plan"] = parts[1]
+        sub["last_charge_id"] = charge
+        store.put("subscriptions", str(uid), sub)
+        store.put("payments", charge, {
+            "id": charge, "user_id": uid, "type": "upgrade",
+            "plan": parts[1], "stars": payment.total_amount,
+            "paid_at": core.iso(datetime.now(timezone.utc))})
+        await render(update, context,
+                     f"تمت ترقيتك فورًا إلى "
+                     f"{core.PLANS[parts[1]]['name']} بفرق السعر "
+                     "عن المدة الباقية فقط.",
+                     reply_markup=BACK, fresh=True)
+        return
+    if unsigned.startswith("gift:"):
+        parts = unsigned.split(":")
+        uid = update.effective_user.id
+        charge = payment.telegram_payment_charge_id
+        existing = [d for d in store.list("gift_codes")
+                    if d.get("charge_id") == charge]
+        if existing:
+            await render(update, context,
+                         f"كود هديتك: {existing[0]['id']}",
+                         reply_markup=BACK, fresh=True)
+            return
+        import secrets as _secrets
+        code = "GIFT-" + _secrets.token_hex(6).upper()
+        store.put("gift_codes", code, {
+            "id": code, "plan": parts[1], "buyer": uid,
+            "charge_id": charge, "amount": payment.total_amount,
+            "redeemed_by": None,
+            "at": core.iso(datetime.now(timezone.utc))})
+        await render(update, context,
+                     f"تم شراء الهدية. كودها:\n{code}\n"
+                     "أرسله لمن تهديه، يستخدم مرة واحدة فقط.",
+                     reply_markup=BACK, fresh=True)
+        return
+    if unsigned.startswith("setup:"):
+        uid = update.effective_user.id
+        charge = payment.telegram_payment_charge_id
+        if store.get("setup_requests", charge):
+            await show_plans(update, context)
+            return
+        request = {"id": charge, "user_id": uid,
+                   "status": "received",
+                   "amount": payment.total_amount,
+                   "at": core.iso(datetime.now(timezone.utc)),
+                   "history": [{"status": "received",
+                                "at": core.iso(
+                                    datetime.now(timezone.utc))}]}
+        store.put("setup_requests", charge, request)
+        await notify_owners(
+            context.bot,
+            f"طلب خدمة إعداد قناة كاملة من {uid} بقيمة "
+            f"{payment.total_amount} نجمة. الحالة: مستلم.",
+            "owner_notify_payment", exclude_uid=uid)
+        await render(update, context,
+                     "استلمنا طلب إعداد قناتك. الحالة: مستلم، "
+                     "ونتواصل معك لإكمال الحماية والجدولة "
+                     "والقوالب.",
+                     reply_markup=BACK, fresh=True)
+        return
     if str(payment.invoice_payload).startswith("admarket:"):
         import ads_market
         parts = str(payment.invoice_payload).split(":")
@@ -2906,6 +3199,8 @@ async def on_successful_payment(update: Update, context):
     parsed = core.parse_invoice_payload_full(payment.invoice_payload)
     uid = update.effective_user.id
     expected = (parsed["amount"] if parsed and parsed["code"]
+                else core.YEARLY_STARS[parsed["plan"]]
+                if parsed and parsed.get("period") == "year"
                 else core.PLANS[parsed["plan"]]["stars"]
                 if parsed else None)
     if not parsed or parsed["user_id"] != uid \
@@ -2922,7 +3217,11 @@ async def on_successful_payment(update: Update, context):
     result = _process_payment(
         uid, getattr(update.effective_user, "username", "") or "",
         charge, payment.total_amount, parsed["code"], plan_key,
-        core.PLANS[plan_key]["stars"], "plan", plan_key)
+        core.YEARLY_STARS[plan_key]
+        if parsed.get("period") == "year"
+        else core.PLANS[plan_key]["stars"], "plan", plan_key,
+        days=365 if parsed.get("period") == "year"
+        else core.SUBSCRIPTION_DAYS)
     if result["status"] == "duplicate":
         await show_plans(update, context)
         return
@@ -2964,6 +3263,17 @@ async def on_successful_payment(update: Update, context):
             f"الدفع: {payment.total_amount} نجمة | "
             f"العمولة المستحقة: {referral_sale['commission']} نجمة",
             "owner_notify_referral", exclude_uid=uid)
+    loyalty = store.get("loyalty", str(uid)) or {
+        "id": str(uid), "points": 0, "ledger": []}
+    if charge not in [e.get("charge_id")
+                      for e in loyalty.get("ledger") or []]:
+        earned = min(100, payment.total_amount // 10)
+        loyalty["points"] = int(loyalty.get("points") or 0) + earned
+        loyalty.setdefault("ledger", []).append(
+            {"change": earned, "reason": "subscription",
+             "charge_id": charge,
+             "at": core.iso(datetime.now(timezone.utc))})
+        store.put("loyalty", str(uid), loyalty)
     await render(update, context,
         f"تم تفعيل اشتراك {core.PLANS[plan_key]['name']}.\n"
         f"ينتهي: {core.format_dt(sub['expires_at'], user_timezone(uid))}",
@@ -16607,6 +16917,151 @@ async def _on_callback_inner(update: Update,
                           back=data.split(":", 1)[1] or "plans")
     elif data.startswith("plan_detail:"):
         await show_plan_detail(update, context, data.split(":", 1)[1])
+    elif data.startswith("plan_upgrade:"):
+        plan_key = data.split(":", 1)[1]
+        uid = update.effective_user.id
+        upgrade = core.prorated_upgrade(subscription(uid), plan_key)
+        if upgrade:
+            await render(update, context,
+                         f"حساب الترقية الفورية بشفافية:\n"
+                         f"من {core.PLANS[upgrade['from']]['name']} "
+                         f"إلى {core.PLANS[plan_key]['name']}\n"
+                         f"الأيام الباقية: "
+                         f"{upgrade['remaining_days']}\n"
+                         f"فرق السعر الشهري: "
+                         f"{core.PLANS[plan_key]['stars'] - core.PLANS[upgrade['from']]['stars']} نجمة\n"
+                         f"تدفع الآن فقط: {upgrade['amount']} نجمة\n"
+                         "تاريخ انتهاء اشتراكك لا يتغير.",
+                         reply_markup=InlineKeyboardMarkup([
+                             [InlineKeyboardButton(
+                                 f"تأكيد الترقية - {upgrade['amount']} نجمة",
+                                 callback_data=f"plan_upgrade_pay:{plan_key}")],
+                             [InlineKeyboardButton(
+                                 "الرجوع", callback_data="plans")]]))
+    elif data.startswith("plan_upgrade_pay:"):
+        plan_key = data.split(":", 1)[1]
+        uid = update.effective_user.id
+        upgrade = core.prorated_upgrade(subscription(uid), plan_key)
+        if upgrade:
+            await context.bot.send_invoice(
+                chat_id=update.effective_chat.id,
+                title=f"ترقية فورية إلى {core.PLANS[plan_key]['name']}",
+                description=f"فرق السعر عن "
+                            f"{upgrade['remaining_days']} يومًا "
+                            "باقيًا فقط، والانتهاء لا يتغير.",
+                payload=core.sign_invoice_payload(
+                    f"upgrade:{plan_key}:{uid}:{upgrade['amount']}:"
+                    f"{upgrade['expiry']}"),
+                provider_token="", currency="XTR",
+                prices=[LabeledPrice("ترقية فورية",
+                                     upgrade["amount"])],
+                start_parameter=f"upgrade-{plan_key}")
+    elif data.startswith("plan_buy_year:"):
+        plan_key = data.split(":", 1)[1]
+        uid = update.effective_user.id
+        info = core.PLANS.get(plan_key)
+        if info and plan_key != "free" and not is_unlimited(uid):
+            amount = core.YEARLY_STARS[plan_key]
+            await context.bot.send_invoice(
+                chat_id=update.effective_chat.id,
+                title=f"اشتراك سنوي {info['name']}",
+                description=f"365 يوم بسعر يعادل 10 شهور "
+                            f"({amount} نجمة بدل "
+                            f"{info['stars'] * 12}).",
+                payload=core.sign_invoice_payload(
+                    f"sub:{plan_key}:{uid}:year"),
+                provider_token="",
+                currency="XTR",
+                prices=[LabeledPrice("اشتراك سنوي", amount)],
+                start_parameter=f"sub-{plan_key}-year")
+    elif data == "gift_buy":
+        uid = update.effective_user.id
+        rows = [[InlineKeyboardButton(
+            f"إهداء الأساسية - {core.PLANS['basic']['stars']} نجمة",
+            callback_data="gift_buy:basic")],
+            [InlineKeyboardButton(
+                f"إهداء الاحترافية - {core.PLANS['pro']['stars']} نجمة",
+                callback_data="gift_buy:pro")],
+            [InlineKeyboardButton("الرجوع", callback_data="plans")]]
+        await render(update, context,
+                     "اشتر اشتراكًا لغيرك بالنجوم ويصلك كود هدية "
+                     "آمن يستخدم مرة واحدة فقط. لا استرداد بعد "
+                     "استبدال الكود.",
+                     reply_markup=InlineKeyboardMarkup(rows))
+    elif data.startswith("gift_buy:"):
+        plan_key = data.split(":", 1)[1]
+        uid = update.effective_user.id
+        info = core.PLANS.get(plan_key)
+        if info and plan_key in ("basic", "pro", "teams"):
+            await context.bot.send_invoice(
+                chat_id=update.effective_chat.id,
+                title=f"هدية اشتراك {info['name']}",
+                description="كود هدية يستخدم مرة واحدة لتفعيل "
+                            "الاشتراك لمن تهديه.",
+                payload=core.sign_invoice_payload(
+                    f"gift:{plan_key}:{uid}:{info['stars']}"),
+                provider_token="", currency="XTR",
+                prices=[LabeledPrice("هدية اشتراك",
+                                     info["stars"])],
+                start_parameter=f"gift-{plan_key}")
+    elif data == "gift_redeem":
+        context.user_data["state"] = "gift_redeem"
+        await render(update, context,
+                     "اكتب كود الهدية الذي وصلك.",
+                     reply_markup=back_markup("plans"))
+    elif data == "loyalty":
+        uid = update.effective_user.id
+        doc = store.get("loyalty", str(uid)) or {}
+        points = int(doc.get("points") or 0)
+        rows = [[InlineKeyboardButton(
+            "تحويل 100 نقطة إلى 50 طلبًا ذكيًا",
+            callback_data="loyalty_convert")],
+            [InlineKeyboardButton("الرجوع", callback_data="plans")]]
+        await render(update, context,
+                     f"نقاط ولائك: {points} نقطة.\n"
+                     "كل شهر اشتراك مدفوع يكسبك نقاطًا بحد أقصى "
+                     "100 نقطة شهريًا، و100 نقطة تتحول إلى 50 "
+                     "طلبًا ذكيًا. النقاط لا تتحول لنجوم ولا "
+                     "تنتقل لحساب آخر.",
+                     reply_markup=InlineKeyboardMarkup(rows))
+    elif data == "loyalty_convert":
+        uid = update.effective_user.id
+        doc = store.get("loyalty", str(uid)) or {"id": str(uid),
+                                                 "points": 0}
+        if int(doc.get("points") or 0) >= 100:
+            doc["points"] = int(doc["points"]) - 100
+            doc.setdefault("ledger", []).append(
+                {"change": -100, "reason": "convert_ai50",
+                 "at": core.iso(datetime.now(timezone.utc))})
+            store.put("loyalty", str(uid), doc)
+            addons = store.get("addons", str(uid)) or {
+                "id": str(uid), "user_id": uid,
+                "extra_channels": 0, "posts_balance": 0,
+                "ai_balance": 0, "purchases": []}
+            addons["ai_balance"] = int(
+                addons.get("ai_balance") or 0) + 50
+            store.put("addons", str(uid), addons)
+            await render(update, context,
+                         "حوّلت 100 نقطة إلى 50 طلبًا ذكيًا.",
+                         reply_markup=back_markup("plans"))
+        else:
+            await render(update, context,
+                         "نقاطك أقل من 100، أكمل اشتراكك لتجميعها.",
+                         reply_markup=back_markup("plans"))
+    elif data == "setup_service":
+        uid = update.effective_user.id
+        await context.bot.send_invoice(
+            chat_id=update.effective_chat.id,
+            title="خدمة إعداد قناة كاملة",
+            description="إعداد حماية وجدولة وقوالب لقناتك مرة "
+                        "واحدة، مع متابعة حالة الطلب داخل البوت.",
+            payload=core.sign_invoice_payload(
+                f"setup:{uid}:{core.SETUP_SERVICE_STARS}"),
+            provider_token="",
+            currency="XTR",
+            prices=[LabeledPrice("إعداد قناة كاملة",
+                                 core.SETUP_SERVICE_STARS)],
+            start_parameter="setup-service")
     elif data.startswith("plan_buy:"):
         await buy_plan(update, context, data.split(":", 1)[1])
     elif data.startswith("addon_detail:"):
@@ -17548,6 +18003,28 @@ async def _on_message_inner(update: Update,
             "describe-it button in the main menu.",
             reply_markup=back_markup("home",
                 "الرجوع" if lang == "ar" else "Back"))
+        return
+    if context.user_data.get("state") == "gift_redeem":
+        context.user_data.pop("state", None)
+        code = (msg.text or "").strip().upper()
+        doc = store.get("gift_codes", code)
+        if not doc or doc.get("redeemed_by"):
+            await render(update, context,
+                         "كود الهدية غير صالح أو مستخدم من قبل.",
+                         reply_markup=back_markup("plans"))
+            return
+        doc["redeemed_by"] = uid
+        doc["redeemed_at"] = core.iso(datetime.now(timezone.utc))
+        store.put("gift_codes", code, doc)
+        previous = subscription(uid)
+        sub = core.apply_payment(previous, doc["plan"],
+                                 f"gift:{code}")
+        sub["user_id"] = uid
+        store.put("subscriptions", str(uid), sub)
+        await render(update, context,
+                     f"تم تفعيل هدية اشتراك "
+                     f"{core.PLANS[doc['plan']]['name']}.",
+                     reply_markup=back_markup("plans"))
         return
     if context.user_data.get("state") == "discount_code":
         await discount_code_received(update, context, msg.text or "")

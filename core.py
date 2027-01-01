@@ -689,7 +689,12 @@ PLANS = {
             "posts": 1000, "templates": 100},
     "teams": {"name": "الفرق", "stars": 1000, "channels": 25,
               "posts": 5000, "templates": 500},
+    "agency": {"name": "الوكالات", "stars": 2500, "channels": 60,
+               "posts": 15000, "templates": 1000},
 }
+YEARLY_STARS = {key: info["stars"] * 10
+                for key, info in PLANS.items() if info["stars"]}
+SETUP_SERVICE_STARS = 500
 SUBSCRIPTION_DAYS = 30
 
 # One-time add-on packs (Stars), on top of any plan including free.
@@ -748,7 +753,8 @@ def parse_addon_payload(payload: str) -> dict | None:
             "amount": int(m.group(4)) if m.group(4) else None}
 
 
-PLAN_RANK = {"free": 0, "basic": 1, "pro": 2, "teams": 3}
+PLAN_RANK = {"free": 0, "basic": 1, "pro": 2, "teams": 3,
+             "agency": 4}
 
 
 def effective_plan(sub: dict | None,
@@ -776,16 +782,18 @@ def within_limit(current: int, limit: int | None, adding: int = 1) -> bool:
 
 
 def renewed_expiry(sub: dict | None,
-                   base: datetime | None = None) -> datetime:
+                   base: datetime | None = None,
+                   days: int = SUBSCRIPTION_DAYS) -> datetime:
     """Renewal stacks: extend from current expiry if still active."""
     base = base or datetime.now(timezone.utc)
     expiry = parse_iso((sub or {}).get("expires_at"))
     start = expiry if expiry and expiry > base else base
-    return start + timedelta(days=SUBSCRIPTION_DAYS)
+    return start + timedelta(days=days)
 
 
 def apply_payment(sub: dict | None, plan_key: str, charge_id: str,
-                  base: datetime | None = None) -> dict:
+                  base: datetime | None = None,
+                  days: int = SUBSCRIPTION_DAYS) -> dict:
     if plan_key not in PLANS or plan_key == "free":
         raise ValueError("خطة مدفوعة غير معروفة")
     base = base or datetime.now(timezone.utc)
@@ -796,9 +804,9 @@ def apply_payment(sub: dict | None, plan_key: str, charge_id: str,
         q_start = q if q and q > expiry else expiry
         return {**(sub or {}), "plan": current, "expires_at": iso(expiry),
                 "queued_plan": plan_key,
-                "queued_expires_at": iso(q_start + timedelta(days=SUBSCRIPTION_DAYS)),
+                "queued_expires_at": iso(q_start + timedelta(days=days)),
                 "last_charge_id": charge_id, "updated_at": iso(base)}
-    result = {"plan": plan_key, "expires_at": iso(renewed_expiry(sub, base)),
+    result = {"plan": plan_key, "expires_at": iso(renewed_expiry(sub, base, days)),
               "last_charge_id": charge_id, "updated_at": iso(base)}
     if (sub or {}).get("queued_plan") and PLAN_RANK.get(sub["queued_plan"], 0) < PLAN_RANK[plan_key]:
         result["queued_plan"] = sub["queued_plan"]
@@ -813,13 +821,14 @@ def parse_invoice_payload(payload: str) -> tuple[str, int] | None:
 
 def parse_invoice_payload_full(payload: str) -> dict | None:
     m = re.fullmatch(
-        r"sub:(basic|pro|teams):(\d+)(?::([A-Z0-9_-]{2,32}):(\d+))?",
+        r"sub:(basic|pro|teams|agency):(\d+)(?::(year))?(?::([A-Z0-9_-]{2,32}):(\d+))?",
         _unsigned_invoice_payload(payload) or "")
     if not m:
         return None
     return {"plan": m.group(1), "user_id": int(m.group(2)),
-            "code": m.group(3) or "",
-            "amount": int(m.group(4)) if m.group(4) else None}
+            "period": m.group(3) or "month",
+            "code": m.group(4) or "",
+            "amount": int(m.group(5)) if m.group(5) else None}
 
 
 # ------------------------------------------------- forced join / ads
@@ -1452,6 +1461,11 @@ def record_referral_sale(code: dict, user_id: int, username: str,
     if any(s.get("charge_id") == charge_id for s in sales):
         return code, None
     base = base or datetime.now(timezone.utc)
+    first = [parse_iso(s.get("at")) for s in sales
+             if int(s.get("user_id") or 0) == int(user_id)]
+    first = [f for f in first if f]
+    if first and base > min(first) + timedelta(days=90):
+        return code, None  # partner commission: first 3 months only
     commission = compute_commission(code, int(amount))
     sale = {
         "charge_id": charge_id, "user_id": int(user_id),
@@ -1501,3 +1515,23 @@ def record_commission_payout(code: dict, amount: int, payout_id: str,
 def auto_backup_due(last_sent_date: str | None, today: str) -> bool:
     """One automatic backup per day."""
     return last_sent_date != today
+
+
+def prorated_upgrade(sub, target_plan, base=None):
+    """Instant upgrade price: only the difference for remaining days."""
+    import math
+    base = base or datetime.now(timezone.utc)
+    current = effective_plan(sub, base)
+    if target_plan not in PLANS or current == "free" \
+            or PLAN_RANK.get(target_plan, 0) <= PLAN_RANK.get(current, 0):
+        return None
+    expiry = parse_iso((sub or {}).get("expires_at"))
+    if not expiry or expiry <= base:
+        return None
+    remaining_days = max(1, math.ceil(
+        (expiry - base).total_seconds() / 86400))
+    diff = PLANS[target_plan]["stars"] - PLANS[current]["stars"]
+    amount = max(1, math.ceil(diff * remaining_days / 30))
+    return {"from": current, "to": target_plan,
+            "remaining_days": remaining_days, "amount": amount,
+            "expiry": iso(expiry)}
