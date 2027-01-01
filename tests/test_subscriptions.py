@@ -13,7 +13,10 @@ NOW = datetime(2026, 12, 30, tzinfo=timezone.utc)
 
 def test_plan_prices_and_limits():
     assert core.PLANS["free"] == {"name": "المجانية", "stars": 0,
-                                  "channels": 1, "posts": 10}
+                                  "channels": 1, "posts": 10,
+                                  "templates": 1}
+    assert [core.PLANS[k]["templates"] for k in
+            ("free", "basic", "pro", "teams")] == [1, 20, 100, 500]
     assert (core.PLANS["basic"]["stars"], core.PLANS["basic"]["channels"],
             core.PLANS["basic"]["posts"]) == (150, 3, 100)
     assert (core.PLANS["pro"]["stars"], core.PLANS["pro"]["channels"],

@@ -97,7 +97,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-low-stock-alert"
+BUILD_ID = "2027-01-01-template-capacity"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -1223,7 +1223,7 @@ def queue_limit_overflow(uid: int, kind: str, payload: dict) -> dict:
 # or the charge is recorded.  Reservations are in-memory only; a
 # restart drops them together with the in-flight execution.
 _LIMIT_LOCK = asyncio.Lock()
-_RESERVED = {"ai": {}, "posts": {}}
+_RESERVED = {"ai": {}, "posts": {}, "templates": {}}
 
 
 def _reserved(kind: str, uid: int) -> int:
@@ -1318,7 +1318,8 @@ PLAN_COPY = {
         "sections": [
             ("ما تشمله خطتك", ["10 قنوات", "1000 منشور مجدول",
                          "1500 طلب بالكلام بالشهر"]),
-            ("كل مزايا الخطة الأساسية، إضافة إلى", ["إعفاء من الاشتراك الإجباري ومن الإعلانات",
+            ("كل مزايا الخطة الأساسية، إضافة إلى", ["ما يصل إلى 100 قالب وصف",
+                                             "إعفاء من الاشتراك الإجباري ومن الإعلانات",
                                              "إحصائيات القناة جداول ورسوم بيانية: مشتركون ونمو وتفاعلات وتعليقات مرصودة",
                                              "مراجعة أسعار إعلانات قناتك وملف تعريف جاهز للمعلنين",
                                              "أفضل وقت للنشر من بيانات قناتك"]),
@@ -1338,7 +1339,8 @@ PLAN_COPY = {
         "sections": [
             ("ما تشمله خطتك", ["25 قناة", "5000 منشور مجدول",
                          "5000 طلب بالكلام بالشهر"]),
-            ("المزايا", ["كل مزايا الاحترافية كاملة بدون استثناء",
+            ("المزايا", ["ما يصل إلى 500 قالب وصف",
+                          "كل مزايا الاحترافية كاملة بدون استثناء",
                           "إحصائيات وخطط محتوى وترجمة قنوات ومسابقات",
                           "إعفاء من الاشتراك الإجباري ومن الإعلانات",
                           "سلة محذوفات وتنبيهات فشل وقبل النشر"]),
@@ -1356,7 +1358,7 @@ PLAN_COPY_EN = {
     "free": {
         "audience": "For trying the bot and scheduling one channel.",
         "sections": [
-            ("Limits", ["1 channel", "10 scheduled posts",
+            ("What your plan includes", ["1 channel", "10 scheduled posts",
                         "10 word requests/month"]),
             ("Publishing and scheduling",
              ["Schedule text, photos, video and files",
@@ -1382,7 +1384,7 @@ PLAN_COPY_EN = {
     "basic": {
         "audience": "For a channel owner who publishes regularly and wants more room plus writing and publishing by words.",
         "sections": [
-            ("Limits", ["3 channels", "100 scheduled posts",
+            ("What your plan includes", ["3 channels", "100 scheduled posts",
                         "300 word requests/month"]),
             ("Everything in Free, plus",
              ["Exempt from forced joining and ads",
@@ -1414,10 +1416,11 @@ PLAN_COPY_EN = {
     "pro": {
         "audience": "For active channels with lots of content that need statistics and full content plans.",
         "sections": [
-            ("Limits", ["10 channels", "1000 scheduled posts",
+            ("What your plan includes", ["10 channels", "1000 scheduled posts",
                         "1500 word requests/month"]),
             ("Everything in Basic, plus",
-             ["Exempt from forced joining and ads",
+             ["Up to 100 caption templates",
+              "Exempt from forced joining and ads",
               "Channel statistics as tables and charts: subscribers, growth, tracked reactions and comments",
               "Ad-price review for your channel and a ready advertiser profile",
               "Best publishing time from your channel data"]),
@@ -1437,9 +1440,10 @@ PLAN_COPY_EN = {
     "teams": {
         "audience": "For teams and channel managers with many channels and lots of content.",
         "sections": [
-            ("Limits", ["25 channels", "5000 scheduled posts",
+            ("What your plan includes", ["25 channels", "5000 scheduled posts",
                         "5000 word requests/month"]),
-            ("Features", ["Every Professional feature, no exceptions",
+            ("Features", ["Up to 500 caption templates",
+                          "Every Professional feature, no exceptions",
                           "Statistics, content plans, channel translation and contests",
                           "Exempt from forced joining and ads",
                           "Trash, failure alerts and pre-publish alerts"]),
@@ -8363,6 +8367,9 @@ def create_example_template(user_id: int) -> tuple[dict, bool]:
         if t.get("added_by") == user_id and \
                 t.get("body") == TEMPLATE_EXAMPLE_BODY:
             return t, False
+    left = templates_capacity_left(user_id)
+    if left is not None and left <= 0:
+        return None, False  # at plan capacity; existing kept as-is
     doc = {"id": core.new_id("tpl_"), "name": TEMPLATE_EXAMPLE_NAME,
            "body": TEMPLATE_EXAMPLE_BODY, "added_by": user_id,
            "created_at": core.iso(datetime.now(timezone.utc))}
@@ -9103,8 +9110,27 @@ def max_post_buttons(uid: int) -> int:
     return 4 if is_paid(uid) else 1
 
 
-def template_limit(uid: int) -> int:
-    return 20 if is_paid(uid) else 1
+def template_limit(uid: int):
+    """Caption-template capacity by plan (Khaled 2027-01-01):
+    free 1, basic 20, pro 100, teams 500; owner/admin unlimited.
+    Existing templates above a lowered capacity are never deleted;
+    only adding new ones waits until the count drops or upgrade."""
+    return plan_limit(uid, "templates")
+
+
+def own_template_count(uid: int) -> int:
+    # Own templates only: staff/owner visibility of other users'
+    # templates must not eat this user's capacity (isolation).
+    return sum(1 for t in store.list("templates")
+               if t.get("added_by") == uid)
+
+
+def templates_capacity_left(uid: int):
+    limit = template_limit(uid)
+    if limit is None:
+        return None
+    return max(0, limit - own_template_count(uid)
+               - _reserved("templates", uid))
 
 
 async def upgrade_notice(update, context, feature_ar: str,
@@ -14918,20 +14944,41 @@ async def save_template(update, context, body: str):
                      "ما انحفظ شيء.",
                      reply_markup=back_markup("templates"))
         return
-    own = [t for t in store.list("templates")
-           if visible(t, uid, "added_by")]
-    if len(own) >= template_limit(uid):
-        await upgrade_notice(
-            update, context,
-            "قوالب وصف متعددة (المجاني قالب واحد)",
-            back="templates")
+    # Server-side capacity, reserved atomically so parallel saves
+    # cannot both pass; own templates only (isolation). Templates
+    # above a lowered plan capacity stay; only adding waits.
+    if not await _reserve("templates", uid, 1,
+                          lambda: templates_capacity_left(uid)):
+        lang = user_language(uid)
+        await render(update, context, tr(
+            lang,
+            f"بلغت سعة قوالب خطتك: {own_template_count(uid)} من "
+            f"{template_limit(uid)} قالبًا. قوالبك الحالية محفوظة "
+            "كما هي، وإضافة قالب جديد تنتظر أن تحذف قالبًا أو "
+            "ترقّي خطتك: الأساسية ما يصل إلى 20 قالبًا، "
+            "والاحترافية 100، والفرق 500.",
+            f"You reached your plan template capacity: "
+            f"{own_template_count(uid)} of {template_limit(uid)}. "
+            "Your existing templates stay as they are; adding a new "
+            "one waits until you delete one or upgrade: Basic up to "
+            "20 templates, Professional 100, Teams 500."),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(
+                    tr(lang, "الاشتراك والترقية", "Upgrade plan"),
+                    callback_data="plans")],
+                [InlineKeyboardButton(
+                    tr(lang, "الرجوع", "Back"),
+                    callback_data="templates")]]))
         return
-    doc = {"id": core.new_id("tpl_"),
-           "name": str(context.user_data.get(
-               "template_name", "قالب"))[:64] or "قالب",
-           "body": body, "added_by": uid,
-           "created_at": core.iso(datetime.now(timezone.utc))}
-    store.put("templates", doc["id"], doc)
+    try:
+        doc = {"id": core.new_id("tpl_"),
+               "name": str(context.user_data.get(
+                   "template_name", "قالب"))[:64] or "قالب",
+               "body": body, "added_by": uid,
+               "created_at": core.iso(datetime.now(timezone.utc))}
+        store.put("templates", doc["id"], doc)
+    finally:
+        _release("templates", uid, 1)
     clear_state(context)
     await show_templates(update, context, notice=(
         f"حفظت القالب: {doc['name']}\n"
@@ -16257,6 +16304,10 @@ async def _on_callback_inner(update: Update,
         await show_templates(update, context, notice=(
             "أضفت المثال الجاهز لقوالبك. افتحه من تحت لعرضه أو "
             "استخدامه." if created else
+            "بلغت سعة قوالب خطتك، فقوالبك الحالية محفوظة كما هي، "
+            "وإضافة قالب جديد تنتظر أن تحذف قالبًا أو ترقّي خطتك: "
+            "الأساسية ما يصل إلى 20 قالبًا، والاحترافية 100، "
+            "والفرق 500." if doc is None else
             "المثال الجاهز موجود عندك من قبل، ما كررته."))
     elif data.startswith("tpl_use:"):
         if not allowed(uid, "schedule"):

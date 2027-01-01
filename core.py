@@ -584,12 +584,14 @@ def buttons_preview_text(rows) -> str:
 # Telegram Stars subscriptions. "posts" = pending scheduled posts the
 # user may hold at once. Owner is unlimited (handled in bot.py).
 PLANS = {
-    "free": {"name": "المجانية", "stars": 0, "channels": 1, "posts": 10},
-    "basic": {"name": "الأساسية", "stars": 150, "channels": 3, "posts": 100},
+    "free": {"name": "المجانية", "stars": 0, "channels": 1, "posts": 10,
+             "templates": 1},
+    "basic": {"name": "الأساسية", "stars": 150, "channels": 3, "posts": 100,
+              "templates": 20},
     "pro": {"name": "الاحترافية", "stars": 400, "channels": 10,
-            "posts": 1000},
+            "posts": 1000, "templates": 100},
     "teams": {"name": "الفرق", "stars": 1000, "channels": 25,
-              "posts": 5000},
+              "posts": 5000, "templates": 500},
 }
 SUBSCRIPTION_DAYS = 30
 
