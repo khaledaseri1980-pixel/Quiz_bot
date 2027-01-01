@@ -417,7 +417,13 @@ async def _run_undo(B, context, ch, pending):
 async def handle(B, update, context, ch):
     """Run a group command if the message is one. True = handled."""
     jb = _jb()
-    msg = update.message or getattr(update, "edited_message", None)
+    # Edited messages never run admin commands: editing an old
+    # message into a ban/clean command must not execute it.
+    # (Protection still rescans edited content separately.)
+    if getattr(update, "edited_message", None) is not None \
+            and update.message is None:
+        return False
+    msg = update.message
     if msg is None:
         return False
     if not ch.get("id"):

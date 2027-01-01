@@ -221,9 +221,31 @@ def verify_outcome(deal, still_visible, at=None):
         published = published.replace(tzinfo=timezone.utc)
     if at.tzinfo is None:
         at = at.replace(tzinfo=timezone.utc)
+    if at >= ends and not still_visible:
+        # Deleted before the end (only discovered at/after it):
+        # credit only up to the last confirmed-visible moment.
+        try:
+            last_seen = datetime.fromisoformat(
+                str(deal.get("last_verified_at")))
+            if last_seen.tzinfo is None:
+                last_seen = last_seen.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            last_seen = published
+        total = max((ends - published).total_seconds(), 1)
+        elapsed = max(min((last_seen - published).total_seconds(),
+                          total), 0)
+        amount = _safe_int(deal.get("amount"))
+        if amount <= 0:
+            return deal, "noop"
+        refund = int(round(amount * (1 - elapsed / total)))
+        deal["refund_amount"] = refund
+        earned = max(0, amount - refund)
+        deal["owner_credited"] = earned - earned * FEE_PERCENT // 100
+        return transition(deal, "refunded_early_delete",
+                          f"refund {refund}"), "refund"
     if at >= ends:
-        # The full period elapsed: deletion after the end does not
-        # claw back the owner's earned share.
+        # The full period elapsed and the ad is still visible:
+        # deletion after the end does not claw back the share.
         share = _safe_int(deal.get("owner_share"))
         if share <= 0:
             share = split_amount(

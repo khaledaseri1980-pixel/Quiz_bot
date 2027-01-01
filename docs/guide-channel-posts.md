@@ -678,7 +678,7 @@ Example: copy your invite link from Subscription
 
 4. أكواد خصم وإحالة
 خصم عند الاشتراك وعمولة للمسوّقين على المبيعات.
-مثال: عند الدفع اضغط «عندي كود خصم»
+مثال: عند الدفع اضغط «لديّ رمز خصم»
 
 --- English ---
 
@@ -903,7 +903,7 @@ Q: My balance finished mid-week? A: The bot tells you the exact reset time in yo
 
 ## 7. عروض وأكواد خصم للمشتركين (قالب يعبئه خالد)
 
-عرض لمشتركي قناة الشرح: [اسم الخطة] بخصم [النسبة أو المبلغ] بكود [الكود] حتى [التاريخ]. طريقة الاستخدام: الاشتراك ← تفاصيل الخطة ← عندي كود خصم ← اكتب الكود. الكود يستخدم مرة وحدة لكل دفعة.
+عرض لمشتركي قناة الشرح: [اسم الخطة] بخصم [النسبة أو المبلغ] بكود [الكود] حتى [التاريخ]. طريقة الاستخدام: الاشتراك ← تفاصيل الخطة ← لديّ رمز خصم ← اكتب الكود. الكود يستخدم مرة وحدة لكل دفعة.
 
 ## 8. مسابقة شهرية: أفضل قناة تستخدم البوت
 
@@ -947,11 +947,11 @@ Clearer channel management: one dashboard, monthly publishing calendar, copy set
 
 Publishing, audience, and a guaranteed ad marketplace: visual preview, scheduled pin/unpin/delete, auto-closing polls, seasonal templates, translation mirror, series links, ad exchange with both sides' consent, giveaways with documented draws, comment analysis, satisfaction surveys, public channel page, competitor alerts, and an escrow ad marketplace where Stars are held until the full verified period, owner approval comes before payment, early deletion refunds proportionally, bot fee 10% and owner share 90%.
 
-## تحديث 2027-01-01: سنوي مخفض ووكالات وإعداد قناة وشركاء
+## تحديث 2027-01-01: سنوي مخفض ووكالات وشركاء
 
 تحديث جديد في البوت.
 
-وش الجديد: اشتراك سنوي مخفض لكل خطة مدفوعة بسعر يعادل 10 شهور بدل 12، وباقة وكالات 2500 نجمة شهريًا لإدارة قنوات عملاء كثيرين، وخدمة إعداد قناة كاملة مرة واحدة 500 نجمة تشمل الحماية والجدولة والقوالب مع متابعة حالة الطلب، وبرنامج شركاء بعمولة من اشتراك من يجلبهم الشريك في أول 3 شهور بسجل شفاف ومنع إحالة ذاتية.
+وش الجديد: اشتراك سنوي مخفض لكل خطة مدفوعة بسعر يعادل 10 شهور بدل 12، وباقة وكالات 2500 نجمة شهريًا لإدارة قنوات عملاء كثيرين، وبرنامج شركاء بعمولة من اشتراك من يجلبهم الشريك في أول 3 شهور بسجل شفاف ومنع إحالة ذاتية.
 
 الأسعار: الأساسية 150 شهريًا أو 1500 سنويًا، الاحترافية 400 أو 4000، الفرق 1000 أو 10000، الوكالات 2500 أو 25000.
 

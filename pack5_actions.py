@@ -677,6 +677,20 @@ async def conditional_choice(bot, update, context, doc_id, index):
     if await bot.limit_hit(update, context, "posts", adding=1):
         return
     option = doc["options"][index]
+    def _claim(current):
+        fresh = dict(current.get(("conditional_posts", doc_id))
+                     or {})
+        if fresh.get("status") != "waiting":
+            return {}, False
+        fresh["status"] = "used"
+        fresh["chosen"] = index
+        return {("conditional_posts", doc_id): fresh}, True
+    if not bot.store.transact_docs(
+            [("conditional_posts", doc_id)], _claim):
+        await bot.show_ai(update, context, notice=tr(
+            lang, "ذا الاختيار ما عاد متاح (يمكن استخدمته).",
+            "That choice is no longer available."))
+        return
     done, _post = await _publish_text(
         bot, context, uid, channel, option["text"])
     doc["status"] = "used"

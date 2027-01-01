@@ -205,7 +205,7 @@ def test_missing_key_shows_not_enabled(tmp_path, monkeypatch):
     _fresh, seen = setup_bot(tmp_path, monkeypatch, make_posts())
     asyncio.run(bot.show_ai(make_update(), make_context()))
     text, markup = seen[-1]
-    assert "غير مفعّل بعد" in text and "GEMINI_API_KEY" in text
+    assert "غير مفعّلة حاليًا" in text and "GEMINI_API_KEY" not in text
     assert "الرجوع" in labels(markup)
     assert all(core.strip_emojis(x) == x for x in labels(markup))
 
@@ -771,7 +771,7 @@ def test_owner_report_features_and_dropoff(tmp_path, monkeypatch):
     bot.ai_record_request(UID, credits=3, feature="create_posts")
     asyncio.run(bot.show_owner_stats(make_update(), make_context()))
     text = seen[-1][0]
-    assert "استهلاك المساعد الذكي" in text
+    assert "استهلاك الطلبات بالكلام" in text
     assert "create_posts (1)" in text
     assert "تقرير الأسبوع ونقاط التوقف" in text
     assert "بلا قناة مضافة" in text

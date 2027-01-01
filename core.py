@@ -789,13 +789,23 @@ def validate_backup(payload) -> dict:
             raise ValueError(f"قسم {name} في النسخة غير صالح")
         # never restore secrets even if present in the file, at any
         # nesting depth (a nested api_key survived before, sim 12:58)
-        def _strip(value):
+        if len(items) > 20000:
+            raise ValueError(f"قسم {name} في النسخة كبير جدًا")
+        def _strip(value, depth=0):
+            if depth > 30:
+                raise ValueError("النسخة متداخلة بعمق غير آمن")
             if isinstance(value, dict):
-                return {k: _strip(v) for k, v in value.items()
+                if len(value) > 500:
+                    raise ValueError("مستند في النسخة كبير جدًا")
+                return {k: _strip(v, depth + 1)
+                        for k, v in value.items()
                         if not re.search(
-                            r"token|secret|password|api_key", k, re.I)}
+                            r"token|secret|password|api_key|credential"
+                            r"|auth|private_key", str(k), re.I)}
             if isinstance(value, list):
-                return [_strip(v) for v in value]
+                if len(value) > 5000:
+                    raise ValueError("قائمة في النسخة كبيرة جدًا")
+                return [_strip(v, depth + 1) for v in value]
             return value
         clean[name] = [_strip(i) for i in items]
     # Roles are never restored: a crafted backup must not mint an
@@ -1169,8 +1179,24 @@ class RateLimiter:
             for k in [k for k, ev in self._events.items()
                       if not ev or ev[-1] <= base - timedelta(hours=1)]:
                 self._events.pop(k, None)
-            while len(self._events) > 10000:
-                self._events.pop(next(iter(self._events)), None)
+            # Bound memory without resetting a user at their limit:
+            # evict expired, then oldest low-count keys first. A key
+            # with many in-window events (at/near a limit) is kept.
+            for k in [k for k, ev in self._events.items()
+                      if k != key and (not ev or ev[-1] <= cutoff)]:
+                if len(self._events) <= 10000:
+                    break
+                self._events.pop(k, None)
+            if len(self._events) > 10000:
+                _cands = sorted(
+                    ((len([t for t in ev if t > cutoff]), ev[-1], k)
+                     for k, ev in self._events.items()
+                     if k != key and ev),
+                    key=lambda x: (x[0], x[1]))
+                for _count, _last, k in _cands:
+                    if len(self._events) <= 10000 or _count > 2:
+                        break
+                    self._events.pop(k, None)
         events = [t for t in self._events.get(key, []) if t > cutoff]
         if len(events) >= limit:
             self._events[key] = events
@@ -1751,7 +1777,7 @@ def validate_discount(code: dict | None, plan_key: str, user_id: int,
         base_price = PLANS.get(plan_key, PLANS["free"])["stars"]
     if not code:
         return False, "not_found", base_price
-    if not code.get("active", True):
+    if not safe_bool(code.get("active", True)):
         return False, "inactive", base_price
     starts = parse_iso(code.get("starts_at"))
     ends = parse_iso(code.get("ends_at"))

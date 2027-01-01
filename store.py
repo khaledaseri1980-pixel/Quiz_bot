@@ -477,6 +477,11 @@ class CachedStore:
         keys = [(safe_collection(c), safe_doc_id(i)) for c, i in keys]
         committed = {}
         def _fn(current):
+            # Firestore may retry the transaction function under
+            # contention; only the final attempt commits, so drop
+            # any updates computed by earlier attempts instead of
+            # poisoning the cache with uncommitted values.
+            committed.clear()
             updates, result = fn(current)
             committed.update(updates or {})
             return updates, result

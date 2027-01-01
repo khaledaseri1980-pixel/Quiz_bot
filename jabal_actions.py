@@ -4096,6 +4096,14 @@ async def on_group_message(B, update, context):
                         chat_id, member.id,
                         permissions=ChatPermissions(
                             can_send_messages=False))
+                    _mid = f"{ch['id']}_{member.id}"
+                    _doc = B.store.get("protection_members", _mid) or {
+                        "id": _mid, "channel_doc": ch["id"],
+                        "user_id": member.id, "messages": 0}
+                    _doc["verify_pending_until"] = core.iso(
+                        datetime.now(timezone.utc)
+                        + timedelta(hours=24))
+                    B.store.put("protection_members", _mid, _doc)
                 except TelegramError:
                     pass
                 rows = [[_btn("أنا لست روبوتًا، تحقق",
@@ -4773,12 +4781,48 @@ async def scan_suspected_ad_photo(B, update, context, ch, msg):
             B, ch, getattr(author, "id", 0)) in (
             "owner", "admin", "manager", "supervisor"):
         return False
-    stored = B.store.get("channels", ch["id"]) or dict(ch)
-    if stored.get("prot_day") == _today_key() and core.safe_int(
-            stored.get("image_scans_today")) \
-            >= _penalty_int(ch.get("image_scan_cap"),
-                            IMAGE_AD_DAILY_CAP, 1, 200):
+    # Already-decided photo (e.g. caption edit): never re-scan.
+    if B.store.get("image_decisions",
+                   _image_decision_id(ch["id"], msg.chat.id,
+                                      msg.message_id)):
         return False
+    # Each scan costs the channel owner one smart request, as the
+    # screen states; no balance / daily cap reached = no scan.
+    owner = core.safe_int(ch.get("added_by"), 0)
+    if owner and hasattr(B, "ai_credits_remaining"):
+        remaining = B.ai_credits_remaining(owner)
+        if remaining is not None and remaining <= 0:
+            return False
+        if hasattr(B, "ai_usage_today") and hasattr(B, "user_plan"):
+            import ai_assistant as _ai
+            _dl = _ai.daily_limit(
+                B.user_plan(owner),
+                unlimited=bool(getattr(B, "is_unlimited",
+                                       lambda _u: False)(owner)))
+            if _dl is not None and B.ai_usage_today(owner) >= _dl:
+                return False
+    # Reserve today's scan slot atomically before any download, so
+    # parallel photos cannot race past the cap.
+    cap = _penalty_int(ch.get("image_scan_cap"),
+                       IMAGE_AD_DAILY_CAP, 1, 200)
+    def _reserve(current):
+        doc = dict(current.get(("channels", ch["id"])) or dict(ch))
+        if doc.get("prot_day") == _today_key() and core.safe_int(
+                doc.get("image_scans_today")) >= cap:
+            return {}, False
+        _bump_day_counter(doc, "image_scans_today")
+        return {("channels", ch["id"]): doc}, True
+    _transact = getattr(B.store, "transact_docs", None)
+    if _transact is not None:
+        if not _transact([("channels", ch["id"])], _reserve):
+            return False
+    else:
+        _updates, _ok = _reserve(
+            {("channels", ch["id"]): B.store.get("channels", ch["id"])})
+        if not _ok:
+            return False
+        for (_coll, _id), _doc in _updates.items():
+            B.store.put(_coll, _id, _doc)
     photo = msg.photo[-1]
     if int(getattr(photo, "file_size", 0) or 0) > 5_000_000:
         return False
@@ -4789,8 +4833,6 @@ async def scan_suspected_ad_photo(B, update, context, ch, msg):
         return False
     if not data or len(data) > 5_000_000:
         return False
-    _bump_day_counter(stored, "image_scans_today")
-    B.store.put("channels", ch["id"], stored)
     classifier = getattr(B, "image_ad_classifier", None)
     if classifier is None:
         import ai_assistant
@@ -4800,7 +4842,12 @@ async def scan_suspected_ad_photo(B, update, context, ch, msg):
             classifier, ("image/jpeg", data),
             getattr(msg, "caption", "") or "")
     except Exception:
+        if owner and hasattr(B, "ai_record_attempt"):
+            B.ai_record_attempt(owner, "image_ad_scan")
         return False
+    if owner and hasattr(B, "ai_record_request"):
+        B.ai_record_request(owner, credits=1,
+                            feature="image_ad_scan")
     if not isinstance(result, dict):
         return False
     verdict = result.get("verdict")
@@ -4815,6 +4862,7 @@ async def scan_suspected_ad_photo(B, update, context, ch, msg):
     doc_id = _image_decision_id(ch["id"], msg.chat.id, msg.message_id)
     if B.store.get("image_decisions", doc_id):
         return False  # already decided/alerted; no duplicate alerts
+    stored = dict(B.store.get("channels", ch["id"]) or ch)
     doc = {"id": doc_id, "channel_doc": ch["id"],
            "chat_id": msg.chat.id, "message_id": msg.message_id,
            "sender_id": getattr(author, "id", None),
@@ -6355,12 +6403,17 @@ async def on_callback_extra(B, update, context, data):
         ch = canonical_channel(B, draft.get("channel_doc")) \
             if draft else None
         if not draft or not ch or not channel_can(
-                B, ch, uid, "manage_channels"):
+                B, ch, uid, "manage_channels") \
+                or draft.get("status") not in (None, "pending"):
             await show_hub(B, update, context)
             return
         if head == "draft_approve":
-            import uuid as _uuid
-            post = {"id": _uuid.uuid4().hex,
+            _left = B.posts_capacity_left(uid) \
+                if hasattr(B, "posts_capacity_left") else None
+            if _left is not None and _left < 1:
+                await show_drafts(B, update, context)
+                return
+            post = {"id": f"draft_{draft['id']}",
                     "channel_doc": ch["id"],
                     "chat_id": ch.get("chat_id"),
                     "text": draft.get("text") or "",
@@ -6584,6 +6637,18 @@ async def on_callback_extra(B, update, context, data):
                     "لا منشور مجدول أو لا قناة ثانية للنسخ إليها.",
                     "No scheduled post or no other channel."))
             return
+        _left = B.posts_capacity_left(uid) \
+            if hasattr(B, "posts_capacity_left") else None
+        if _left is not None:
+            targets = targets[:max(0, _left)]
+            if not targets:
+                await show_publish_plus(
+                    B, update, context, arg, notice=_t(
+                        B, lang,
+                        "بلغت سعة منشورات خطتك، فما نسخت شيئًا.",
+                        "Your plan post capacity is full; "
+                        "nothing copied."))
+                return
         import copy as _copy
         import uuid as _uuid
         source = pending[-1]
@@ -7260,7 +7325,12 @@ async def on_callback_extra(B, update, context, data):
     elif head == "verify_join":
         # arg = channel id, arg2 = user id who must tap themselves
         ch = canonical_channel(B, arg)
-        if ch and str(uid) == str(arg2):
+        _mid = f"{arg}_{uid}" if ch else ""
+        _doc = B.store.get("protection_members", _mid) or {}
+        _until = core.parse_iso(_doc.get("verify_pending_until")
+                                or "")
+        if ch and str(uid) == str(arg2) and _until \
+                and _until > datetime.now(timezone.utc):
             target_chat = ch.get("discussion_group_id") or (
                 ch.get("chat_id") if ch.get("chat_type") in (
                     "group", "supergroup") else None)
@@ -7281,6 +7351,8 @@ async def on_callback_extra(B, update, context, data):
                         can_invite_users=True))
             except TelegramError:
                 pass
+            _doc["verify_pending_until"] = None
+            B.store.put("protection_members", _mid, _doc)
             await _send(B, context.bot, update.effective_chat.id,
                         _t(B, lang, "تم التحقق، تقدر تتكلم الآن.",
                            "Verified, you can speak now."))
@@ -7625,6 +7697,12 @@ async def word_request_extra(B, update, context, text):
         r"(امنع|احظر)\s+كلمة\s+(\S+)", raw)
     if match:
         ch = await _channel_picker(B, update, context, "protect")
+        if ch is not None and not channel_can(B, ch, uid, "moderate"):
+            await show_hub(B, update, context, notice=_t(
+                B, _lang(B, uid),
+                "تحتاج رتبة حارس نقاش وفوق لمنع كلمة.",
+                "Discussion guardian rank or above is needed."))
+            return True
         if ch is not None:
             words = list(ch.get("banned_words") or [])
             if match.group(2) not in words:

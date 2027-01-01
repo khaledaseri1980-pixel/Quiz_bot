@@ -98,7 +98,7 @@ def test_verify_after_full_period_credits_owner():
     deal.update({"status": "live", "message_id": 5,
                  "published_at": core.iso(NOW - timedelta(days=4)),
                  "ends_at": core.iso(NOW - timedelta(days=1))})
-    deal, action = ads_market.verify_outcome(deal, False, at=NOW)
+    deal, action = ads_market.verify_outcome(deal, True, at=NOW)
     assert action == "credit_owner"
     assert deal["owner_credited"] == 90
 

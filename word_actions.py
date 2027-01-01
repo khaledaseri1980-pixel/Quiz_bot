@@ -377,8 +377,13 @@ def _url_blocked(url) -> bool:
     be public. A domain resolving to a private/metadata address is
     blocked, not just a literal private IP in the URL."""
     parsed = urllib.parse.urlparse(url or "")
+    try:
+        port = parsed.port
+    except ValueError:
+        return True
     if parsed.scheme not in ("http", "https") \
-            or _host_blocked(parsed.hostname):
+            or _host_blocked(parsed.hostname) \
+            or port not in (None, 80, 443):
         return True
     host = (parsed.hostname or "").strip("[]")
     try:

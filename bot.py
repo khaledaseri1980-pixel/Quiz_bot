@@ -101,7 +101,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-scheduling-automation-meaning"
+BUILD_ID = "2027-01-01-double-full-audit"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -1168,21 +1168,25 @@ def active_channel_ids(uid: int) -> list[str]:
 def channel_frozen(ch: dict | None) -> bool:
     if not ch:
         return False
-    owner = ch.get("added_by")
-    if not owner or is_unlimited(int(owner)):
+    owner = core.safe_int(ch.get("added_by"), 0)
+    if not owner or is_unlimited(owner):
         return False
-    return ch.get("id") not in active_channel_ids(int(owner))
+    return ch.get("id") not in active_channel_ids(owner)
 
 
 def frozen_channel_id_set(all_channels=None) -> set:
     docs = all_channels if all_channels is not None \
         else _tap_list("channels")
-    owners = {int(c["added_by"]) for c in docs if c.get("added_by")}
+    owners = {core.safe_int(c.get("added_by"), 0) for c in docs
+              if isinstance(c, dict)}
+    owners.discard(0)
     active = {uid: set(active_channel_ids(uid)) for uid in owners}
     return {c["id"] for c in docs
-            if c.get("added_by")
-            and not is_unlimited(int(c["added_by"]))
-            and c["id"] not in active[int(c["added_by"])]}
+            if isinstance(c, dict) and c.get("id")
+            and core.safe_int(c.get("added_by"), 0) in active
+            and not is_unlimited(core.safe_int(c.get("added_by"), 0))
+            and c["id"] not in active[core.safe_int(
+                c.get("added_by"), 0)]}
 
 
 def frozen_posts(posts=None) -> set:
@@ -1191,8 +1195,9 @@ def frozen_posts(posts=None) -> set:
                 if p.get("status") == "pending"}
     capacity = {}
     for creator in creators:
-        capacity[creator] = (None if not creator else
-                             plan_limit(int(creator), "posts"))
+        _cid = core.safe_int(creator, 0)
+        capacity[creator] = (None if not _cid else
+                             plan_limit(_cid, "posts"))
     return plan_freeze.frozen_post_ids(
         docs, capacity, frozen_channel_id_set())
 
@@ -1580,7 +1585,7 @@ PLAN_COPY = {
             ("ما تشمله خطتك", ["25 قناة", "5000 منشور مجدول",
                          "2000 طلب بالكلام بالشهر"]),
             ("المزايا", ["ما يصل إلى 500 قالب وصف",
-                          "كل مزايا الاحترافية كاملة بدون استثناء",
+                          "كل مزايا الاحترافية",
                           "إحصائيات وخطط محتوى وترجمة قنوات ومسابقات",
                           "إعفاء من الانضمام إلى قنواتنا ومن الإعلانات",
                           "سلة محذوفات وتنبيهات فشل وقبل النشر"]),
@@ -1595,7 +1600,7 @@ PLAN_COPY = {
             ("ما تشمله خطتك", ["60 قناة", "15000 منشور مجدول",
                          "5000 طلب بالكلام بالشهر"]),
             ("المزايا", ["ما يصل إلى 1000 قالب وصف",
-                          "كل مزايا الفرق كاملة بدون استثناء",
+                          "كل مزايا الفرق",
                           "إحصائيات وخطط محتوى وترجمة قنوات ومسابقات",
                           "إعفاء من الانضمام إلى قنواتنا ومن الإعلانات",
                           "سلة محذوفات وتنبيهات فشل وقبل النشر"]),
@@ -1978,7 +1983,9 @@ async def show_plans(update: Update, context):
             lines.append(f"   {info['channels']} channels | "
                          f"{info['posts']} scheduled posts | "
                          f"{ai_assistant.MONTHLY_CREDIT_LIMITS[key]} "
-                         "smart requests/month")
+                         "smart requests/month, up to "
+                         f"{ai_assistant.AI_DAILY_LIMITS[key]}/day | "
+                         f"media library {MEDIA_LIBRARY_CAPS[key]}")
             lines.append("")
         lines += ["Why upgrade?", "",
                   "- More channels and scheduled posts.",
@@ -2074,7 +2081,9 @@ async def show_plans(update: Update, context):
         lines.append(f"{info['name']} - {price}{suffix}")
         lines.append(
             f"   {info['channels']} قناة | {info['posts']} منشور مجدول"
-            f" | {ai_assistant.MONTHLY_CREDIT_LIMITS[key]} طلب ذكي/شهر")
+            f" | {ai_assistant.MONTHLY_CREDIT_LIMITS[key]} طلب ذكي/شهر"
+            f" وبما يصل إلى {ai_assistant.AI_DAILY_LIMITS[key]} يوميًا"
+            f" | مكتبة وسائط {MEDIA_LIBRARY_CAPS[key]}")
         lines.append("")
     lines += [
         "لماذا الترقية؟",
@@ -2305,8 +2314,8 @@ async def buy_plan(update: Update, context, plan_key: str):
         f":{applied[0]['code']}:{amount}" if applied else "")
     await context.bot.send_invoice(
         chat_id=update.effective_chat.id,
-        title=tr(lang, f"اشتراك {plan_name}، بوت أتمتة القنوات",
-                 f"{plan_name} subscription, Channel Automation Bot"),
+        title=tr(lang, f"اشتراك {plan_name}",
+                 f"{plan_name} plan")[:32],
         description=tr(lang,
                        f"30 يوم: {info['channels']} قنوات و"
                        f"{info['posts']} منشور مجدول.",
@@ -2647,7 +2656,7 @@ async def on_successful_payment(update: Update, context):
                          reply_markup=BACK, fresh=True)
             return
         import secrets as _secrets
-        code = "GIFT-" + _secrets.token_hex(6).upper()
+        code = "GIFT-" + _secrets.token_hex(10).upper()
         store.put("gift_codes", code, {
             "id": code, "plan": parts[1], "buyer": uid,
             "charge_id": charge, "amount": payment.total_amount,
@@ -3021,8 +3030,7 @@ async def buy_addon(update, context, addon_key: str):
         f":{applied[0]['code']}:{amount}" if applied else "")
     await context.bot.send_invoice(
         chat_id=update.effective_chat.id,
-        title=tr(lang, f"{name}، بوت أتمتة القنوات",
-                 f"{name}, Channel Automation Bot"),
+        title=name[:32],
         description=tr(lang,
                        "باقة مرة وحدة تنضاف فوق خطتك ولا تنتهي "
                        "بنهاية الشهر.",
@@ -3169,8 +3177,14 @@ async def missing_forced_channels(context, uid: int) -> list[dict]:
     """
     doc = _tap_get("users", uid) or {}
     verified = core.parse_iso(doc.get("forced_verified_at"))
-    if verified and datetime.now(timezone.utc) - verified < timedelta(hours=12):
-        context.user_data["_forced_ok_until"] = time.monotonic() + 12 * 3600
+    _age = (datetime.now(timezone.utc) - verified
+            if verified else None)
+    if _age is not None and _age < timedelta(hours=12):
+        # Session expires 12h after the original verification,
+        # not 12h after this read.
+        context.user_data["_forced_ok_until"] = (
+            time.monotonic()
+            + max(0.0, 12 * 3600 - _age.total_seconds()))
         return []
     missing = []
     members = await asyncio.gather(
@@ -4014,7 +4028,7 @@ def is_banned(user_id: int) -> bool:
     if user_id in OWNER_IDS:
         return False
     doc = _tap_get("users", user_id) or {}
-    return bool(doc.get("banned"))
+    return core.safe_bool(doc.get("banned"))
 
 
 async def show_banned(update, context):
@@ -4061,7 +4075,7 @@ async def show_owner_stats(update, context):
     month = now_local.strftime("%Y-%m")
     day_docs = [d for d in usage if d.get("day") == today]
     month_docs = [d for d in usage if d.get("day") == month]
-    lines += ["", "استهلاك المساعد الذكي:",
+    lines += ["", "استهلاك الطلبات بالكلام:",
               f"- اليوم: {sum(int(d.get('count') or 0) for d in day_docs)} طلب"
               f" | {sum(int(d.get('credits') or 0) for d in day_docs)} رصيد",
               f"- هذا الشهر: {sum(int(d.get('count') or 0) for d in month_docs)} طلب"
@@ -6871,7 +6885,8 @@ async def show_home(update: Update, context: ContextTypes.DEFAULT_TYPE,
     role = user_role(uid)
     plan = user_plan(uid)
     plan_names_en = {"free": "Free", "basic": "Basic",
-                     "pro": "Professional", "teams": "Teams"}
+                     "pro": "Professional", "teams": "Teams",
+                     "agency": "Agency"}
     if role == "owner":
         plan_name = tr(lang, "مالك، كل الميزات بدون حدود",
                        "Owner, all features unlimited")
@@ -6909,8 +6924,8 @@ async def show_home(update: Update, context: ContextTypes.DEFAULT_TYPE,
                   "Help, settings, terms, log, and statistics are in "
                   "the / command menu below.\n") + guide_line + tr(
                   lang,
-                  f"خطتك: {plan_name} • التخزين: {store.backend}",
-                  f"Your plan: {plan_name} • Storage: {store.backend}")
+                  f"خطتك: {plan_name}",
+                  f"Your plan: {plan_name}")
     text = styled_text(title, body, settings)
     if notice:
         text = notice + "\n\n" + text
@@ -8446,15 +8461,37 @@ async def delete_my_data(update, context):
         "protection_strikes": ("user_id",),
         "weekly_checks": ("user_id",),
         "limit_queue": ("user_id",),
-        "invite_claims": ("invitee_id",),
+        "invite_claims": ("invitee_id", "invitee", "inviter_id"),
+        "batch_cycles": ("created_by", "user_id", "owner_id"),
+        "ad_deals": ("advertiser", "channel_owner"),
+        "ad_balances": ("user_id",),
+        "ad_exchanges": ("user_id", "owner_id", "created_by"),
+        "giveaways": ("user_id", "owner_id", "created_by"),
+        "setup_requests": ("user_id",),
+        "gift_codes": ("buyer_id", "user_id", "redeemed_by"),
+        "loyalty": ("user_id",),
+        "shared_drafts": ("created_by", "user_id"),
+        "protection_log": ("user_id", "actor_id"),
+        "protection_members": ("user_id",),
+        "image_decisions": ("sender_id", "decided_by"),
+        "smart_alert_marks": ("user_id", "owner_id"),
+        "group_warnings": ("user_id", "target_id"),
+        "pending_welcomes": ("user_id",),
+        "owner_log": ("actor_id", "user_id"),
     }
     for collection, names in fields.items():
         for doc in store.list(collection):
-            if any(doc.get(name) == uid for name in names) or \
+            if any(str(doc.get(name)) == str(uid)
+                   for name in names) or \
                     doc.get("channel_doc") in own_channels and \
                     collection in ("logs", "staff_log",
                                    "protection_backups",
-                                   "protection_strikes"):
+                                   "protection_strikes",
+                                   "protection_log",
+                                   "protection_members",
+                                   "shared_drafts", "batch_cycles",
+                                   "pending_welcomes",
+                                   "image_decisions"):
                 if collection == "media":
                     media_storage.delete(doc.get("storage_path", ""))
                 store.delete(collection, doc.get("id") or str(uid))
@@ -8499,8 +8536,9 @@ async def show_reset_settings(update, context):
 
 # ---------------------------------------------------------------- channels
 def channels() -> list[dict]:
-    return sorted(_tap_list("channels"),
-                  key=lambda c: c.get("created_at") or "")
+    return sorted((c for c in _tap_list("channels")
+                   if isinstance(c, dict)),
+                  key=lambda c: str(c.get("created_at") or ""))
 
 
 def is_group_doc(ch) -> bool:
@@ -11087,6 +11125,7 @@ async def ai_link_summary_received(update, context, request_text):
     _release("ai", uid, 1)
     ai_record_request(uid, credits=1, feature="link_summary")
     context.user_data["ai_plan"] = plan
+    context.user_data["ai_plan_at"] = time.monotonic()
     summary = word_actions.summarize(plan, lang, user_timezone(uid))
     body = tr(lang,
               "فهمت: " + summary.split("\n")[0][:160] +
@@ -11191,15 +11230,9 @@ async def show_ai(update, context, notice: str = ""):
     used = ai_usage_today(uid)
     if not ai_assistant.api_key():
         body = tr(lang,
-                  "المساعد الذكي غير مفعّل بعد.\n\n"
-                  "يحتاج صاحب البوت يضيف مفتاح Gemini في إعدادات "
-                  "الاستضافة (متغير البيئة GEMINI_API_KEY في Render)، "
-                  "وبعدها يشتغل هنا مباشرة بدون أي خطوة منك.\n\n"
+                  "الطلبات بالكلام غير مفعّلة حاليًا.\n\n"
                   "تقدر تدير منشوراتك بالأزرار كالمعتاد.",
-                  "The AI assistant is not enabled yet.\n\n"
-                  "The bot owner needs to add a Gemini key in the "
-                  "hosting settings (the GEMINI_API_KEY environment "
-                  "variable in Render); then it works here directly.\n\n"
+                  "Requests in words are not enabled right now.\n\n"
                   "You can manage your posts with the buttons as usual.")
     else:
         remaining = ai_credits_remaining(uid)
@@ -11252,7 +11285,7 @@ async def show_ai(update, context, notice: str = ""):
     if notice:
         body = notice + "\n\n" + body
     await render(update, context,
-                 styled_text(tr(lang, "المساعد الذكي", "AI Assistant"),
+                 styled_text(tr(lang, "الطلبات بالكلام", "Requests in words"),
                              body, settings),
                  reply_markup=ai_menu(lang),
                  fresh=update.callback_query is None)
@@ -11267,11 +11300,11 @@ async def ai_ask(update, context):
     context.user_data["state"] = "ai_request"
     await render(update, context,
                  tr(lang,
-                    "المساعد الذكي\n\nاكتب طلبك الآن في رسالة وحدة، "
+                    "الطلبات بالكلام\n\nاكتب طلبك الآن في رسالة وحدة، "
                     "مثل: «قدم المنشور الثالث ساعتين».\n\n"
                     "ما أنفذ شيئًا إلا بعد ما أعرض لك الملخص وتضغط "
                     "تأكيد.",
-                    "AI Assistant\n\nWrite your request in one "
+                    "Requests in words\n\nWrite your request in one "
                     "message, e.g. \"move the third post two hours "
                     "earlier\".\n\nNothing runs until you see the "
                     "summary and tap confirm."),
@@ -11279,10 +11312,10 @@ async def ai_ask(update, context):
 
 
 _AI_ERRORS = {
-    "not_enabled": ("المساعد الذكي غير مفعّل بعد. يحتاج صاحب البوت "
-                    "يضيف GEMINI_API_KEY في Render.",
-                    "The AI assistant is not enabled yet. The owner "
-                    "needs to add GEMINI_API_KEY in Render."),
+    "not_enabled": ("الطلبات بالكلام غير مفعّلة حاليًا، "
+                    "والأزرار تعمل كالمعتاد.",
+                    "Requests in words are not enabled right now; "
+                    "the buttons work as usual."),
     "gemini_unavailable": ("المساعد ما رد الحين. جرّب مرة ثانية بعد "
                            "شوي، أو استخدم الأزرار.",
                            "The assistant did not respond. Try again "
@@ -12244,6 +12277,7 @@ async def ai_request_received(update, context, text: str):
                 "Reviewed your scheduled posts; no errors."))
             return
         context.user_data["ai_plan"] = plan
+        context.user_data["ai_plan_at"] = time.monotonic()
         await render(update, context,
                      ai_assistant.summarize_bulk(
                          plan, lang, user_timezone(uid))[:3500],
@@ -12894,6 +12928,7 @@ async def ai_plan_preview(update, context, plan, lang):
     uid = update.effective_user.id
     posts = ai_own_pending(uid)
     context.user_data["ai_plan"] = plan
+    context.user_data["ai_plan_at"] = time.monotonic()
     if plan["action"] == "quote_image":
         # Real preview: the designed image itself, with confirm.
         channel = next(
@@ -13560,6 +13595,12 @@ async def ai_execute(update, context):
     uid = update.effective_user.id
     lang = ai_reply_language(uid, context)
     plan = context.user_data.pop("ai_plan", None)
+    _plan_at = context.user_data.pop("ai_plan_at", None)
+    if plan and _plan_at and time.monotonic() - _plan_at > 600:
+        await show_ai(update, context, notice=tr(
+            lang, "انتهت مهلة تأكيد ذا الطلب، اكتبه من جديد.",
+            "That request confirmation expired; write it again."))
+        return
     context.user_data.pop("state", None)
     _cost = core.safe_int(context.user_data.pop("ai_plan_cost", 0))
     if plan and _cost:
@@ -13583,6 +13624,7 @@ async def ai_execute(update, context):
             if _step.get("_gated"):
                 continue
             context.user_data["ai_plan"] = _step
+            context.user_data["ai_plan_at"] = time.monotonic()
             context.user_data["ai_plan_cost"] = 0
             await ai_execute(update, context)
         return
@@ -13842,13 +13884,14 @@ async def ai_pick_channel(update, context, plan):
             "You have no channel yet. Add one from Channels first."))
         return
     context.user_data["ai_plan"] = plan
+    context.user_data["ai_plan_at"] = time.monotonic()
     rows = [[InlineKeyboardButton(
         core.strip_emojis(c.get("title") or "قناة") or "قناة",
         callback_data=f"ai_ch:{c['id']}")] for c in channels]
     rows.append([InlineKeyboardButton("الرجوع", callback_data="ai")])
     await render(update, context, tr(
-        lang, "المساعد الذكي\n\nلأي قناة أجدول؟",
-        "AI Assistant\n\nSchedule into which channel?"),
+        lang, "الطلبات بالكلام\n\nلأي قناة أجدول؟",
+        "Requests in words\n\nSchedule into which channel?"),
         reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -14335,9 +14378,9 @@ async def _ai_media_execute(update, context, content, request_text,
         context.user_data.update({"state": "ai_photo_text",
                                   "ai_photo_content": content})
         await render(update, context, tr(
-            lang, "المساعد الذكي\n\n" + result["clarify"]
+            lang, "الطلبات بالكلام\n\n" + result["clarify"]
             + "\n\nاكتب التوضيح في رسالة، والوسائط محفوظة عندي.",
-            "AI Assistant\n\n" + result["clarify"]
+            "Requests in words\n\n" + result["clarify"]
             + "\n\nWrite the clarification; I kept the media."),
             reply_markup=back_markup("ai"))
         return
@@ -16602,7 +16645,7 @@ async def copy_post(update, context, post_id: str):
     clone["created_at"] = core.iso(datetime.now(timezone.utc))
     store.put("posts", clone["id"], clone)
     await post_detail(update, context, clone["id"], notice=(
-        "نسخت المنشور. غيّر موعده أو عدّل وصفه من المساعد الذكي، "
+        "نسخت المنشور. غيّر موعده أو عدّل وصفه من الطلبات بالكلام، "
         "والأصلي مثل ما هو."))
 
 
@@ -17027,9 +17070,24 @@ async def restore_backup(update: Update, context):
 
 # ---------------------------------------------------------------- publisher
 def buttons_markup(post: dict) -> InlineKeyboardMarkup | None:
-    rows = [[InlineKeyboardButton(core.strip_emojis(b["text"]), url=b["url"])
-             for b in row]
-            for row in post.get("buttons") or []]
+    # Malformed stored buttons must never crash publishing.
+    rows = []
+    raw = post.get("buttons")
+    if not isinstance(raw, list):
+        return None
+    for row in raw[:10]:
+        if not isinstance(row, list):
+            continue
+        buttons = []
+        for b in row[:8]:
+            if not isinstance(b, dict):
+                continue
+            text = core.strip_emojis(str(b.get("text") or ""))[:64]
+            url = str(b.get("url") or "")
+            if text and url.startswith(("https://", "http://", "tg://")):
+                buttons.append(InlineKeyboardButton(text, url=url))
+        if buttons:
+            rows.append(buttons)
     return InlineKeyboardMarkup(rows) if rows else None
 
 
@@ -17214,16 +17272,27 @@ async def _publish_post_inner(app: Application, post: dict) -> bool:
     mirror_id = ch.get("auto_translate_channel") if ch else None
     if mirror_id and kind == "text" and not post.get("mirrored_from"):
         mirror = store.get("channels", mirror_id)
-        if mirror and mirror.get("added_by") == ch.get("added_by"):
+        _owner = core.safe_int(ch.get("added_by"), 0)
+        _remaining = ai_credits_remaining(_owner) if _owner else None
+        _dl = ai_assistant.daily_limit(
+            user_plan(_owner), unlimited=is_unlimited(_owner)) \
+            if _owner else None
+        if mirror and mirror.get("added_by") == ch.get("added_by") \
+                and (_remaining is None or _remaining > 0) \
+                and (_dl is None or ai_usage_today(_owner) < _dl):
             try:
                 translated = await asyncio.to_thread(
                     ai_assistant.call_gemini_translate,
                     content.get("text") or caption or "",
                     ch.get("auto_translate_lang") or "en")
+                if _owner:
+                    ai_record_request(_owner, credits=1,
+                                      feature="auto_translate")
                 await app.bot.send_message(
                     mirror["chat_id"], translated)
             except Exception:
-                pass
+                if _owner:
+                    ai_record_attempt(_owner, "auto_translate")
     _log_id = core.new_id("log_")
     store.put("logs", _log_id, {
         "id": _log_id, "post_id": post.get("id"),
@@ -17322,9 +17391,13 @@ async def publish_due(app: Application):
                 and _ch.get("approval_default") != "publish":
             continue  # held for approval; never publish blind
         creator = post.get("created_by")
-        if creator and is_banned(int(creator)):
+        if creator and is_banned(core.safe_int(creator, 0)):
             continue  # stays pending; resumes if unbanned
-        await publish_post(app, post)
+        try:
+            await publish_post(app, post)
+        except Exception as exc:  # one malformed post never blocks rest
+            print(f"[publish_due] post {post.get('id')} failed: "
+                  f"{type(exc).__name__}: {exc}")
 
 
 async def notify_creator(app: Application, post: dict, text: str,
@@ -19959,6 +20032,11 @@ async def _on_callback_inner(update: Update,
         if m and visible(m, uid, "added_by"):
             media_storage.delete(m.get("storage_path", ""))
             store.delete("media", m["id"])
+            _mc = store.get("settings", f"media_count_{uid}")
+            if _mc:
+                _mc["count"] = max(
+                    0, core.safe_int(_mc.get("count")) - 1)
+                store.put("settings", _mc["id"], _mc)
         await show_media(update, context)
     elif data.startswith("media:"):
         await media_detail(update, context, data.split(":", 1)[1])
@@ -20500,6 +20578,24 @@ async def _on_message_inner(update: Update,
     chat_shared = getattr(msg, "chat_shared", None)
     if chat_shared is not None and state == "jb_control_pick":
         context.user_data.pop("state", None)
+        # Only this picker's request, and only a group the user
+        # actually administers: control alerts carry private logs.
+        _ok = getattr(chat_shared, "request_id", None) == 8
+        if _ok:
+            try:
+                _m = await context.bot.get_chat_member(
+                    chat_shared.chat_id, uid)
+                _ok = getattr(_m, "status", "") in (
+                    "creator", "administrator")
+            except Exception:
+                _ok = False
+        if not _ok:
+            await context.bot.send_message(
+                update.effective_chat.id,
+                "ما ربطت المجموعة: لازم تكون مشرفًا فيها. "
+                "ابدأ من شاشة مجموعة التحكم من جديد.",
+                reply_markup=ReplyKeyboardRemove())
+            return
         jabal_actions.link_control_group(bot_module(), uid,
                                          chat_shared.chat_id)
         await context.bot.send_message(
@@ -21151,10 +21247,36 @@ async def _credit_ad_balance(uid, amount):
     amount = core.safe_int(amount)
     if not uid or amount <= 0:
         return
-    doc = store.get("ad_balances", str(uid)) or {
-        "id": str(uid), "balance": 0}
-    doc["balance"] = core.safe_int(doc.get("balance")) + amount
-    store.put("ad_balances", doc["id"], doc)
+    def _fn(current):
+        doc = dict(current.get(("ad_balances", str(uid))) or
+                   {"id": str(uid), "balance": 0})
+        doc["balance"] = core.safe_int(doc.get("balance")) + amount
+        return {("ad_balances", str(uid)): doc}, True
+    store.transact_docs([("ad_balances", str(uid))], _fn)
+
+
+def _settle_ad_deal(deal, credits) -> bool:
+    """Atomically move a live deal to its settled state and credit
+    in-bot balances, so a crash/retry can neither lose the owner's
+    share nor credit it twice. credits: {uid: amount}."""
+    keys = [("ad_deals", deal["id"])] + [
+        ("ad_balances", str(uid)) for uid, amt in credits.items()
+        if uid and core.safe_int(amt) > 0]
+    def _fn(current):
+        fresh = current.get(("ad_deals", deal["id"])) or {}
+        if fresh.get("status") != "live":
+            return {}, False
+        updates = {("ad_deals", deal["id"]): deal}
+        for uid, amt in credits.items():
+            amt = core.safe_int(amt)
+            if not uid or amt <= 0:
+                continue
+            doc = dict(current.get(("ad_balances", str(uid))) or
+                       {"id": str(uid), "balance": 0})
+            doc["balance"] = core.safe_int(doc.get("balance")) + amt
+            updates[("ad_balances", str(uid))] = doc
+        return updates, True
+    return bool(store.transact_docs(keys, _fn))
 
 
 _AD_PUBLISH_LOCK = asyncio.Lock()
@@ -21287,13 +21409,13 @@ async def verify_ad_deals(bot):
             if deal.get("status") != "live":
                 continue
             ends = core.parse_iso(deal.get("ends_at") or "")
-            if ends and now >= ends:
-                deal, action = ads_market.verify_outcome(
-                    deal, False, at=now)
-            else:
+            if True:
+                # Probe visibility also at/after the end: never
+                # credit the full share without a final check.
                 last = core.parse_iso(
                     deal.get("last_verified_at") or "")
-                if last and now - last < timedelta(hours=6):
+                if last and now - last < timedelta(hours=6) \
+                        and not (ends and now >= ends):
                     continue
                 ch = store.get("channels",
                                deal.get("channel_doc") or "")
@@ -21320,10 +21442,12 @@ async def verify_ad_deals(bot):
                     if not gone:
                         continue  # unknown: no refund, no penalty
                     visible = False
-                deal["last_verified_at"] = core.iso(now)
+                if visible:
+                    deal["last_verified_at"] = core.iso(now)
                 deal, action = ads_market.verify_outcome(
                     deal, visible, at=now)
-            store.put("ad_deals", deal["id"], deal)
+            if action not in ("refund", "credit_owner"):
+                store.put("ad_deals", deal["id"], deal)
             if action == "refund":
                 refund_amount = core.safe_int(
                     deal.get("refund_amount"))
@@ -21340,21 +21464,25 @@ async def verify_ad_deals(bot):
                     except Exception:
                         pass
                     if refunded:
+                        if not _settle_ad_deal(
+                                deal, {deal["channel_owner"]:
+                                       owner_share}):
+                            continue
                         note = (f"ورد مبلغك كاملًا {amount} نجمة "
                                 "عبر تلجرام.")
                     else:
-                        await _credit_ad_balance(
-                            deal["advertiser"], refund_amount)
-                        await _credit_ad_balance(
-                            deal["channel_owner"], owner_share)
+                        if not _settle_ad_deal(deal, {
+                                deal["advertiser"]: refund_amount,
+                                deal["channel_owner"]: owner_share}):
+                            continue
                         note = (f"تعذر رد النجوم عبر تلجرام، "
                                 f"فأضيف {refund_amount} نجمة "
                                 "لرصيدك داخل البوت بدلًا من ذلك.")
                 else:
-                    await _credit_ad_balance(
-                        deal["advertiser"], refund_amount)
-                    await _credit_ad_balance(
-                        deal["channel_owner"], owner_share)
+                    if not _settle_ad_deal(deal, {
+                            deal["advertiser"]: refund_amount,
+                            deal["channel_owner"]: owner_share}):
+                        continue
                     note = (f"أضيف {refund_amount} نجمة لرصيدك "
                             "داخل البوت مقابل الجزء غير المنفذ، "
                             f"و{owner_share} نجمة لصاحب القناة "
@@ -21375,9 +21503,10 @@ async def verify_ad_deals(bot):
                     except Exception:
                         pass
             elif action == "credit_owner":
-                await _credit_ad_balance(
-                    deal["channel_owner"],
-                    deal.get("owner_credited"))
+                if not _settle_ad_deal(deal, {
+                        deal["channel_owner"]:
+                        deal.get("owner_credited")}):
+                    continue
                 for target, text in (
                         (deal["channel_owner"],
                          f"اكتمل الإعلان وأضيفت حصتك "
@@ -21466,12 +21595,44 @@ async def _approval_reminder_check_inner(app):
                 pass
 
 
+_SCHEDULER_INSTANCE = None
+
+
+def _scheduler_lease() -> bool:
+    """One scheduler leader across overlapping deploys: an atomic
+    90s lease in settings, renewed every 30s tick. A second
+    instance waits instead of double-publishing/crediting."""
+    global _SCHEDULER_INSTANCE
+    if _SCHEDULER_INSTANCE is None:
+        import uuid as _uuid
+        _SCHEDULER_INSTANCE = _uuid.uuid4().hex
+    now = datetime.now(timezone.utc)
+    def _fn(current):
+        doc = dict(current.get(("settings", "scheduler_lease")) or
+                   {"id": "scheduler_lease"})
+        expires = core.parse_iso(doc.get("expires_at") or "")
+        if doc.get("holder") not in (None, _SCHEDULER_INSTANCE) \
+                and expires and expires > now:
+            return {}, False
+        doc["holder"] = _SCHEDULER_INSTANCE
+        doc["expires_at"] = core.iso(now + timedelta(seconds=90))
+        return {("settings", "scheduler_lease"): doc}, True
+    try:
+        return bool(store.transact_docs(
+            [("settings", "scheduler_lease")], _fn))
+    except Exception:
+        return True  # storage hiccup: keep publishing, as before
+
+
 async def scheduler_loop(app: Application):
     global _LAST_SCHEDULER_TICK
     tick = 0
     while True:
         _LAST_SCHEDULER_TICK = time.monotonic()
         tick += 1
+        if not await asyncio.to_thread(_scheduler_lease):
+            await asyncio.sleep(30)
+            continue
         steps = [
             ("resume_pauses", lambda: word_actions.resume_expired_pauses(
                 bot_module(), app)),
@@ -21567,7 +21728,10 @@ def main():
            .concurrent_updates(True)
            .build())
     register_handlers(app)
-    app.run_polling(drop_pending_updates=True,
+    # Never drop pending updates: a Stars payment made while the
+    # bot was restarting must still be delivered and granted
+    # (payment handlers are idempotent by charge id).
+    app.run_polling(drop_pending_updates=False,
                     allowed_updates=Update.ALL_TYPES)
 
 
