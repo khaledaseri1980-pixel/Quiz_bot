@@ -239,8 +239,7 @@ def test_guide_content_recommended_and_no_user_stories():
     assert "قصص مستخدمين" not in text
     assert "ذكاء اصطناعي" not in text
     assert "alnashr-altilqai-ad-final.mp4" in text
-    assert bot.GUIDE_CHANNEL == "" or isinstance(
-        bot.GUIDE_CHANNEL, str)
+    assert bot.GUIDE_CHANNEL == "AutomaticPostingGuide"
 
 
 def test_features_protect_category_and_privacy():

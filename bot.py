@@ -54,7 +54,8 @@ TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 # Guide channel username (without @), set by Khaled after he
 # creates the channel; the button stays hidden while unset.
 GUIDE_CHANNEL = os.environ.get(
-    "AUTOMATION_GUIDE_CHANNEL", "").strip().lstrip("@")
+    "AUTOMATION_GUIDE_CHANNEL",
+    "AutomaticPostingGuide").strip().lstrip("@")
 OWNER_IDS = {int(x) for x in os.environ.get(
     "AUTOMATION_OWNER_IDS", "").replace(" ", "").split(",") if x.isdigit()}
 TZ_NAME = os.environ.get("AUTOMATION_TZ", core.DEFAULT_TZ)
@@ -65,7 +66,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-jabal-management-pack"
+BUILD_ID = "2027-01-01-guide-channel-default"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
