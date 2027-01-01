@@ -888,6 +888,10 @@ workspace/video-projects/d3bf1f8d-e145-58b7-8d81-d2c437f24706/final/alnashr-alti
 س: ليش ما انحذف تعليق مخالف؟ ج: الحماية لازم مفعلة، والبوت مشرف في مجموعة النقاش، والتعليق وصل للبوت. التعليقات قبل التفعيل ما تنحذف.
 س: وين المشاهدات في الإحصائيات؟ ج: تلجرام ما يعطي المشاهدات للبوت. سجلها بنفسك والبوت يرتبها مع إحصائياتك.
 س: كيف ألغي منشور مجدول؟ ج: من «المجدولة» أو بالكلام: «احذف منشور بكرة». المحذوف يرجع من سلة المحذوفات خلال 7 أيام.
+س: طلبت أكثر من حدي، مثل 15 صورة وحدي 10؟ ج: البوت يعرض كم يقدر ينفذ الآن وكم ينتظر، وتختار تنفيذ الممكن الآن وحفظ الباقي في قائمة انتظار تنفذ عند تجدد الحد أو شراء باقة أو ترقية، أو إلغاء. ما ينخصم شيء عن ما لم ينفذ، ومجدولاتك القائمة تبقى تنشر.
+س: خلص رصيدي وسط الأسبوع؟ ج: البوت يقولك متى يتجدد بالضبط بتوقيتك، والأزرار والجدولة اليدوية ضمن حدها تبقى تعمل مجانًا، وتقدر تشتري باقة أو ترقّي من نفس الشاشة.
+Q: I asked for more than my limit, like 15 photos with a limit of 10? A: The bot shows how much runs now and how much waits; choose run-and-queue (runs on renewal, a pack, or upgrade) or cancel. Nothing is charged for what did not run, and scheduled posts keep publishing.
+Q: My balance finished mid-week? A: The bot tells you the exact reset time in your timezone; buttons and manual scheduling within its limit keep working free, and you can buy a pack or upgrade from the same screen.
 س: عندي مشكلة ما انحلت؟ ج: من المساعدة ← الدعم والبلاغات، وتصل مالك البوت برقم تذكرة.
 
 ## 6. تحديثات البوت

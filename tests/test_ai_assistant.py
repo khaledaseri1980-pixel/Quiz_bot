@@ -269,7 +269,7 @@ def test_free_daily_limit_blocks_and_owner_unlimited(
     asyncio.run(bot.ai_request_received(
         make_update(), make_context(), "اعرض المجدولة"))
     assert len(calls) == 5  # sixth request never reaches Gemini
-    assert "حد طلبات المساعد" in seen[-1][0]
+    assert "حد اليوم يتجدد" in seen[-1][0]
 
     monkeypatch.setattr(bot, "OWNER_IDS", {UID})
     asyncio.run(bot.ai_request_received(

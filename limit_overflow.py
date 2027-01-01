@@ -1,0 +1,155 @@
+"""Limit-overflow behaviour (Khaled, 2027-01-01).
+
+When a request is bigger than what the user's limit allows right
+now, the bot must never silently run part of it, never charge for
+what did not run, and never throw the user's work away.  It shows
+how much can run now and how much would wait, and lets the user
+choose: run the possible part now and keep the rest in a waiting
+queue (executed when the limit renews, a pack is bought, or the
+plan is upgraded), or cancel.  Existing scheduled posts keep
+publishing; hitting a limit never deletes them.
+
+This module is pure logic + bilingual copy so the four literal
+cases can be simulated in tests:
+
+1. 15 photos sent, scheduled-post limit 10.
+2. Captions asked for 15 photos, smart-request balance 10.
+3. 25 smart requests asked, balance 20.
+4. Balance finished mid-week.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+
+
+def split_amount(requested: int, available: int) -> tuple[int, int]:
+    """(can_run_now, must_wait).  Never negative, never over."""
+    requested = max(0, int(requested or 0))
+    available = max(0, int(available or 0))
+    now = min(requested, available)
+    return now, requested - now
+
+
+def next_daily_reset(now_local: datetime) -> datetime:
+    """Next local midnight: when the daily smart-request cap resets."""
+    return (now_local + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+
+
+def next_monthly_reset(now_local: datetime) -> datetime:
+    """First local midnight of next month: monthly balance reset."""
+    if now_local.month == 12:
+        return now_local.replace(
+            year=now_local.year + 1, month=1, day=1,
+            hour=0, minute=0, second=0, microsecond=0)
+    return now_local.replace(
+        month=now_local.month + 1, day=1,
+        hour=0, minute=0, second=0, microsecond=0)
+
+
+def _en(lang: str) -> bool:
+    return str(lang or "").lower().startswith("en")
+
+
+def overflow_text(kind: str, requested: int, available: int,
+                  lang: str = "ar", reset_label: str = "") -> str:
+    """Choice screen copy: how much runs now, how much waits.
+
+    kind: "posts" (scheduled-post capacity), "captions" (photo
+    captions) or "requests" (smart requests).
+    """
+    now, waiting = split_amount(requested, available)
+    if _en(lang):
+        what = {"posts": "scheduled posts",
+                "captions": "photo captions",
+                "requests": "smart requests"}.get(kind, "items")
+        lines = [
+            f"You asked for {requested} {what}, and your limit "
+            f"right now allows {available}.",
+            "",
+            f"Can run now: {now}",
+            f"Would wait: {waiting}",
+            "",
+            "Nothing has run yet and nothing was charged. "
+            "Choose: run the possible part now and keep the rest "
+            "in a waiting queue that runs when your limit renews, "
+            "you buy a pack, or you upgrade — or cancel.",
+        ]
+        if reset_label:
+            lines += ["", f"Your limit renews: {reset_label}."]
+        lines += ["", "Your already scheduled posts keep "
+                      "publishing; hitting the limit never "
+                      "deletes them."]
+        return "\n".join(lines)
+    what = {"posts": "منشور مجدول",
+            "captions": "وصف صورة",
+            "requests": "طلب ذكي"}.get(kind, "عنصر")
+    lines = [
+        f"طلبت {requested} {what}، وحدك الحين يسمح بـ{available}.",
+        "",
+        f"يقدر يتنفذ الآن: {now}",
+        f"بينتظر: {waiting}",
+        "",
+        "ما تنفذ شيء بعد ولا انخصم شيء. اختر: تنفيذ الممكن الآن "
+        "وحفظ الباقي في قائمة انتظار تنفذ عند تجدد حدك أو شراء "
+        "باقة أو ترقية خطتك، أو إلغاء.",
+    ]
+    if reset_label:
+        lines += ["", f"يتجدد حدك: {reset_label}."]
+    lines += ["", "مجدولاتك القائمة تبقى تنشر، وبلوغ الحد ما "
+                  "يحذفها أبدًا."]
+    return "\n".join(lines)
+
+
+def exhausted_text(lang: str = "ar", daily_reset_label: str = "",
+                   monthly_reset_label: str = "",
+                   daily_left: bool = True) -> str:
+    """Balance finished (e.g. mid-week): exact reset, what stays
+    free, and the pack/upgrade path.  Buttons are added by bot.py.
+    """
+    if _en(lang):
+        lines = ["Your smart-request balance is finished."]
+        if daily_reset_label and not daily_left:
+            lines += ["", f"Today's limit resets: "
+                          f"{daily_reset_label} (your time)."]
+        if monthly_reset_label:
+            lines += ["", f"This month's balance renews: "
+                          f"{monthly_reset_label} (your time)."]
+        lines += [
+            "",
+            "What keeps working for free: all buttons, manual "
+            "scheduling within its limit, your scheduled posts "
+            "keep publishing, statistics you recorded, and "
+            "protection you enabled.",
+            "",
+            "To continue now: buy a request pack or upgrade "
+            "your plan with the buttons below. Nothing was "
+            "charged for the request that did not run.",
+        ]
+        return "\n".join(lines)
+    lines = ["خلص رصيد طلباتك الذكية."]
+    if daily_reset_label and not daily_left:
+        lines += ["", f"حد اليوم يتجدد: {daily_reset_label} "
+                      "بتوقيتك."]
+    if monthly_reset_label:
+        lines += ["", f"رصيد الشهر يتجدد: {monthly_reset_label} "
+                      "بتوقيتك."]
+    lines += [
+        "",
+        "اللي يبقى يعمل مجانًا: كل الأزرار، والجدولة اليدوية "
+        "ضمن حدها، ومجدولاتك تبقى تنشر، وإحصائياتك المسجلة، "
+        "والحماية اللي فعلتها.",
+        "",
+        "عشان تكمل الحين: اشتر باقة طلبات أو رقّ خطتك من "
+        "الأزرار تحت. وما انخصم شيء عن الطلب اللي ما تنفذ.",
+    ]
+    return "\n".join(lines)
+
+
+def queue_doc(user_id: int, kind: str, payload: dict,
+              created_at: str, doc_id: str) -> dict:
+    """One waiting-queue entry.  payload carries everything needed
+    to execute later without asking the user again."""
+    return {"id": doc_id, "user_id": user_id, "kind": kind,
+            "payload": payload, "status": "waiting",
+            "created_at": created_at}

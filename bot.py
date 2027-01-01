@@ -47,6 +47,7 @@ import word_actions
 import stats_chart
 import stats_flex
 import jabal_actions
+import limit_overflow
 import core
 from store import make_store
 
@@ -66,7 +67,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-security-audit-fixes"
+BUILD_ID = "2027-01-01-limit-overflow"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -1088,6 +1089,114 @@ async def limit_hit(update, context, kind: str, adding: int = 1) -> bool:
                                   callback_data="plans")],
             [InlineKeyboardButton("الرجوع", callback_data="home")]]))
     return True
+
+
+# ------------------------------------------------ limit overflow
+# Khaled 2027-01-01: a request bigger than the limit never runs
+# partly in silence, never charges for what did not run, and never
+# loses the user's work.  The user chooses: run what fits now and
+# queue the rest (runs on renewal / pack / upgrade), or cancel.
+def _reset_labels(uid: int, lang: str):
+    now_local = core.now_tz(user_timezone(uid))
+    daily = core.format_dt(limit_overflow.next_daily_reset(now_local),
+                           user_timezone(uid), lang)
+    monthly = core.format_dt(
+        limit_overflow.next_monthly_reset(now_local),
+        user_timezone(uid), lang)
+    return daily, monthly
+
+
+def overflow_markup(lang: str, confirm_data: str):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            tr(lang, "نفذ الممكن الآن واحفظ الباقي انتظار",
+               "Run what fits now, queue the rest"),
+            callback_data=confirm_data)],
+        [InlineKeyboardButton(
+            tr(lang, "شراء باقة", "Buy a pack"),
+            callback_data="addons"),
+         InlineKeyboardButton(
+             tr(lang, "الاشتراك والترقية", "Upgrade plan"),
+             callback_data="plans")],
+        [InlineKeyboardButton(
+            tr(lang, "إلغاء", "Cancel"),
+            callback_data="overflow_cancel")]])
+
+
+async def show_exhausted(update, context, lang: str = "",
+                         daily_left: bool = True):
+    """Balance finished (e.g. mid-week): exact reset time in the
+    user's timezone, what keeps working free, pack + upgrade."""
+    uid = update.effective_user.id
+    lang = lang or user_language(uid)
+    daily, monthly = _reset_labels(uid, lang)
+    await render(update, context, limit_overflow.exhausted_text(
+        lang, daily, monthly, daily_left=daily_left),
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton(
+                tr(lang, "شراء باقة", "Buy a pack"),
+                callback_data="addons"),
+             InlineKeyboardButton(
+                 tr(lang, "الاشتراك والترقية", "Upgrade plan"),
+                 callback_data="plans")],
+            [InlineKeyboardButton(
+                tr(lang, "الرجوع", "Back"), callback_data="home")]]))
+
+
+def queue_limit_overflow(uid: int, kind: str, payload: dict) -> dict:
+    doc = limit_overflow.queue_doc(
+        uid, kind, payload,
+        core.iso(datetime.now(timezone.utc)),
+        core.new_id("queue_"))
+    store.put("limit_queue", doc["id"], doc)
+    return doc
+
+
+# Parallel-overflow guard (Khaled's rule: audit every new feature
+# for holes).  Two simultaneous requests must not both pass the
+# same limit check: capacity/balance is reserved atomically under
+# a lock before execution and released after the posts are saved
+# or the charge is recorded.  Reservations are in-memory only; a
+# restart drops them together with the in-flight execution.
+_LIMIT_LOCK = asyncio.Lock()
+_RESERVED = {"ai": {}, "posts": {}}
+
+
+def _reserved(kind: str, uid: int) -> int:
+    return int(_RESERVED[kind].get(uid) or 0)
+
+
+async def _reserve(kind: str, uid: int, amount: int,
+                   available) -> bool:
+    """Atomically reserve amount if it fits available (None =
+    unlimited).  False when a parallel request took it first."""
+    if amount <= 0:
+        return True
+    async with _LIMIT_LOCK:
+        # Compute availability inside the lock: a value computed
+        # by the caller before the lock is stale under parallel
+        # requests and would let every racer through.
+        if callable(available):
+            available = available()
+        if available is not None and amount > available:
+            return False
+        _RESERVED[kind][uid] = _reserved(kind, uid) + amount
+        return True
+
+
+def _release(kind: str, uid: int, amount: int) -> None:
+    if amount > 0:
+        _RESERVED[kind][uid] = max(
+            0, _reserved(kind, uid) - amount)
+
+
+def posts_capacity_left(uid: int):
+    limit = plan_limit(uid, "posts")
+    if limit is None:
+        return None
+    return max(0, limit - pending_count(uid)
+               - _reserved("posts", uid))
+
 
 
 PLAN_COPY = {
@@ -5083,7 +5192,13 @@ FEATURE_CATEGORIES = [
      "8. إنذار صمت القناة\n"
      "تنبيه إذا وقف نشر قناتك مدة تحددها، مرة وحدة لكل فترة "
      "صمت، ويوقف بالكلام.\n"
-     "مثال: «نبهني إذا وقف النشر يوم»",
+     "مثال: «نبهني إذا وقف النشر يوم»\n\n"
+     "9. تجاوز الحد بدون ضياع شغلك\n"
+     "طلبت أكثر من حدك؟ البوت يعرض كم يقدر ينفذ الآن وكم "
+     "ينتظر، وتختار تنفيذ الممكن وحفظ الباقي قائمة انتظار "
+     "تنفذ عند التجدد أو باقة أو ترقية، أو إلغاء. ما ينخصم "
+     "عن ما لم ينفذ، ومجدولاتك تبقى تنشر.\n"
+     "مثال: أرسل 15 صورة وحدك 10",
      "1. Photo batches in one go\n"
      "Upload many photos; the bot spreads them daily or every few "
      "days, each with its caption.\n"
@@ -5116,7 +5231,14 @@ FEATURE_CATEGORIES = [
      "8. Channel silence alarm\n"
      "An alert if your channel stops publishing for a period "
      "you set, once per silence period, stopped by words.\n"
-     "Example: \"Alert me if publishing stops for a day\""),
+     "Example: \"Alert me if publishing stops for a day\"\n\n"
+     "9. Over your limit, work never lost\n"
+     "Asked for more than your limit? The bot shows how much "
+     "runs now and how much waits; you choose run-and-queue "
+     "(runs on renewal, a pack, or upgrade) or cancel. Nothing "
+     "charged for what did not run; scheduled posts keep "
+     "publishing.\n"
+     "Example: send 15 photos with a limit of 10"),
     ("content", "الكتابة والمحتوى", "Writing and content",
      "1. وصف من الصورة نفسها\n"
      "البوت يشوف الصورة ويكتب وصفًا مناسبًا وهاشتاقات.\n"
@@ -6806,49 +6928,320 @@ async def batch_confirm_screen(update: Update, context):
         reply_markup=InlineKeyboardMarkup(rows))
 
 
+def _batch_posts(uid, ch, items, start, interval,
+                 template_body="", template_id="",
+                 index_offset=0, total=None, batch_id=None):
+    """Build (not save) batch posts; shared by direct scheduling
+    and by limit-queue promotion."""
+    times = core.distribute_batch(len(items), start, interval)
+    batch_id = batch_id or core.new_id("batch_")
+    total = total or (index_offset + len(items))
+    posts = []
+    for i, (item, when) in enumerate(zip(items, times), start=1):
+        item = dict(item)
+        caption = item.pop("caption", "")
+        if template_body:
+            caption = core.render_template(template_body, {
+                "title": caption, "n": index_offset + i,
+                "total": total, "channel": ch.get("title", ""),
+                "date": when.strftime("%Y-%m-%d")})
+        posts.append(make_post(
+            ch, item, when, caption, template_id=template_id,
+            batch_id=batch_id, batch_index=index_offset + i,
+            batch_total=total, created_by=uid))
+        save_media_item(item, caption, uid)
+    return posts, times
+
+
 async def batch_create(update: Update, context, text: str = ""):
     data = context.user_data
     items, ch = data["batch_items"], data["channel"]
     interval = int(data.get("batch_interval") or 1)
     start = data.get("batch_start")
+    uid = update.effective_user.id
     if text:
         import re
         m = re.search(r"كل\s*(\d+)\s*(يوم|أيام|ايام)", text)
         if m:
             interval = int(m.group(1))
             text = text[:m.start()].strip()
-        start = core.parse_when(text or "بكرة 20:00", user_timezone(update.effective_user.id))
-    if await limit_hit(update, context, "posts", adding=len(items)):
+        start = core.parse_when(text or "بكرة 20:00", user_timezone(uid))
+    if start is None:
+        start = default_when(uid)
+    capacity = posts_capacity_left(uid)
+    if capacity is not None and len(items) > capacity:
+        # Over the scheduled-post limit (e.g. 15 photos, limit
+        # 10): no silent partial run, no lost work.  Show the
+        # split and let the user choose.
+        lang = user_language(uid)
+        context.user_data["overflow_pending"] = {
+            "kind": "batch", "items": [dict(i) for i in items],
+            "channel": ch, "interval": interval,
+            "start": core.iso(start),
+            "template": data.get("batch_template", ""),
+            "template_id": data.get("batch_template_id", "")}
+        await render(update, context, limit_overflow.overflow_text(
+            "posts", len(items), capacity, lang),
+            reply_markup=overflow_markup(lang, "overflow_batch"))
         return
     if not await schedule_rate_ok(update, context, adding=len(items)):
         return
-    if start is None:
-        start = default_when(update.effective_user.id)
-    times = core.distribute_batch(len(items), start, interval)
-    batch_id = core.new_id("batch_")
-    template_body = data.get("batch_template", "")
-    new_posts = []
-    for i, (item, when) in enumerate(zip(items, times), start=1):
-        caption = item.pop("caption", "")
-        if template_body:
-            caption = core.render_template(template_body, {
-                "title": caption, "n": i, "total": len(items),
-                "channel": ch.get("title", ""),
-                "date": when.strftime("%Y-%m-%d")})
-        post = make_post(ch, item, when, caption,
-                         template_id=data.get("batch_template_id", ""),
-                         batch_id=batch_id,
-                         batch_index=i, batch_total=len(items),
-                         created_by=update.effective_user.id)
-        new_posts.append(post)
-        save_media_item(item, caption, update.effective_user.id)
-    await store.aput_many("posts", new_posts)
+    if not await _reserve("posts", uid, len(items),
+                          lambda: posts_capacity_left(uid)):
+        # A parallel request took the capacity first: re-show
+        # the split instead of exceeding the limit.
+        await batch_create(update, context)
+        return
+    try:
+        new_posts, times = _batch_posts(
+            uid, ch, items, start, interval,
+            data.get("batch_template", ""),
+            data.get("batch_template_id", ""))
+        await store.aput_many("posts", new_posts)
+    finally:
+        _release("posts", uid, len(items))
     clear_state(context)
     await render(update, context,
         f"جدولت {len(items)} عنصر في {ch.get('title')}:\n"
-        f"الأول {core.format_dt(times[0], user_timezone(update.effective_user.id))}\n"
-        f"الأخير {core.format_dt(times[-1], user_timezone(update.effective_user.id))}",
-        reply_markup=main_menu_for(update.effective_user.id))
+        f"الأول {core.format_dt(times[0], user_timezone(uid))}\n"
+        f"الأخير {core.format_dt(times[-1], user_timezone(uid))}",
+        reply_markup=main_menu_for(uid))
+
+
+async def overflow_batch_confirm(update, context):
+    """Run what fits now, queue the rest; nothing is lost."""
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    pending = context.user_data.pop("overflow_pending", None)
+    if not pending or pending.get("kind") != "batch":
+        await render(update, context, tr(
+            lang, "ما فيه طلب انتظار عندك الحين.",
+            "No waiting request right now."),
+            reply_markup=main_menu_for(uid))
+        return
+    items, ch = pending["items"], pending["channel"]
+    capacity = posts_capacity_left(uid)
+    now_count, waiting = limit_overflow.split_amount(
+        len(items), len(items) if capacity is None else capacity)
+    start = core.parse_iso(pending["start"]) or default_when(uid)
+    interval = int(pending.get("interval") or 1)
+    if now_count and not await _reserve(
+            "posts", uid, now_count,
+            lambda: posts_capacity_left(uid)):
+        now_count, waiting = 0, len(items)
+    if now_count:
+        try:
+            posts, _ = _batch_posts(
+                uid, ch, items[:now_count], start, interval,
+                pending.get("template", ""),
+                pending.get("template_id", ""), total=len(items))
+            await store.aput_many("posts", posts)
+        finally:
+            _release("posts", uid, now_count)
+    if waiting:
+        queue_limit_overflow(uid, "batch", {
+            "items": items[now_count:], "channel": ch,
+            "interval": interval,
+            "start": core.iso(start + timedelta(
+                days=interval * now_count)),
+            "template": pending.get("template", ""),
+            "template_id": pending.get("template_id", ""),
+            "index_offset": now_count, "total": len(items)})
+    clear_state(context)
+    await render(update, context, tr(
+        lang,
+        f"جدولت {now_count} الآن في {ch.get('title')}، و{waiting} "
+        "في قائمة الانتظار تنجدول تلقائيًا عند توفر سعة "
+        "(تجدد أو نشر مجدول أو باقة أو ترقية). ما ضاع شيء.",
+        f"Scheduled {now_count} now in {ch.get('title')}; "
+        f"{waiting} are queued and will schedule automatically "
+        "when capacity frees up. Nothing was lost."),
+        reply_markup=main_menu_for(uid))
+
+
+async def promote_limit_queue(app) -> int:
+    """Scheduler tick: execute queued overflow work whose limit
+    now allows it (renewal, pack bought, upgrade, posts
+    published).  Returns how many queue entries advanced."""
+    advanced = 0
+    for doc in store.list("limit_queue"):
+        if doc.get("status") != "waiting":
+            continue
+        uid = int(doc.get("user_id") or 0)
+        payload = doc.get("payload") or {}
+        try:
+            if doc.get("kind") == "batch":
+                capacity = posts_capacity_left(uid)
+                items = payload.get("items") or []
+                if not items:
+                    store.delete("limit_queue", doc["id"])
+                    continue
+                now_count, waiting = limit_overflow.split_amount(
+                    len(items),
+                    len(items) if capacity is None else capacity)
+                if not now_count:
+                    continue
+                ch = store.get("channels",
+                               (payload.get("channel") or {}).get(
+                                   "id", ""))
+                if not ch or not jabal_actions.channel_can(
+                        bot_module(), ch, uid, "schedule"):
+                    # Channel gone or the user's rank was removed
+                    # while waiting: never schedule into it.
+                    store.delete("limit_queue", doc["id"])
+                    await app.bot.send_message(uid, tr(
+                        user_language(uid),
+                        "ألغيت دفعة الانتظار لأن القناة ما عادت "
+                        "موجودة أو صلاحيتك فيها تغيرت.",
+                        "Cancelled the queued batch: the channel "
+                        "is gone or your permission changed."))
+                    continue
+                start = core.parse_iso(payload.get("start")) or \
+                    datetime.now(timezone.utc)
+                if start < datetime.now(timezone.utc):
+                    start = datetime.now(timezone.utc) + timedelta(
+                        hours=1)
+                batch_key = (f"queue_{doc['id']}_"
+                             f"{int(payload.get('index_offset') or 0)}")
+                already = [x for x in store.list("posts")
+                           if x.get("batch_id") == batch_key]
+                if not already:
+                    if not await _reserve(
+                            "posts", uid, now_count,
+                            lambda: posts_capacity_left(uid)):
+                        continue
+                    try:
+                        posts, _ = _batch_posts(
+                            uid, ch, items[:now_count], start,
+                            int(payload.get("interval") or 1),
+                            payload.get("template", ""),
+                            payload.get("template_id", ""),
+                            index_offset=int(
+                                payload.get("index_offset") or 0),
+                            total=payload.get("total"),
+                            batch_id=batch_key)
+                        await store.aput_many("posts", posts)
+                    finally:
+                        _release("posts", uid, now_count)
+                advanced += 1
+                if waiting:
+                    payload["items"] = items[now_count:]
+                    payload["index_offset"] = int(
+                        payload.get("index_offset") or 0) + now_count
+                    payload["start"] = core.iso(start + timedelta(
+                        days=int(payload.get("interval") or 1)
+                        * now_count))
+                    doc["payload"] = payload
+                    store.put("limit_queue", doc["id"], doc)
+                else:
+                    store.delete("limit_queue", doc["id"])
+                await app.bot.send_message(uid, tr(
+                    user_language(uid),
+                    f"من قائمة الانتظار: جدولت {now_count} منشور "
+                    f"في {ch.get('title')}"
+                    + (f"، وباقي {waiting} ينتظر سعة." if waiting
+                       else "، وخلصت القائمة."),
+                    f"From your waiting queue: scheduled "
+                    f"{now_count} posts in {ch.get('title')}"
+                    + (f"; {waiting} still waiting." if waiting
+                       else "; queue finished.")))
+            elif doc.get("kind") == "request_draft":
+                remaining = ai_credits_remaining(uid)
+                cost = int(payload.get("cost") or 1)
+                if remaining is not None and cost > remaining:
+                    continue
+                if doc.get("notified_at"):
+                    continue
+                doc["notified_at"] = core.iso(
+                    datetime.now(timezone.utc))
+                store.put("limit_queue", doc["id"], doc)
+                advanced += 1
+                lang = payload.get("lang") or user_language(uid)
+                await app.bot.send_message(uid, tr(
+                    lang,
+                    "رصيدك تجدد أو زاد، ومسودتك المنتظرة جاهزة "
+                    "للاستئناف بدون ما تعيد كتابتها.",
+                    "Your balance renewed or grew; your queued "
+                    "draft is ready to resume."),
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton(
+                            tr(lang, "استئناف الطلب المنتظر",
+                               "Resume queued request"),
+                            callback_data=(
+                                "overflow_resume:" + doc["id"]))]]))
+            elif doc.get("kind") == "captions":
+                remaining = ai_credits_remaining(uid)
+                items = payload.get("items") or []
+                if not items:
+                    store.delete("limit_queue", doc["id"])
+                    continue
+                now_count, waiting = limit_overflow.split_amount(
+                    len(items),
+                    len(items) if remaining is None else remaining)
+                if not payload.get("done_captions") and (
+                        not now_count or not ai_assistant.api_key()):
+                    continue
+                lang = payload.get("lang") or user_language(uid)
+                if payload.get("done_captions"):
+                    # Charged and captioned in an earlier tick;
+                    # only the send failed.  Never re-caption or
+                    # re-charge.
+                    captions = payload["done_captions"]
+                    now_count = len(captions)
+                    waiting = len(items) - now_count
+                else:
+                    if not await _reserve(
+                            "ai", uid, now_count,
+                            lambda: ai_credits_remaining(uid)):
+                        continue
+                    try:
+                        images = []
+                        for item in items[:now_count]:
+                            tg_file = await app.bot.get_file(
+                                item["file_id"])
+                            data = await tg_file.download_as_bytearray()
+                            images.append(("image/jpeg", bytes(data)))
+                        captions = await asyncio.to_thread(
+                            ai_assistant.call_gemini_captions,
+                            images, lang)
+                    except Exception:
+                        _release("ai", uid, now_count)
+                        raise
+                    ai_record_request(uid, credits=now_count,
+                                      feature="batch_captions")
+                    _release("ai", uid, now_count)
+                    payload["done_captions"] = captions
+                    doc["payload"] = payload
+                    store.put("limit_queue", doc["id"], doc)
+                done = [dict(it, caption=cap) for it, cap in
+                        zip(items[:now_count], captions)]
+                lines = [tr(lang,
+                            "أوصاف من قائمة الانتظار جاهزة:",
+                            "Queued captions are ready:"), ""]
+                lines += [f"{i}. {d.get('caption') or ''}"
+                          for i, d in enumerate(done, start=1)]
+                if waiting:
+                    lines += ["", tr(
+                        lang,
+                        f"وباقي {waiting} صورة تنتظر تجدد الرصيد.",
+                        f"{waiting} photos still wait for "
+                        "balance renewal.")]
+                # Send before advancing the queue: if the send
+                # fails, done_captions stays saved and the next
+                # tick re-sends without re-charging.
+                await app.bot.send_message(
+                    uid, "\n".join(lines)[:3500])
+                advanced += 1
+                if waiting:
+                    payload["items"] = items[now_count:]
+                    payload.pop("done_captions", None)
+                    doc["payload"] = payload
+                    store.put("limit_queue", doc["id"], doc)
+                else:
+                    store.delete("limit_queue", doc["id"])
+        except Exception as exc:
+            print(f"[limit-queue] {doc.get('id')}: {exc}")
+    return advanced
 
 
 # ---------------------------------------------------------------- templates
@@ -7564,8 +7957,9 @@ def ai_credits_remaining(user_id: int):
         user_plan(user_id), unlimited=is_unlimited(user_id))
     if limit is None:
         return None
-    return (max(0, limit - ai_credits_used_month(user_id))
-            + user_addons(user_id)["ai_balance"])
+    return max(0, max(0, limit - ai_credits_used_month(user_id))
+               + user_addons(user_id)["ai_balance"]
+               - _reserved("ai", user_id))
 
 
 async def ai_gate(update, context, feature: str) -> bool:
@@ -7644,16 +8038,12 @@ async def ai_link_summary_received(update, context, request_text):
     limit = ai_assistant.daily_limit(user_plan(uid),
                                      unlimited=is_unlimited(uid))
     if limit is not None and ai_usage_today(uid) >= limit:
-        await show_ai(update, context, notice=tr(
-            lang,
-            f"وصلت حد طلبات المساعد اليوم ({limit}). يرجع بكرة.",
-            f"You reached today's assistant limit ({limit})."))
+        await show_exhausted(update, context, lang,
+                             daily_left=False)
         return
     remaining = ai_credits_remaining(uid)
     if remaining is not None and remaining < 1:
-        await show_ai(update, context, notice=tr(
-            lang, "خلص رصيد طلباتك الذكية هذا الشهر.",
-            "Your smart-request balance this month is used up."))
+        await show_exhausted(update, context, lang)
         return
     url = word_actions.find_link(request_text)
     try:
@@ -8295,23 +8685,12 @@ async def ai_request_received(update, context, text: str):
     limit = ai_assistant.daily_limit(user_plan(uid),
                                      unlimited=is_unlimited(uid))
     if limit is not None and ai_usage_today(uid) >= limit:
-        await show_ai(update, context, notice=tr(
-            lang,
-            f"وصلت حد طلبات المساعد اليوم ({limit}). "
-            "يرجع بكرة، أو رقّ خطتك لحد أعلى.",
-            f"You reached today's assistant limit ({limit}). "
-            "It resets tomorrow, or upgrade for a higher limit."))
+        await show_exhausted(update, context, lang,
+                             daily_left=False)
         return
     remaining = ai_credits_remaining(uid)
     if remaining is not None and remaining < 1:
-        await show_ai(update, context, notice=tr(
-            lang,
-            "خلص رصيد طلباتك الذكية هذا الشهر. رقّ خطتك لرصيد "
-            "أعلى، أو انتظر الشهر الجاي. تقدر تستخدم الأزرار "
-            "كالمعتاد.",
-            "Your smart-request balance for this month is used up. "
-            "Upgrade for a higher balance, or wait for next month. "
-            "Buttons keep working as usual."))
+        await show_exhausted(update, context, lang)
         return
     posts = ai_own_pending(uid)
     published = ai_own_published(uid)
@@ -8471,14 +8850,23 @@ async def ai_request_received(update, context, text: str):
             if plan["action"] in ai_assistant.GROWTH_ACTIONS
             else ai_assistant.bulk_plan_cost(plan))
     if remaining is not None and cost > remaining:
-        await show_ai(update, context, notice=tr(
-            lang,
-            f"هذا الطلب يحتاج {cost} من رصيدك والمتبقي "
-            f"{remaining}، فما نفذته ولا خصمت شيئًا. قلّل عدد "
-            "المنشورات أو رقّ خطتك.",
-            f"This needs {cost} credits and you have {remaining}, "
-            "so nothing ran and nothing was charged. Ask for "
-            "fewer posts or upgrade."))
+        # e.g. 25 smart requests, balance 20: show the split and
+        # let the user choose.  Nothing charged yet.
+        if remaining < 1:
+            await show_exhausted(update, context, lang)
+            return
+        _daily, monthly = _reset_labels(uid, lang)
+        context.user_data["overflow_pending"] = {
+            "kind": "plan", "plan": plan, "cost": cost,
+            "request_text": request_text, "lang": lang}
+        await render(update, context, limit_overflow.overflow_text(
+            "requests", cost, remaining, lang, monthly),
+            reply_markup=overflow_markup(lang, "overflow_plan"))
+        return
+    if cost and not await _reserve(
+            "ai", uid, cost, lambda: ai_credits_remaining(uid)):
+        # A parallel request took the balance first.
+        await show_exhausted(update, context, lang)
         return
     if plan.get("message"):
         plan["message"] = ai_assistant.scrub_secrets(plan["message"])
@@ -8486,14 +8874,17 @@ async def ai_request_received(update, context, text: str):
         # Clarifying costs no credit, but counts toward the daily
         # cap so clarify spam cannot burn Gemini calls for free
         # (attack simulation 2027-01-01).
+        _release("ai", uid, cost)
         ai_record_request(uid, credits=0, feature="clarify")
         await show_ai(update, context, notice=plan["message"])
         return
     if plan["action"] == "channel_stats":
+        _release("ai", uid, cost)
         await show_stats_by_words(update, context, request_text,
                                   plan.get("channel_name") or "")
         return
     ai_record_request(uid, credits=cost, feature=plan["action"])
+    _release("ai", uid, cost)
     if plan["action"] in ("analyze", "support", "comment_reply"):
         prefix = ""
         if plan["action"] == "comment_reply":
@@ -8587,6 +8978,116 @@ async def ai_request_received(update, context, text: str):
         await render(update, context, "\n".join(lines)[:3500],
                      reply_markup=InlineKeyboardMarkup(rows))
         return
+    await ai_plan_preview(update, context, plan, lang)
+
+
+async def overflow_plan_confirm(update, context):
+    """Partial smart request: run what the balance allows now
+    (posts-list plans truncate), queue the rest as a saved draft
+    that resumes on renewal/pack/upgrade.  Charges only the part
+    that runs now."""
+    uid = update.effective_user.id
+    pending = context.user_data.pop("overflow_pending", None)
+    if not pending or pending.get("kind") != "plan":
+        await show_ai(update, context)
+        return
+    plan, cost = pending["plan"], int(pending["cost"])
+    lang = pending.get("lang") or user_language(uid)
+    remaining = ai_credits_remaining(uid)
+    now_count, waiting = limit_overflow.split_amount(
+        cost, cost if remaining is None else remaining)
+    posts_list = plan.get("posts") or plan.get("items")
+    if isinstance(posts_list, list) and len(posts_list) == cost \
+            and now_count:
+        rest = dict(plan)
+        key = "posts" if plan.get("posts") else "items"
+        rest[key] = posts_list[now_count:]
+        queue_limit_overflow(uid, "request_draft", {
+            "plan": rest, "cost": waiting,
+            "request_text": pending.get("request_text", ""),
+            "lang": lang})
+        plan = dict(plan)
+        plan[key] = posts_list[:now_count]
+        if not await _reserve("ai", uid, now_count,
+                              lambda: ai_credits_remaining(uid)):
+            await show_exhausted(update, context, lang)
+            return
+        ai_record_request(uid, credits=now_count,
+                          feature=plan["action"])
+        _release("ai", uid, now_count)
+        await render(update, context, tr(
+            lang,
+            f"أنفذ {now_count} الآن وأخصم {now_count} فقط، "
+            f"و{waiting} محفوظة مسودة في قائمة الانتظار تستأنف "
+            "عند تجدد الرصيد أو شراء باقة أو ترقية.",
+            f"Running {now_count} now, charging {now_count} "
+            f"only; {waiting} saved as a queued draft that "
+            "resumes on renewal, a pack, or an upgrade."))
+        await ai_plan_preview(update, context, plan, lang)
+        return
+    # Indivisible request: queue the whole draft, charge nothing.
+    queue_limit_overflow(uid, "request_draft", {
+        "plan": plan, "cost": cost,
+        "request_text": pending.get("request_text", ""),
+        "lang": lang})
+    await render(update, context, tr(
+        lang,
+        f"طلبك يحتاج {cost} وما يتجزأ، فحفظته مسودة في قائمة "
+        "الانتظار بدون خصم، ويستأنف عند تجدد الرصيد أو شراء "
+        "باقة أو ترقية.",
+        f"Your request needs {cost} and cannot split, so it is "
+        "saved as a queued draft with no charge, resuming on "
+        "renewal, a pack, or an upgrade."),
+        reply_markup=main_menu_for(uid))
+
+
+async def overflow_resume(update, context, queue_id: str):
+    """Resume a queued draft after renewal/pack/upgrade."""
+    uid = update.effective_user.id
+    doc = store.get("limit_queue", queue_id)
+    if not doc or int(doc.get("user_id") or 0) != uid:
+        await show_ai(update, context)
+        return
+    payload = doc.get("payload") or {}
+    plan, cost = payload.get("plan") or {}, int(
+        payload.get("cost") or 1)
+    lang = payload.get("lang") or user_language(uid)
+    remaining = ai_credits_remaining(uid)
+    if remaining is not None and cost > remaining:
+        # Keep the draft queued (cancelling this screen must not
+        # lose it) and re-arm the renewal notification.
+        doc.pop("notified_at", None)
+        store.put("limit_queue", queue_id, doc)
+        _daily, monthly = _reset_labels(uid, lang)
+        await render(update, context, limit_overflow.overflow_text(
+            "requests", cost, remaining, lang, monthly),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(
+                    tr(lang, "شراء باقة", "Buy a pack"),
+                    callback_data="addons"),
+                 InlineKeyboardButton(
+                     tr(lang, "الاشتراك والترقية", "Upgrade plan"),
+                     callback_data="plans")],
+                [InlineKeyboardButton(
+                    tr(lang, "الرجوع", "Back"),
+                    callback_data="home")]]))
+        return
+    if not await _reserve("ai", uid, cost,
+                          lambda: ai_credits_remaining(uid)):
+        await show_exhausted(update, context, lang)
+        return
+    store.delete("limit_queue", queue_id)
+    ai_record_request(uid, credits=cost, feature=plan.get(
+        "action", "request"))
+    _release("ai", uid, cost)
+    await ai_plan_preview(update, context, plan, lang)
+
+
+async def ai_plan_preview(update, context, plan, lang):
+    """Confirm-preview for a validated assistant plan; shared by
+    the direct flow and by limit-overflow partial/queued plans."""
+    uid = update.effective_user.id
+    posts = ai_own_pending(uid)
     context.user_data["ai_plan"] = plan
     if plan["action"] == "quote_image":
         # Real preview: the designed image itself, with confirm.
@@ -9603,19 +10104,12 @@ async def ai_photo_received(update, context, content: dict,
     limit = ai_assistant.daily_limit(user_plan(uid),
                                      unlimited=is_unlimited(uid))
     if limit is not None and ai_usage_today(uid) >= limit:
-        await show_ai(update, context, notice=tr(
-            lang,
-            f"وصلت حد طلبات المساعد اليوم ({limit}). "
-            "يرجع بكرة، أو رقّ خطتك لحد أعلى.",
-            f"You reached today's assistant limit ({limit}). "
-            "It resets tomorrow, or upgrade for a higher limit."))
+        await show_exhausted(update, context, lang,
+                             daily_left=False)
         return
     remaining = ai_credits_remaining(uid)
     if remaining is not None and remaining < 1:
-        await show_ai(update, context, notice=tr(
-            lang, "خلص رصيد طلباتك الذكية هذا الشهر. رقّ خطتك "
-                  "لرصيد أعلى أو انتظر الشهر الجاي.",
-            "Your smart-request balance this month is used up."))
+        await show_exhausted(update, context, lang)
         return
     channels = ai_own_channels(uid)
     try:
@@ -9938,13 +10432,22 @@ async def ai_captions_generate(update, context):
         return
     remaining = ai_credits_remaining(uid)
     if remaining is not None and len(items) > remaining:
-        await show_ai(update, context, notice=tr(
-            lang,
-            f"الدفعة {len(items)} صورة وتحتاج {len(items)} من "
-            f"رصيدك والمتبقي {remaining}، فما نفذتها ولا خصمت "
-            "شيئًا. قلّل الصور أو رقّ خطتك.",
-            f"{len(items)} photos need {len(items)} credits, you "
-            f"have {remaining}. Nothing ran or was charged."))
+        # e.g. captions for 15 photos, balance 10: choice screen,
+        # no silent partial run and no charge for the waiting part.
+        if remaining < 1:
+            await show_exhausted(update, context, lang)
+            return
+        _daily, monthly = _reset_labels(uid, lang)
+        context.user_data["overflow_pending"] = {
+            "kind": "captions",
+            "items": [dict(i) for i in items], "lang": lang}
+        await render(update, context, limit_overflow.overflow_text(
+            "captions", len(items), remaining, lang, monthly),
+            reply_markup=overflow_markup(lang, "overflow_captions"))
+        return
+    if not await _reserve("ai", uid, len(items),
+                          lambda: ai_credits_remaining(uid)):
+        await ai_captions_generate(update, context)
         return
     try:
         images = [await _download_photo(context, it["file_id"])
@@ -9952,16 +10455,76 @@ async def ai_captions_generate(update, context):
         captions = await asyncio.to_thread(
             ai_assistant.call_gemini_captions, images, lang)
     except Exception:
+        _release("ai", uid, len(items))
         await show_ai(update, context, notice=tr(
             lang, "المساعد ما رد أو ما قدرت أقرأ صورة. ما خصمت "
                   "شيئًا، جرّب مرة ثانية.",
             "The assistant did not respond. Nothing was charged."))
         return
     ai_record_request(uid, credits=len(items), feature="batch_captions")
+    _release("ai", uid, len(items))
     for item, caption in zip(items, captions):
         item["caption"] = caption
     context.user_data.pop("state", None)
     await ai_captions_review(update, context)
+
+
+async def overflow_captions_confirm(update, context):
+    """Caption what the balance allows now; queue the rest.
+    Charges only the captioned photos."""
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    pending = context.user_data.pop("overflow_pending", None)
+    if not pending or pending.get("kind") != "captions":
+        await show_ai(update, context)
+        return
+    items = pending["items"]
+    remaining = ai_credits_remaining(uid)
+    now_count, waiting = limit_overflow.split_amount(
+        len(items), len(items) if remaining is None else remaining)
+    if waiting:
+        queue_limit_overflow(uid, "captions", {
+            "items": items[now_count:], "lang": lang})
+    if not now_count:
+        await show_exhausted(update, context, lang)
+        return
+    if not await _reserve("ai", uid, now_count,
+                          lambda: ai_credits_remaining(uid)):
+        queue_limit_overflow(uid, "captions", {
+            "items": items[:now_count], "lang": lang})
+        await show_exhausted(update, context, lang)
+        return
+    try:
+        images = [await _download_photo(context, it["file_id"])
+                  for it in items[:now_count]]
+        captions = await asyncio.to_thread(
+            ai_assistant.call_gemini_captions, images, lang)
+    except Exception:
+        _release("ai", uid, now_count)
+        # Nothing charged; the whole batch stays queued.
+        queue_limit_overflow(uid, "captions", {
+            "items": items[:now_count], "lang": lang})
+        await show_ai(update, context, notice=tr(
+            lang,
+            "المساعد ما رد، ما خصمت شيئًا وحفظت الصور في قائمة "
+            "الانتظار.",
+            "The assistant did not respond; nothing charged and "
+            "the photos are queued."))
+        return
+    ai_record_request(uid, credits=now_count,
+                      feature="batch_captions")
+    _release("ai", uid, now_count)
+    done = [dict(it, caption=cap)
+            for it, cap in zip(items[:now_count], captions)]
+    context.user_data["ai_cap_items"] = done
+    await ai_captions_review(update, context, notice=tr(
+        lang,
+        f"كتبت أوصاف {now_count} صورة وخصمت {now_count} فقط، "
+        f"و{waiting} صورة في قائمة الانتظار تنكتب أوصافها عند "
+        "تجدد الرصيد أو شراء باقة أو ترقية.",
+        f"Captioned {now_count} photos and charged {now_count} "
+        f"only; {waiting} are queued for balance renewal, a "
+        "pack, or an upgrade."))
 
 
 async def ai_captions_review(update, context, notice: str = ""):
@@ -13906,6 +14469,24 @@ async def _on_callback_inner(update: Update,
     elif data.startswith("ai_ch:"):
         await ai_schedule_content(update, context,
                                   data.split(":", 1)[1])
+    elif data == "overflow_batch":
+        await overflow_batch_confirm(update, context)
+    elif data == "overflow_captions":
+        await overflow_captions_confirm(update, context)
+    elif data == "overflow_plan":
+        await overflow_plan_confirm(update, context)
+    elif data.startswith("overflow_resume:"):
+        await overflow_resume(update, context,
+                              data.split(":", 1)[1])
+    elif data == "overflow_cancel":
+        context.user_data.pop("overflow_pending", None)
+        await render(update, context, tr(
+            user_language(uid),
+            "ألغيت الطلب، ما تنفذ شيء ولا انخصم شيء، "
+            "ومجدولاتك القائمة تبقى تنشر.",
+            "Cancelled; nothing ran, nothing was charged, and "
+            "your scheduled posts keep publishing."),
+            reply_markup=main_menu_for(uid))
     elif data == "ai_cancel":
         for key in ("ai_plan", "ai_photo_plan", "ai_photo_content",
                     "ai_cap_items", "ai_cap_channel", "state"):
@@ -15107,6 +15688,7 @@ async def scheduler_loop(app: Application):
             await word_actions.resume_expired_pauses(
                 bot_module(), app)
             await publish_due(app)
+            await promote_limit_queue(app)
             await word_actions.reminders_check(bot_module(), app)
             await milestone_actions.conditional_check(
                 bot_module(), app)
