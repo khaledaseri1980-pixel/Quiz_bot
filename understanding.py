@@ -36,19 +36,28 @@ SELECT_RULE = (
 
 
 def weekday(value, tz_name: str) -> str:
-    when = core.parse_iso(value) if isinstance(value, str) else value
+    when = core.parse_iso(value)
     return WEEKDAYS[when.astimezone(core.tz(tz_name)).weekday()] \
         if when else "-"
 
 
 def post_text(post: dict) -> str:
-    return " ".join(str(post.get("caption")
-                        or (post.get("content") or {}).get("text")
-                        or "").split())
+    if not isinstance(post, dict):
+        return ""
+    content = post.get("content")
+    text = post.get("caption") or (
+        content.get("text") if isinstance(content, dict) else content)
+    return " ".join(str(text or "").split())
 
 
 def _norm(text) -> str:
     return re.sub("[أإآ]", "ا", str(text or "").strip().lower())
+
+
+def _loose(text) -> str:
+    # «الأخبار» must match a channel titled «أخبار ...» and vice versa
+    return " ".join(w[2:] if w.startswith("ال") and len(w) > 3 else w
+                    for w in _norm(text).split())
 
 
 def expand_selection(action: dict, posts: list[dict],
@@ -57,6 +66,9 @@ def expand_selection(action: dict, posts: list[dict],
 
     Anything unknown or empty becomes a question: a filter is never
     silently widened."""
+    if not isinstance(action, dict):
+        return {"action": "clarify",
+                "message": "ما فهمت الطلب، وضّح أكثر. / Please clarify."}
     if action.get("action") == "compound":
         return {**action, "steps": [
             expand_selection(s, posts, tz_name)
@@ -72,12 +84,14 @@ def expand_selection(action: dict, posts: list[dict],
             or any(v in (None, "") for v in rule.values()):
         return ask
     skip = {p for p in action.get("except_positions") or []
-            if isinstance(p, int)}
+            if isinstance(p, int) and not isinstance(p, bool)}
     chosen = []
-    for position, post in enumerate(posts, start=1):
+    for position, post in enumerate(posts or [], start=1):
+        if not isinstance(post, dict):
+            continue
         if position in skip:
             continue
-        if "channel" in rule and _norm(rule["channel"]) not in _norm(
+        if "channel" in rule and _loose(rule["channel"]) not in _loose(
                 post.get("channel_title")):
             continue
         if "weekday" in rule:
@@ -85,10 +99,12 @@ def expand_selection(action: dict, posts: list[dict],
             if not when or str(when.astimezone(core.tz(tz_name))
                                .weekday()) != str(rule["weekday"]):
                 continue
-        if "type" in rule and (post.get("content") or {}).get(
-                "type", "text") != rule["type"]:
+        content = post.get("content")
+        if "type" in rule and (content.get("type", "text")
+                               if isinstance(content, dict)
+                               else "text") != rule["type"]:
             continue
-        if "keyword" in rule and _norm(rule["keyword"]) not in _norm(
+        if "keyword" in rule and _loose(rule["keyword"]) not in _loose(
                 post_text(post)):
             continue
         chosen.append(position)
@@ -108,6 +124,8 @@ def problem_with(action: dict, posts: list[dict], now: datetime,
     steps = action.get("steps") if action.get("action") == "compound" \
         else [action]
     for step in steps or []:
+        if not isinstance(step, dict):
+            return "a step is not an object"
         kind = step.get("action")
         numbers = []
         if kind in ("set_caption", "reschedule_post", "rewrite_post",
@@ -116,8 +134,8 @@ def problem_with(action: dict, posts: list[dict], now: datetime,
         elif kind == "delete_posts" and not step.get("all") \
                 and step.get("last_n") is None:
             numbers = step.get("positions") or [None]
-        if any(not isinstance(n, int) or not 1 <= n <= len(posts)
-               for n in numbers):
+        if any(not isinstance(n, int) or isinstance(n, bool)
+               or not 1 <= n <= len(posts or []) for n in numbers):
             return (f"{kind} used a position that is not in the list "
                     f"(there are {len(posts)} posts)")
         if kind == "reschedule_post" and step.get("new_time"):
@@ -151,25 +169,44 @@ def parse_alias(text: str):
         return None
     title, alias = [g for g in match.groups() if g is not None]
     title, alias = title.strip(" «»\"'"), alias.strip(" «»\"'.")
-    return (title, alias[:30]) if title and alias else None
+    return (title[:100], alias[:30]) if title and alias else None
 
 
 def apply_aliases(text: str, aliases: dict, titles: dict) -> str:
-    """Replace «قناة <alias>» only; the same word elsewhere stays."""
-    for alias, channel_id in list((aliases or {}).items())[:20]:
-        title = titles.get(channel_id)
-        if not title:
+    """Replace «قناة <alias>» only; the same word elsewhere stays.
+
+    One pass over the original text: a channel title that itself looks
+    like «قناة <another alias>» is never expanded again."""
+    if not isinstance(aliases, dict) or not isinstance(titles, dict):
+        return str(text or "")
+    pairs = []
+    for alias, channel_id in list(aliases.items())[:20]:
+        if not isinstance(alias, str) or not alias.strip():
             continue
-        text = re.sub(
-            r"((?:[وبل]|لل)?(?:قناة|القناة|channel)\s+)"
-            + re.escape(alias) + r"(?!\w)",
-            lambda m, t=title: m.group(1) + t, text, flags=re.I)
-    return text
+        try:
+            title = titles.get(channel_id)
+        except TypeError:
+            continue
+        if title:
+            pairs.append((alias.strip(), str(title)))
+    if not pairs:
+        return str(text or "")
+    pairs.sort(key=lambda p: -len(p[0]))
+    pattern = re.compile(
+        r"((?:[وبل]|لل)?(?:قناة|القناة|channel)\s+)("
+        + "|".join(re.escape(a) for a, _ in pairs) + r")(?!\w)", re.I)
+    by_alias = {a.lower(): t for a, t in pairs}
+    return pattern.sub(
+        lambda m: m.group(1) + by_alias[m.group(2).lower()],
+        str(text or ""))
 
 
 def is_harder(text: str) -> bool:
     """Extra shapes worth the stronger model when a slot is free."""
     low = _norm(text)
+    if any(w in low for w in ("مو كل", "مش كل", "لا كل", "ما كل",
+                              "not all", "never all")):
+        return False
     every = any(w in low for w in ("كل ", "جميع", "all ", "every"))
     condition = any(w in low for w in (
         "الا ", "ما عدا", "except", "اللي ", "قناة", "الجمعة", "السبت",
@@ -180,7 +217,10 @@ def is_harder(text: str) -> bool:
 def summary_line(plan: dict, posts: list[dict], tz_name: str,
                  en: bool = False) -> str:
     """One short sentence naming the posts about to be touched."""
-    by_id = {p["id"]: p for p in posts}
+    if not isinstance(plan, dict):
+        return ""
+    by_id = {p["id"]: p for p in posts or []
+             if isinstance(p, dict) and p.get("id")}
     verbs = {"delete_posts": ("تحذف", "delete"),
              "delete_matching": ("تحذف", "delete"),
              "reschedule_post": ("تغيّر موعد", "move"),
@@ -188,6 +228,8 @@ def summary_line(plan: dict, posts: list[dict], tz_name: str,
              "set_caption": ("تغيّر وصف", "edit")}
     parts = []
     for step in plan.get("steps") or [plan]:
+        if not isinstance(step, dict):
+            continue
         verb = verbs.get(step.get("action"))
         ids = [i for i in step.get("post_ids") or [] if i in by_id]
         if not verb or not ids:
