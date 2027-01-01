@@ -317,7 +317,7 @@ def test_entry_points_direct_button_on_start(tmp_path, monkeypatch):
     assert ("ai", "المساعد الذكي") in bot.BOT_COMMANDS["ar"]
     # Back from the assistant screen returns home.
     assert bot.ai_menu("ar").inline_keyboard[-1][0].callback_data == "home"
-    assert bot.BUILD_ID == "2027-01-01-template-buttons"
+    assert bot.BUILD_ID == "2027-01-01-dialect-simulation-fixes"
     assert bot.BUILD_ID in bot.dev_status_text()
 
 
@@ -517,6 +517,10 @@ def photo_context():
 def test_photo_publish_named_channel_preview_then_confirm(
         tmp_path, monkeypatch):
     fresh, _seen = setup_bot(tmp_path, monkeypatch, [])
+    fresh.put("subscriptions", str(UID), {
+        "id": str(UID), "user_id": UID, "plan": "basic",
+        "expires_at": core.iso(datetime.now(timezone.utc)
+                               + timedelta(days=20))})
     fresh.put("channels", "ch1", make_channel())
     fresh.put("channels", "ch2", make_channel("ch2", "لافزو"))
     monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
@@ -554,6 +558,10 @@ def test_photo_publish_named_channel_preview_then_confirm(
 def test_photo_publish_unknown_channel_and_ambiguous_time(
         tmp_path, monkeypatch):
     fresh, seen = setup_bot(tmp_path, monkeypatch, [])
+    fresh.put("subscriptions", str(UID), {
+        "id": str(UID), "user_id": UID, "plan": "basic",
+        "expires_at": core.iso(datetime.now(timezone.utc)
+                               + timedelta(days=20))})
     fresh.put("channels", "ch1", make_channel())
     monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
     monkeypatch.setattr(
@@ -585,6 +593,10 @@ def test_photo_publish_unknown_channel_and_ambiguous_time(
 
 def test_photo_publish_immediate(tmp_path, monkeypatch):
     fresh, _seen = setup_bot(tmp_path, monkeypatch, [])
+    fresh.put("subscriptions", str(UID), {
+        "id": str(UID), "user_id": UID, "plan": "basic",
+        "expires_at": core.iso(datetime.now(timezone.utc)
+                               + timedelta(days=20))})
     fresh.put("channels", "ch1", make_channel())
     monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
     monkeypatch.setattr(

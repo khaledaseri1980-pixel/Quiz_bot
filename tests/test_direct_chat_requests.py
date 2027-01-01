@@ -7,6 +7,7 @@ and ambiguous messages get option buttons instead of a guess.
 Gemini is mocked; no real key is used.
 """
 import asyncio
+from datetime import datetime, timedelta, timezone
 import os
 import sys
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ from types import SimpleNamespace
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import ai_assistant
 import bot
+import core
 import store as store_module
 
 UID = 950001
@@ -92,6 +94,10 @@ def test_direct_text_request_goes_to_assistant(tmp_path, monkeypatch):
 
 def test_direct_photo_with_publish_request(tmp_path, monkeypatch):
     fresh, seen = setup_bot(tmp_path, monkeypatch)
+    fresh.put("subscriptions", str(UID), {
+        "id": str(UID), "user_id": UID, "plan": "basic",
+        "expires_at": core.iso(datetime.now(timezone.utc)
+                               + timedelta(days=20))})
     fresh.put("channels", "ch1", {
         "id": "ch1", "title": "كهربيديا", "added_by": UID,
         "chat_id": -1001})
@@ -200,6 +206,10 @@ def test_khaled_typo_photo_caption_goes_to_assistant(
         tmp_path, monkeypatch):
     """«انشى ذي الصورة على قناة كهربيديا» with a photo (live case)."""
     fresh, seen = setup_bot(tmp_path, monkeypatch)
+    fresh.put("subscriptions", str(UID), {
+        "id": str(UID), "user_id": UID, "plan": "basic",
+        "expires_at": core.iso(datetime.now(timezone.utc)
+                               + timedelta(days=20))})
     fresh.put("channels", "ch1", {
         "id": "ch1", "title": "كهربيديا", "added_by": UID,
         "chat_id": -1001})
@@ -239,6 +249,10 @@ def test_photo_then_separate_text_request_attaches(
     """Photo first, request as the next message (Khaled's screenshot:
     the image and «انشى ذي الصورة...» were separate bubbles)."""
     fresh, seen = setup_bot(tmp_path, monkeypatch)
+    fresh.put("subscriptions", str(UID), {
+        "id": str(UID), "user_id": UID, "plan": "basic",
+        "expires_at": core.iso(datetime.now(timezone.utc)
+                               + timedelta(days=20))})
     fresh.put("channels", "ch1", {
         "id": "ch1", "title": "كهربيديا", "added_by": UID,
         "chat_id": -1001})

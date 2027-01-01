@@ -52,7 +52,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-template-buttons"
+BUILD_ID = "2027-01-01-dialect-simulation-fixes"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -6121,28 +6121,35 @@ def _post_label(update, p: dict) -> str:
 
 
 async def show_pending(update: Update, context, notice: str = ""):
+    lang = user_language(update.effective_user.id)
     posts = pending_posts(update.effective_user.id)
     rows = []
     if posts:
         rows.append([
-            InlineKeyboardButton("تحديد منشورات",
-                                 callback_data="pending_select"),
-            InlineKeyboardButton("نشر الكل الآن",
-                                 callback_data="pending_action:publish:all")])
+            InlineKeyboardButton(
+                tr(lang, "تحديد منشورات", "Select posts"),
+                callback_data="pending_select"),
+            InlineKeyboardButton(
+                tr(lang, "نشر الكل الآن", "Publish all now"),
+                callback_data="pending_action:publish:all")])
         rows.append([
             InlineKeyboardButton(
-                "تغيير موعد الكل",
+                tr(lang, "تغيير موعد الكل", "Reschedule all"),
                 callback_data="pending_action:reschedule:all"),
-            InlineKeyboardButton("إلغاء الكل",
-                                 callback_data="pending_action:cancel:all")])
+            InlineKeyboardButton(
+                tr(lang, "إلغاء الكل", "Cancel all"),
+                callback_data="pending_action:cancel:all")])
     for p in posts[:30]:
         rows.append([InlineKeyboardButton(
             _post_label(update, p), callback_data=f"post:{p['id']}")])
     if own_trash(update.effective_user.id):
         rows.append([InlineKeyboardButton(
-            "سلة المحذوفات", callback_data="trash")])
-    rows.append([InlineKeyboardButton("الرجوع", callback_data="home")])
-    text = f"المنشورات المجدولة ({len(posts)})"
+            tr(lang, "سلة المحذوفات", "Trash"),
+            callback_data="trash")])
+    rows.append([InlineKeyboardButton(
+        tr(lang, "الرجوع", "Back"), callback_data="home")])
+    text = tr(lang, f"المنشورات المجدولة ({len(posts)})",
+              f"Scheduled posts ({len(posts)})")
     if notice:
         text = notice + "\n\n" + text
     await render(update, context, text,
@@ -6440,8 +6447,7 @@ async def ai_gate(update, context, feature: str) -> bool:
     await render(update, context, tr(
         lang,
         f"هذي الميزة من الخطة {needed_name} وفوق.\n\n"
-        "رقّ خطتك من شاشة الاشتراك عشان تستخدمها، أو اشترِ باقة "
-        "إضافية لزيادة الرصيد.",
+        "رقّ خطتك من شاشة الاشتراك عشان تستخدمها.",
         f"This feature needs the {needed_name} plan or above.\n\n"
         "Upgrade from Subscription to use it."),
         reply_markup=InlineKeyboardMarkup([
@@ -7019,9 +7025,13 @@ async def ai_request_received(update, context, text: str):
             "so nothing ran and nothing was charged. Ask for "
             "fewer posts or upgrade."))
         return
+    if plan["action"] == "clarify":
+        # Asking the user to clarify is not a delivered result:
+        # no credit is charged for it.
+        await show_ai(update, context, notice=plan["message"])
+        return
     ai_record_request(uid, credits=cost, feature=plan["action"])
-    if plan["action"] in ("clarify", "analyze", "support",
-                          "comment_reply"):
+    if plan["action"] in ("analyze", "support", "comment_reply"):
         prefix = ""
         if plan["action"] == "comment_reply":
             prefix = tr(lang,
@@ -7112,7 +7122,8 @@ async def ai_request_received(update, context, text: str):
         lines += [f"- {it['text'][:140]}" for it in plan["items"]]
         summary = "\n".join(lines)
     elif plan["action"] in ai_assistant.CONTENT_ACTIONS:
-        summary = ai_assistant.summarize_content(plan, lang)
+        summary = ai_assistant.summarize_content(
+            plan, lang, user_timezone(uid))
     else:
         summary = ai_assistant.summarize(
             plan, posts, user_timezone(uid), lang)
@@ -7162,7 +7173,8 @@ async def ai_republish_preview(update, context, plan):
     body = (
         tr(lang, "معاينة قبل التنفيذ\n\n",
            "Preview before executing\n\n")
-        + ai_assistant.summarize_content(plan, lang)
+        + ai_assistant.summarize_content(plan, lang,
+                                        user_timezone(uid))
         + tr(lang, "\n\nالقناة: ", "\n\nChannel: ")
         + f"{source.get('channel_title')}"
         + tr(lang,
@@ -7547,6 +7559,18 @@ async def ai_photo_received(update, context, content: dict,
             "Refused. The assistant publishes only to your own "
             "channels."))
         return
+    if not await ai_gate(update, context, "photo_publish"):
+        return
+    limit = ai_assistant.daily_limit(user_plan(uid),
+                                     unlimited=is_unlimited(uid))
+    if limit is not None and ai_usage_today(uid) >= limit:
+        await show_ai(update, context, notice=tr(
+            lang,
+            f"وصلت حد طلبات المساعد اليوم ({limit}). "
+            "يرجع بكرة، أو رقّ خطتك لحد أعلى.",
+            f"You reached today's assistant limit ({limit}). "
+            "It resets tomorrow, or upgrade for a higher limit."))
+        return
     remaining = ai_credits_remaining(uid)
     if remaining is not None and remaining < 1:
         await show_ai(update, context, notice=tr(
@@ -7569,8 +7593,8 @@ async def ai_photo_received(update, context, content: dict,
             "Could not read the photo or the assistant did not "
             "respond. Nothing was charged; try again."))
         return
-    ai_record_request(uid, credits=1, feature="photo_publish")
     if result.get("clarify"):
+        # Clarifying question only: no credit charged.
         context.user_data.update({"state": "ai_photo_text",
                                   "ai_photo_content": content})
         await render(update, context, tr(
@@ -7580,6 +7604,7 @@ async def ai_photo_received(update, context, content: dict,
             + "\n\nWrite the clarification; I kept the photo."),
             reply_markup=back_markup("ai"))
         return
+    ai_record_request(uid, credits=1, feature="photo_publish")
     plan = {"content": content, "caption": result["caption"],
             "new_time": result["new_time"],
             "immediate": result["immediate"]}

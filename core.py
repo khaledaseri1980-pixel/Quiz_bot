@@ -403,13 +403,16 @@ def validate_backup(payload) -> dict:
     return clean
 
 
-def format_dt(value, tz_name: str = DEFAULT_TZ) -> str:
+def format_dt(value, tz_name: str = DEFAULT_TZ, lang: str = "ar") -> str:
     dt = parse_iso(value) if not isinstance(value, datetime) else value
     if dt is None:
         return "-"
     local = dt.astimezone(tz(tz_name))
     hour = local.hour % 12 or 12
-    suffix = "صباحًا" if local.hour < 12 else "مساءً"
+    if str(lang or "").lower().startswith("en"):
+        suffix = "am" if local.hour < 12 else "pm"
+    else:
+        suffix = "صباحًا" if local.hour < 12 else "مساءً"
     return (f"{local:%Y-%m-%d} {hour}:{local.minute:02d} {suffix}")
 
 

@@ -81,6 +81,13 @@ class JsonStore:
             self._save()
         return len(docs)
 
+    async def aput_many(self, collection: str, docs: list[dict]):
+        return await asyncio.to_thread(self.put_many, collection, docs)
+
+    async def adelete_many(self, collection: str, doc_ids: list):
+        return await asyncio.to_thread(
+            self.delete_many, collection, doc_ids)
+
     def delete_many(self, collection: str, doc_ids: list) -> int:
         with self._lock:
             self.versions[collection] = self.versions.get(collection, 0) + 1
@@ -123,6 +130,13 @@ class FirestoreStore:
                     batch.set(col.document(str(doc_id)), doc)
             batch.commit()
         return len(docs)
+
+    async def aput_many(self, collection: str, docs: list[dict]):
+        return await asyncio.to_thread(self.put_many, collection, docs)
+
+    async def adelete_many(self, collection: str, doc_ids: list):
+        return await asyncio.to_thread(
+            self.delete_many, collection, doc_ids)
 
     def delete_many(self, collection: str, doc_ids: list) -> int:
         col = self.db.collection(collection)

@@ -178,7 +178,10 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
     published_listing = "\n".join(pub_lines) or "(none)"
     return (
         "You convert a Telegram channel-automation user's free-text "
-        "request (Arabic or English) into exactly one JSON action.\n"
+        "request (Arabic in any dialect, or English, possibly with "
+        "spelling mistakes) into exactly one JSON action. Understand "
+        "dialect words and typos from context; write any message or "
+        "caption in the user's language.\n"
         f"Current time: {now.isoformat()} in time zone {tz_name}.\n"
         "The user's pending scheduled posts, numbered by position:\n"
         f"{listing}\n\n"
@@ -419,7 +422,7 @@ def summarize(plan: dict, posts: list[dict], tz_name: str,
     def label(post_id: str) -> str:
         p = by_id.get(post_id, {})
         kind = (p.get("content") or {}).get("type", "text")
-        return (f"{core.format_dt(p.get('scheduled_at'), tz_name)}"
+        return (f"{core.format_dt(p.get('scheduled_at'), tz_name, lang)}"
                 f" • {p.get('channel_title') or '-'} • {kind}")
 
     kind = plan["action"]
@@ -444,21 +447,22 @@ def summarize(plan: dict, posts: list[dict], tz_name: str,
         if en:
             return (f"Move post {plan['position']} "
                     f"({label(post['id'])})\n\n"
-                    f"To: {core.format_dt(plan['new_time'], tz_name)}")
+                    f"To: {core.format_dt(plan['new_time'], tz_name, lang)}")
         return (f"نقل المنشور رقم {plan['position']} "
                 f"({label(post['id'])})\n\n"
-                f"إلى: {core.format_dt(plan['new_time'], tz_name)}")
+                f"إلى: {core.format_dt(plan['new_time'], tz_name, lang)}")
     if kind == "reschedule_batch":
-        first = core.format_dt(plan["new_times"][0], tz_name)
-        last = core.format_dt(plan["new_times"][-1], tz_name)
+        first = core.format_dt(plan["new_times"][0], tz_name, lang)
+        last = core.format_dt(plan["new_times"][-1], tz_name, lang)
+        clock = _clock_text(plan["time_of_day"], lang)
         if en:
             return (f"Re-space {len(plan['post_ids'])} posts: one "
                     f"every {plan['interval_days']} day(s) at "
-                    f"{plan['time_of_day']}.\n\nFirst: {first}\n"
+                    f"{clock}.\n\nFirst: {first}\n"
                     f"Last: {last}")
         return (f"إعادة توزيع {len(plan['post_ids'])} منشور: منشور "
                 f"كل {plan['interval_days']} يوم الساعة "
-                f"{plan['time_of_day']}.\n\nالأول: {first}\n"
+                f"{clock}.\n\nالأول: {first}\n"
                 f"الأخير: {last}")
     if kind == "delete_posts":
         lines = "\n".join(f"- {label(pid)}" for pid in plan["post_ids"])
@@ -575,7 +579,22 @@ def validate_content_action(action: dict, posts: list[dict],
     return None
 
 
-def summarize_content(plan: dict, lang: str = "ar") -> str:
+def _clock_text(time_of_day: str, lang: str = "ar") -> str:
+    """'20:00' -> '8:00 مساءً' / '8:00 pm' for summaries."""
+    try:
+        hour, minute = core.parse_time_of_day(time_of_day)
+    except Exception:
+        return str(time_of_day)
+    shown = hour % 12 or 12
+    if str(lang or "").lower().startswith("en"):
+        suffix = "am" if hour < 12 else "pm"
+    else:
+        suffix = "صباحًا" if hour < 12 else "مساءً"
+    return f"{shown}:{minute:02d} {suffix}"
+
+
+def summarize_content(plan: dict, lang: str = "ar",
+                      tz_name: str = "Asia/Riyadh") -> str:
     en = lang == "en"
     kind = plan["action"]
     if kind == "create_post":
@@ -583,11 +602,20 @@ def summarize_content(plan: dict, lang: str = "ar") -> str:
         head = "Create and schedule this post:" if en \
             else "إنشاء وجدولة هذا المنشور:"
         tail = ("\n\nTime: " if en else "\n\nالوقت: ") + (
-            core.format_dt(when, "Asia/Riyadh") if when
+            core.format_dt(when, tz_name, lang) if when
             else ("you pick it next" if en else "تختاره بعد التأكيد"))
         return head + "\n\n" + plan["text"] + tail
     if kind == "create_posts":
-        lines = [f"{i}. (+{p['day_offset']}d {p['time']}) "
+        def _day(offset):
+            if en:
+                return ("today" if offset == 0 else
+                        "tomorrow" if offset == 1 else
+                        f"in {offset} days")
+            return ("اليوم" if offset == 0 else
+                    "بكرة" if offset == 1 else
+                    f"بعد {offset} أيام")
+        lines = [f"{i}. ({_day(p['day_offset'])} "
+                 f"{_clock_text(p['time'], lang)}) "
                  f"{p['text'][:120]}"
                  for i, p in enumerate(plan["posts"], start=1)]
         head = (f"Create and schedule {len(lines)} posts:"
@@ -612,8 +640,13 @@ def summarize_content(plan: dict, lang: str = "ar") -> str:
     if kind == "recycle_post":
         head = "Republish an old post in new wording:" if en \
             else "إعادة نشر منشور قديم بصياغة جديدة:"
+        offset = plan["day_offset"]
+        day = (("today" if offset == 0 else "tomorrow" if offset == 1
+                else f"in {offset} days") if en else
+               ("اليوم" if offset == 0 else "بكرة" if offset == 1
+                else f"بعد {offset} أيام"))
         return (head + "\n\n" + plan["text"]
-                + f"\n\n(+{plan['day_offset']}d {plan['time']})")
+                + f"\n\n({day} {_clock_text(plan['time'], lang)})")
     return plan.get("message", "")
 
 
