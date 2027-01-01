@@ -92,7 +92,7 @@ def test_clarify_charges_no_credit(tmp_path, monkeypatch):
         make_update(), ctx, "عدّل ذاك المنشور"))
     assert "تقصد أي منشور؟" in seen[-1][0]
     assert bot.ai_credits_used_month(UID) == 0
-    assert bot.ai_usage_today(UID) == 0
+    assert bot.ai_usage_today(UID) == 1  # clarify counts daily, no credit
 
 
 def test_photo_clarify_charges_no_credit(tmp_path, monkeypatch):

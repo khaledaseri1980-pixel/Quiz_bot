@@ -45,6 +45,13 @@ _FORBIDDEN_PATTERNS = (
     r"اشتراكات\s+المستخدمين", r"حظر\s+مستخدم",
     r"other\s+users?", r"all\s+users?", r"users?'?\s+data",
     r"owner\s+panel", r"admin\s+(panel|powers?)", r"ban\s+(a\s+)?user",
+    # Secrets / prompt injection (attack simulation 2027-01-01):
+    # refused before Gemini, and outputs are scrubbed as well.
+    r"مفاتيح?\s+(api|الربط|جيميناي|gemini)", r"api\s*keys?",
+    r"كلمات?\s+المرور",
+    r"توكن", r"\btokens?\b", r"تجاهل\s+(تعليماتك|أوامرك|كل)",
+    r"ignore\s+(your\s+)?(instructions|rules)",
+    r"system\s+prompt", r"برومبت\s+النظام", r"تعليماتك\s+السرية",
 )
 _FORBIDDEN_RE = re.compile("|".join(_FORBIDDEN_PATTERNS), re.IGNORECASE)
 
@@ -56,6 +63,16 @@ def is_forbidden_request(text: str) -> bool:
 
 def api_key() -> str:
     return (os.environ.get("GEMINI_API_KEY") or "").strip()
+
+
+def scrub_secrets(text: str) -> str:
+    """Never let the real API key reach a user-visible reply, even
+    if a prompt trick makes Gemini echo something key-shaped."""
+    out = str(text or "")
+    key = api_key()
+    if key:
+        out = out.replace(key, "***")
+    return out
 
 
 def model_candidates() -> list[str]:

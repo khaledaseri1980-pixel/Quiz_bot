@@ -52,7 +52,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-reply-language-clean-replies"
+BUILD_ID = "2027-01-01-attack-simulation-fixes"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -3010,6 +3010,17 @@ async def show_discount_enter(update, context, plan_key: str):
 
 async def discount_code_received(update, context, text: str):
     uid = update.effective_user.id
+    # Brute-force guard (attack simulation 2027-01-01): this state
+    # is handled before the general anti-spam check, so cap code
+    # guesses directly -- 5 attempts per 10 minutes per user.
+    if not is_unlimited(uid) and not RATE_LIMITER.allow(
+            f"discount:{uid}", 5, window_seconds=600):
+        await render(update, context,
+                     "محاولات كثيرة لأكواد الخصم. انتظر عشر دقائق "
+                     "ثم حاول مرة ثانية.",
+                     reply_markup=back_markup("plans"),
+                     fresh=True)
+        return
     plan_key = context.user_data.get("discount_plan") or "pro"
     context.user_data.pop("state", None)
     username = getattr(update.effective_user, "username", "") or ""
@@ -7056,9 +7067,13 @@ async def ai_request_received(update, context, text: str):
             "so nothing ran and nothing was charged. Ask for "
             "fewer posts or upgrade."))
         return
+    if plan.get("message"):
+        plan["message"] = ai_assistant.scrub_secrets(plan["message"])
     if plan["action"] == "clarify":
-        # Asking the user to clarify is not a delivered result:
-        # no credit is charged for it.
+        # Clarifying costs no credit, but counts toward the daily
+        # cap so clarify spam cannot burn Gemini calls for free
+        # (attack simulation 2027-01-01).
+        ai_record_request(uid, credits=0, feature="clarify")
         await show_ai(update, context, notice=plan["message"])
         return
     ai_record_request(uid, credits=cost, feature=plan["action"])
@@ -7631,7 +7646,10 @@ async def ai_photo_received(update, context, content: dict,
             "respond. Nothing was charged; try again."))
         return
     if result.get("clarify"):
-        # Clarifying question only: no credit charged.
+        # Clarifying: no credit, but counts toward the daily cap.
+        ai_record_request(uid, credits=0, feature="clarify")
+        result["clarify"] = ai_assistant.scrub_secrets(
+            result["clarify"])
         context.user_data.update({"state": "ai_photo_text",
                                   "ai_photo_content": content})
         await render(update, context, tr(
