@@ -24,10 +24,12 @@ def test_forced_markup_and_paid_exemption_copy():
     assert all(core.strip_emojis(x) == x for x in labs)
     assert "يعفيك من الاشتراك الإجباري" in core.PAID_EXEMPTION_NOTE
     for plan in ("basic", "pro", "teams"):
-        assert any("إعفاء من الاشتراك الإجباري" in b
-                   for b in bot.PLAN_COPY[plan]["benefits"])
-    assert any("EnglishIdiomDaily" in b
-               for b in bot.PLAN_COPY["free"]["benefits"])
+        assert any("إعفاء من الاشتراك الإجباري" in item
+                   for _h, items in bot.PLAN_COPY[plan]["sections"]
+                   for item in items)
+    assert any("EnglishIdiomDaily" in item
+               for _h, items in bot.PLAN_COPY["free"]["sections"]
+               for item in items)
 
 def test_help_contains_help_and_explanation():
     labs = labels(bot.help_menu())

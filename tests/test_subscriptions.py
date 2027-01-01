@@ -110,14 +110,17 @@ def test_plans_screen_comparison_current_and_neat_buttons(monkeypatch):
                    "التفعيل مباشرة بعد الدفع"):
         assert needle in text
     assert [[b.text for b in row] for row in markup.inline_keyboard] == [
-        ["الأساسية - 150 نجمة", "الاحترافية - 400 نجمة"],
-        ["الفرق - 1000 نجمة", "خطتي الحالية"],
+        ["مزايا المجانية", "الأساسية - 150 نجمة"],
+        ["الاحترافية - 400 نجمة", "الفرق - 1000 نجمة"],
+        ["خطتي الحالية"],
         ["الباقات الإضافية", "رابط دعوتي"],
         ["الرجوع"],
     ]
     assert _callbacks(markup) == [
-        "plan_detail:basic", "plan_detail:pro", "plan_detail:teams",
-        "plan_detail:current", "addons", "invite:plans", "home"]
+        "plan_detail:free", "plan_detail:basic", "plan_detail:pro",
+        "plan_detail:teams", "plan_detail:current", "addons",
+        "invite:plans", "home"]
+    assert "الأكثر اختيارًا" not in text
     assert _no_emoji(markup)
 
 
@@ -188,3 +191,25 @@ def test_owner_and_admin_all_features_unlimited(monkeypatch):
     assert "أدمن - كل الميزات بدون حدود" in text
     assert not any(c.startswith("plan_buy:") for c in _callbacks(markup))
     assert _no_emoji(markup)
+
+
+def test_each_plan_detail_lists_benefits_in_sections(monkeypatch):
+    seen = _capture(monkeypatch)
+    monkeypatch.setattr(bot, "user_role", lambda uid: None)
+    monkeypatch.setattr(bot, "subscription", lambda uid: None)
+    expected = {
+        "free": ("الحدود", "قناة وحدة", "الاشتراك في"),
+        "basic": ("الحدود", "3 قنوات", "كل مزايا المجانية"),
+        "pro": ("الحدود", "10 قنوات", "إحصائيات القناة جداول"),
+        "teams": ("الحدود", "25 قناة", "كل مزايا الاحترافية"),
+    }
+    for key, needles in expected.items():
+        asyncio.run(bot.show_plan_detail(
+            _update(), SimpleNamespace(user_data={}), key))
+        text, markup = seen[-1]
+        assert "مزايا الخطة بالتفصيل:" in text
+        for needle in needles:
+            assert needle in text
+        assert "الأكثر اختيارًا" not in text
+        assert len(text) < 4096
+        assert "plans" in _callbacks(markup)

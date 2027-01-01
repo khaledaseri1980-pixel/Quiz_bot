@@ -57,7 +57,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-day-simulation-fixes"
+BUILD_ID = "2027-01-01-plan-benefits-detail"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -1053,40 +1053,86 @@ async def limit_hit(update, context, kind: str, adding: int = 1) -> bool:
 PLAN_COPY = {
     "free": {
         "audience": "مناسبة لتجربة البوت وبدء جدولة قناة وحدة.",
-        "benefits": ["قناة وحدة", "10 منشورات مجدولة",
-                     "جدولة أساسية ودفعة صور وسلة محذوفات",
-                     "10 طلبات ذكية بالشهر لإدارة منشوراتك بالكلام",
-                     "الخطة المجانية تتطلب الاشتراك في قناتي "
-                     "@EnglishIdiomDaily و@Kahrabidia، وقد تظهر فيها إعلانات"],
+        "sections": [
+            ("الحدود", ["قناة وحدة", "10 منشورات مجدولة",
+                         "10 طلبات بالكلام بالشهر"]),
+            ("النشر والجدولة", ["جدولة نصوص وصور وفيديو وملفات",
+                                  "دفعة صور أو وسائط توزع على الأيام",
+                                  "تكرار يومي أو كل كم يوم أو أسبوعي",
+                                  "زر رابط واحد تحت المنشور",
+                                  "قالب وصف واحد يبنى بالأزرار"]),
+            ("الإدارة بالكلام", ["عرض المجدول وتعديل وصفه وتقديمه وتأخيره وحذفه",
+                                   "بحث في المجدول وتعديله بمرونة",
+                                   "تثبيت آخر منشور وفك تثبيته",
+                                   "إيقاف النشر مؤقتًا واستئنافه",
+                                   "تذكير شخصي وتنبيهات تختارها",
+                                   "مراجعة المنشورات المجدولة وكشف أخطائها",
+                                   "مقارنة قنواتك وتصنيف مكتبة الوسائط"]),
+            ("أدوات", ["سلة محذوفات 7 أيام", "مكتبة وسائط",
+                        "سجل نشر", "رابط دعوة يكسبك طلبات مجانية"]),
+            ("ملاحظة", ["تتطلب الاشتراك في @EnglishIdiomDaily و@Kahrabidia",
+                         "قد تظهر فيها إعلانات"]),
+        ],
     },
     "basic": {
-        "audience": "مناسبة لصاحب قناة ينشر بانتظام ويبغى مساحة أكبر "
-                    "بدون تعقيد.",
-        "benefits": ["3 قنوات", "100 منشور مجدول",
-                     "مساعد ذكي: إدارة وجدولة بالكلام ووصف صور",
-                     "300 طلب ذكي بالشهر",
-                     "سلة محذوفات وتنبيه قبل النشر وتنبيه فشل فوري مع إعادة محاولة",
-                     "لين 4 أزرار روابط وقوالب متعددة وتكرار متقدم ونسخ منشور",
-                     "إعفاء من الاشتراك الإجباري في القنوات ومن الإعلانات"],
+        "audience": "مناسبة لصاحب قناة ينشر بانتظام ويبغى مساحة أكبر وقدرة كتابة ونشر بالكلام.",
+        "sections": [
+            ("الحدود", ["3 قنوات", "100 منشور مجدول",
+                         "300 طلب بالكلام بالشهر"]),
+            ("كل مزايا المجانية، وزيادة", ["إعفاء من الاشتراك الإجباري ومن الإعلانات",
+                                             "لين 4 أزرار روابط تحت المنشور",
+                                             "لين 20 قالب وصف",
+                                             "تنبيه فشل فوري مع زر إعادة محاولة",
+                                             "تنبيه قبل نشر المنشور المهم"]),
+            ("الكتابة والنشر بالكلام", ["كتابة منشور ووصف صورة من الصورة نفسها",
+                                          "نشر صورة في قناة أو عدة قنوات أو كل قنواتك، بوصف مختلف لكل قناة",
+                                          "إعادة صياغة واختصار وترجمة آخر منشور",
+                                          "تعديل وصف منشور بعد نشره وحذفه من عدة قنوات",
+                                          "استطلاع رأي ومسابقة للمتابعين",
+                                          "اقتباس كصورة مصممة بألوان قناتك",
+                                          "ملخص رابط جاهز للنشر"]),
+            ("الإدارة والأتمتة", ["تحليل أداء قناتك ونصيحة نشر",
+                                   "تكرار أسبوعي وتعديل جماعي لأوقات يوم كامل",
+                                   "نشر مشروط بعدد المشتركين واحتفال تلقائي عند كل عتبة",
+                                   "وضع إجازة بمحتوى خفيف",
+                                   "إعلان موحد لكل قنواتك ونسخ إعدادات قناة لقناة",
+                                   "اقتراح وش تنشر اليوم",
+                                   "منشور ترحيب ووصف بأسلوبك وصياغة مختلفة كل يوم"]),
+        ],
     },
     "pro": {
-        "audience": "مناسبة للي يدير قنوات نشطة وينشر محتوى كثير "
-                    "ويريد يجهزه دفعة وحدة ويرتاح.",
-        "benefits": ["10 قنوات", "1000 منشور مجدول",
-                     "كل مزايا المساعد: خطة محتوى وترجمة قناة وأفكار "
-                     "مواضيع ورد على تعليقات وإعادة تدوير",
-                     "1500 طلب ذكي بالشهر",
-                     "إعادة نشر من رابط ومنشورات موسمية وأفضل وقت "
-                     "للنشر وإحصائيات قناة ونسخ جدولة وسلة محذوفات",
-                     "إعفاء من الاشتراك الإجباري في القنوات ومن الإعلانات"],
+        "audience": "مناسبة للي يدير قنوات نشطة وينشر محتوى كثير ويبغى إحصائيات وخطط محتوى كاملة.",
+        "sections": [
+            ("الحدود", ["10 قنوات", "1000 منشور مجدول",
+                         "1500 طلب بالكلام بالشهر"]),
+            ("كل مزايا الأساسية، وزيادة", ["إعفاء من الاشتراك الإجباري ومن الإعلانات",
+                                             "إحصائيات القناة جداول ورسوم بيانية: مشتركون ونمو وتفاعلات وتعليقات مرصودة",
+                                             "مراجعة أسعار إعلانات قناتك وملف تعريف جاهز للمعلنين",
+                                             "أفضل وقت للنشر من بيانات قناتك"]),
+            ("المحتوى الكامل", ["خطة محتوى أسبوع أو شهر كامل تتجدول دفعة وحدة",
+                                  "سلسلة منشورات مرقمة ومحتوى موسمي جاهز يتخصص لقناتك",
+                                  "أفكار مواضيع جديدة لقناتك",
+                                  "إعادة تدوير منشوراتك القديمة بصياغة جديدة",
+                                  "رد مقترح على تعليق ونشره بعد تأكيدك"]),
+            ("القنوات المتعددة", ["ترجمة قناة كاملة أو كل المجدول للغة ثانية",
+                                     "نسخ جدولة قناة لقناة ثانية مع إزاحة زمنية",
+                                     "هاشتاقات مناسبة لكل المنشورات المجدولة دفعة وحدة",
+                                     "إعادة نشر من رابط تلجرام في قناتك"]),
+        ],
     },
     "teams": {
-        "audience": "مناسبة للفرق ومديري القنوات اللي عندهم محتوى "
-                    "وقنوات كثيرة.",
-        "benefits": ["25 قناة", "5000 منشور مجدول",
-                     "5000 طلب ذكي بالشهر وكل المزايا",
-                     "أولوية دعم وسلة محذوفات وإحصائيات قناة",
-                     "إعفاء من الاشتراك الإجباري في القنوات ومن الإعلانات"],
+        "audience": "مناسبة للفرق ومديري القنوات اللي عندهم قنوات ومحتوى كثير.",
+        "sections": [
+            ("الحدود", ["25 قناة", "5000 منشور مجدول",
+                         "5000 طلب بالكلام بالشهر"]),
+            ("المزايا", ["كل مزايا الاحترافية كاملة بدون استثناء",
+                          "إحصائيات وخطط محتوى وترجمة قنوات ومسابقات",
+                          "إعفاء من الاشتراك الإجباري ومن الإعلانات",
+                          "سلة محذوفات وتنبيهات فشل وقبل النشر"]),
+            ("لمن تناسب", ["إدارة قنوات كثيرة من حساب واحد",
+                             "محتوى مجدول لأسابيع أو شهور قدام",
+                             "طلبات بالكلام بكثافة يومية بدون قلق من الرصيد"]),
+        ],
     },
 }
 
@@ -1096,38 +1142,94 @@ PLAN_NAMES_EN = {"free": "Free", "basic": "Basic",
 PLAN_COPY_EN = {
     "free": {
         "audience": "For trying the bot and scheduling one channel.",
-        "benefits": ["1 channel", "10 scheduled posts",
-                     "Basic scheduling, photo batches, trash",
-                     "10 smart requests/month to manage posts by words",
-                     "The free plan requires joining "
-                     "@EnglishIdiomDaily and @Kahrabidia and may show ads"],
+        "sections": [
+            ("Limits", ["1 channel", "10 scheduled posts",
+                        "10 word requests/month"]),
+            ("Publishing and scheduling",
+             ["Schedule text, photos, video and files",
+              "Media batches spread across days",
+              "Daily, every-few-days or weekly recurrence",
+              "1 link button under a post",
+              "1 caption template built with buttons"]),
+            ("Manage by words",
+             ["View, edit, move earlier/later and delete scheduled posts",
+              "Search scheduled posts and edit flexibly",
+              "Pin and unpin the last post",
+              "Pause and resume publishing",
+              "Personal reminders and alerts you choose",
+              "Review scheduled posts and find their errors",
+              "Compare your channels and classify the media library"]),
+            ("Tools", ["7-day trash", "Media library", "Publishing log",
+                       "Invite link that earns free requests"]),
+            ("Note", ["Requires joining @EnglishIdiomDaily and @Kahrabidia",
+                      "May show ads"]),
+        ],
     },
     "basic": {
-        "audience": "For a channel owner who publishes regularly and "
-                    "wants more room without complexity.",
-        "benefits": ["3 channels", "100 scheduled posts",
-                     "AI assistant: manage/schedule by words, photo captions",
-                     "300 smart requests/month, trash, pre-publish alert",
-                     "Up to 4 link buttons, multiple templates, advanced recurrence, post copy, instant failure alert",
-                     "Exempt from forced channel joining and ads"],
+        "audience": "For a channel owner who publishes regularly and wants more room plus writing and publishing by words.",
+        "sections": [
+            ("Limits", ["3 channels", "100 scheduled posts",
+                        "300 word requests/month"]),
+            ("Everything in Free, plus",
+             ["Exempt from forced joining and ads",
+              "Up to 4 link buttons under a post",
+              "Up to 20 caption templates",
+              "Instant failure alert with a retry button",
+              "Alert before an important post publishes"]),
+            ("Write and publish by words",
+             ["Write posts and photo captions from the photo itself",
+              "Publish a photo to one, several or all your channels, with a different caption each",
+              "Rewrite, shorten and translate the last post",
+              "Edit a published caption and delete from several channels",
+              "Polls and follower contests",
+              "Quote as a designed image in your channel colours",
+              "Link summary ready to publish"]),
+            ("Management and automation",
+             ["Channel performance analysis and publishing advice",
+              "Weekly recurrence and bulk retiming of a whole day",
+              "Publish at a subscriber milestone and automatic milestone celebrations",
+              "Vacation mode with lighter content",
+              "One announcement to all channels and copying channel settings",
+              "A suggestion for what to publish today",
+              "Welcome post, captions in your style, different wording daily"]),
+        ],
     },
     "pro": {
-        "audience": "For active channels with lots of content prepared "
-                    "in batches.",
-        "benefits": ["10 channels", "1000 scheduled posts",
-                     "All assistant features: content plans, channel "
-                     "translation, topic ideas, comment replies, recycling",
-                     "1500 smart requests/month, link repost, seasonal "
-                     "posts, best time, channel stats, copy schedule, trash",
-                     "Exempt from forced channel joining and ads"],
+        "audience": "For active channels with lots of content that need statistics and full content plans.",
+        "sections": [
+            ("Limits", ["10 channels", "1000 scheduled posts",
+                        "1500 word requests/month"]),
+            ("Everything in Basic, plus",
+             ["Exempt from forced joining and ads",
+              "Channel statistics as tables and charts: subscribers, growth, tracked reactions and comments",
+              "Ad-price review for your channel and a ready advertiser profile",
+              "Best publishing time from your channel data"]),
+            ("Full content",
+             ["A week or full month content plan scheduled in one go",
+              "Numbered post series and seasonal content customised to your channel",
+              "New topic ideas for your channel",
+              "Recycle old posts with fresh wording",
+              "Suggested comment reply, published after your confirmation"]),
+            ("Multiple channels",
+             ["Translate a whole channel or all scheduled posts to another language",
+              "Copy one channel schedule to another with a time offset",
+              "Suitable hashtags for all scheduled posts at once",
+              "Repost from a Telegram link into your channel"]),
+        ],
     },
     "teams": {
-        "audience": "For teams and channel managers with many channels "
-                    "and lots of content.",
-        "benefits": ["25 channels", "5000 scheduled posts",
-                     "5000 smart requests/month, everything included",
-                     "Priority support, trash, channel statistics",
-                     "Exempt from forced channel joining and ads"],
+        "audience": "For teams and channel managers with many channels and lots of content.",
+        "sections": [
+            ("Limits", ["25 channels", "5000 scheduled posts",
+                        "5000 word requests/month"]),
+            ("Features", ["Every Professional feature, no exceptions",
+                          "Statistics, content plans, channel translation and contests",
+                          "Exempt from forced joining and ads",
+                          "Trash, failure alerts and pre-publish alerts"]),
+            ("Best for", ["Managing many channels from one account",
+                          "Content scheduled weeks or months ahead",
+                          "Heavy daily word requests without worrying about balance"]),
+        ],
     },
 }
 
@@ -1327,9 +1429,19 @@ async def show_plans(update: Update, context):
             rows.append([InlineKeyboardButton(
                 f"Renew my plan - {core.PLANS[plan]['stars']} Stars",
                 callback_data=f"plan_buy:{plan}")])
-        rows += [[_plan_button("basic", plan), _plan_button("pro", plan)],
-                 [_plan_button("teams", plan),
-                  InlineKeyboardButton("My current plan",
+        rows += [[InlineKeyboardButton(
+                      "Free plan benefits",
+                      callback_data="plan_detail:free"),
+                  InlineKeyboardButton(
+                      f"Basic - {core.PLANS['basic']['stars']} Stars",
+                      callback_data="plan_detail:basic")],
+                 [InlineKeyboardButton(
+                      f"Professional - {core.PLANS['pro']['stars']} Stars",
+                      callback_data="plan_detail:pro"),
+                  InlineKeyboardButton(
+                      f"Teams - {core.PLANS['teams']['stars']} Stars",
+                      callback_data="plan_detail:teams")],
+                 [InlineKeyboardButton("My current plan",
                                        callback_data="plan_detail:current")]]
         rows.append([InlineKeyboardButton(
             "Add-on packs", callback_data="addons"),
@@ -1406,10 +1518,12 @@ async def show_plans(update: Update, context):
                 f"تجديد خطتي الحالية - {info['stars']} نجمة"),
             callback_data=f"plan_buy:{plan}")])
     rows += [
-        [_plan_button("basic", plan), _plan_button("pro", plan)],
-        [_plan_button("teams", plan),
-         InlineKeyboardButton("خطتي الحالية",
-                              callback_data="plan_detail:current")],
+        [InlineKeyboardButton("مزايا المجانية",
+                              callback_data="plan_detail:free"),
+         _plan_button("basic", plan)],
+        [_plan_button("pro", plan), _plan_button("teams", plan)],
+        [InlineKeyboardButton("خطتي الحالية",
+                             callback_data="plan_detail:current")],
     ]
     rows.append([InlineKeyboardButton(
         "الباقات الإضافية", callback_data="addons"),
@@ -1436,8 +1550,10 @@ async def show_plan_detail(update: Update, context, plan_key: str):
         lines = [title, "", copy_en["audience"], "",
                  "Price: Free" if plan_key == "free" else
                  f"Price: {info['stars']} Stars for 30 days",
-                 "", "Includes:", ""]
-        lines += [f"- {benefit}" for benefit in copy_en["benefits"]]
+                 "", "Plan benefits in detail:"]
+        for heading, items in copy_en["sections"]:
+            lines += ["", heading, ""]
+            lines += [f"- {item}" for item in items]
         if plan == "owner":
             role_name = "bot owner" if user_role(uid) == "owner" else "admin"
             lines += ["", f"You are the {role_name}; all features are "
@@ -1482,8 +1598,10 @@ async def show_plan_detail(update: Update, context, plan_key: str):
         lines.append("السعر: مجانية")
     else:
         lines.append(f"السعر: {info['stars']} نجمة لمدة 30 يوم")
-    lines += ["", "تشمل:", ""]
-    lines += [f"- {benefit}" for benefit in copy["benefits"]]
+    lines += ["", "مزايا الخطة بالتفصيل:"]
+    for heading, items in copy["sections"]:
+        lines += ["", heading, ""]
+        lines += [f"- {item}" for item in items]
     if plan == "owner":
         role_name = "مالك البوت" if user_role(uid) == "owner" else "أدمن"
         lines += ["", f"أنت {role_name} وكل الميزات متاحة لك بدون حدود، "
