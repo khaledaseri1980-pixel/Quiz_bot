@@ -690,7 +690,7 @@ def test_vision_calls_mocked_http(monkeypatch):
         opener=opener_for({"caption": "وصف", "channel_name": "كهربيديا",
                            "new_time": "", "immediate": True}))
     assert result["immediate"] is True
-    assert ai_assistant.model_name() == "gemini-3.1-flash-lite"
+    assert ai_assistant.model_name() == "gemini-3.5-flash-lite"
     monkeypatch.setenv("GEMINI_MODEL", "gemini-custom")
     assert ai_assistant.model_name() == "gemini-custom"
 
@@ -1159,7 +1159,7 @@ def test_model_not_found_falls_back(monkeypatch):
 
     def opener(req, timeout=None):
         urls.append(req.full_url)
-        if "gemini-3.1-flash-lite" in req.full_url:
+        if "gemini-3.5-flash-lite" in req.full_url:
             raise _http_error(
                 404, "This model is no longer available to new users")
         return _ok_response({"action": "list_pending"})
@@ -1167,7 +1167,7 @@ def test_model_not_found_falls_back(monkeypatch):
     action = ai_assistant.call_gemini(
         "اعرض المجدولة", [], "Asia/Riyadh", opener=opener)
     assert action == {"action": "list_pending"}
-    assert "gemini-3.5-flash-lite" in urls[1]
+    assert "gemini-3.1-flash-lite" in urls[1]
     assert "404" in ai_assistant.last_error_text()
     assert "test-key-not-real" not in ai_assistant.last_error_text()
 
@@ -1204,7 +1204,7 @@ def test_quota_error_falls_back_then_records(monkeypatch):
         assert str(exc) == "gemini_unavailable"
     text = ai_assistant.last_error_text()
     assert "429" in text and "Quota exceeded" in text
-    assert "gemini-3.5-flash-lite" in text
+    assert "gemini-3.1-flash-lite" in text
 
 
 def test_stats_by_words_opens_tables_not_paragraph(tmp_path,

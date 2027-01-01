@@ -28,14 +28,16 @@ import word_actions
 # gemini-2.5-flash-lite is closed to new API keys (HTTP 404 "no
 # longer available to new users"), so the default is the cheapest
 # Flash-Lite a new key can call, with an automatic fallback model.
-GEMINI_MODEL = "gemini-3.1-flash-lite"  # override: GEMINI_MODEL env
-GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite"
+GEMINI_MODEL = "gemini-3.5-flash-lite"  # override: GEMINI_MODEL env
+# Announced to shut down no earlier than 2027-05-07: replace this
+# backup before then.
+GEMINI_FALLBACK_MODEL = "gemini-3.1-flash-lite"
 # Strong Flash for hard requests only, same API key/project.
 # Free-tier quota for this model in Khaled's project is 20
 # requests/day (checked in AI Studio 2027-01-01); the bot caps
 # itself at that and then stops strong requests for the day --
 # no billing is linked, so nothing can be charged.
-GEMINI_STRONG_MODEL = "gemini-3.5-flash"  # override: GEMINI_STRONG_MODEL
+GEMINI_STRONG_MODEL = "gemini-3.6-flash"  # override: GEMINI_STRONG_MODEL
 STRONG_DAILY_LIMIT = 20
 GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
               "{model}:generateContent")
@@ -1549,24 +1551,40 @@ def call_gemini_image_ad(image, caption="", opener=None) -> dict:
 
 _ALL_CHANNELS_WORDS = (
     "كل قنواتي", "جميع قنواتي", "كل القنوات", "جميع القنوات",
+    "كل قنواتنا", "في الكل", "بالكل",
     "all my channels", "all channels", "every channel")
+_EXCLUSION_MARKERS = ("إلا", "ما عدا", "ماعدا", "بدون", "except", "without")
+
+
+def _fold(text: str) -> str:
+    """Obfuscation plus the usual Arabic spelling variants
+    (hamza forms, ta marbuta, alef maqsura)."""
+    return _normalize_request(text).translate(
+        str.maketrans("أإآٱةى", "ااااهي"))
+
+
+def _has_exclusion(text: str) -> bool:
+    folded = _fold(text)
+    padded = f" {folded} "
+    return any(f" {_fold(m)} " in padded for m in _EXCLUSION_MARKERS)
 
 
 def wants_all_channels(request_text: str) -> bool:
-    low = (request_text or "").lower()
-    return any(w in low for w in _ALL_CHANNELS_WORDS)
+    low = _fold(request_text)
+    return any(_fold(w) in low for w in _ALL_CHANNELS_WORDS)
 
 
 def _channel_negated(request_text: str, channel_name: str) -> bool:
     """«لا تنشرها في قناة ب» / «بدون قناة ب» / "not in X": the
     named channel is excluded, whatever the model returned."""
-    text = _normalize_request(request_text)
-    name = _normalize_request(channel_name)
+    text = _fold(request_text)
+    name = _fold(channel_name)
     if not name or name not in text:
         return False
     for marker in ("لا تنشر", "لا تنشرها", "ما تنشر", "بدون",
                    "مو في", "مش في", "إلا", "الا", "not in",
-                   "except", "without"):
+                   "except", "without", "ما عدا", "ماعدا"):
+        marker = _fold(marker)
         index = text.find(marker)
         while index >= 0:
             if name in text[index:index + len(marker) + 60]:
@@ -1708,7 +1726,8 @@ def call_gemini_media_publish(media, request_text: str,
             raise ValueError("gemini_unavailable")
         targets.append({"channel_name": name, "caption": caption,
                         "delay_hours": float(delay)})
-    if wants_all_channels(request_text):
+    if wants_all_channels(request_text) \
+            and not _has_exclusion(request_text):
         wanted = {t.strip().lower() for t in channel_titles if t}
         got = {t["channel_name"].lower() for t in targets}
         if got != wanted:
