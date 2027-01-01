@@ -55,9 +55,11 @@ from store import make_store
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 # Guide channel username (without @), set by Khaled after he
 # creates the channel; the button stays hidden while unset.
-GUIDE_CHANNEL = os.environ.get(
+_guide_raw = os.environ.get(
     "AUTOMATION_GUIDE_CHANNEL",
     "AutomaticPostingGuide").strip().lstrip("@")
+GUIDE_CHANNEL = _guide_raw if re.fullmatch(
+    r"[A-Za-z0-9_]{5,32}", _guide_raw) else ""
 OWNER_IDS = {int(x) for x in os.environ.get(
     "AUTOMATION_OWNER_IDS", "").replace(" ", "").split(",") if x.isdigit()}
 TZ_NAME = os.environ.get("AUTOMATION_TZ", core.DEFAULT_TZ)
@@ -94,7 +96,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-simulation-fixes"
+BUILD_ID = "2027-01-01-guide-channel-links"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -3091,7 +3093,8 @@ async def show_welcome(update, context):
         "وتأكيد. وكل المزايا في /features.\n\n"
         "والبوت نشر وحماية معًا: حماية مجموعة النقاش من الروابط "
         "والإعلانات والكلمات الممنوعة من /protection، وكل حماية "
-        "اختيارية ومطفأة حتى تفعّلها.",
+        "اختيارية ومطفأة حتى تفعّلها.\n\n"
+        "شرح كامل بالأمثلة في قناة الشرح.",
         "Welcome to the Channel Automation Bot\n\n"
         "Prepare your posts once, and the bot publishes them to "
         "your channel at the time you choose.\n\n"
@@ -3103,7 +3106,8 @@ async def show_welcome(update, context):
         "your preview and confirmation. All features: /features.\n\n"
         "Publishing and protection together: discussion "
         "protection from links, ads, and banned words in "
-        "/protection, all optional and off until you enable it.")
+        "/protection, all optional and off until you enable it.\n\n"
+        "Full guide with examples in the guide channel.")
     rows = [[InlineKeyboardButton("ابدأ الآن",
                                   callback_data="welcome_start")],
             [InlineKeyboardButton("شرح الاستخدام",
@@ -5397,12 +5401,14 @@ def help_menu(lang: str = "ar",
     settings = settings or dict(DEFAULT_USER_SETTINGS)
     contact = contact_url()
     updates = updates_url()
-    rows = [[InlineKeyboardButton("شرح الاستخدام",
-                                  callback_data="help_guide")]]
+    rows = []
     if GUIDE_CHANNEL:
         rows.append([InlineKeyboardButton(
             tr(lang, "قناة الشرح", "Guide channel"),
             url=f"https://t.me/{GUIDE_CHANNEL}")])
+    rows.append([InlineKeyboardButton(
+        tr(lang, "شرح الاستخدام", "How to use"),
+        callback_data="help_guide")])
     rows.append([
         InlineKeyboardButton("فهرس الشرح", callback_data="jb:index"),
         InlineKeyboardButton("الدعم والبلاغات",
@@ -6087,6 +6093,10 @@ def features_menu(lang: str = "ar") -> InlineKeyboardMarkup:
         en if lang == "en" else ar,
         callback_data=f"features:{key}")]
         for key, ar, en, _ar_body, _en_body in FEATURE_CATEGORIES]
+    if GUIDE_CHANNEL:
+        rows.append([InlineKeyboardButton(
+            tr(lang, "شوف الشرح الكامل", "See the full guide"),
+            url=f"https://t.me/{GUIDE_CHANNEL}")])
     rows.append([InlineKeyboardButton(
         tr(lang, "الرجوع", "Back"), callback_data="home")])
     return InlineKeyboardMarkup(rows)
