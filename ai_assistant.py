@@ -815,19 +815,20 @@ def call_gemini(request_text: str, posts: list[dict], tz_name: str,
         "generationConfig": {
             "temperature": 0,
             "responseMimeType": "application/json",
-            # the reply must be an object naming a known action
-            "responseJsonSchema": {
-                "type": "object",
-                "properties": {"action": {
-                    "type": "string", "enum": sorted(ALLOWED_ACTIONS)}},
-                "required": ["action"],
-                "additionalProperties": True},
             # A month plan is ~30 posts of JSON; without a cap a
             # runaway reply burns output tokens, and with too
             # small a cap it truncates into unparseable JSON.
             "maxOutputTokens": 8192,
         },
     }
+    # Reply shape: off until evals/gemini_eval.py passes with it on,
+    # because a schema can make a model drop the other fields.
+    if os.environ.get("GEMINI_REPLY_SCHEMA") == "1":
+        payload["generationConfig"]["responseJsonSchema"] = {
+            "type": "object",
+            "properties": {"action": {
+                "type": "string", "enum": sorted(ALLOWED_ACTIONS)}},
+            "required": ["action"], "additionalProperties": True}
     try:
         data = _request_gemini(payload, opener=opener, timeout=30,
                                strong=strong)
