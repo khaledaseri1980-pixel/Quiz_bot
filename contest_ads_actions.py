@@ -689,12 +689,20 @@ async def execute(bot, update, context, plan):
                 "Paste the names and ask again."))
             return True
         winner = secrets.choice(people)
+        import hashlib, json as _json
+        draw_record = {
+            "participants_hash": hashlib.sha256(_json.dumps(
+                sorted(map(str, people)),
+                ensure_ascii=False).encode()).hexdigest(),
+            "participants_count": len(people),
+            "method": "secrets.choice (cryptographic random)"}
         if contest is not None:
             contest["status"] = "winner_picked"
             contest["winner"] = winner
             contest["participants"] = people
             contest["picked_at"] = core.iso(
                 datetime.now(timezone.utc))
+            contest["draw_record"] = draw_record
             store.put("contests", contest["id"], contest)
             contest_id = contest["id"]
             channel_title = contest.get("channel_title")

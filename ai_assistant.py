@@ -900,6 +900,20 @@ def call_gemini_captions(images: list, lang: str = "ar",
     return [c.strip() for c in captions]
 
 
+def call_gemini_translate(text, target_lang="en", opener=None):
+    """Translate one post text; returns plain translated text."""
+    result = _gemini_json([{"text":
+        "Translate this Telegram post to "
+        + ("English" if target_lang == "en" else "Arabic")
+        + ", keeping meaning, tone, hashtags and links. Reply "
+        'JSON only: {"text":"..."}. Post: ' + repr(text[:3000])}],
+        opener=opener)
+    out = result.get("text")
+    if not isinstance(out, str) or not out.strip():
+        raise ValueError("gemini_unavailable")
+    return out.strip()[:4000]
+
+
 def call_gemini_image_ad(image, caption="", opener=None) -> dict:
     """Classify a discussion photo: advertisement/link or innocent.
 

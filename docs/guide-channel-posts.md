@@ -931,3 +931,17 @@ More protection: invite-link lock, hidden-link detection in text and buttons, ne
 وإدارة قناة أوضح: لوحة قناة واحدة للمشتركين والمنشورات والحماية والطاقم، تقويم نشر شهري للأيام الفاضية والمزدحمة، نسخ إعدادات قناة لأخرى بمعاينة وتأكيد، أرشيف منشورات قابل للبحث وإعادة النشر والتعديل، مسودات طاقم باعتماد المسؤول، تنبيهات ذكية لانخفاض التفاعل والمنشور المتجاوز وقرب نفاد المحتوى، تصدير شامل لبيانات القناة، ومهام طاقم بموعد وتذكير.
 
 Clearer channel management: one dashboard, monthly publishing calendar, copy settings with preview, searchable post archive, staff drafts with manager approval, smart alerts, full channel export, and staff tasks with reminders.
+
+## تحديث 2027-01-01: نشر وجمهور وسوق إعلانات مضمون
+
+تحديث جديد في البوت.
+
+وش الجديد: معاينة بصرية لآخر منشور مجدول كما سيظهر، تثبيت مجدول وفك بعد مدة، حذف مجدول لمنشور مؤقت، استطلاع مجدول بإغلاق تلقائي، قوالب موسمية جاهزة، ترجمة تلقائية لقناة ثانية، ورابط الجزء السابق في السلسلة.
+
+وجمهور وإعلانات: تبادل إعلاني بموافقة الطرفين، هدايا للجمهور بزر مشاركة وسحب موثق، تحليل تعليقات الجمهور بلا تكلفة طلبات ذكية، استبيان رضا دوري، صفحة قناة عامة، وتنبيه منافس.
+
+وسوق إعلانات مضمون: الدفع بالنجوم محجوز عند البوت ولا يصل صاحب القناة إلا بعد إتمام المدة والتحقق من بقاء الإعلان ظاهرًا. موافقة صاحب القناة قبل الدفع، ورفضه بلا خصم، وحذف مبكر يعني ردًا نسبيًا تلقائيًا. نسبة البوت 10% بشفافية وحصة صاحب القناة 90%، ولا دفع خارج النجوم.
+
+وين تلقاها: لوحة القناة ثم نشر متقدم ومعاينة، أو جمهور وإعلانات، أو سوق الإعلانات المضمون.
+
+Publishing, audience, and a guaranteed ad marketplace: visual preview, scheduled pin/unpin/delete, auto-closing polls, seasonal templates, translation mirror, series links, ad exchange with both sides' consent, giveaways with documented draws, comment analysis, satisfaction surveys, public channel page, competitor alerts, and an escrow ad marketplace where Stars are held until the full verified period, owner approval comes before payment, early deletion refunds proportionally, bot fee 10% and owner share 90%.

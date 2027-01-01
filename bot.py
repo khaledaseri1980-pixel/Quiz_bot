@@ -98,7 +98,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-protection-plus"
+BUILD_ID = "2027-01-01-ads-market"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -2356,6 +2356,20 @@ async def _refund_pending(context, uid, charge):
 
 async def on_pre_checkout(update: Update, context):
     query = update.pre_checkout_query
+    if str(query.invoice_payload).startswith("admarket:"):
+        parts = str(query.invoice_payload).split(":")
+        deal = store.get("ad_deals", parts[1]) if len(parts) == 4 \
+            else None
+        ok = bool(deal and deal.get("status") == "awaiting_payment"
+                  and int(parts[2]) == query.from_user.id
+                  and int(parts[3]) == deal.get("amount")
+                  and query.total_amount == deal.get("amount")
+                  and query.currency == "XTR"
+                  and not is_banned(query.from_user.id))
+        await query.answer(
+            ok=ok, error_message=None if ok else
+            "فاتورة سوق إعلانات غير صالحة.")
+        return
     addon = core.parse_addon_payload(query.invoice_payload)
     if addon:
         ok = bool(addon["user_id"] == query.from_user.id
@@ -2393,6 +2407,48 @@ async def on_pre_checkout(update: Update, context):
 
 async def on_successful_payment(update: Update, context):
     payment = update.message.successful_payment
+    if str(payment.invoice_payload).startswith("admarket:"):
+        import ads_market
+        parts = str(payment.invoice_payload).split(":")
+        deal = store.get("ad_deals", parts[1]) if len(parts) == 4 \
+            else None
+        uid = update.effective_user.id
+        if not deal or payment.currency != "XTR":
+            await render(update, context,
+                         "استلمت الدفع لكن ما قدرت أتحقق منه.",
+                         reply_markup=BACK, fresh=True)
+            return
+        try:
+            deal, fresh = ads_market.mark_paid(
+                deal, uid, payment.total_amount,
+                payment.telegram_payment_charge_id)
+        except ValueError:
+            await render(update, context,
+                         "الدفع لا يطابق الصفقة وسجل للمراجعة.",
+                         reply_markup=BACK, fresh=True)
+            return
+        store.put("ad_deals", deal["id"], deal)
+        if fresh:
+            ch = store.get("channels", deal["channel_doc"])
+            sent = await context.bot.send_message(
+                ch.get("chat_id"), deal["ad_text"])
+            deal = ads_market.mark_published(deal, sent.message_id)
+            store.put("ad_deals", deal["id"], deal)
+            for target, text in (
+                    (deal["advertiser"],
+                     "نشر إعلانك والمبلغ محجوز حتى إتمام المدة "
+                     "والتحقق من بقائه ظاهرًا."),
+                    (deal["channel_owner"],
+                     "نشر الإعلان في قناتك. حصتك 90% تضاف "
+                     "لرصيدك بعد إتمام المدة والتحقق.")):
+                try:
+                    await context.bot.send_message(target, text)
+                except Exception:
+                    pass
+        await render(update, context,
+                     "تم حجز الدفع ونشر الإعلان بضمان البوت.",
+                     reply_markup=BACK, fresh=True)
+        return
     addon = core.parse_addon_payload(payment.invoice_payload)
     if addon:
         await on_addon_payment(update, context, addon, payment)
@@ -2750,6 +2806,20 @@ async def _refund_pending(context, uid, charge):
 
 async def on_pre_checkout(update: Update, context):
     query = update.pre_checkout_query
+    if str(query.invoice_payload).startswith("admarket:"):
+        parts = str(query.invoice_payload).split(":")
+        deal = store.get("ad_deals", parts[1]) if len(parts) == 4 \
+            else None
+        ok = bool(deal and deal.get("status") == "awaiting_payment"
+                  and int(parts[2]) == query.from_user.id
+                  and int(parts[3]) == deal.get("amount")
+                  and query.total_amount == deal.get("amount")
+                  and query.currency == "XTR"
+                  and not is_banned(query.from_user.id))
+        await query.answer(
+            ok=ok, error_message=None if ok else
+            "فاتورة سوق إعلانات غير صالحة.")
+        return
     addon = core.parse_addon_payload(query.invoice_payload)
     if addon:
         ok = bool(addon["user_id"] == query.from_user.id
@@ -2787,6 +2857,48 @@ async def on_pre_checkout(update: Update, context):
 
 async def on_successful_payment(update: Update, context):
     payment = update.message.successful_payment
+    if str(payment.invoice_payload).startswith("admarket:"):
+        import ads_market
+        parts = str(payment.invoice_payload).split(":")
+        deal = store.get("ad_deals", parts[1]) if len(parts) == 4 \
+            else None
+        uid = update.effective_user.id
+        if not deal or payment.currency != "XTR":
+            await render(update, context,
+                         "استلمت الدفع لكن ما قدرت أتحقق منه.",
+                         reply_markup=BACK, fresh=True)
+            return
+        try:
+            deal, fresh = ads_market.mark_paid(
+                deal, uid, payment.total_amount,
+                payment.telegram_payment_charge_id)
+        except ValueError:
+            await render(update, context,
+                         "الدفع لا يطابق الصفقة وسجل للمراجعة.",
+                         reply_markup=BACK, fresh=True)
+            return
+        store.put("ad_deals", deal["id"], deal)
+        if fresh:
+            ch = store.get("channels", deal["channel_doc"])
+            sent = await context.bot.send_message(
+                ch.get("chat_id"), deal["ad_text"])
+            deal = ads_market.mark_published(deal, sent.message_id)
+            store.put("ad_deals", deal["id"], deal)
+            for target, text in (
+                    (deal["advertiser"],
+                     "نشر إعلانك والمبلغ محجوز حتى إتمام المدة "
+                     "والتحقق من بقائه ظاهرًا."),
+                    (deal["channel_owner"],
+                     "نشر الإعلان في قناتك. حصتك 90% تضاف "
+                     "لرصيدك بعد إتمام المدة والتحقق.")):
+                try:
+                    await context.bot.send_message(target, text)
+                except Exception:
+                    pass
+        await render(update, context,
+                     "تم حجز الدفع ونشر الإعلان بضمان البوت.",
+                     reply_markup=BACK, fresh=True)
+        return
     addon = core.parse_addon_payload(payment.invoice_payload)
     if addon:
         await on_addon_payment(update, context, addon, payment)
@@ -6279,7 +6391,12 @@ FEATURE_CATEGORIES = [
      "تلقائي يفعّله بنفسه بعد تحذير أنه قد يحذف صورًا غير "
      "إعلانية للاشتباه. عقوبات متدرجة تختارها، وكلها اختيارية "
      "ومطفأة حتى تفعّلها، والبوت لازم مشرف في المجموعة.\n"
-     "مثال: «حماية النقاش» أو «امنع رابط example.com»\n\n"
+     "مثال: «حماية النقاش» أو «امنع رابط example.com»\n"
+     "ونشر متقدم بمعاينة بصرية وتثبيت وحذف واستطلاع مجدول "
+     "وقوالب موسمية وترجمة لقناة ثانية، وجمهور وإعلانات "
+     "بتبادل وهدايا وتحليل تعليقات واستبيان رضا، وسوق "
+     "إعلانات مضمون بالنجوم المحجوزة حتى إتمام المدة "
+     "والتحقق، نسبة البوت 10% وحصة صاحب القناة 90%.\n\n"
      "4. بلاغات وحظر عام\n"
      "بلاغ بالرد على الرسالة المخالفة يصل الطاقم، وحظر حساب من "
      "كل قنواتك مرة وحدة بعد معاينة.\n"
@@ -13675,6 +13792,12 @@ def record_discussion_comment(msg) -> bool:
                              if getattr(author, "username", None)
                              else "")})
             doc["participants"] = people[-1000:]
+    samples = list(doc.get("samples") or [])
+    sample_text = (getattr(msg, "text", None)
+                   or getattr(msg, "caption", "") or "")[:300]
+    if sample_text:
+        samples.append(sample_text)
+        doc["samples"] = samples[-50:]
     doc["updated_at"] = core.iso(datetime.now(timezone.utc))
     store.put("comments", doc_id, doc)
     return True
@@ -14715,9 +14838,21 @@ async def _publish_post_inner(app: Application, post: dict) -> bool:
     try:
         kind = content["type"]
         if kind == "poll":
+            close_hours = post.get("poll_close_hours") or (
+                ch.get("poll_close_hours") if ch else None)
+            close_date = None
+            if close_hours:
+                try:
+                    close_date = datetime.now(timezone.utc) + \
+                        timedelta(hours=max(1, min(24 * 30,
+                                                   int(close_hours))))
+                except (TypeError, ValueError):
+                    close_date = None
+            poll_kwargs = {"close_date": close_date} \
+                if close_date else {}
             msg = await app.bot.send_poll(
                 post["channel_id"], content.get("question") or "",
-                list(content.get("options") or []))
+                list(content.get("options") or []), **poll_kwargs)
         elif kind == "text":
             msg = await app.bot.send_message(
                 post["channel_id"], content.get("text") or caption or "",
@@ -14783,7 +14918,53 @@ async def _publish_post_inner(app: Application, post: dict) -> bool:
     post["status"] = "published"
     post["published_at"] = core.iso(datetime.now(timezone.utc))
     post["message_id"] = msg.message_id
+    # Scheduled pin / unpin / delete for temporary posts.
+    if post.get("pin_on_publish", ch.get("pin_on_publish")
+                if ch else False):
+        try:
+            await app.bot.pin_chat_message(post["channel_id"],
+                                           msg.message_id)
+            post["pinned"] = True
+        except TelegramError:
+            pass
+    for field, hours_field in (
+            ("unpin_at", "unpin_after_hours"),
+            ("delete_at", "delete_after_hours")):
+        hours = post.get(hours_field) or (
+            ch.get(hours_field) if ch else None)
+        if hours:
+            try:
+                post[field] = core.iso(
+                    datetime.now(timezone.utc) + timedelta(
+                        hours=max(1, min(24 * 365, int(hours)))))
+            except (TypeError, ValueError):
+                pass
     store.put("posts", post["id"], post)
+    # Series links: append previous/next links by editing captions
+    # is not possible for every kind; link via a follow-up reply
+    # only when the owner enabled series linking on the post.
+    if post.get("series_link") and post.get("series_prev_url"):
+        try:
+            await app.bot.send_message(
+                post["channel_id"],
+                "الجزء السابق: " + str(post["series_prev_url"])[:200],
+                reply_to_message_id=msg.message_id)
+        except TelegramError:
+            pass
+    # Auto-translate mirror to a second channel (owner opt-in).
+    mirror_id = ch.get("auto_translate_channel") if ch else None
+    if mirror_id and kind == "text" and not post.get("mirrored_from"):
+        mirror = store.get("channels", mirror_id)
+        if mirror and mirror.get("added_by") == ch.get("added_by"):
+            try:
+                translated = await asyncio.to_thread(
+                    ai_assistant.call_gemini_translate,
+                    content.get("text") or caption or "",
+                    ch.get("auto_translate_lang") or "en")
+                await app.bot.send_message(
+                    mirror["chat_id"], translated)
+            except Exception:
+                pass
     _log_id = core.new_id("log_")
     store.put("logs", _log_id, {
         "id": _log_id, "post_id": post.get("id"),
@@ -14925,6 +15106,34 @@ async def alert_admins(app: Application, text: str):
         except TelegramError:
             pass
 
+
+
+async def post_lifecycle_check(app: Application):
+    """Scheduled unpin/delete for temporary published posts."""
+    now = datetime.now(timezone.utc)
+    for post in store.list("posts"):
+        if post.get("status") != "published":
+            continue
+        unpin_at = core.parse_iso(post.get("unpin_at") or "")
+        if unpin_at and unpin_at <= now and post.get("pinned"):
+            try:
+                await app.bot.unpin_chat_message(
+                    post["channel_id"], post.get("message_id"))
+            except TelegramError:
+                pass
+            post["pinned"] = False
+            post["unpin_at"] = None
+            store.put("posts", post["id"], post)
+        delete_at = core.parse_iso(post.get("delete_at") or "")
+        if delete_at and delete_at <= now:
+            try:
+                await app.bot.delete_message(
+                    post["channel_id"], post.get("message_id"))
+            except TelegramError:
+                pass
+            post["status"] = "deleted_scheduled"
+            post["delete_at"] = None
+            store.put("posts", post["id"], post)
 
 
 async def plan_expiry_alerts(app: Application):
@@ -17906,6 +18115,7 @@ async def scheduler_loop(app: Application):
             await word_actions.resume_expired_pauses(
                 bot_module(), app)
             await publish_due(app)
+            await verify_ad_deals(app.bot)
             await promote_limit_queue(app)
             await advance_batch_cycles(app)
             await word_actions.reminders_check(bot_module(), app)
@@ -17926,6 +18136,7 @@ async def scheduler_loop(app: Application):
                 purge_expired_trash()
                 await jabal_actions.periodic_checks(
                     bot_module(), app)
+                await post_lifecycle_check(app)
         except Exception as exc:
             print(f"[scheduler] {exc}")
         await asyncio.sleep(30)

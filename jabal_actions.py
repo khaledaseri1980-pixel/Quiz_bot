@@ -2914,6 +2914,135 @@ async def on_state(B, update, context, state, text):
             B.store.put("posts", new_post["id"], new_post)
         await show_dashboard(B, update, context,
                              ch["id"] if ch else "")
+
+
+    elif state == "jb_ads_offer":
+        ch_id = context.user_data.pop("jb_channel", "")
+        context.user_data.pop("state", None)
+        ch = canonical_channel(B, ch_id)
+        if ch and ch.get("added_by") == uid:
+            if text.strip().lower() in ("إيقاف", "off"):
+                ch["ad_offer"] = {"enabled": False}
+            else:
+                parts = text.split(" ", 2)
+                if len(parts) >= 2 and parts[0].isdigit() \
+                        and parts[1].isdigit():
+                    ch["ad_offer"] = {
+                        "enabled": True,
+                        "price": max(10, min(100000,
+                                             int(parts[0]))),
+                        "days": max(1, min(30, int(parts[1]))),
+                        "types": parts[2][:200]
+                        if len(parts) > 2 else ""}
+            B.store.put("channels", ch["id"], ch)
+        await on_callback(B, update, context,
+                          f"jb:ads_market:{ch_id}")
+    elif state == "jb_ads_buy":
+        ch_id = context.user_data.pop("jb_channel", "")
+        context.user_data.pop("state", None)
+        ch = canonical_channel(B, ch_id)
+        offer = (ch or {}).get("ad_offer") or {}
+        import ads_market
+        try:
+            deal = ads_market.new_deal(
+                ch_id, ch.get("title"), ch.get("added_by"), uid,
+                text, offer.get("price"), offer.get("days"))
+        except Exception as exc:
+            await _send(B, context.bot, update.effective_chat.id,
+                        f"رفض الإعلان: {exc}")
+            return
+        B.store.put("ad_deals", deal["id"], deal)
+        rows = [[_btn("موافقة على الإعلان",
+                      f"jb:ads_approve:{deal['id']}"),
+                 _btn("رفض بلا سبب",
+                      f"jb:ads_reject:{deal['id']}")]]
+        await _send(B, context.bot, ch.get("added_by"),
+                    f"طلب إعلان مضمون في {ch.get('title')}\n"
+                    f"السعر {deal['amount']} نجمة لمدة "
+                    f"{deal['days']} أيام، حصتك "
+                    f"{deal['owner_share']} ونسبة البوت "
+                    f"{deal['fee']}.\nنص الإعلان:\n"
+                    f"{deal['ad_text']}",
+                    InlineKeyboardMarkup(rows))
+        await _send(B, context.bot, update.effective_chat.id,
+                    "أرسلت إعلانك لموافقة صاحب القناة. لا تدفع "
+                    "شيئًا حتى يوافق.")
+    elif state == "jb_ad_exchange":
+        ch_id = context.user_data.pop("jb_channel", "")
+        context.user_data.pop("state", None)
+        ch = canonical_channel(B, ch_id)
+        parts = text.split()
+        partner = None
+        if len(parts) == 2 and parts[1].isdigit():
+            wanted = parts[0].lstrip("@").lower()
+            partner = next((c for c in canonical_channels(B)
+                            if (c.get("username") or "")
+                            .lstrip("@").lower() == wanted), None)
+        if ch and partner and partner["id"] != ch["id"]:
+            import uuid as _uuid
+            doc = {"id": _uuid.uuid4().hex,
+                   "channel_doc": ch["id"],
+                   "partner_doc": partner["id"],
+                   "partner_owner": partner.get("added_by"),
+                   "days": max(1, min(30, int(parts[1]))),
+                   "status": "pending", "at": _now()}
+            B.store.put("ad_exchanges", doc["id"], doc)
+            rows = [[_btn("موافقة على التبادل الإعلاني",
+                          f"jb:ad_exchange_approve:{doc['id']}")]]
+            await _send(B, context.bot, partner.get("added_by"),
+                        f"طلب تبادل إعلاني من {ch.get('title')} "
+                        f"لمدة {doc['days']} أيام. لا ينشر شيء "
+                        "إلا بموافقتك.",
+                        InlineKeyboardMarkup(rows))
+            await show_audience(B, update, context, ch_id, notice=_t(
+                B, lang, "أرسلت طلب الموافقة لصاحب القناة الشريكة.",
+                "Approval request sent to the partner owner."))
+        else:
+            await show_audience(B, update, context, ch_id, notice=_t(
+                B, lang,
+                "ما لقيت القناة الشريكة في البوت أو الصيغة غلط.",
+                "Partner channel not found in the bot or bad format."))
+    elif state == "jb_giveaway":
+        ch_id = context.user_data.pop("jb_channel", "")
+        context.user_data.pop("state", None)
+        ch = canonical_channel(B, ch_id)
+        parts = text.rsplit(" ", 1)
+        if ch and len(parts) == 2 and parts[1].isdigit():
+            import uuid as _uuid
+            doc = {"id": _uuid.uuid4().hex, "channel_doc": ch_id,
+                   "prize": parts[0][:200],
+                   "days": max(1, min(30, int(parts[1]))),
+                   "participants": [], "status": "open",
+                   "at": _now()}
+            B.store.put("giveaways", doc["id"], doc)
+            rows = [[_btn("شارك في الهدية",
+                          f"jb:giveaway_join:{doc['id']}")]]
+            await _send(B, context.bot, ch.get("chat_id"),
+                        f"هدية لجمهور {ch.get('title')}\n"
+                        f"الجائزة: {doc['prize']}\n"
+                        f"المشاركة مفتوحة {doc['days']} أيام. "
+                        "اضغط زر المشاركة.",
+                        InlineKeyboardMarkup(rows))
+            await show_audience(B, update, context, ch_id, notice=_t(
+                B, lang,
+                "نشرت الهدية. السحب من زر الهدية بعد انتهاء المدة "
+                f"برقمها {doc['id'][:8]}.",
+                "Giveaway published. Draw after the period."))
+        else:
+            await show_audience(B, update, context, ch_id)
+    elif state == "jb_competitor":
+        ch_id = context.user_data.pop("jb_channel", "")
+        context.user_data.pop("state", None)
+        ch = canonical_channel(B, ch_id)
+        if ch and ch.get("added_by") == uid:
+            if text.strip().lower() in ("إيقاف", "off"):
+                ch["competitor_alert"] = False
+                ch["competitor_username"] = None
+            elif re.fullmatch(r"@?[A-Za-z0-9_]{4,}", text.strip()):
+                ch["competitor_alert"] = True
+                ch["competitor_username"] = text.strip().lstrip("@")
+            B.store.put("channels", ch["id"], ch)
+        await show_audience(B, update, context, ch_id)
     elif state == "jb_support_text":
         kind = "report"  # only abuse reports stay tickets
         context.user_data.pop("jb_support_kind", None)
@@ -4462,6 +4591,14 @@ async def show_dashboard(B, update, context, ch_id=None, notice=""):
                    else "معطّل",
                    "On" if ch.get("silence_alert") else "Off"),
               f"jb:silence_toggle:{ch['id']}")],
+        [_btn(_t(B, lang, "سوق الإعلانات المضمون",
+                 "Guaranteed ad marketplace"),
+              f"jb:ads_market:{ch['id']}")],
+        [_btn(_t(B, lang, "جمهور وإعلانات", "Audience and ads"),
+              f"jb:audience:{ch['id']}")],
+        [_btn(_t(B, lang, "نشر متقدم ومعاينة",
+                 "Advanced publishing and preview"),
+              f"jb:publish_plus:{ch['id']}")],
         [_btn(_t(B, lang, "سجل نشاط الطاقم", "Staff activity log"),
               f"jb:stafflog:{ch['id']}"),
          _btn(_t(B, lang, "وسوم المنشورات", "Post tags"),
@@ -4623,6 +4760,148 @@ def compare_channels_rows(B, uid):
             "deleted": int(ch.get("moderated_count") or 0)
             if str(ch.get("moderated_count") or "").isdigit() else 0})
     return rows
+
+
+SEASONAL_TEMPLATES = {
+    "ramadan": ("رمضان", "Ramadan",
+                "رمضان مبارك. منشور اليوم: {text}"),
+    "eid": ("عيد", "Eid", "عيدكم مبارك. {text}"),
+    "back_school": ("عودة المدارس", "Back to school",
+                    "عودة موفقة للمدارس. {text}"),
+    "summer": ("صيف", "Summer", "أجواء الصيف عندنا: {text}"),
+    "winter": ("شتاء", "Winter", "ليالي الشتاء: {text}"),
+    "national": ("يوم وطني", "National day",
+                 "يوم وطني سعيد. {text}"),
+}
+
+
+async def show_publish_plus(B, update, context, ch_id, notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    ch = canonical_channel(B, ch_id)
+    if not ch or not channel_can(B, ch, uid, "manage_channels"):
+        await show_hub(B, update, context)
+        return
+    def state(key):
+        return _t(B, lang, "مفعّل", "On") if ch.get(key) else _t(
+            B, lang, "معطّل", "Off")
+    rows = [
+        [_btn(_t(B, lang, "معاينة أحدث مجدول كما سيظهر",
+                 "Preview latest scheduled as it will appear"),
+              f"jb:preview_post:{ch['id']}")],
+        [_btn(_t(B, lang, "تثبيت عند النشر: ", "Pin on publish: ")
+              + state("pin_on_publish"),
+              f"jb:pub_toggle:{ch['id']}:pin_on_publish"),
+         _btn(_t(B, lang, "فك تثبيت بعد: ", "Unpin after: ")
+              + str(ch.get("unpin_after_hours") or "-"),
+              f"jb:pub_cycle:{ch['id']}:unpin_after_hours")],
+        [_btn(_t(B, lang, "حذف مؤقت بعد: ", "Temp delete after: ")
+              + str(ch.get("delete_after_hours") or "-"),
+              f"jb:pub_cycle:{ch['id']}:delete_after_hours"),
+         _btn(_t(B, lang, "إغلاق استطلاع بعد: ",
+                 "Poll closes after: ")
+              + str(ch.get("poll_close_hours") or "-"),
+              f"jb:pub_cycle:{ch['id']}:poll_close_hours")],
+        [_btn(_t(B, lang, "ترجمة تلقائية لقناة ثانية",
+                 "Auto-translate to another channel"),
+              f"jb:auto_translate:{ch['id']}"),
+         _btn(_t(B, lang, "قوالب موسمية جاهزة",
+                 "Ready seasonal templates"),
+              f"jb:seasonal_templates:{ch['id']}")],
+        _back(B, lang, f"jb:dashboard:{ch['id']}"),
+    ]
+    body = _t(
+        B, lang,
+        "نشر متقدم بمرونة كاملة: كل خيار تشغيل وإيقاف وقيمته "
+        "قابلة للضبط، والافتراضي الأخف. المعاينة ترسل لك "
+        "المنشور كما سيظهر في القناة بالضبط قبل موعده. "
+        "السلسلة المرقمة والنشر المشروط والمحتوى الموسمي "
+        "وترجمة القناة موجودة بالكلام من قبل، فلم نكررها.",
+        "Advanced publishing with full flexibility: every "
+        "option toggles with adjustable values, lightest "
+        "defaults. Preview sends the post exactly as it will "
+        "appear. Numbered series, conditional posts, seasonal "
+        "packs and channel translation already exist by words, "
+        "so they are not duplicated here.")
+    await B.render(update, context,
+                   (notice + "\n\n" if notice else "") + body,
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_audience(B, update, context, ch_id, notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    ch = canonical_channel(B, ch_id)
+    if not ch or not channel_can(B, ch, uid, "manage_channels"):
+        await show_hub(B, update, context)
+        return
+    def state(key):
+        return _t(B, lang, "مفعّل", "On") if ch.get(key) else _t(
+            B, lang, "معطّل", "Off")
+    rows = [
+        [_btn(_t(B, lang, "تبادل إعلاني مع قناة",
+                 "Ad exchange with a channel"),
+              f"jb:ad_exchange:{ch['id']}"),
+         _btn(_t(B, lang, "هدية للجمهور", "Audience giveaway"),
+              f"jb:giveaway:{ch['id']}")],
+        [_btn(_t(B, lang, "تحليل تعليقات الجمهور",
+                 "Audience comment analysis"),
+              f"jb:comment_analysis:{ch['id']}"),
+         _btn(_t(B, lang, "استبيان رضا الجمهور",
+                 "Audience satisfaction survey"),
+              f"jb:satisfaction:{ch['id']}")],
+        [_btn(_t(B, lang, "صفحة قناة عامة", "Public channel page"),
+              f"jb:public_page:{ch['id']}"),
+         _btn(_t(B, lang, "تنبيه منافس: ", "Competitor alert: ")
+              + state("competitor_alert"),
+              f"jb:competitor_set:{ch['id']}")],
+        _back(B, lang, f"jb:dashboard:{ch['id']}"),
+    ]
+    for doc in B.store.list("giveaways"):
+        if doc.get("channel_doc") == ch["id"] \
+                and doc.get("status") == "open":
+            rows.insert(-1, [_btn(
+                _t(B, lang, "سحب هدية: ", "Draw giveaway: ")
+                + str(doc.get("prize"))[:30]
+                + f" ({len(doc.get('participants') or [])})",
+                f"jb:giveaway_draw:{doc['id']}")])
+    body = _t(
+        B, lang,
+        "جمهور وإعلانات بمرونة كاملة وافتراضي أخف. المسابقات "
+        "موجودة بالكلام من قبل بسحب عشوائي موثق، فلم نكررها. "
+        "الهدايا بلا دفع تلقائي من البوت؛ الجائزة يحددها "
+        "صاحب القناة ويسلمها بنفسه.",
+        "Audience and ads with full flexibility and lightest "
+        "defaults. Contests already exist by words with a "
+        "documented random draw, so they are not duplicated. "
+        "Giveaways have no automatic bot payout; the owner "
+        "sets and delivers the prize.")
+    await B.render(update, context,
+                   (notice + "\n\n" if notice else "") + body,
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+def comment_topics(samples):
+    """Cheap local topic/tone summary; no smart-request cost."""
+    import collections
+    stop = {"في", "من", "إلى", "على", "أن", "ما", "لا", "هو",
+            "هي", "the", "and", "for", "with", "this", "that"}
+    words = collections.Counter()
+    positive = negative = 0
+    for sample in samples or []:
+        for word in re.findall(r"[\w\u0621-\u064a]{3,}",
+                               str(sample).lower()):
+            if word not in stop:
+                words[word] += 1
+        if re.search(r"ممتاز|رائع|شكرا|جميل|great|thanks|love",
+                     str(sample), re.I):
+            positive += 1
+        if re.search(r"سيئ|مشكلة|خطأ|bad|problem|error",
+                     str(sample), re.I):
+            negative += 1
+    return {"topics": words.most_common(10),
+            "positive": positive, "negative": negative,
+            "total": len(samples or [])}
 
 
 # ------------------------------------------------ inspect/restrict
@@ -5456,6 +5735,514 @@ async def on_callback_extra(B, update, context, data):
             await show_protect_adv(B, update, context, arg)
         else:
             await show_hub(B, update, context)
+
+    elif head == "publish_plus":
+        await show_publish_plus(B, update, context, arg)
+    elif head == "pub_toggle":
+        ch = canonical_channel(B, arg)
+        if ch and channel_can(B, ch, uid, "manage_channels") \
+                and arg2 in ("pin_on_publish",):
+            ch[arg2] = not ch.get(arg2)
+            B.store.put("channels", ch["id"], ch)
+            await show_publish_plus(B, update, context, arg)
+        else:
+            await show_hub(B, update, context)
+    elif head == "pub_cycle":
+        ch = canonical_channel(B, arg)
+        cycles = {"unpin_after_hours": [None, 6, 24, 72, 168],
+                  "delete_after_hours": [None, 6, 24, 72, 168],
+                  "poll_close_hours": [None, 6, 24, 72, 168]}
+        if ch and channel_can(B, ch, uid, "manage_channels") \
+                and arg2 in cycles:
+            values = cycles[arg2]
+            current = ch.get(arg2)
+            nxt = values[(values.index(current) + 1) % len(values)] \
+                if current in values else None
+            ch[arg2] = nxt
+            B.store.put("channels", ch["id"], ch)
+            await show_publish_plus(B, update, context, arg)
+        else:
+            await show_hub(B, update, context)
+    elif head == "preview_post":
+        ch = canonical_channel(B, arg)
+        if not ch or channel_rank(B, ch, uid) is None:
+            await show_hub(B, update, context)
+            return
+        pending = [p for p in channel_posts(B, ch)
+                   if p.get("status") == "pending"]
+        pending.sort(key=lambda p: p.get("scheduled_at") or "")
+        if not pending:
+            await show_publish_plus(B, update, context, arg,
+                                    notice=_t(
+                B, lang, "لا منشور مجدول لمعاينته.",
+                "No scheduled post to preview."))
+            return
+        post = pending[0]
+        content = post.get("content") or {}
+        text = content.get("text") or post.get("caption") or ""
+        await _send(B, context.bot, update.effective_chat.id, _t(
+            B, lang,
+            f"معاينة كما سيظهر في {ch.get('title')} "
+            f"({str(post.get('scheduled_at'))[:16]}):\n\n{text}",
+            f"Preview as it will appear in {ch.get('title')} "
+            f"({str(post.get('scheduled_at'))[:16]}):\n\n{text}"))
+        await show_publish_plus(B, update, context, arg)
+    elif head == "auto_translate":
+        ch = canonical_channel(B, arg)
+        if not ch or ch.get("added_by") != uid:
+            await show_hub(B, update, context)
+            return
+        targets = [c for c in own_channels(B, uid)
+                   if c["id"] != arg]
+        rows = [[_btn(c.get("title") or "قناة",
+                      f"jb:auto_translate_set:{arg}:{c['id']}")]
+                for c in targets]
+        rows.append([_btn(_t(B, lang, "إيقاف الترجمة التلقائية",
+                             "Turn auto-translate off"),
+                          f"jb:auto_translate_set:{arg}:off")])
+        rows.append(_back(B, lang, f"jb:publish_plus:{arg}"))
+        await B.render(update, context, _t(
+            B, lang,
+            "اختر قناة ثانية تُترجم لها منشورات هذه القناة "
+            "النصية تلقائيًا عند النشر. كل فحص ترجمة طلب ذكي "
+            "واحد، وتقدر توقفها متى شئت.",
+            "Pick a second channel your text posts auto-translate "
+            "to on publish. One smart request per translation; "
+            "turn it off any time."),
+            reply_markup=InlineKeyboardMarkup(rows))
+    elif head == "auto_translate_set":
+        ch = canonical_channel(B, arg)
+        if ch and ch.get("added_by") == uid:
+            if arg2 == "off":
+                ch["auto_translate_channel"] = None
+            else:
+                target = canonical_channel(B, arg2)
+                if target and target.get("added_by") == uid:
+                    ch["auto_translate_channel"] = arg2
+                    ch["auto_translate_lang"] = "en"
+            B.store.put("channels", ch["id"], ch)
+            await show_publish_plus(B, update, context, arg)
+        else:
+            await show_hub(B, update, context)
+    elif head == "seasonal_templates":
+        ch = canonical_channel(B, arg)
+        if not ch or not channel_can(B, ch, uid, "manage_channels"):
+            await show_hub(B, update, context)
+            return
+        rows = [[_btn(_t(B, lang, ar, en),
+                      f"jb:seasonal_add:{arg}:{key}")]
+                for key, (ar, en, _t2) in SEASONAL_TEMPLATES.items()]
+        rows.append(_back(B, lang, f"jb:publish_plus:{arg}"))
+        await B.render(update, context, _t(
+            B, lang,
+            "قوالب موسمية جاهزة تنضاف لقوالب قناتك وتعدّلها "
+            "متى شئت. المحتوى الموسمي الكامل بالكلام موجود "
+            "من قبل.",
+            "Ready seasonal templates added to your channel "
+            "templates, editable any time. Full seasonal packs "
+            "by words already exist."),
+            reply_markup=InlineKeyboardMarkup(rows))
+    elif head == "seasonal_add":
+        ch = canonical_channel(B, arg)
+        if ch and arg2 in SEASONAL_TEMPLATES and channel_can(
+                B, ch, uid, "manage_channels"):
+            import uuid as _uuid
+            ar, en, template = SEASONAL_TEMPLATES[arg2]
+            doc = {"id": _uuid.uuid4().hex, "channel_doc": arg,
+                   "name": ar, "text": template,
+                   "created_by": uid, "at": _now()}
+            B.store.put("templates", doc["id"], doc)
+            await show_publish_plus(B, update, context, arg,
+                                    notice=_t(
+                B, lang, f"أضفت قالب {ar}.",
+                f"Added {en} template."))
+        else:
+            await show_hub(B, update, context)
+
+
+    elif head == "ads_market":
+        ch = canonical_channel(B, arg)
+        if not ch or channel_rank(B, ch, uid) is None:
+            await show_hub(B, update, context)
+            return
+        offer = ch.get("ad_offer") or {}
+        balance = (B.store.get("ad_balances", str(uid)) or {}).get(
+            "balance", 0)
+        rows = [
+            [_btn(_t(B, lang, "عرض قناتي للإعلانات: ",
+                     "Offer my channel for ads: ")
+                  + _t(B, lang, "مفعّل" if offer.get("enabled")
+                       else "معطّل",
+                       "On" if offer.get("enabled") else "Off"),
+                  f"jb:ads_offer:{arg}"),
+             _btn(_t(B, lang, "تصفح قنوات للإعلان",
+                     "Browse channels to advertise"),
+                  f"jb:ads_browse:{arg}")],
+            _back(B, lang, f"jb:dashboard:{arg}"),
+        ]
+        await B.render(update, context, _t(
+            B, lang,
+            f"سوق إعلانات مضمون: الدفع بالنجوم محجوز عند البوت "
+            f"ولا يصل صاحب القناة إلا بعد إتمام المدة والتحقق "
+            f"من بقاء الإعلان ظاهرًا. نسبة البوت 10% بشفافية، "
+            f"وحصة صاحب القناة 90%. رفض صاحب القناة قبل الدفع "
+            f"بلا أي خصم. حذف مبكر يعني ردًا نسبيًا تلقائيًا. "
+            f"لا دفع خارج النجوم. رصيدك داخل البوت: {balance} "
+            "نجمة.",
+            f"Guaranteed ad marketplace: Stars are held by the "
+            f"bot and reach the channel owner only after the "
+            f"full period with visibility verified. Bot fee "
+            f"10% transparently, owner share 90%. Owner "
+            f"rejection before payment costs nothing. Early "
+            f"deletion refunds proportionally. Stars only. "
+            f"Your in-bot balance: {balance} Stars."),
+            reply_markup=InlineKeyboardMarkup(rows))
+    elif head == "ads_offer":
+        ch = canonical_channel(B, arg)
+        if not ch or ch.get("added_by") != uid:
+            await show_hub(B, update, context)
+            return
+        context.user_data.update({"state": "jb_ads_offer",
+                                  "jb_channel": arg})
+        await B.render(update, context, _t(
+            B, lang,
+            "اكتب السعر بالنجوم والمدة بالأيام وأنواع الإعلانات "
+            "المقبولة، مثل: 100 3 تقنية وتعليم. أو اكتب إيقاف "
+            "لإيقاف العرض متى شئت. حصتك 90% بعد إتمام المدة "
+            "والتحقق، ونسبة البوت 10%.",
+            "Write price in Stars, days, and accepted ad types, "
+            "e.g. 100 3 tech and education. Or write off to "
+            "stop anytime. Your share is 90% after the full "
+            "verified period; bot fee 10%."),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, f"jb:ads_market:{arg}")]))
+    elif head == "ads_browse":
+        rows = []
+        for other in canonical_channels(B):
+            offer = other.get("ad_offer") or {}
+            if offer.get("enabled") and other.get("added_by") != uid:
+                rows.append([_btn(
+                    f"{other.get('title')} - {offer.get('price')} "
+                    f"نجمة / {offer.get('days')} أيام",
+                    f"jb:ads_buy:{other['id']}")])
+        rows.append(_back(B, lang, f"jb:ads_market:{arg}"))
+        await B.render(update, context, _t(
+            B, lang,
+            "قنوات تعرض إعلانات مضمونة. السعر والمدة ونسبة "
+            "البوت 10% واضحة قبل الدفع، وصاحب القناة يوافق "
+            "على إعلانك قبل أي دفع.",
+            "Channels offering guaranteed ads. Price, period "
+            "and the 10% bot fee are clear before payment, and "
+            "the owner approves your ad before any payment."),
+            reply_markup=InlineKeyboardMarkup(rows))
+    elif head == "ads_buy":
+        ch = canonical_channel(B, arg)
+        offer = (ch or {}).get("ad_offer") or {}
+        if not ch or not offer.get("enabled"):
+            await show_hub(B, update, context)
+            return
+        context.user_data.update({"state": "jb_ads_buy",
+                                  "jb_channel": arg})
+        await B.render(update, context, _t(
+            B, lang,
+            f"اكتب نص إعلانك لقناة {ch.get('title')}. السعر "
+            f"{offer.get('price')} نجمة لمدة {offer.get('days')} "
+            "أيام، نسبة البوت 10% وحصة صاحب القناة 90%. لا "
+            "تدفع إلا بعد موافقة صاحب القناة، والمبلغ محجوز "
+            "حتى إتمام المدة والتحقق. إعلانات الاحتيال "
+            "والروابط المختصرة مرفوضة.",
+            f"Write your ad text for {ch.get('title')}. Price "
+            f"{offer.get('price')} Stars for "
+            f"{offer.get('days')} days, bot fee 10%, owner "
+            "90%. Pay only after owner approval; funds are "
+            "held until the verified full period. Scam ads "
+            "and short links are rejected."),
+            reply_markup=InlineKeyboardMarkup([_back(B, lang,
+                                                     "jb:hub")]))
+    elif head in ("ads_approve", "ads_reject"):
+        import ads_market
+        deal = B.store.get("ad_deals", arg)
+        if not deal:
+            await show_hub(B, update, context)
+            return
+        try:
+            deal = ads_market.owner_decide(
+                deal, uid, head == "ads_approve")
+        except ValueError:
+            await show_hub(B, update, context)
+            return
+        B.store.put("ad_deals", deal["id"], deal)
+        if head == "ads_approve":
+            from telegram import LabeledPrice
+            await context.bot.send_invoice(
+                chat_id=deal["advertiser"],
+                title="إعلان مضمون",
+                description=f"{deal['channel_title']} لمدة "
+                            f"{deal['days']} أيام. نسبة البوت "
+                            "10% والمبلغ محجوز حتى إتمام المدة "
+                            "والتحقق.",
+                payload=f"admarket:{deal['id']}:"
+                        f"{deal['advertiser']}:{deal['amount']}",
+                currency="XTR",
+                prices=[LabeledPrice("إعلان مضمون",
+                                     int(deal["amount"]))])
+            await _send(B, context.bot, update.effective_chat.id,
+                        "وافقت، وأرسلت فاتورة النجوم للمعلن.")
+        else:
+            await _send(B, context.bot, deal["advertiser"],
+                        "رفض صاحب القناة إعلانك قبل الدفع، ولا "
+                        "خصم عليك.")
+            await _send(B, context.bot, update.effective_chat.id,
+                        "رفضت الإعلان بلا أي خصم على المعلن.")
+    elif head == "audience":
+        await show_audience(B, update, context, arg)
+    elif head == "ad_exchange":
+        ch = canonical_channel(B, arg)
+        if not ch or ch.get("added_by") != uid:
+            await show_hub(B, update, context)
+            return
+        context.user_data.update({"state": "jb_ad_exchange",
+                                  "jb_channel": arg})
+        await B.render(update, context, _t(
+            B, lang,
+            "اكتب يوزر القناة الشريكة ومدة الإعلان بالأيام، مثل: "
+            "@partner 3. يصل صاحبها طلب موافقة إن كان يستخدم "
+            "البوت، ولا ينشر شيء إلا بموافقة الطرفين، ويحذف "
+            "الإعلان بعد المدة المتفق عليها.",
+            "Write partner channel username and ad days, e.g. "
+            "@partner 3. Its owner gets an approval request if "
+            "they use the bot; nothing publishes without both "
+            "sides agreeing, and the ad deletes after the "
+            "agreed period."),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, f"jb:audience:{arg}")]))
+    elif head == "ad_exchange_approve":
+        doc = B.store.get("ad_exchanges", arg)
+        if not doc or doc.get("partner_owner") != uid \
+                or doc.get("status") != "pending":
+            await show_hub(B, update, context)
+            return
+        doc["status"] = "approved"
+        B.store.put("ad_exchanges", arg, doc)
+        for src_id, dst_id in ((doc["channel_doc"],
+                                doc["partner_doc"]),
+                               (doc["partner_doc"],
+                                doc["channel_doc"])):
+            src = canonical_channel(B, src_id)
+            dst = canonical_channel(B, dst_id)
+            if src and dst:
+                import uuid as _uuid
+                post = {"id": _uuid.uuid4().hex,
+                        "channel_doc": dst["id"],
+                        "chat_id": dst.get("chat_id"),
+                        "content": {"type": "text", "text":
+                            f"قناة تستحق المتابعة: "
+                            f"{src.get('title')} "
+                            f"{src.get('username') or ''}"},
+                        "status": "pending",
+                        "scheduled_at": core.iso(
+                            datetime.now(timezone.utc)
+                            + timedelta(minutes=5)),
+                        "delete_after_hours":
+                            int(doc.get("days") or 3) * 24,
+                        "created_by": dst.get("added_by"),
+                        "attempts": 0}
+                B.store.put("posts", post["id"], post)
+        await _send(B, context.bot, update.effective_chat.id, _t(
+            B, lang, "وافقت على التبادل الإعلاني وجدولته للطرفين.",
+            "Ad exchange approved and scheduled for both sides."))
+    elif head == "giveaway":
+        ch = canonical_channel(B, arg)
+        if not ch or not channel_can(B, ch, uid, "manage_channels"):
+            await show_hub(B, update, context)
+            return
+        context.user_data.update({"state": "jb_giveaway",
+                                  "jb_channel": arg})
+        await B.render(update, context, _t(
+            B, lang,
+            "اكتب الجائزة ومدة المشاركة بالأيام، مثل: اشتراك "
+            "شهر 3. ينشر منشور هدية بزر مشاركة، والسحب موثق "
+            "من المشاركين، والجائزة تسلمها بنفسك؛ البوت لا "
+            "يدفع تلقائيًا.",
+            "Write prize and entry days, e.g. one month sub 3. "
+            "A giveaway post with a join button publishes, the "
+            "draw is documented, and you deliver the prize; "
+            "the bot never pays automatically."),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, f"jb:audience:{arg}")]))
+    elif head == "giveaway_join":
+        doc = B.store.get("giveaways", arg)
+        if doc and doc.get("status") == "open":
+            people = list(doc.get("participants") or [])
+            if uid not in people:
+                people.append(uid)
+                doc["participants"] = people[-5000:]
+                B.store.put("giveaways", arg, doc)
+            await _send(B, context.bot, update.effective_chat.id,
+                        _t(B, lang, "تم تسجيل مشاركتك في الهدية.",
+                           "You are entered in the giveaway."))
+    elif head == "giveaway_draw":
+        doc = B.store.get("giveaways", arg)
+        ch = canonical_channel(B, doc.get("channel_doc")) if doc \
+            else None
+        if not doc or not ch or ch.get("added_by") != uid:
+            await show_hub(B, update, context)
+            return
+        people = list(doc.get("participants") or [])
+        if not people:
+            await show_audience(B, update, context, ch["id"],
+                                notice=_t(
+                B, lang, "لا مشاركين بعد.",
+                "No participants yet."))
+            return
+        import hashlib, json as _json, secrets as _secrets
+        winner = _secrets.choice(people)
+        doc.update({"status": "drawn", "winner": winner,
+                    "draw_record": {
+                        "participants_hash": hashlib.sha256(
+                            _json.dumps(sorted(map(str, people)))
+                            .encode()).hexdigest(),
+                        "participants_count": len(people),
+                        "method": "secrets.choice"}})
+        B.store.put("giveaways", arg, doc)
+        await _send(B, context.bot, ch.get("chat_id"),
+                    f"فائز الهدية في {ch.get('title')}: {winner}\n"
+                    f"الجائزة: {doc.get('prize')}\n"
+                    f"عدد المشاركين: {len(people)}")
+        await show_audience(B, update, context, ch["id"])
+    elif head == "comment_analysis":
+        ch = canonical_channel(B, arg)
+        if not ch or channel_rank(B, ch, uid) is None:
+            await show_hub(B, update, context)
+            return
+        samples = []
+        for doc in B.store.list("comments"):
+            if doc.get("chat_id") == ch.get("chat_id"):
+                samples += list(doc.get("samples") or [])
+        result = comment_topics(samples[-200:])
+        lines = [_t(B, lang,
+                    f"تحليل تعليقات {ch.get('title')} من "
+                    f"{result['total']} تعليقًا مرصودًا، بلا "
+                    "تكلفة طلبات ذكية:",
+                    f"Comment analysis for {ch.get('title')} "
+                    f"from {result['total']} tracked comments, "
+                    "no smart-request cost:"), "",
+                 _t(B, lang, "أكثر المواضيع طلبًا:",
+                    "Most requested topics:")]
+        lines += [f"- {w}: {c}" for w, c in result["topics"]] or [
+            _t(B, lang, "لا تعليقات مرصودة بعد؛ لازم البوت "
+               "مشرف في مجموعة النقاش.",
+               "No tracked comments yet; the bot must be admin "
+               "in the discussion group.")]
+        lines.append(_t(
+            B, lang,
+            f"النبرة: إيجابية {result['positive']} | سلبية "
+            f"{result['negative']}",
+            f"Tone: positive {result['positive']} | negative "
+            f"{result['negative']}"))
+        await B.render(update, context, "\n".join(lines),
+                       reply_markup=InlineKeyboardMarkup(
+                           [_back(B, lang, f"jb:audience:{arg}")]))
+    elif head == "satisfaction":
+        ch = canonical_channel(B, arg)
+        if not ch or not channel_can(B, ch, uid, "manage_channels"):
+            await show_hub(B, update, context)
+            return
+        rows = [[_btn(_t(B, lang, "نشر استبيان رضا الآن",
+                         "Publish satisfaction survey now"),
+                      f"jb:satisfaction_send:{arg}")],
+                [_btn(_t(B, lang, "استبيان دوري شهري: ",
+                         "Monthly survey: ")
+                      + _t(B, lang,
+                           "مفعّل" if ch.get("satisfaction_monthly")
+                           else "معطّل",
+                           "On" if ch.get("satisfaction_monthly")
+                           else "Off"),
+                      f"jb:satisfaction_toggle:{arg}")],
+                _back(B, lang, f"jb:audience:{arg}")]
+        await B.render(update, context, _t(
+            B, lang,
+            "استبيان رضا الجمهور: سؤال دوري باستطلاع تلجرام، "
+            "ونتائجه من استطلاع القناة نفسه. تقدر تنشره الآن "
+            "أو تفعّله شهريًا أو توقفه.",
+            "Audience satisfaction survey: a periodic Telegram "
+            "poll; results live on the channel poll itself. "
+            "Send now, enable monthly, or turn it off."),
+            reply_markup=InlineKeyboardMarkup(rows))
+    elif head == "satisfaction_toggle":
+        ch = canonical_channel(B, arg)
+        if ch and channel_can(B, ch, uid, "manage_channels"):
+            ch["satisfaction_monthly"] = not ch.get(
+                "satisfaction_monthly")
+            B.store.put("channels", ch["id"], ch)
+            await on_callback(B, update, context,
+                              f"jb:satisfaction:{arg}")
+    elif head == "satisfaction_send":
+        ch = canonical_channel(B, arg)
+        if ch and channel_can(B, ch, uid, "manage_channels"):
+            import uuid as _uuid
+            post = {"id": _uuid.uuid4().hex,
+                    "channel_doc": ch["id"],
+                    "chat_id": ch.get("chat_id"),
+                    "content": {"type": "poll",
+                                "question":
+                                "ما مدى رضاك عن محتوى القناة؟",
+                                "options": ["راضٍ جدًا", "راضٍ",
+                                            "متوسط", "غير راضٍ"]},
+                    "status": "pending",
+                    "scheduled_at": core.iso(
+                        datetime.now(timezone.utc)
+                        + timedelta(minutes=5)),
+                    "poll_close_hours": 72,
+                    "created_by": uid, "attempts": 0}
+            B.store.put("posts", post["id"], post)
+            ch["satisfaction_last"] = _now()
+            B.store.put("channels", ch["id"], ch)
+            await show_audience(B, update, context, arg, notice=_t(
+                B, lang, "جدولت استبيان الرضا ويغلق بعد 3 أيام.",
+                "Satisfaction survey scheduled, closes in 3 days."))
+    elif head == "public_page":
+        ch = canonical_channel(B, arg)
+        if not ch or channel_rank(B, ch, uid) is None:
+            await show_hub(B, update, context)
+            return
+        posts = [p for p in channel_posts(B, ch)
+                 if p.get("status") == "published"]
+        posts.sort(key=lambda p: int(p["reactions"])
+                   if str(p.get("reactions") or "").isdigit() else 0,
+                   reverse=True)
+        username = (ch.get("username") or "").lstrip("@")
+        lines = [str(ch.get("title") or ""),
+                 str(ch.get("description") or ""), "",
+                 _t(B, lang, "أفضل المنشورات:",
+                    "Best posts:")]
+        lines += ["- " + str(p.get("text") or
+                             (p.get("content") or {}).get("text")
+                             or "")[:100] for p in posts[:5]]
+        if username:
+            lines += ["", f"https://t.me/{username}"]
+        await B.render(update, context, "\n".join(lines),
+                       reply_markup=InlineKeyboardMarkup(
+                           [_back(B, lang, f"jb:audience:{arg}")]))
+    elif head == "competitor_set":
+        ch = canonical_channel(B, arg)
+        if not ch or ch.get("added_by") != uid:
+            await show_hub(B, update, context)
+            return
+        context.user_data.update({"state": "jb_competitor",
+                                  "jb_channel": arg})
+        await B.render(update, context, _t(
+            B, lang,
+            "اكتب يوزر قناة منافسة مشابهة، مثل @competitor. "
+            "إذا نشرت موضوعًا رائجًا يصلك اقتراح زاوية، بحد "
+            "تنبيه واحد يوميًا، وتقدر توقفه بكتابة إيقاف. "
+            "البوت يقرأ القنوات العامة فقط.",
+            "Write a similar competitor channel username, e.g. "
+            "@competitor. When it posts a trending topic you "
+            "get an angle suggestion, max one alert a day; "
+            "write off to stop. Public channels only."),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, f"jb:audience:{arg}")]))
     elif head == "protect_adv":
         await show_protect_adv(B, update, context, arg)
     elif head == "sticker_cycle":
