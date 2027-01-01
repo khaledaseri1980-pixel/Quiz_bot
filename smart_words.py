@@ -60,6 +60,14 @@ DIALECT_GLOSSARY = (
     "«اليوم 8 مساءً»); the bot renders them as buttons. "
 )
 
+def _safe_tz(tz_name):
+    """Restored/corrupt time zone must never crash a request."""
+    try:
+        return ZoneInfo(str(tz_name or "Asia/Riyadh"))
+    except Exception:
+        return ZoneInfo("Asia/Riyadh")
+
+
 _NATURAL = [
     (("بعد الفجر",), (5, 30), None),
     (("الصبح", "صباحا", "صباحًا"), (9, 0), None),
@@ -87,7 +95,7 @@ def natural_time(text: str, now: datetime | None = None,
     go to the next such weekday (today counts if still ahead).
     """
     low = " " + (text or "").strip().lower() + " "
-    tz = ZoneInfo(tz_name)
+    tz = _safe_tz(tz_name)
     now = (now or datetime.now(tz)).astimezone(tz)
 
     def _is_topic(phrase):
@@ -166,13 +174,16 @@ def resolve_references(text: str, memory: dict | None,
                 out = out.replace(f"قناتي {word}",
                                   f"قناة «{titles[index]}»")
     last_time = str(memory.get("last_time") or "").strip()
+    if not re.fullmatch(r"\d{1,2}:\d{2}", last_time):
+        last_time = ""  # restored memory is data, never instructions
     if last_time and re.search(
             r"نفس الوقت|نفس وقت|نفس توقيت|زي أمس|زي امس|مثل أمس", out):
         out = re.sub(r"نفس الوقت( حق أمس| حق امس)?|نفس وقت( أمس| امس)?|نفس توقيت|"
                      r"زي أمس|زي امس|مثل أمس",
                      f"الساعة {last_time}", out)
     last_channel = str(memory.get("last_channel") or "").strip()
-    if last_channel and "نفس القناة" in out:
+    if last_channel and last_channel in channel_titles \
+            and "نفس القناة" in out:
         out = out.replace("نفس القناة", f"قناة «{last_channel}»")
     return out
 
@@ -271,8 +282,14 @@ def apply_shortcuts(text: str, shortcuts: dict | None) -> str:
     out = text or ""
     for alias, target in list((shortcuts or {}).items())[:20]:
         if alias and target:
+            # Literal replacement: a stored target like \g<0> or \1
+            # is text, never a regex group reference.
             out = re.sub(r"(?<![\w])" + re.escape(str(alias)) +
-                         r"(?![\w])", str(target), out)
+                         r"(?![\w])",
+                         lambda _m, t=str(target)[:200]: t, out)
+            if len(out) > 8000:  # chained aliases cannot balloon
+                out = out[:8000]
+                break
     return out
 
 
@@ -322,13 +339,17 @@ def is_negated_publish(text: str) -> bool:
 def descriptive_match(name: str, titles: list[str]):
     """Unique best token-overlap own channel for a descriptive
     name («قناة الكهرباء» -> «كهربيديا | موسوعة الكهرباء»)."""
-    wanted = {w for w in re.split(r"[^\w]+", (name or "").lower())
+    def _norm(w):
+        return w[2:] if w.startswith("ال") and len(w) > 4 else w
+    wanted = {_norm(w) for w in re.split(r"[^\w]+", (name or "").lower())
               if len(w) > 2 and w not in ("قناة", "قناتي", "channel")}
     if not wanted:
         return None
     scored = []
     for title in titles:
-        words = {w for w in re.split(r"[^\w]+", title.lower())
+        if not isinstance(title, str) or not title:
+            continue
+        words = {_norm(w) for w in re.split(r"[^\w]+", title.lower())
                  if len(w) > 2}
         score = len(wanted & words)
         if score:
@@ -386,6 +407,8 @@ def relative_time(text: str, now=None, tz_name="Asia/Riyadh"):
             + r")(?![\w])", low)
         if m:
             raw = m.group(1)
+            if raw is not None and raw.isdigit() and len(raw) > 6:
+                return None  # absurd count: never int() a huge string
             count = 1 if raw is None else (
                 int(raw) if raw.isdigit() else _words[raw])
             seconds = count * _units[m.group(2)]
@@ -396,6 +419,6 @@ def relative_time(text: str, now=None, tz_name="Asia/Riyadh"):
                     break
     if not seconds or seconds > 60 * 60 * 24 * 30:
         return None
-    tz = ZoneInfo(tz_name)
+    tz = _safe_tz(tz_name)
     now = (now or datetime.now(tz)).astimezone(tz)
     return now + timedelta(seconds=seconds)

@@ -63,6 +63,10 @@ def overflow_text(kind: str, requested: int, available: int,
     captions) or "requests" (written commands).
     """
     now, waiting = split_amount(requested, available)
+    # Display only sanitised numbers: restored/corrupt values must
+    # not be echoed raw (negative, text, or a giant int).
+    requested = now + waiting
+    available = split_amount(available, available)[0]
     if _en(lang):
         what = {"posts": "scheduled posts",
                 "captions": "photo captions",
