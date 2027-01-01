@@ -432,11 +432,22 @@ def parse_inline_buttons(text: str) -> list[list[dict]]:
 
 def validate_channel_ref(text: str) -> str:
     s = (text or "").strip()
+    # New users naturally paste the channel link they copied
+    # (https://t.me/Name) instead of the @username; accept the
+    # public link form only. Invite links (t.me/+hash, joinchat)
+    # stay rejected: they prove nothing about ownership, and the
+    # admin checks in add_channel still gate every accepted ref.
+    link = re.fullmatch(
+        r"(?:https?://)?(?:t\.me|telegram\.me)/"
+        r"([A-Za-z][A-Za-z0-9_]{4,31})/?", s)
+    if link:
+        return "@" + link.group(1)
     if re.fullmatch(r"@?[A-Za-z][A-Za-z0-9_]{4,31}", s):
         return s if s.startswith("@") else "@" + s
     if re.fullmatch(r"-100\d{6,}", s):
         return s
-    raise ValueError("أرسل معرف القناة مثل @Kahrabidia أو رقمها -100... "
+    raise ValueError("أرسل معرف القناة مثل @Kahrabidia أو رابطها "
+                     "https://t.me/Kahrabidia أو رقمها -100... "
                      "أو حوّل رسالة منها")
 
 

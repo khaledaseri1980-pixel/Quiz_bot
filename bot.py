@@ -101,7 +101,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-payout-notice"
+BUILD_ID = "2027-01-01-new-user-sim50"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -8543,10 +8543,12 @@ def when_markup(extra_rows=None, back_target="home"):
     return InlineKeyboardMarkup(rows)
 
 
-async def show_when(update: Update, context, back_target: str = "home"):
+async def show_when(update: Update, context, back_target: str = "home",
+                    notice: str = ""):
     context.user_data["state"] = "sched_when"
     await render(update, context,
-                 "متى ينشر؟ اختر بزر، ما يحتاج تكتب شيئًا.",
+                 (notice + "\n\n" if notice else "")
+                 + "متى ينشر؟ اختر بزر، ما يحتاج تكتب شيئًا.",
                  reply_markup=when_markup(
                      [[InlineKeyboardButton(
                          "وقتي الافتراضي", callback_data="when:default"),
@@ -17234,23 +17236,40 @@ async def show_add_channel(update, context, kind="channel"):
     context.user_data["state"] = "add_channel"
     group = kind == "group"
     noun = "مجموعة" if group else "قناة"
+    lang = user_language(update.effective_user.id)
     rows = [
-        [InlineKeyboardButton("اختر مجموعتي من تلجرام" if group
-                              else "اختر قناتي من تلجرام",
-                              callback_data="grp_pick" if group
-                              else "ch_pick")],
-        [InlineKeyboardButton("أدخل المعرف بنفسي (اختياري)",
-                              callback_data="ch_type")],
-        [InlineKeyboardButton("الرجوع", callback_data="channels")],
+        [InlineKeyboardButton(
+            tr(lang,
+               "اختر مجموعتي من تلجرام" if group
+               else "اختر قناتي من تلجرام",
+               "Pick my group from Telegram" if group
+               else "Pick my channel from Telegram"),
+            callback_data="grp_pick" if group else "ch_pick")],
+        [InlineKeyboardButton(
+            tr(lang, "أدخل المعرف بنفسي (اختياري)",
+               "Type the username myself (optional)"),
+            callback_data="ch_type")],
+        [InlineKeyboardButton(tr(lang, "الرجوع", "Back"),
+                              callback_data="channels")],
     ]
-    extra = (" للمجموعة: جدولة ونشر وحماية نقاش وإحصائيات نشاط، "
-             "وما يناسب القنوات فقط كسوق الإعلانات ما يظهر لها."
-             if group else "")
+    extra = tr(lang,
+               " للمجموعة: جدولة ونشر وحماية نقاش وإحصائيات نشاط، "
+               "وما يناسب القنوات فقط كسوق الإعلانات ما يظهر لها."
+               if group else "",
+               " For a group: scheduling, publishing, discussion "
+               "protection and activity statistics; channel-only "
+               "features such as the ad marketplace stay hidden."
+               if group else "")
     await render(update, context,
-        f"إضافة {noun}\n\n"
-        "اضغط زر الاختيار واختر من القائمة، "
-        "وتلجرام بيطلب إضافة البوت أدمن إذا ما كان "
-        f"مضافًا. ما يحتاج تكتب المعرف.{extra}",
+        tr(lang,
+           f"إضافة {noun}\n\n"
+           "اضغط زر الاختيار واختر من القائمة، "
+           "وتلجرام بيطلب إضافة البوت أدمن إذا ما كان "
+           f"مضافًا. ما يحتاج تكتب المعرف.{extra}",
+           f"Add a {'group' if group else 'channel'}\n\n"
+           "Tap the picker button and choose from the list; "
+           "Telegram will ask to add the bot as an admin if it "
+           f"is not one yet. No need to type a username.{extra}"),
         reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -20400,6 +20419,19 @@ async def _on_message_inner(update: Update,
             # stolen by this route.
             await direct_chat_received(update, context)
     except ValueError as exc:
+        # A mistyped time/ref must not strand a new user on a lone
+        # Back button that abandons the flow: return to the same
+        # step's buttons with the error as a notice.
+        state = context.user_data.get("state")
+        if state == "sched_when" and context.user_data.get("content"):
+            await show_when(update, context, back_target="schedule",
+                            notice=f"خطأ: {exc}")
+            return
+        if state == "add_channel":
+            await render(update, context,
+                         f"خطأ: {exc}\nحاول مرة ثانية أو اختر بالأزرار.",
+                         reply_markup=back_markup("ch_add"))
+            return
         markup = (back_markup("dtp:back_day")
                   if context.user_data.get("dtp") else BACK)
         await render(update, context,
