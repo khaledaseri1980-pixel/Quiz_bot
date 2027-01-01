@@ -159,7 +159,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-02-sim-fixes-1"
+BUILD_ID = "2027-01-02-subscriber-count"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -12979,6 +12979,12 @@ async def ai_request_received(update, context, text: str):
                     if "t.me/" in w)
         await ai_link_received(update, context, link)
         return
+    if await subscriber_count_word_request(update, context,
+                                           request_text):
+        return
+    if await posts_count_word_request(update, context,
+                                      request_text):
+        return
     if await stats_word_request(update, context, request_text):
         return
     if is_stats_request(request_text):
@@ -16211,6 +16217,430 @@ async def _apply_stats_pending(update, context, ch, pending, lang):
         return
 
 
+# ------------------------------------------- subscriber count by words
+# Khaled 2027-01-02 asked the bot «كم عدد المشتركين الجدد من قناة
+# كهربيديا» and Gemini answered that it had no permission, although
+# the bot already reads member counts for statistics.  A count
+# question is the bot's own data, not a Gemini guess: answer it
+# locally, with no written-command charge, only for a channel the
+# asker added or staffs AND still administers on Telegram right now.
+_SUBS_MEMBER_WORDS = ("مشتركين", "مشتركون", "مشتركي", "مشترك",
+                      "اشترك", "اعضاء", "أعضاء", "subscribers",
+                      "subscriber", "subs", "members", "member")
+_SUBS_QUESTION_WORDS = ("كم", "كام", "شكد", "شحال", "قديش",
+                        "عدد", "وش", "ايش", "إيش", "هات", "بقوا",
+                        "صاروا", "ورني", "وريني", "اعرض", "قل لي",
+                        "قول لي", "how many", "count", "show",
+                        "tell me", "numbers")
+_SUBS_NEW_WORDS = ("جدد", "جداد", "الجدد", "انضم", "انضموا",
+                   "دخل", "زاد", "زيادة", "نمو", "new", "joined",
+                   "join", "growth", "grew")
+_SUBS_NOT_A_QUESTION = (
+    "انشر", "نشر", "جدول", "سو منشور", "سوي منشور", "اكتب منشور",
+    "منشور ترحيب", "ترحيب بالمشتركين", "رحب", "هدفي", "هدف",
+    "نبهني", "احتفل", "احتفال", "إذا وصل", "اذا وصل", "عند وصول",
+    "احذف", "امسح", "publish", "post a", "welcome post", "goal",
+    "notify me", "celebrate", "when subscribers reach")
+
+
+def _subs_norm(text) -> str:
+    folded = str(text or "").strip().lower()
+    for a, b in (("إ", "ا"), ("أ", "ا"), ("آ", "ا"), ("ة", "ه"),
+                 ("ى", "ي"), ("ؤ", "و"), ("ئ", "ي")):
+        folded = folded.replace(a, b)
+    folded = re.sub(r"[^\w@]+", " ", folded, flags=re.UNICODE)
+    return " ".join(
+        w[2:] if w.startswith("ال") and len(w) > 4 else w
+        for w in folded.split())
+
+
+def subscriber_count_request(text: str):
+    """{'new': bool} for a member-count question, else None.
+
+    Content/goal/milestone requests that merely mention subscribers
+    («سوّ منشور ترحيب بالمشتركين الجدد», «هدفي 1000 مشترك») are not
+    questions and stay with their own flows."""
+    norm = _subs_norm(text)
+    if not norm or any(_subs_norm(w) in norm
+                       for w in _SUBS_NOT_A_QUESTION):
+        return None
+    if not any(_subs_norm(w) in norm for w in _SUBS_MEMBER_WORDS):
+        # «نمو قناتي كيف؟» / "channel growth numbers": growth of
+        # the asker's channel is the subscriber-growth answer.
+        if (any(_subs_norm(w) in norm
+                for w in ("نمو", "growth"))
+                and any(w in norm
+                        for w in ("قنات", "قناة", "channel"))):
+            return {"new": True}
+        return None
+    wants_new = any(_subs_norm(w) in norm for w in _SUBS_NEW_WORDS)
+    asks = any(_subs_norm(w) in norm for w in _SUBS_QUESTION_WORDS)
+    if not (asks or wants_new):
+        return None
+    return {"new": wants_new}
+
+
+def _subscriber_channel_matches(uid: int, text: str,
+                                channels_list: list) -> list:
+    """The asker's own channels named in the question.
+
+    A title word («كهربيديا» inside «كهربيديا | موسوعة الكهرباء»),
+    the full title, the @username, or the asker's saved nickname
+    all match; a channel that is not in the asker's list never
+    matches, so naming someone else's channel reaches nothing."""
+    norm = _subs_norm(text)
+    tokens = set(norm.split())
+    doc = store.get("users", str(uid)) or {}
+    aliases = doc.get("ai_aliases") or {}
+    by_id = {c.get("id"): c for c in channels_list}
+    named = []
+    if isinstance(aliases, dict):
+        for alias, ch_id in aliases.items():
+            if _subs_norm(alias) and _subs_norm(alias) in norm \
+                    and isinstance(ch_id, str) and ch_id in by_id:
+                named.append(by_id[ch_id])
+    if named:
+        return named
+    scored = []
+    for ch in channels_list:
+        username = _subs_norm(ch.get("username")).lstrip("@")
+        title = _subs_norm(core.strip_emojis(ch.get("title") or ""))
+        title_tokens = [t for t in title.split() if len(t) > 2]
+        score = 0
+        if username and (f"@{username}" in norm
+                         or username in tokens):
+            score = 3
+        elif title and title in norm:
+            score = 3
+        elif title_tokens and all(t in tokens for t in title_tokens):
+            score = 2
+        elif title_tokens and title_tokens[0] in tokens:
+            score = 1
+        if score:
+            scored.append((score, ch))
+    if not scored:
+        return []
+    best = max(score for score, _ch in scored)
+    return [ch for score, ch in scored if score == best]
+
+
+def _subscriber_named_unknown(text: str) -> bool:
+    """True when the question names a channel/group («من قناة
+    كهربيديا», «@SomeChannel») rather than asking in general, so a
+    name that matches none of the asker's channels is answered as
+    not-added instead of silently using their only channel."""
+    if re.search(r"@[A-Za-z0-9_]{4,}", str(text or "")):
+        return True
+    norm = _subs_norm(text)
+    match = re.search(r"\b(?:قناه|قناة|مجموعه|مجموعة|channel|group)\b"
+                      r"\s+(.+)$", norm)
+    if not match:
+        return False
+    stop = {_subs_norm(w) for w in (
+        _SUBS_MEMBER_WORDS + _SUBS_QUESTION_WORDS + _SUBS_NEW_WORDS
+        + ("من", "في", "حق", "حقي", "قناتي", "مجموعتي", "my",
+           "the", "of", "in", "اليوم", "امس", "أمس", "today"))}
+    return any(token not in stop and len(token) > 1
+               for token in match.group(1).split())
+
+
+def _subscriber_count_error(exc, lang: str, noun_ar: str) -> str:
+    """One simple reason, never the raw Telegram error."""
+    low = str(exc or "").lower()
+    if any(w in low for w in ("kicked", "not a member", "left",
+                              "bot was blocked")):
+        return tr(lang,
+                  f"ما قدرت أجيب العدد: البوت مو عضو أو مشرف في "
+                  f"ذي {noun_ar} الحين. أضف البوت مشرفًا فيها ثم "
+                  "اسألني مرة ثانية.",
+                  "I could not get the count: the bot is not a "
+                  "member or admin there now. Add the bot as an "
+                  "admin, then ask again.")
+    if "chat not found" in low:
+        return tr(lang,
+                  f"ما قدرت أجيب العدد: ما لقيت ذي {noun_ar} على "
+                  "تلجرام. يمكن تغيرت أو انحذفت؛ حدّثها من شاشة "
+                  "القنوات والمجموعات.",
+                  "I could not get the count: Telegram cannot "
+                  "find that chat. It may have changed or been "
+                  "deleted; refresh it from Channels and groups.")
+    if any(w in low for w in ("forbidden", "not enough rights",
+                              "permission", "admin")):
+        return tr(lang,
+                  f"ما قدرت أجيب العدد: صلاحيات البوت في ذي "
+                  f"{noun_ar} ما تكفي. خلّ البوت مشرفًا فيها ثم "
+                  "اسألني مرة ثانية.",
+                  "I could not get the count: the bot's rights "
+                  "there are not enough. Make the bot an admin, "
+                  "then ask again.")
+    if any(w in low for w in ("retry", "flood", "too many")):
+        return tr(lang,
+                  "ما قدرت أجيب العدد الحين: تلجرام طلب الانتظار "
+                  "شوي. اسألني بعد دقيقة.",
+                  "I could not get the count now: Telegram asked "
+                  "to wait a little. Ask again in a minute.")
+    return tr(lang,
+              f"ما قدرت أجيب العدد الحين. تأكد أنك والبوت مشرفان "
+              f"في ذي {noun_ar}، ثم اسألني مرة ثانية.",
+              "I could not get the count now. Make sure you and "
+              "the bot are both admins there, then ask again.")
+
+
+async def show_subscriber_count(update, context, ch_id: str,
+                                wants_new: bool = False):
+    """Answer the member count of one of the asker's channels.
+
+    Live checks, in order: the channel is in the asker's own list,
+    the asker still administers it on Telegram, then the count
+    itself.  «الجدد» is the net change since the last daily
+    snapshot the bot recorded; Telegram gives bots the total only,
+    never a list of who joined, and the answer says so plainly."""
+    uid = update.effective_user.id
+    lang = ai_reply_language(uid, context)
+    mine = {c.get("id"): c for c in channels_for(uid)}
+    ch = mine.get(ch_id) or store.get("channels", ch_id)
+    if not ch or ch.get("id") not in mine:
+        await render(update, context, tr(
+            lang,
+            "ذي القناة مو مضافة عندك، فما أقدر أجيب عدد "
+            "مشتركيها. أضفها من «القنوات والمجموعات» وخلّك أنت "
+            "والبوت مشرفين فيها، ثم اسألني.",
+            "That channel is not added under your account, so I "
+            "cannot get its subscriber count. Add it from "
+            "Channels and groups, with you and the bot as "
+            "admins, then ask me."),
+            reply_markup=back_markup("channels"))
+        return
+    if not isinstance(ch.get("chat_id"), int) \
+            or isinstance(ch.get("chat_id"), bool):
+        await render(update, context, tr(
+            lang,
+            "بيانات ذي القناة ناقصة عندي، فما أقدر أجيب العدد. "
+            "حدّثها من شاشة القنوات والمجموعات.",
+            "This channel's saved data is incomplete, so I "
+            "cannot get the count. Refresh it from Channels and "
+            "groups."),
+            reply_markup=back_markup("channels"))
+        return
+    group = ch.get("chat_type") in ("group", "supergroup")
+    noun_ar = "المجموعة" if group else "القناة"
+    member_ar = "الأعضاء" if group else "المشتركين"
+    title = core.strip_emojis(ch.get("title") or "") or noun_ar
+    try:
+        member = await context.bot.get_chat_member(
+            ch["chat_id"], uid)
+    except Exception as exc:
+        await render(update, context,
+                     _subscriber_count_error(exc, lang, noun_ar),
+                     reply_markup=back_markup("ai"))
+        return
+    if getattr(member, "status", "") not in ("creator",
+                                              "administrator"):
+        await render(update, context, tr(
+            lang,
+            f"ما أقدر أعرض عدد {member_ar} «{title}» لأنك مو "
+            f"مشرف فيها الحين. إذا رجعت مشرفًا اسألني وأجيبه لك.",
+            f"I cannot show the member count of “{title}” "
+            "because you are not an admin there now. Ask again "
+            "once you are an admin."),
+            reply_markup=back_markup("ai"))
+        return
+    try:
+        count = await context.bot.get_chat_member_count(
+            ch["chat_id"])
+    except Exception as exc:
+        await render(update, context,
+                     _subscriber_count_error(exc, lang, noun_ar),
+                     reply_markup=back_markup("ai"))
+        return
+    if not isinstance(count, int) or isinstance(count, bool) \
+            or count < 0:
+        await render(update, context,
+                     _subscriber_count_error("", lang, noun_ar),
+                     reply_markup=back_markup("ai"))
+        return
+    today = core.now_tz(user_timezone(uid)).strftime("%Y-%m-%d")
+    history = [h for h in (ch.get("stats_history") or [])
+               if isinstance(h, dict)
+               and isinstance(h.get("subscribers"), int)
+               and not isinstance(h.get("subscribers"), bool)]
+    previous = next((h for h in reversed(history)
+                     if str(h.get("date") or "") < today), None)
+    history = [h for h in history
+               if str(h.get("date") or "") != today]
+    history.append({"date": today, "subscribers": count})
+    ch["stats_history"] = history[-60:]
+    store.put("channels", ch["id"], ch)
+    lines = [tr(lang,
+                f"عدد {member_ar} «{title}» الحين: {count:,}",
+                f"“{title}” has {count:,} "
+                f"{'members' if group else 'subscribers'} now.")]
+    if previous is not None:
+        delta = count - previous["subscribers"]
+        lines.append(tr(
+            lang,
+            f"التغير من آخر تسجيل عندي ({previous.get('date')}): "
+            f"{delta:+,} — ذا صافي التغير، وتلجرام ما يعطي "
+            "البوت قائمة بالمنضمين الجدد.",
+            f"Change since my last record "
+            f"({previous.get('date')}): {delta:+,} — that is the "
+            "net change; Telegram does not give bots a list of "
+            "new joiners."))
+    elif wants_new:
+        lines.append(tr(
+            lang,
+            "تلجرام يعطي البوت العدد الكلي بس، ما يعطيه عدد "
+            "الجدد قبل اليوم. سجلت عدد اليوم، ومن بكرة أقدر "
+            "أحسب لك الفرق.",
+            "Telegram gives bots only the total, not how many "
+            "joined before today. I recorded today's count, so "
+            "from tomorrow I can work out the difference."))
+    await render(update, context, "\n".join(lines),
+                 reply_markup=back_markup("ai"))
+
+
+async def subscriber_count_word_request(update, context,
+                                        text: str) -> bool:
+    """«كم عدد المشتركين الجدد من قناة كهربيديا» answered locally:
+    no Gemini, no written-command charge, own channels only."""
+    request = subscriber_count_request(text)
+    if request is None:
+        return False
+    uid = update.effective_user.id
+    lang = ai_reply_language(uid, context)
+    mine = channels_for(uid)
+    if not mine:
+        await render(update, context, tr(
+            lang,
+            "ما عندك قناة أو مجموعة مضافة بعد، فما أقدر أجيب "
+            "عدد المشتركين. أضف قناتك من «القنوات والمجموعات» "
+            "وخلّك أنت والبوت مشرفين فيها، ثم اسألني.",
+            "You have no channel or group added yet, so I cannot "
+            "get a subscriber count. Add your channel from "
+            "Channels and groups, with you and the bot as "
+            "admins, then ask me."),
+            reply_markup=back_markup("channels"))
+        return True
+    matches = _subscriber_channel_matches(uid, text, mine)
+    if not matches and _subscriber_named_unknown(text):
+        rows = [[InlineKeyboardButton(
+            core.strip_emojis(c.get("title") or "قناة") or "قناة",
+            callback_data=(
+                f"subs_count:{c['id']}:"
+                f"{1 if request['new'] else 0}"))]
+            for c in mine[:25]]
+        rows.append([InlineKeyboardButton(
+            tr(lang, "الرجوع", "Back"), callback_data="ai")])
+        await render(update, context, tr(
+            lang,
+            "القناة اللي ذكرتها مو مضافة عندك، فما أقدر أجيب "
+            "عدد مشتركيها. أضفها من «القنوات والمجموعات» وخلّك "
+            "أنت والبوت مشرفين فيها، أو اختر وحدة من قنواتك:",
+            "The channel you named is not added under your "
+            "account, so I cannot get its subscriber count. Add "
+            "it from Channels and groups, with you and the bot "
+            "as admins, or pick one of your channels:"),
+            reply_markup=InlineKeyboardMarkup(rows))
+        return True
+    if not matches and len(mine) > 1:
+        # A name was given but it is not one of the asker's, or no
+        # name at all with several channels: picker buttons, never
+        # a guess and never someone else's channel.
+        rows = [[InlineKeyboardButton(
+            core.strip_emojis(c.get("title") or "قناة") or "قناة",
+            callback_data=(
+                f"subs_count:{c['id']}:"
+                f"{1 if request['new'] else 0}"))]
+            for c in mine[:25]]
+        rows.append([InlineKeyboardButton(
+            tr(lang, "الرجوع", "Back"), callback_data="ai")])
+        await render(update, context, tr(
+            lang,
+            "عدد مشتركي أي قناة أو مجموعة؟ اختر بزر من قنواتك:",
+            "Subscriber count for which of your channels or "
+            "groups? Pick one:"),
+            reply_markup=InlineKeyboardMarkup(rows))
+        return True
+    if len(matches) > 1:
+        rows = [[InlineKeyboardButton(
+            core.strip_emojis(c.get("title") or "قناة") or "قناة",
+            callback_data=(
+                f"subs_count:{c['id']}:"
+                f"{1 if request['new'] else 0}"))]
+            for c in matches[:25]]
+        rows.append([InlineKeyboardButton(
+            tr(lang, "الرجوع", "Back"), callback_data="ai")])
+        await render(update, context, tr(
+            lang, "أي وحدة تقصد؟ اختر بزر:",
+            "Which one do you mean? Pick one:"),
+            reply_markup=InlineKeyboardMarkup(rows))
+        return True
+    ch = matches[0] if matches else mine[0]
+    await show_subscriber_count(update, context, ch["id"],
+                                wants_new=request["new"])
+    return True
+
+
+_POSTS_COUNT_NOT = ("احذف", "امسح", "عدل", "عدّل", "انشر", "جدول منشور",
+                    "delete", "remove", "edit", "publish", "schedule a")
+
+
+def posts_count_request(text: str):
+    """'scheduled'/'published' for «كم منشور مجدول عندي؟» style
+    count questions (50-question simulation 2027-01-02), else None.
+    Commands that merely mention posts stay with their flows."""
+    norm = _subs_norm(text)
+    if not norm or any(_subs_norm(w) in norm
+                       for w in _POSTS_COUNT_NOT):
+        return None
+    if not any(_subs_norm(w) in norm
+               for w in ("كم", "كام", "شكد", "شحال", "قديش",
+                         "عدد", "how many", "count")):
+        return None
+    if any(w in norm for w in ("مجدول", "scheduled")):
+        return "scheduled"
+    if any(w in norm for w in ("نشرت", "منشور", "published",
+                                "posted")):
+        return "published"
+    return None
+
+
+async def posts_count_word_request(update, context, text: str) -> bool:
+    """Answer scheduled/published post counts from the asker's own
+    posts only, locally, with no written-command charge."""
+    kind = posts_count_request(text)
+    if kind is None:
+        return False
+    uid = update.effective_user.id
+    lang = ai_reply_language(uid, context)
+    mine = channels_for(uid)
+    matches = _subscriber_channel_matches(uid, text, mine)
+    status = "pending" if kind == "scheduled" else "published"
+    posts = [p for p in posts_for(uid) if p.get("status") == status]
+    if matches:
+        ids = {c.get("id") for c in matches}
+        chat_ids = {c.get("chat_id") for c in matches}
+        posts = [p for p in posts
+                 if p.get("channel_doc") in ids
+                 or p.get("channel_id") in chat_ids]
+        scope = "، ".join(
+            core.strip_emojis(c.get("title") or "") or "قناة"
+            for c in matches)
+    else:
+        scope = tr(lang, "كل قنواتك ومجموعاتك",
+                   "all your channels and groups")
+    label = tr(lang,
+               "المنشورات المجدولة" if kind == "scheduled"
+               else "المنشورات المنشورة بالبوت",
+               "Scheduled posts" if kind == "scheduled"
+               else "Posts published by the bot")
+    await render(update, context, tr(
+        lang, f"{label} في {scope}: {len(posts):,}",
+        f"{label} in {scope}: {len(posts):,}"),
+        reply_markup=back_markup("ai"))
+    return True
+
+
 async def stats_word_request(update, context, text: str) -> bool:
     """Deterministic spoken statistics requests, before Gemini and
     with no credit: they operate the bot's own statistics screen."""
@@ -16576,10 +17006,12 @@ async def show_channel_stats(update, context, ch_id: str,
         by_type[kind] = by_type.get(kind, 0) + 1
     type_labels = {"text": "نص", **MEDIA_TYPE_LABELS}
     last_published = max(
-        (core.parse_iso(p.get("published_at")) for p in published),
+        (t for t in (core.parse_iso(p.get("published_at"))
+                     for p in published) if t is not None),
         default=None)
     next_pending = min(
-        (core.parse_iso(p.get("scheduled_at")) for p in pending),
+        (t for t in (core.parse_iso(p.get("scheduled_at"))
+                     for p in pending) if t is not None),
         default=None)
     week_total = sum(day_counts[-7:])
     fortnight_total = sum(day_counts)
@@ -20955,6 +21387,11 @@ async def _on_callback_inner(update: Update,
     elif data.startswith("ch_views:"):
         await show_views_record_prompt(update, context,
                                        data.split(":", 1)[1])
+    elif data.startswith("subs_count:"):
+        _p = data.split(":")
+        await show_subscriber_count(
+            update, context, _p[1] if len(_p) > 1 else "",
+            wants_new=len(_p) > 2 and _p[2] == "1")
     elif data.startswith("ch_stats:"):
         await show_channel_stats(update, context,
                                  data.split(":", 1)[1])

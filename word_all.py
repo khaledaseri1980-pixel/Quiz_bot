@@ -575,6 +575,7 @@ DYNAMIC_TEMPLATES = (
     ('', 'set:{}'),
     ('', 'smart_clarify:{}'),
     ('', 'smart_suggest:{}'),
+    ('', 'subs_count:{}:{}'),
     ('', 'support_rate:{}'),
     ('', 'templates'),
     ('', 'tpl:{}'),
