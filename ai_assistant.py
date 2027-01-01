@@ -847,6 +847,19 @@ def _response_text(data: dict) -> str:
     return text
 
 
+def _guarded_action(action, request_text, posts, tz_name):
+    """Expand a model reply, unless its destructive plan is one
+    the user's own words never asked for (sim1000 intent guard):
+    then ask, never delete."""
+    if understanding.intent_problem(request_text, action):
+        return {"action": "clarify",
+                "message": "ما نفذت شيئًا، لأن طلبك ما كان حذفًا. "
+                           "وضّح وش تبغى بالضبط. / Nothing ran: "
+                           "your request was not a delete. "
+                           "Please clarify."}
+    return understanding.expand_selection(action, posts, tz_name)
+
+
 def call_gemini(request_text: str, posts: list[dict], tz_name: str,
                 now: datetime | None = None,
                 opener=None, published: list[dict] | None = None,
@@ -867,8 +880,10 @@ def call_gemini(request_text: str, posts: list[dict], tz_name: str,
                           previous)
     if not api_key():
         if second_enabled():
-            return parse_action(_request_second_text(
-                prompt, opener=opener, timeout=30))
+            return _guarded_action(
+                parse_action(_request_second_text(
+                    prompt, opener=opener, timeout=30)),
+                request_text, posts, tz_name)
         raise ValueError("not_enabled")
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
@@ -898,16 +913,21 @@ def call_gemini(request_text: str, posts: list[dict], tz_name: str,
     except ValueError as exc:
         if second_enabled() and str(exc) in (
                 "gemini_unavailable", "strong_quota"):
-            return parse_action(_request_second_text(
-                prompt, opener=opener, timeout=30))
+            return _guarded_action(
+                parse_action(_request_second_text(
+                    prompt, opener=opener, timeout=30)),
+                request_text, posts, tz_name)
         raise
     if not isinstance(text, str):
         if second_enabled():
-            return parse_action(_request_second_text(
-                prompt, opener=opener, timeout=30))
+            return _guarded_action(
+                parse_action(_request_second_text(
+                    prompt, opener=opener, timeout=30)),
+                request_text, posts, tz_name)
         raise ValueError("gemini_unavailable")
     action = parse_action(text)
-    problem = understanding.problem_with(action, posts, now, tz_name)
+    problem = understanding.problem_with(action, posts, now, tz_name) \
+        or understanding.intent_problem(request_text, action)
     if problem:  # one more look, never more
         payload["contents"] = [{"parts": [{
             "text": prompt + understanding.correction_note(text, problem)}]}]
@@ -916,7 +936,7 @@ def call_gemini(request_text: str, posts: list[dict], tz_name: str,
                 payload, opener=opener, timeout=20)))
         except (ValueError, KeyError, IndexError, TypeError):
             pass  # the first reply goes on to validation
-    return understanding.expand_selection(action, posts, tz_name)
+    return _guarded_action(action, request_text, posts, tz_name)
 
 
 _ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹",
@@ -1116,13 +1136,7 @@ def _parse_model_time(value, tz_name: str):
     text = re.sub(r"^(\d{4}-\d{2}-\d{2})[Tt ](\d{2}:\d{2})"
                   r"(:\d{2})?([+-]\d{2}:?\d{2}|[Zz])?$",
                   r"\1 \2", text)
-    try:
-        return core.parse_when(text, tz_name)
-    except ValueError as exc:
-        # keep the time error readable instead of «the assistant did
-        # not respond»
-        raise ValueError("past_time" if "الماضي" in str(exc)
-                         else "bad_time") from exc
+    return core.parse_when(text, tz_name)
 
 
 def _post_at(posts: list[dict], position) -> dict:

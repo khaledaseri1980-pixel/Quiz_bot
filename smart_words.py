@@ -345,12 +345,23 @@ def numbers_in_words(text: str) -> str:
 _COMMAND_START = re.compile(
     r"^(?:و|بس |لكن |بل )?(احذف|امسح|اشيل|شيل|انشر|نزّل|نزل|جدول|قدم|"
     r"قدّم|أخر|اخر|أجل|اجل|ارسل|أرسل|عدل|عدّل|غير|غيّر|ثبت|ثبّت|"
-    r"خل|اعرض)")
+    r"خل|اعرض|(?:delete|remove|publish|post|schedule|send|edit)"
+    r"(?=\s|$))",
+    re.I)
 
 
 def corrected_command(text: str) -> str | None:
     """«لا تحذف الأول، احذف الثاني» -> «احذف الثاني»: what remains
     when a negated clause is followed by a real command."""
+    # "don't delete the first, delete the second": the clause
+    # splitter would cut after "don't", so take the kept command
+    # after the comma directly.
+    english = re.match(
+        r"(?:don'?t|do not|never)\s+"
+        r"(?:delete|remove|publish|post|send|schedule|edit|pin)"
+        r"\b[^,،;]*[,،;]\s*(.+)$", str(text or "").strip(), re.I)
+    if english and _COMMAND_START.match(english.group(1).strip()):
+        return english.group(1).strip()
     parts = [p.strip() for p in re.split(
         r"[،,.؛;\n]|\s(?=(?:بس|لكن|بل)\s)"
         r"|\s(?=(?:انشر|احذف|جدول|امسح|شيل|نزّل|نزل|post|delete|schedule)\s)",
@@ -377,6 +388,21 @@ _NEG_VERBS = (r"تنشر|تجدول|تحذف|ترسل|تمسح|تشيل|تنزل
 def _is_negation(text: str) -> bool:
     value = (text or "").strip()
     value = re.sub(r"^(أبدًا|ابدا|أبدا)\s+", "", value)
+    # «خلاص لا تنشر» / «ما أبغى تنشر ذا»: a stop marker or a
+    # negated wanting in front of the action verb (sim1000).
+    value = re.sub(r"^(خلاص|خلص|صافي)[،,]?\s+", "", value)
+    if value in ("لا", "مو", "مش", "no"):
+        return True
+    if re.match(r"ما\s+(?:أبغى|ابغى|أبغي|ابغي|أريد|اريد|بدي|عايز|"
+                r"بغيت)\s+(?:" + _NEG_VERBS + r")", value):
+        return True
+    # English: "don't delete this", "never publish this".
+    # "don't forget to publish" / "never mind" do not match: the
+    # verb right after the negator must be the action itself.
+    if re.match(r"(?:don'?t|do not|never)\s+"
+                r"(?:delete|remove|publish|post|send|schedule|edit|pin)"
+                r"(?=\s|$|[.!؟?،,])", value, re.I):
+        return True
     # Egyptian «لا تنشرش» / «ما تنشرهاش» carry the trailing ش
     # (sim1000); «لا تنسى تنشر» still does not match, as تنسى is
     # not a negated action verb here.
@@ -495,7 +521,10 @@ def relative_time(text: str, now=None, tz_name="Asia/Riyadh"):
                         seconds += (secs // 2) // (
                             4 if frac.group(1) == "ربع" else 2)
                     break
-    if not seconds or seconds > 60 * 60 * 24 * 366:
+    # Local relative times stop at 30 days, the same bound as a
+    # shift (720 hours): «بعد شهر» resolves, «بعد 31 يوم»/«بعد
+    # سنة» go to Gemini with a real date instead of a guess.
+    if not seconds or seconds > 60 * 60 * 24 * 30:
         return None
     tz = _safe_tz(tz_name)
     now = (now or datetime.now(tz)).astimezone(tz)

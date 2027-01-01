@@ -1656,21 +1656,42 @@ def _desquash(text):
     return out
 
 
+_BARE_URL_RE = re.compile(
+    r"(?<![\w@./-])(?:[a-z0-9-]+\.)+[a-z]{2,24}/[^\s<>\"']*",
+    re.I)
+
+
+def bare_urls(text):
+    """Plain bare domains with a path (example.com/page): real
+    links for link-lock/raid/invite checks, but not disguised."""
+    out = []
+    for match in _BARE_URL_RE.findall(text or ""):
+        url = "https://" + match.rstrip(").,،؛")
+        if url.lower() not in [u.lower() for u in out]:
+            out.append(url)
+    return out
+
+
 def disguised_urls(text):
     """URLs hidden by spacing, [.] , hxxp, zero-width or homoglyphs,
-    plus bare shortener domains with a path (bit.ly/abc)."""
+    plus bare shortener domains with a path (bit.ly/abc).
+
+    A plain bare domain (example.com/page) is a link, not a
+    disguise (sim1000): it stays in bare_urls for the link
+    checks and never counts as disguised here."""
+    original = (text or "").lower()
     cleaned = _desquash(text)
-    urls = extract_urls(cleaned)
-    for match in re.findall(
-            r"\b(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/[^\s<>\"']*)?",
-            cleaned, flags=re.I):
-        host = match.split("/")[0].lower()
-        if "/" in match and (host in core._SHORTENER_HOSTS
-                             or "." in match.split("/")[0]):
-            urls.append("https://" + match.rstrip(").,،؛"))
+    candidates = extract_urls(cleaned) + bare_urls(cleaned)
     seen, out = set(), []
-    for url in urls:
-        if url.lower() not in seen:
+    for url in candidates:
+        host = (urlparse(url).hostname or "").lower()
+        shortener = host in core._SHORTENER_HOSTS or \
+            core._registrable(host) in core._SHORTENER_HOSTS
+        bare_form = re.sub(r"^https?://", "", url, flags=re.I)
+        hidden = bare_form.lower() not in original or \
+            ("hxxp" in original and bare_form.lower() in original
+             and url.lower() not in original)
+        if (shortener or hidden) and url.lower() not in seen:
             seen.add(url.lower()); out.append(url)
     return out
 
@@ -1968,15 +1989,16 @@ def moderation_verdict(B, ch, msg):
             return True, "readonly_window"
         if ch.get("invite_lock") and not trusted and any(
                 is_invite_link(u) for u in
-                extract_urls(text) + disguised_urls(text)
-                + hidden_urls(msg)):
+                extract_urls(text) + bare_urls(text)
+                + disguised_urls(text) + hidden_urls(msg)):
             return True, "invite_link"
         if ch.get("hidden_link_lock") and not trusted and \
                 hidden_urls(msg):
             return True, "hidden_link"
         if ch.get("raid_mode") and not trusted and (
                 has_media or member_is_new(ch)
-                or extract_urls(text) or disguised_urls(text)):
+                or extract_urls(text) or bare_urls(text)
+                or disguised_urls(text)):
             return True, "raid_mode"
         if ch.get("lock_comments") and not trusted:
             return True, "lock_comments"
@@ -2042,11 +2064,14 @@ def moderation_verdict(B, ch, msg):
         if ch.get("ad_detection") and re.search(
                 r"(اشترك|خصم|عرض خاص|رابط التسجيل|subscribe|"
                 r"discount|promo)", low_text) and (
-                extract_urls(text) or "@" in text):
+                extract_urls(text) or bare_urls(text)
+                or "@" in text):
             return True, "advertisement"
     entities = list(getattr(msg, "entities", None) or []) + list(
         getattr(msg, "caption_entities", None) or [])
     urls = extract_urls(text, entities)
+    urls += [u for u in bare_urls(text)
+             if u.lower() not in [x.lower() for x in urls]]
     disguised = []
     if ch.get("disguised_links") or ch.get("lock_links") \
             or ch.get("raid_mode"):

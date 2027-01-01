@@ -49,7 +49,8 @@ def test_malformed_posts_and_actions_never_crash():
         {"action": "select_posts", "operation": "delete",
          "filter": {"channel": "الأخبار"}, "except_positions": [True]},
         POSTS, "Asia/Riyadh")
-    assert out["positions"] == [1]
+    # except=[True] is junk (True == 1): ask, never delete post 1.
+    assert out["action"] == "clarify"
 
 
 def test_alias_empty_and_chained_never_expand():

@@ -177,6 +177,23 @@ def ad_text_safe(text):
     if len(value) > 2000:
         return False, "نص الإعلان طويل جدًا"
     squashed = _squash_spaced(value)
+    # A plain anti-scam warning («تحقق من حسابك البنكي قبل
+    # التحويل لأي شخص غريب») is legitimate (sim1000): exempt
+    # only that phrase, and only with a warning context and no
+    # link, prize, login or code ask anywhere in the text.  Any
+    # other banned pattern still blocks the whole ad.
+    if re.search(r"(تحقق\s*من\s*حسابك|verify\s*your\s*account)",
+                 value, re.I) and re.search(
+            r"(قبل\s*التحويل|لاي\s*شخص\s*غريب|لا\s*تشارك|احذر|"
+            r"تنبيه|تحذير|before\s*(transferring|sending)|"
+            r"never\s*share|warning)", value, re.I) and not re.search(
+            r"(https?://|www\.|t\s*\.\s*me/|رابط|link|جائزه|"
+            r"هديه|مجاني|نجوم|سجل\s*دخول|كلمه\s*(المرور|السر)|"
+            r"رمز\s*التحقق|prize|gift|free|login|password|code)",
+            value, re.I):
+        value = re.sub(r"تحقق\s*من\s*حسابك|verify\s*your\s*account",
+                       "تنبيه", value, flags=re.I)
+        squashed = _squash_spaced(value)
     for pattern in BANNED_PATTERNS:
         if re.search(pattern, value, re.I) or \
                 re.search(pattern, squashed, re.I):

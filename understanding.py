@@ -5,6 +5,7 @@ import re
 from datetime import datetime
 
 import core
+import smart_words
 
 WEEKDAYS = ("Monday/الاثنين", "Tuesday/الثلاثاء", "Wednesday/الأربعاء",
             "Thursday/الخميس", "Friday/الجمعة", "Saturday/السبت",
@@ -109,8 +110,9 @@ def _except_positions(raw, total: int):
 
     Model output may carry them as strings («1») or ordinal words
     («الأول»): ignoring those deleted the very post the user
-    excepted (sim1000). A bool stays ignored (older behaviour);
-    anything else unreadable/out of range is a question."""
+    excepted (sim1000). A bool is junk too: True == 1 in Python,
+    so ignoring it deleted post 1; it becomes a question, as does
+    anything else unreadable/out of range."""
     if raw is None:
         return set()
     if isinstance(raw, (int, str)) and not isinstance(raw, bool):
@@ -120,7 +122,7 @@ def _except_positions(raw, total: int):
     skip = set()
     for item in raw:
         if isinstance(item, bool):
-            continue
+            return None
         if isinstance(item, float) and item.is_integer():
             item = int(item)
         if isinstance(item, str):
@@ -136,6 +138,48 @@ def _except_positions(raw, total: int):
             return None
         skip.add(item)
     return skip
+
+
+_DESTRUCTIVE = {"delete_posts", "delete_matching",
+                "delete_last_channels"}
+_LIST_WORDS = ("ورني", "ورّني", "اعرض", "أعرض", "شوف", "قائمة",
+               "المجدولة", "وش عندي", "ما عندي", "list", "show",
+               "display")
+_DELETE_WORDS = ("احذف", "امسح", "اشيل", "شيل", "الغ", "ألغ",
+                 "delete", "remove", "cancel all")
+
+
+def intent_problem(request_text: str, action: dict) -> str:
+    """A destructive plan the user's own words never asked for.
+
+    The model can answer a list request, or a do-not-delete, with
+    a delete; confirmation alone was the only guard (sim1000).
+    A correction («لا تحذف الأول، احذف الثاني») is judged by its
+    kept command, so a real delete still goes through."""
+    if not isinstance(action, dict):
+        return ""
+    steps = action.get("steps") if action.get("action") == "compound" \
+        else [action]
+    destructive = any(
+        isinstance(step, dict) and (
+            step.get("action") in _DESTRUCTIVE
+            or (step.get("action") == "select_posts"
+                and step.get("operation") == "delete"))
+        for step in steps or [])
+    if not destructive:
+        return ""
+    text = str(request_text or "")
+    kept = smart_words.corrected_command(text)
+    judged = kept if kept else text
+    low = _norm(judged)
+    if smart_words.is_negated_publish(judged):
+        return ("the user said not to do this; never delete on a "
+                "negated request, use clarify")
+    if any(w in low for w in _LIST_WORDS) and not any(
+            w in low for w in _DELETE_WORDS):
+        return ("the user asked to see/list posts, not to delete "
+                "them; use list_pending or clarify")
+    return ""
 
 
 def expand_selection(action: dict, posts: list[dict],

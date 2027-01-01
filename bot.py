@@ -159,7 +159,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-02-sim-fixes-2"
+BUILD_ID = "2027-01-02-sim1000-complete"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -17738,13 +17738,6 @@ _WORD_ACTIONS = (
 )
 
 
-_NOT_A_KEYWORD = re.compile(
-    r"—|منشورات|منشورين|قناة|\d|[٠-٩]|\bposts\b|\bchannel\b"
-    r"|\b(?:first|second|third|fourth|fifth|last|next|previous)\b"
-    r"|(?<![\w])(?:ال)?(?:أول|اول|ثاني|تاني|ثالث|تالت|رابع|خامس|أخير|اخير"
-    r"|آخر|قبل)(?![\w])")
-
-
 def parse_pending_word_request(text: str):
     """«احذف منشور المحرك» -> (delete, المحرك). Deterministic, no
     Gemini and no credit; only clear verb+منشور phrasing matches,
@@ -17767,12 +17760,6 @@ def parse_pending_word_request(text: str):
             or re.search(r"(?<![\w\u0600-\u06FF])(كل|جميع|كافة)"
                          r"(?![\w\u0600-\u06FF])", raw) \
             or "all posts" in low or "all my posts" in low:
-        return None
-    # A keyword search is only for «احذف منشور القهوة». Positions,
-    # plurals, channels and tapped choices («… — الثاني») need real
-    # understanding; searching for them gave garbage (50-person
-    # simulation 2027-01-01: «منشورات» -> «ات», "first" as a word).
-    if _NOT_A_KEYWORD.search(low):
         return None
     for action, verbs in _WORD_ACTIONS:
         for verb in verbs:
