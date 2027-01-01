@@ -98,18 +98,32 @@ def classify(content: dict) -> str:
     return "unsupported"
 
 
-def _duration(content: dict) -> int:
-    try:
-        return max(0, int(content.get("duration") or 0))
-    except (TypeError, ValueError):
+def _safe_int(value, over_cap: int) -> int:
+    """Duration/size from restored or typed data.  Float strings
+    («601.5») count, booleans do not, and a giant digit string is
+    over the cap — never silently 0, which priced an over-long
+    video at the cap instead of refusing it."""
+    if isinstance(value, bool) or value is None:
         return 0
+    if isinstance(value, str) and len(value.strip()) > 18:
+        return over_cap
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(number):
+        return over_cap
+    return max(0, math.ceil(number))
+
+
+def _duration(content: dict) -> int:
+    return _safe_int(content.get("duration"),
+                     MAX_VIDEO_SECONDS + 1)
 
 
 def _size(content: dict) -> int:
-    try:
-        return max(0, int(content.get("file_size") or 0))
-    except (TypeError, ValueError):
-        return 0
+    return _safe_int(content.get("file_size"),
+                     MAX_INLINE_BYTES + 1)
 
 
 def estimate_cost(content: dict) -> tuple[int, str]:
@@ -130,10 +144,6 @@ def estimate_cost(content: dict) -> tuple[int, str]:
         raise MediaCaptionError("too_big")
     duration = _duration(content)
     if kind == "photo":
-        # Native photos are small; a photo *document* can be a
-        # 14MB original, so price it by size instead of a flat 1.
-        if content.get("type") == "document":
-            return min(3, 1 + size // (5 * 1024 * 1024)), kind
         return 1, kind
     if kind == "video":
         if duration > MAX_VIDEO_SECONDS:
@@ -141,17 +151,15 @@ def estimate_cost(content: dict) -> tuple[int, str]:
         if duration:
             minutes = math.ceil(duration / 60)
             return min(11, 1 + minutes), kind
-        # Duration unknown (document video): it may run far past
-        # the 10-minute cap at small size, so price at the cap;
-        # the cost screen shows it before any charge.
-        return 11, kind
+        # Duration unknown (old scheduled media): size proxy so a
+        # huge file cannot burn cost at the 2-credit floor.
+        return min(11, 2 + size // (2 * 1024 * 1024)), kind
     if kind == "audio":
         if duration > MAX_AUDIO_SECONDS:
             raise MediaCaptionError("too_long_audio")
         if duration:
             return min(10, math.ceil(duration / 60)), kind
-        # Unknown duration: price at the cap, shown beforehand.
-        return 10, kind
+        return min(10, 1 + size // (1024 * 1024)), kind
     if kind == "pdf":
         return min(7, max(1, math.ceil(size / (2 * 1024 * 1024)))), kind
     return min(5, max(1, math.ceil(size / (200 * 1024)))), kind
@@ -161,27 +169,23 @@ def cost_explanation(kind: str, cost: int, lang: str = "ar") -> str:
     en = str(lang or "").lower().startswith("en")
     if en:
         rule = {
-            "photo": "native photo = 1 request; a photo file is priced by size, up to 3",
+            "photo": "photo = 1 request",
             "video": "video = 2 requests for the first minute, "
                      "+1 per extra started minute, max 11 "
-                     "(10-minute cap; unknown duration is priced "
-                     "at the 11 cap and shown before charging)",
+                     "(10-minute cap)",
             "audio": "audio = 1 request per started minute, "
-                     "max 10 (10-minute cap; unknown duration is "
-                     "priced at the 10 cap and shown first)",
+                     "max 10 (10-minute cap)",
             "pdf": "PDF = 1 request per started 2 MB, max 7",
             "text": "text file = 1 per started 200 KB, max 5",
             "docx": "Word file = 1 per started 200 KB, max 5",
         }.get(kind, "")
         return f"Cost: {cost} smart request(s) ({rule})."
     rule = {
-        "photo": "الصورة العادية = طلب واحد، والصورة كملف حسب الحجم بسقف 3",
+        "photo": "الصورة = طلب واحد",
         "video": "الفيديو = طلبان لأول دقيقة وطلب لكل دقيقة "
-                 "إضافية بدأت، بسقف 11 (حد 10 دقائق؛ وإذا "
-                 "المدة غير معروفة يُسعّر بالسقف 11 ويُعرض قبل الخصم)",
+                 "إضافية بدأت، بسقف 11 (حد 10 دقائق)",
         "audio": "الصوت = طلب لكل دقيقة بدأت، بسقف 10 "
-                 "(حد 10 دقائق؛ وإذا المدة غير معروفة يُسعّر "
-                 "بالسقف 10 ويُعرض قبل الخصم)",
+                 "(حد 10 دقائق)",
         "pdf": "الملف PDF = طلب لكل 2 ميجا بدأت، بسقف 7",
         "text": "الملف النصي = طلب لكل 200 كيلو بدأت، بسقف 5",
         "docx": "ملف وورد = طلب لكل 200 كيلو بدأت، بسقف 5",
@@ -231,12 +235,16 @@ def _magic_ok(kind: str, content: dict, data: bytes) -> bool:
         if ext == ".aiff":
             return head[:4] == b"FORM"
         return head[:4] in (b"OggS", b"fLaC", b"ID3\x00"[:3]) or \
-            data[4:8] == b"ftyp" or head[:4] == b"RIFF"
+            data[4:8] == b"ftyp" or \
+            (head[:4] == b"RIFF" and data[8:12] == b"WAVE")
     if kind == "photo":
+        # RIFF alone is also WAV/AVI and ftyp alone is also MP4:
+        # a renamed audio/video must not pass as a photo.
         return head[:3] == b"\xff\xd8\xff" or \
             head[:8] == b"\x89PNG\r\n\x1a\n" or \
-            head[:4] == b"RIFF" or head[:3] == b"GIF" or \
-            data[4:8] == b"ftyp"
+            (head[:4] == b"RIFF" and data[8:12] == b"WEBP") or \
+            head[:3] == b"GIF" or \
+            (ext in (".heic", ".heif") and data[4:8] == b"ftyp")
     return True
 
 
@@ -292,7 +300,7 @@ def validate_bytes(content: dict, data: bytes) -> dict:
                 raise MediaCaptionError("unreadable")
             text = _extract_docx_text(data)
         else:
-            if b"\x00" in data[:8192]:
+            if b"\x00" in data:
                 raise MediaCaptionError("unreadable")
             try:
                 text = data.decode("utf-8-sig")
@@ -335,7 +343,10 @@ def actual_cost(content: dict, validated: dict) -> int:
     estimate and re-asks before charging more."""
     estimate, kind = estimate_cost(content)
     if kind == "pdf":
-        pages = int(validated.get("pages") or 0)
+        try:
+            pages = max(0, int(float(validated.get("pages") or 0)))
+        except (TypeError, ValueError, OverflowError):
+            pages = 0
         return max(estimate, min(7, math.ceil(pages / 15) or 1))
     if kind in ("text", "docx"):
         chars = len(validated.get("text") or "")

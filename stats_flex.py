@@ -39,20 +39,37 @@ def _norm(text: str) -> str:
     return (text or "").translate(_AR_DIGITS).strip()
 
 
+MAX_MANUAL_NUMBER = 10 ** 12
+
+
 def parse_number(text: str):
-    """First number in text, honouring 5k / 5 ألف / 2 مليون."""
+    """First number in text, honouring 5k / 5 ألف / 2 مليون.
+
+    Dates are not counts («مشاهدات يوم 2027-01-01 وصلت 5000» is
+    5000, not 2027), a leading minus is never flipped positive
+    («-500» is refused, not recorded as 500), and giant digit
+    strings are capped instead of overflowing float."""
     t = _norm(text).replace(",", "").replace("٬", "")
+    t = re.sub(r"\d{4}-\d{1,2}-\d{1,2}", " ", t)
+    t = re.sub(r"\d{1,2}/\d{1,2}/\d{2,4}", " ", t)
     m = re.search(r"(\d+(?:\.\d+)?)\s*(k|m|ألف|الف|آلاف|مليون)?\b",
                   t, re.IGNORECASE)
     if not m:
         return None
+    before = t[:m.start()].rstrip()
+    if before.endswith(("-", "−")) and (
+            len(before) == 1 or before[-2] in " \t:：("):
+        return None
+    digits = m.group(1).split(".")[0].lstrip("0")
+    if len(digits) > 15:
+        return MAX_MANUAL_NUMBER
     value = float(m.group(1))
     suffix = (m.group(2) or "").lower()
     if suffix in ("k", "ألف", "الف", "آلاف"):
         value *= 1000
     elif suffix in ("m", "مليون"):
         value *= 1_000_000
-    return int(round(value))
+    return min(MAX_MANUAL_NUMBER, int(round(value)))
 
 
 def _has(text, *words):
@@ -100,7 +117,11 @@ def parse_correction(text: str):
         return None
     when = ("yesterday" if _has(t, "أمس", "امس", "yesterday")
             else "today" if _has(t, "اليوم", "today") else "last")
-    if _has(t, "احذف", "امسح", "delete", "remove"):
+    negated_delete = bool(re.search(
+        r"(?:لا|مو|ما|ليس|not|don'?t|never)\s+"
+        r"(?:احذف|امسح|delete|remove)", t, re.IGNORECASE))
+    if _has(t, "احذف", "امسح", "delete", "remove") \
+            and not negated_delete:
         return {"action": "delete", "when": when, "value": None}
     if _has(t, "صحح", "عدّل", "عدل", "غيّر", "غير", "correct",
             "fix", "change"):
@@ -128,7 +149,8 @@ def parse_threshold(text: str):
     if _has(t, "نبهني", "تنبيه", "alert") and _has(
             t, "نزلت", "تنزل", "أقل", "اقل", "below", "drop",
             "under"):
-        return parse_number(t)
+        value = parse_number(t)
+        return value if value else None
     return None
 
 
@@ -137,8 +159,11 @@ def parse_goal(text: str):
     t = _norm(text)
     if not _has(t, "هدفي", "هدف", "my goal", "goal"):
         return None
+    t = re.sub(r"(?:مو|ليس|لا|not|never)\s+\d[\d.,]*\s*"
+               r"(?:ألف|الف|آلاف|مليون|k|m)?\b", " ", t,
+               flags=re.IGNORECASE)
     value = parse_number(t)
-    if value is None:
+    if not value:
         return None
     metric = ("views" if _has(t, "مشاهدات", "views")
               else "subscribers")
@@ -196,6 +221,12 @@ def parse_section_toggle(text: str):
     low = t.lower()
     hide = _has(t, "اخف", "أخف", "إخفاء", "hide")
     show = _has(t, "اظهر", "أظهر", "إظهار", "show")
+    if re.search(r"(?:لا|مو|ما|ليس|not|don'?t|never)\s+"
+                 r"(?:اظهر|أظهر|إظهار|show)", t, re.IGNORECASE):
+        show, hide = False, True
+    elif re.search(r"(?:لا|مو|ما|ليس|not|don'?t|never)\s+"
+                   r"(?:اخف|أخف|إخفاء|hide)", t, re.IGNORECASE):
+        hide, show = False, True
     if not (hide or show):
         return None
     if _has(t, "إحصائيات", "احصائيات", "statistics", "stats") \
@@ -234,21 +265,32 @@ def compare_weeks(views_log, now):
     Post views are per-post: summed in each window.
     Returns dict with None where data is insufficient."""
     def parse_at(entry):
-        from datetime import datetime
+        from datetime import datetime, timezone
         try:
-            return datetime.fromisoformat(
+            at = datetime.fromisoformat(
                 str(entry.get("at")).replace("Z", "+00:00"))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, AttributeError):
+            return None
+        # Restored naive stamps are read as UTC, never crash.
+        return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+
+    def safe_value(entry):
+        try:
+            return max(0, int(float(entry.get("value"))))
+        except (TypeError, ValueError, OverflowError,
+                AttributeError):
             return None
 
     week = timedelta(days=7)
     result = {}
+    log = [e for e in (views_log or []) if isinstance(e, dict)]
     for kind in ("channel", "post"):
-        entries = [(parse_at(e), e["value"]) for e in views_log
-                   if (e.get("kind") == kind
-                       or (kind == "post"
-                           and e.get("kind") == "named"))
-                   and parse_at(e) is not None]
+        entries = sorted(
+            (parse_at(e), safe_value(e)) for e in log
+            if (e.get("kind") == kind
+                or (kind == "post" and e.get("kind") == "named"))
+            and parse_at(e) is not None
+            and safe_value(e) is not None)
         this = [v for at, v in entries if now - week < at <= now]
         last = [v for at, v in entries
                 if now - 2 * week < at <= now - week]
@@ -267,14 +309,23 @@ def compare_weeks(views_log, now):
 
 
 def goal_progress(goal, subscribers, latest_views):
-    if not goal or not goal.get("target"):
+    if not isinstance(goal, dict):
         return None
-    current = (latest_views if goal.get("metric") == "views"
-               else subscribers)
+    try:
+        target = int(float(goal.get("target")))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if target <= 0:
+        return None
+    raw = (latest_views if goal.get("metric") == "views"
+           else subscribers)
+    try:
+        current = max(0, int(float(raw))) if raw is not None else None
+    except (TypeError, ValueError, OverflowError):
+        current = None
     if current is None:
-        return {"current": None, "target": goal["target"],
+        return {"current": None, "target": target,
                 "percent": None, "remaining": None}
-    target = int(goal["target"])
     return {"current": current, "target": target,
             "percent": min(100, round(current * 100 / target)),
             "remaining": max(0, target - current)}
