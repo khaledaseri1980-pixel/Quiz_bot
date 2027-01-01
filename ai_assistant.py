@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 
 import core
 
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash-lite")
+GEMINI_MODEL = "gemini-2.5-flash-lite"  # override: GEMINI_MODEL env
 GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
               "{model}:generateContent")
 
@@ -65,7 +65,8 @@ def usage_doc_id(user_id: int, day: str) -> str:
 
 
 def build_prompt(request_text: str, posts: list[dict], tz_name: str,
-                 now: datetime) -> str:
+                 now: datetime, published: list[dict] | None = None,
+                 stats_text: str = "") -> str:
     """Prompt with the user's own pending posts as numbered context.
 
     Only scheduling metadata is sent (position, time, channel title,
@@ -85,13 +86,22 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
             f" ({tz_name}), channel: {p.get('channel_title') or '-'},"
             f" type: {kind}{batch}, caption: {caption[:120]!r}")
     listing = "\n".join(lines) if lines else "(no pending posts)"
+    pub_lines = []
+    for i, p in enumerate(published or [], start=1):
+        text = ((p.get("content") or {}).get("text")
+                or p.get("caption") or "").strip()
+        pub_lines.append(f"{i}. {text[:160]!r}")
+    published_listing = "\n".join(pub_lines) or "(none)"
     return (
         "You convert a Telegram channel-automation user's free-text "
         "request (Arabic or English) into exactly one JSON action.\n"
         f"Current time: {now.isoformat()} in time zone {tz_name}.\n"
         "The user's pending scheduled posts, numbered by position:\n"
         f"{listing}\n\n"
-        "Allowed actions (return only these fields):\n"
+        "Recently published posts of this user (for recycling):\n"
+        f"{published_listing}\n\n"
+        + (f"Own statistics: {stats_text}\n\n" if stats_text else "")
+        + "Allowed actions (return only these fields):\n"
         '- {"action":"list_pending"} show the scheduled posts.\n'
         '- {"action":"set_caption","position":N,"caption":"new text"} '
         "change the caption/description of post N. If the user says "
@@ -109,6 +119,40 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         '- {"action":"delete_posts","positions":[N,...]} delete those '
         'posts, or {"action":"delete_posts","last_n":K} for the last '
         'K posts, or {"action":"delete_posts","all":true}.\n'
+        '- {"action":"create_post","text":"full post text you '
+        'write","new_time":"YYYY-MM-DD HH:MM"} write a post from a '
+        "topic, or rewrite/translate/shorten text the user gave, "
+        "adding hashtags when asked. Omit new_time if not given.\n"
+        '- {"action":"create_posts","posts":[{"text":"...",'
+        '"day_offset":0,"time":"20:00"},...]} a content plan or '
+        "several posts over days/weeks; day_offset counts from "
+        "today.\n"
+        '- {"action":"rewrite_post","position":N,"text":"new '
+        'wording"} rewrite, shorten, translate, or add hashtags to '
+        "pending post N.\n"
+        '- {"action":"recycle_post","position":N,"text":"new '
+        'wording","day_offset":1,"time":"20:00"} republish '
+        "published post N in new wording.\n"
+        '- {"action":"analyze","message":"advice"} analyse this '
+        "user's own statistics and posting times/types and advise "
+        "improvements, in the user language.\n"
+        '- {"action":"support","message":"answer"} help using the '
+        "bot or diagnose this user's own problem (e.g. why a post "
+        "did not publish) from their statistics/logs above.\n"
+        '- {"action":"review_post","position":N,"message":'
+        '"warnings or ok"} pre-publish review of pending post N: '
+        "links, spelling, duplication, timing.\n"
+        '- {"action":"translate_channel","channel_name":"target '
+        'channel","language":"en","translations":[{"position":1,'
+        '"text":"translated text"},...]} translate pending posts '
+        "for another of the user's channels, same times.\n"
+        '- {"action":"trend_ideas","message":"note","ideas":'
+        '["title",...]} topic ideas for their channel field. You '
+        "have no live trend data: say so in message, these are "
+        "topic suggestions, not live trends.\n"
+        '- {"action":"comment_reply","message":"suggested reply"} '
+        "the user pasted a channel comment; suggest a reply in "
+        "their style. Never claim it was sent.\n"
         '- {"action":"clarify","message":"..."} when the request is '
         "unclear, refers to a post that does not exist, or asks for "
         "anything outside the actions above. Write the message in "
@@ -125,7 +169,8 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
 
 def call_gemini(request_text: str, posts: list[dict], tz_name: str,
                 now: datetime | None = None,
-                opener=None) -> dict:
+                opener=None, published: list[dict] | None = None,
+                stats_text: str = "") -> dict:
     """Ask Gemini for one structured action. Raises ValueError with a
     user-safe message on any failure; never leaks the key."""
     key = api_key()
@@ -134,14 +179,15 @@ def call_gemini(request_text: str, posts: list[dict], tz_name: str,
     now = now or core.now_tz(tz_name)
     payload = {
         "contents": [{"parts": [{"text": build_prompt(
-            request_text, posts, tz_name, now)}]}],
+            request_text, posts, tz_name, now, published,
+            stats_text)}]}],
         "generationConfig": {
             "temperature": 0,
             "responseMimeType": "application/json",
         },
     }
     req = urllib.request.Request(
-        GEMINI_URL.format(model=GEMINI_MODEL),
+        GEMINI_URL.format(model=model_name()),
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json",
                  "x-goog-api-key": key},
@@ -330,3 +376,322 @@ def summarize(plan: dict, posts: list[dict], tz_name: str,
         return (f"حذف {len(plan['post_ids'])} منشور مجدول نهائيًا:"
                 f"\n\n{lines}")
     return plan.get("message", "")
+
+
+# ------------------------------------------------- credits and content
+# Monthly credit caps (cost-weighted): a plain text request = 1,
+# batch photo captions = 1 per photo, bulk/content-plan writing =
+# 1 per resulting post. Caps keep worst-case Gemini cost far below
+# each plan's Stars price (see report): free is a small trial.
+MONTHLY_CREDIT_LIMITS = {"free": 20, "basic": 300, "pro": 800,
+                         "teams": 2000}
+
+
+def monthly_limit(plan: str, unlimited: bool = False):
+    if unlimited:
+        return None
+    return MONTHLY_CREDIT_LIMITS.get(
+        plan, MONTHLY_CREDIT_LIMITS["free"])
+
+
+def model_name() -> str:
+    return (os.environ.get("GEMINI_MODEL") or "").strip() \
+        or "gemini-2.5-flash-lite"
+
+
+def plan_cost(plan: dict) -> int:
+    if plan.get("action") == "create_posts":
+        return max(1, len(plan.get("posts") or []))
+    return 1
+
+
+CONTENT_ACTIONS = ("create_post", "create_posts", "rewrite_post",
+                   "analyze", "recycle_post")
+ALLOWED_ACTIONS = ALLOWED_ACTIONS + CONTENT_ACTIONS
+
+
+def _clean_text(value, limit=3500) -> str:
+    text = str(value or "").strip()
+    if not text or len(text) > limit:
+        raise ValueError("bad_caption")
+    return text
+
+
+def validate_content_action(action: dict, posts: list[dict],
+                            published: list[dict],
+                            tz_name: str) -> dict | None:
+    """Validate content actions; None means not a content action."""
+    kind = action.get("action")
+    if kind == "analyze":
+        return {"action": "analyze",
+                "message": _clean_text(action.get("message"), 3000)}
+    if kind == "create_post":
+        plan = {"action": "create_post",
+                "text": _clean_text(action.get("text"))}
+        if action.get("new_time"):
+            when = core.parse_when(str(action["new_time"]), tz_name)
+            if when <= datetime.now(timezone.utc):
+                raise ValueError("past_time")
+            plan["new_time"] = core.iso(when)
+        return plan
+    if kind == "create_posts":
+        raw = action.get("posts")
+        if not isinstance(raw, list) or not 1 <= len(raw) <= 31:
+            raise ValueError("bad_caption")
+        items = []
+        for item in raw:
+            if not isinstance(item, dict):
+                raise ValueError("bad_caption")
+            offset = item.get("day_offset", 0)
+            if not isinstance(offset, int) \
+                    or isinstance(offset, bool) \
+                    or not 0 <= offset <= 62:
+                raise ValueError("bad_time")
+            hour, minute = core.parse_time_of_day(
+                str(item.get("time") or "20:00"))
+            items.append({"text": _clean_text(item.get("text")),
+                          "day_offset": offset,
+                          "time": f"{hour:02d}:{minute:02d}"})
+        return {"action": "create_posts", "posts": items}
+    if kind == "rewrite_post":
+        post = _post_at(posts, action.get("position"))
+        return {"action": "rewrite_post", "post_ids": [post["id"]],
+                "position": action["position"],
+                "text": _clean_text(action.get("text"), 3500)}
+    if kind == "recycle_post":
+        source = _post_at(published, action.get("position"))
+        offset = action.get("day_offset", 1)
+        if not isinstance(offset, int) or isinstance(offset, bool) \
+                or not 0 <= offset <= 62:
+            raise ValueError("bad_time")
+        hour, minute = core.parse_time_of_day(
+            str(action.get("time") or "20:00"))
+        return {"action": "recycle_post",
+                "source_id": source["id"],
+                "text": _clean_text(action.get("text")),
+                "day_offset": offset,
+                "time": f"{hour:02d}:{minute:02d}"}
+    return None
+
+
+def summarize_content(plan: dict, lang: str = "ar") -> str:
+    en = lang == "en"
+    kind = plan["action"]
+    if kind == "create_post":
+        when = plan.get("new_time")
+        head = "Create and schedule this post:" if en \
+            else "إنشاء وجدولة هذا المنشور:"
+        tail = ("\n\nTime: " if en else "\n\nالوقت: ") + (
+            core.format_dt(when, "Asia/Riyadh") if when
+            else ("you pick it next" if en else "تختاره بعد التأكيد"))
+        return head + "\n\n" + plan["text"] + tail
+    if kind == "create_posts":
+        lines = [f"{i}. (+{p['day_offset']}d {p['time']}) "
+                 f"{p['text'][:120]}"
+                 for i, p in enumerate(plan["posts"], start=1)]
+        head = (f"Create and schedule {len(lines)} posts:"
+                if en else
+                f"إنشاء وجدولة {len(lines)} منشور:")
+        return head + "\n\n" + "\n".join(lines)
+    if kind == "rewrite_post":
+        head = (f"Replace post {plan['position']} with:"
+                if en else
+                f"استبدال المنشور رقم {plan['position']} بـ:")
+        return head + "\n\n" + plan["text"]
+    if kind == "recycle_post":
+        head = "Republish an old post in new wording:" if en \
+            else "إعادة نشر منشور قديم بصياغة جديدة:"
+        return (head + "\n\n" + plan["text"]
+                + f"\n\n(+{plan['day_offset']}d {plan['time']})")
+    return plan.get("message", "")
+
+
+def _gemini_json(parts: list, opener=None) -> dict:
+    key = api_key()
+    if not key:
+        raise ValueError("not_enabled")
+    payload = {"contents": [{"parts": parts}],
+               "generationConfig": {"temperature": 0.4,
+                                    "responseMimeType":
+                                        "application/json"}}
+    req = urllib.request.Request(
+        GEMINI_URL.format(model=model_name()),
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json",
+                 "x-goog-api-key": key}, method="POST")
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=60) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        text = data["candidates"][0]["content"]["parts"][0]["text"]
+    except (urllib.error.URLError, TimeoutError, OSError,
+            json.JSONDecodeError, KeyError, IndexError,
+            TypeError) as exc:
+        raise ValueError("gemini_unavailable") from exc
+    cleaned = text.strip().strip("`")
+    if cleaned.lower().startswith("json"):
+        cleaned = cleaned[4:].strip()
+    try:
+        result = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        raise ValueError("gemini_unavailable") from exc
+    if not isinstance(result, dict):
+        raise ValueError("gemini_unavailable")
+    return result
+
+
+def _image_part(mime: str, data: bytes) -> dict:
+    import base64
+    return {"inline_data": {"mime_type": mime or "image/jpeg",
+                            "data": base64.b64encode(data).decode()}}
+
+
+def call_gemini_captions(images: list, lang: str = "ar",
+                         opener=None) -> list[str]:
+    """One fitting caption per photo, in order. images: [(mime, bytes)]"""
+    parts = [{"text":
+              "Write one short, fitting caption for each photo, in "
+              "the same order, in "
+              + ("English" if lang == "en" else "Arabic")
+              + ". Each caption suits what is actually visible in "
+              "that photo, differs from the others, no hashtags "
+              "unless natural. Reply JSON only: "
+              '{"captions":["...","..."]}'}]
+    parts += [_image_part(mime, data) for mime, data in images]
+    result = _gemini_json(parts, opener=opener)
+    captions = result.get("captions")
+    if not isinstance(captions, list) \
+            or len(captions) != len(images) \
+            or not all(isinstance(c, str) and c.strip()
+                       and len(c) <= 1024 for c in captions):
+        raise ValueError("gemini_unavailable")
+    return [c.strip() for c in captions]
+
+
+def call_gemini_photo_publish(image, request_text: str,
+                              channel_titles: list[str],
+                              tz_name: str, now: datetime,
+                              opener=None) -> dict:
+    """Understand 'publish this photo in <channel> at <time> with a
+    fitting caption'. Returns caption/channel_name/new_time or
+    immediate, or clarify when the time/channel is ambiguous."""
+    mime, data = image
+    prompt = (
+        "The user sent this photo with a request in Arabic or "
+        "English to publish it to one of their own Telegram "
+        "channels with a fitting caption.\n"
+        f"Current time: {now.isoformat()} ({tz_name}).\n"
+        "Their channels: " + (", ".join(channel_titles) or "(none)")
+        + "\nReply JSON only, one of:\n"
+        '{"caption":"fitting caption in the request language, '
+        'based on what the photo shows","channel_name":"exact '
+        'channel name from the list, or empty if not named",'
+        '"new_time":"YYYY-MM-DD HH:MM local time",'
+        '"immediate":false}\n'
+        '{"clarify":"question in the user language"} when the '
+        "time is ambiguous or missing (and not immediate), or the "
+        "named channel is not in the list.\n"
+        '"انشرها الحين" / publish now means immediate:true and '
+        "new_time empty. اليوم/بكرة with a clock time means that "
+        "day at that local time; if already past today, use "
+        "tomorrow only when the user said بكرة, otherwise clarify.\n"
+        f"User request: {request_text}")
+    result = _gemini_json([{"text": prompt}, _image_part(mime, data)],
+                          opener=opener)
+    if result.get("clarify"):
+        return {"clarify": _clean_text(result["clarify"], 500)}
+    caption = _clean_text(result.get("caption"), 1024)
+    immediate = bool(result.get("immediate"))
+    new_time = ""
+    if not immediate:
+        raw = str(result.get("new_time") or "").strip()
+        if not raw:
+            return {"clarify": "متى أنشرها بالضبط؟ اكتب اليوم "
+                               "والساعة، أو قل انشرها الحين."}
+        when = core.parse_when(raw, tz_name)
+        if when <= datetime.now(timezone.utc):
+            return {"clarify": "الوقت اللي فهمته صار في الماضي. "
+                               "اكتب وقتًا قادمًا بوضوح."}
+        new_time = core.iso(when)
+    return {"caption": caption,
+            "channel_name": str(result.get("channel_name") or "")
+            .strip(),
+            "new_time": new_time, "immediate": immediate}
+
+
+# ------------------------------------------- support/review/translate
+EXTRA_ACTIONS = ("support", "review_post", "translate_channel",
+                 "trend_ideas", "comment_reply")
+ALLOWED_ACTIONS = ALLOWED_ACTIONS + EXTRA_ACTIONS
+
+
+def review_warnings(post: dict, posts: list[dict]) -> list[str]:
+    """Deterministic pre-publish checks (links, duplicates, time)."""
+    warnings = []
+    content = post.get("content") or {}
+    text = (content.get("text") or post.get("caption") or "")
+    for url in re.findall(r"https?://[^\s]+", text):
+        if "." not in url.split("://", 1)[1].split("/")[0]:
+            warnings.append(f"رابط يبدو ناقصًا: {url}")
+    if "http" in text and "://" not in text:
+        warnings.append("فيه كلمة http بدون رابط كامل.")
+    duplicates = [p for p in posts if p["id"] != post["id"]
+                  and ((p.get("content") or {}).get("text")
+                       or p.get("caption") or "") == text and text]
+    if duplicates:
+        warnings.append("نفس النص مكرر في منشور مجدول آخر.")
+    when = core.parse_iso(post.get("scheduled_at"))
+    if when and when <= datetime.now(timezone.utc):
+        warnings.append("وقت النشر صار في الماضي.")
+    if content.get("type") in ("photo", "video") \
+            and not (post.get("caption") or "").strip():
+        warnings.append("الوسائط بدون وصف.")
+    if len(text) > 3500:
+        warnings.append("النص طويل جدًا وقد يُقتطع.")
+    return warnings
+
+
+def validate_extra_action(action: dict, posts: list[dict]):
+    kind = action.get("action")
+    if kind in ("support", "comment_reply"):
+        return {"action": kind,
+                "message": _clean_text(action.get("message"), 3000)}
+    if kind == "review_post":
+        post = _post_at(posts, action.get("position"))
+        return {"action": kind, "post_ids": [post["id"]],
+                "position": action["position"],
+                "message": str(action.get("message") or "").strip()
+                [:2000],
+                "warnings": review_warnings(post, posts)}
+    if kind == "trend_ideas":
+        ideas = action.get("ideas")
+        if not isinstance(ideas, list) or not 1 <= len(ideas) <= 10:
+            raise ValueError("bad_caption")
+        cleaned = [_clean_text(i, 300) for i in ideas]
+        return {"action": kind, "ideas": cleaned,
+                "message": str(action.get("message") or "").strip()
+                [:1000]}
+    if kind == "translate_channel":
+        raw = action.get("translations")
+        if not isinstance(raw, list) or not raw \
+                or len(raw) > len(posts):
+            raise ValueError("bad_caption")
+        items = []
+        for item in raw:
+            if not isinstance(item, dict):
+                raise ValueError("bad_caption")
+            post = _post_at(posts, item.get("position"))
+            items.append({"post_id": post["id"],
+                          "text": _clean_text(item.get("text"))})
+        return {"action": kind, "items": items,
+                "post_ids": [i["post_id"] for i in items],
+                "channel_name": str(
+                    action.get("channel_name") or "").strip(),
+                "language": str(action.get("language") or "").strip()}
+    return None
+
+
+def extra_plan_cost(plan: dict) -> int:
+    if plan.get("action") == "translate_channel":
+        return max(1, len(plan.get("items") or []))
+    return plan_cost(plan)

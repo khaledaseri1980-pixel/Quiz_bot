@@ -51,7 +51,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-ai-assistant"
+BUILD_ID = "2027-01-01-ai-assistant-v2"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -2265,6 +2265,51 @@ async def show_owner_stats(update, context):
             lines.append(f"- {title}: {c['published']} منشور")
     else:
         lines.append("- لا توجد منشورات منشورة بعد.")
+    usage = store.list("ai_usage")
+    now_local = core.now_tz(TZ_NAME)
+    today = now_local.strftime("%Y-%m-%d")
+    month = now_local.strftime("%Y-%m")
+    day_docs = [d for d in usage if d.get("day") == today]
+    month_docs = [d for d in usage if d.get("day") == month]
+    lines += ["", "استهلاك المساعد الذكي:",
+              f"- اليوم: {sum(int(d.get('count') or 0) for d in day_docs)} طلب"
+              f" | {sum(int(d.get('credits') or 0) for d in day_docs)} رصيد",
+              f"- هذا الشهر: {sum(int(d.get('count') or 0) for d in month_docs)} طلب"
+              f" | {sum(int(d.get('credits') or 0) for d in month_docs)} رصيد",
+              "- أكثر المستخدمين استهلاكًا هذا الشهر:"]
+    top_ai = sorted(month_docs,
+                    key=lambda d: int(d.get("credits") or 0),
+                    reverse=True)[:5]
+    if top_ai:
+        names = {str(u.get("id")): u for u in cols["users"]}
+        for d in top_ai:
+            user = names.get(str(d.get("user_id")), {})
+            label = user.get("username") or user.get("first_name") \
+                or d.get("user_id")
+            lines.append(f"  {label}: {int(d.get('credits') or 0)} رصيد"
+                         f" ({int(d.get('count') or 0)} طلب)")
+    else:
+        lines.append("  لا يوجد استهلاك بعد.")
+    features = {}
+    for d in month_docs:
+        for name, count in (d.get("features") or {}).items():
+            features[name] = features.get(name, 0) + int(count or 0)
+    lines.append("- أكثر ميزات المساعد استخدامًا هذا الشهر: "
+                 + (", ".join(f"{k} ({v})" for k, v in sorted(
+                     features.items(), key=lambda x: -x[1])[:5])
+                    or "لا يوجد بعد"))
+    users = cols["users"]
+    channel_owners = {c.get("added_by") for c in cols["channels"]}
+    post_creators = {p.get("created_by") for p in cols["posts"]}
+    no_channel = sum(1 for u in users
+                     if int(u.get("id") or 0) not in channel_owners)
+    channel_no_posts = sum(
+        1 for uid_ in channel_owners if uid_ not in post_creators)
+    lines += ["", "تقرير الأسبوع ونقاط التوقف:",
+              f"- مستخدمون جدد آخر 7 أيام: {periods[7]['new_users']}",
+              f"- إجمالي المستخدمين: {len(users)}",
+              f"- بلا قناة مضافة: {no_channel}",
+              f"- عندهم قناة وبلا أي منشور: {channel_no_posts}"]
     lines += ["", "أكثر المستخدمين نشرًا:"]
     publishers = [u for u in core.top_publishers(snap["users"])
                   if u["posts_published"]]
@@ -5939,15 +5984,87 @@ def ai_usage_today(user_id: int) -> int:
     return int(doc.get("count") or 0)
 
 
-def ai_record_request(user_id: int) -> int:
-    day = core.now_tz(user_timezone(user_id)).strftime("%Y-%m-%d")
-    doc_id = ai_assistant.usage_doc_id(user_id, day)
-    doc = store.get("ai_usage", doc_id) or {
-        "id": doc_id, "user_id": user_id, "day": day, "count": 0}
-    doc["count"] = int(doc.get("count") or 0) + 1
-    doc["updated_at"] = core.iso(datetime.now(timezone.utc))
-    store.put("ai_usage", doc_id, doc)
-    return doc["count"]
+def ai_record_request(user_id: int, credits: int = 1,
+                      feature: str = "request") -> int:
+    """Charge credits only after a successful Gemini result.
+
+    Failed requests never reach here, so they never deduct. Both a
+    daily doc (requests) and a monthly doc (cost-weighted credits)
+    are kept for the owner panel; no request content is stored.
+    """
+    now = core.now_tz(user_timezone(user_id))
+    for period in (now.strftime("%Y-%m-%d"), now.strftime("%Y-%m")):
+        doc_id = ai_assistant.usage_doc_id(user_id, period)
+        doc = store.get("ai_usage", doc_id) or {
+            "id": doc_id, "user_id": user_id, "day": period,
+            "count": 0, "credits": 0}
+        doc["count"] = int(doc.get("count") or 0) + 1
+        doc["credits"] = int(doc.get("credits") or 0) + credits
+        features = doc.get("features") or {}
+        features[feature] = int(features.get(feature) or 0) + 1
+        doc["features"] = features
+        doc["updated_at"] = core.iso(datetime.now(timezone.utc))
+        store.put("ai_usage", doc_id, doc)
+    return ai_credits_used_month(user_id)
+
+
+def ai_credits_used_month(user_id: int) -> int:
+    month = core.now_tz(user_timezone(user_id)).strftime("%Y-%m")
+    doc = store.get("ai_usage",
+                    ai_assistant.usage_doc_id(user_id, month)) or {}
+    return int(doc.get("credits") or 0)
+
+
+def ai_credits_remaining(user_id: int):
+    limit = ai_assistant.monthly_limit(
+        user_plan(user_id), unlimited=is_unlimited(user_id))
+    if limit is None:
+        return None
+    return max(0, limit - ai_credits_used_month(user_id))
+
+
+def ai_own_channels(user_id: int) -> list[dict]:
+    return [c for c in _tap_list("channels")
+            if c.get("added_by") == user_id and not c.get("paused")]
+
+
+def ai_own_published(user_id: int, limit: int = 10) -> list[dict]:
+    posts = [p for p in _tap_list("posts")
+             if p.get("created_by") == user_id
+             and p.get("status") in ("published", "sent", "done")]
+    posts.sort(key=lambda p: p.get("scheduled_at") or "",
+               reverse=True)
+    return posts[:limit]
+
+
+def ai_own_stats_text(user_id: int) -> str:
+    """Aggregate of the user's own posts only, for analysis."""
+    mine = [p for p in _tap_list("posts")
+            if p.get("created_by") == user_id]
+    by_type, by_hour, by_status = {}, {}, {}
+    for post in mine:
+        kind = (post.get("content") or {}).get("type", "text")
+        by_type[kind] = by_type.get(kind, 0) + 1
+        by_status[post.get("status") or "?"] = \
+            by_status.get(post.get("status") or "?", 0) + 1
+        when = core.parse_iso(post.get("scheduled_at"))
+        if when:
+            hour = when.astimezone(
+                core.tz(user_timezone(user_id))).hour
+            by_hour[hour] = by_hour.get(hour, 0) + 1
+    logs = [l for l in _tap_list("logs")
+            if l.get("created_by") == user_id
+            or l.get("channel_id") in {
+                c.get("chat_id") for c in ai_own_channels(user_id)}]
+    failures = [str(l.get("error") or l.get("status"))[:120]
+                for l in logs if l.get("status") in
+                ("failed", "skipped_duplicate")][-5:]
+    paused = [c.get("title") for c in _tap_list("channels")
+              if c.get("added_by") == user_id and c.get("paused")]
+    return (f"total={len(mine)} by_status={by_status} "
+            f"by_type={by_type} by_local_hour={by_hour} "
+            f"channels={[c.get('title') for c in ai_own_channels(user_id)]} "
+            f"paused_channels={paused} recent_failures={failures}")
 
 
 def ai_menu(lang: str = "ar") -> InlineKeyboardMarkup:
@@ -5955,6 +6072,12 @@ def ai_menu(lang: str = "ar") -> InlineKeyboardMarkup:
         [InlineKeyboardButton(
             tr(lang, "اكتب طلبك", "Write your request"),
             callback_data="ai_ask")],
+        [InlineKeyboardButton(
+            tr(lang, "انشر صورة بوصف ذكي", "Publish a photo with AI caption"),
+            callback_data="ai_photo"),
+         InlineKeyboardButton(
+             tr(lang, "أوصاف دفعة صور", "Batch photo captions"),
+             callback_data="ai_captions")],
         [InlineKeyboardButton(
             tr(lang, "عرض المجدولة", "Show scheduled"),
             callback_data="pending")],
@@ -5983,28 +6106,46 @@ async def show_ai(update, context, notice: str = ""):
                   "variable in Render); then it works here directly.\n\n"
                   "You can manage your posts with the buttons as usual.")
     else:
-        quota = (tr(lang, "طلبات اليوم: بدون حد (مالك/أدمن).",
-                    "Today's requests: unlimited (owner/admin).")
+        remaining = ai_credits_remaining(uid)
+        month_limit = ai_assistant.monthly_limit(
+            user_plan(uid), unlimited=is_unlimited(uid))
+        quota = (tr(lang, "رصيدك: بدون حد (مالك/أدمن).",
+                    "Your balance: unlimited (owner/admin).")
                  if limit is None else
                  tr(lang,
-                    f"طلبات اليوم: {used} من {limit}.",
-                    f"Today's requests: {used} of {limit}."))
+                    f"رصيد طلباتك الذكية هذا الشهر: {remaining} "
+                    f"من {month_limit} (طلبات اليوم: {used} من "
+                    f"{limit}). الطلب العادي = 1، وكل صورة في "
+                    "الدفعة = 1، وكل منشور في خطة المحتوى = 1.",
+                    f"Smart-request balance this month: {remaining} "
+                    f"of {month_limit} (today: {used} of {limit}). "
+                    "Plain request = 1, each batch photo = 1, each "
+                    "content-plan post = 1."))
         body = tr(lang,
-                  "اكتب طلبك بكلامك العادي، وأفهمه وأعرض لك وش "
-                  "بسوي بالضبط قبل أي تنفيذ.\n\n"
-                  "أمثلة:\n"
-                  "- خلي وصف الصورة الخامسة: منشور اليوم\n"
-                  "- قدم منشور بكرة ساعتين\n"
-                  "- احذف آخر ثلاثة منشورات مجدولة\n"
-                  "- جدول الدفعة كل يومين الساعة 8 مساءً\n\n"
+                  "مدخل واحد: اكتب طلبك بكلامك العادي وأوجهه "
+                  "للميزة المناسبة، وأعرض وش بسوي قبل أي تنفيذ.\n\n"
+                  "إدارة وجدولة:\n"
+                  "- قدم منشور بكرة ساعتين / احذف آخر ثلاثة\n"
+                  "- أرسل صورة وقل: انشرها في قناتي بكرة 8 مساءً\n\n"
+                  "كتابة ومحتوى:\n"
+                  "- اكتب منشورًا عن موضوع / خطة محتوى أسبوع\n"
+                  "- راجع منشوري الأول قبل النشر\n"
+                  "- ترجم مجدولاتي لقناتي الثانية بالإنجليزية\n"
+                  "- اقترح أفكار مواضيع لقناتي\n"
+                  "- الصق تعليقًا وأقترح لك ردًا\n\n"
+                  "مساعدة وتحليل:\n"
+                  "- ليش ما نُشر منشوري؟ / حلل أوقات نشري\n\n"
                   + quota,
-                  "Write your request in plain words; I will show "
-                  "exactly what I will do before anything runs.\n\n"
-                  "Examples:\n"
-                  "- Set the fifth photo's caption to: today's post\n"
-                  "- Move tomorrow's post two hours earlier\n"
-                  "- Delete the last three scheduled posts\n"
-                  "- Space the batch every two days at 8 pm\n\n"
+                  "One entry: write in plain words and I route it "
+                  "to the right feature, showing what will happen "
+                  "before anything runs.\n\n"
+                  "Manage: move/delete posts, or send a photo and "
+                  "say where and when to publish it.\n\n"
+                  "Write: a post, a content plan, pre-publish "
+                  "review, translate to your other channel, topic "
+                  "ideas, a suggested comment reply.\n\n"
+                  "Help: why a post did not publish, analyse my "
+                  "posting times.\n\n"
                   + quota)
     if notice:
         body = notice + "\n\n" + body
@@ -6055,6 +6196,10 @@ _AI_ERRORS = {
                  "8 مساءً، أو قدمه ساعتين.",
                  "I did not understand that time. Write it clearly, "
                  "e.g. tomorrow 8 pm, or two hours earlier."),
+    "bad_channel": ("ما تعرفت على القناة الهدف من قنواتك. اكتب "
+                    "اسمها بالضبط كما هو عندك.",
+                    "I could not match that target channel among "
+                    "your own channels."),
     "past_time": ("الوقت الجديد صار في الماضي، فما نفذت شيئًا. "
                   "اختر وقتًا قادمًا.",
                   "That new time is in the past, so nothing was "
@@ -6093,25 +6238,119 @@ async def ai_request_received(update, context, text: str):
             f"You reached today's assistant limit ({limit}). "
             "It resets tomorrow, or upgrade for a higher limit."))
         return
+    remaining = ai_credits_remaining(uid)
+    if remaining is not None and remaining < 1:
+        await show_ai(update, context, notice=tr(
+            lang,
+            "خلص رصيد طلباتك الذكية هذا الشهر. رقّ خطتك لرصيد "
+            "أعلى، أو انتظر الشهر الجاي. تقدر تستخدم الأزرار "
+            "كالمعتاد.",
+            "Your smart-request balance for this month is used up. "
+            "Upgrade for a higher balance, or wait for next month. "
+            "Buttons keep working as usual."))
+        return
     posts = ai_own_pending(uid)
-    ai_record_request(uid)
+    published = ai_own_published(uid)
     try:
         action = await asyncio.to_thread(
             ai_assistant.call_gemini, request_text, posts,
-            user_timezone(uid))
-        plan = ai_assistant.validate_action(
-            action, posts, user_timezone(uid))
+            user_timezone(uid), None, None, published,
+            ai_own_stats_text(uid))
+        plan = ai_assistant.validate_content_action(
+            action, posts, published, user_timezone(uid))
+        if plan is None:
+            plan = ai_assistant.validate_extra_action(action, posts)
+        if plan is None:
+            plan = ai_assistant.validate_action(
+                action, posts, user_timezone(uid))
+        if plan["action"] == "translate_channel":
+            matches = _ai_match_channel(uid, plan["channel_name"])
+            if len(matches) != 1:
+                raise ValueError("bad_channel")
+            plan["channel_id"] = matches[0]["id"]
+            plan["channel_title"] = matches[0].get("title")
     except ValueError as exc:
+        # Failed request: no credit deducted.
         ar, en = _AI_ERRORS.get(str(exc),
                                 _AI_ERRORS["gemini_unavailable"])
         await show_ai(update, context, notice=tr(lang, ar, en))
         return
-    if plan["action"] == "clarify":
-        await show_ai(update, context, notice=plan["message"])
+    cost = ai_assistant.extra_plan_cost(plan)
+    if remaining is not None and cost > remaining:
+        await show_ai(update, context, notice=tr(
+            lang,
+            f"هذا الطلب يحتاج {cost} من رصيدك والمتبقي "
+            f"{remaining}، فما نفذته ولا خصمت شيئًا. قلّل عدد "
+            "المنشورات أو رقّ خطتك.",
+            f"This needs {cost} credits and you have {remaining}, "
+            "so nothing ran and nothing was charged. Ask for "
+            "fewer posts or upgrade."))
+        return
+    ai_record_request(uid, credits=cost, feature=plan["action"])
+    if plan["action"] in ("clarify", "analyze", "support",
+                          "comment_reply"):
+        prefix = ""
+        if plan["action"] == "comment_reply":
+            prefix = tr(lang,
+                        "رد مقترح (ما أرسلته، انسخه وعدّله بنفسك):\n\n",
+                        "Suggested reply (not sent; copy and edit):\n\n")
+        await show_ai(update, context,
+                      notice=prefix + plan["message"])
+        return
+    if plan["action"] == "review_post":
+        warnings = plan.get("warnings") or []
+        body = tr(lang, "مراجعة قبل النشر\n\n",
+                  "Pre-publish review\n\n")
+        body += (plan.get("message") or "") + "\n"
+        body += ("\n".join("- " + w for w in warnings)
+                 if warnings else tr(
+                     lang, "ما لقيت أخطاء مؤكدة في الفحص الآلي.",
+                     "No confirmed errors in the automatic check."))
+        body += tr(lang,
+                   "\n\nالتنبيه ما يمنع النشر؛ القرار لك.",
+                   "\n\nThis does not block publishing.")
+        await show_ai(update, context, notice=body)
+        return
+    if plan["action"] == "trend_ideas":
+        context.user_data["ai_ideas"] = plan["ideas"]
+        lines = [tr(lang, "أفكار مواضيع لقناتك", "Topic ideas"), ""]
+        if plan.get("message"):
+            lines += [plan["message"], ""]
+        lines += [f"{i}. {idea}" for i, idea in
+                  enumerate(plan["ideas"], start=1)]
+        lines += ["", tr(lang,
+                         "ملاحظة: ذي اقتراحات مواضيع، مو ترند حي. "
+                         "اضغط رقم فكرة أكتبها لك منشورًا.",
+                         "Note: topic suggestions, not live trends. "
+                         "Tap a number and I will draft it.")]
+        rows, row = [], []
+        for i in range(1, len(plan["ideas"]) + 1):
+            row.append(InlineKeyboardButton(
+                str(i), callback_data=f"ai_idea:{i}"))
+            if len(row) == 5:
+                rows.append(row); row = []
+        if row:
+            rows.append(row)
+        rows.append([InlineKeyboardButton("الرجوع",
+                                          callback_data="ai")])
+        await render(update, context, "\n".join(lines)[:3500],
+                     reply_markup=InlineKeyboardMarkup(rows))
         return
     context.user_data["ai_plan"] = plan
-    summary = ai_assistant.summarize(plan, posts, user_timezone(uid),
-                                     lang)
+    if plan["action"] == "translate_channel":
+        lines = [tr(lang,
+                    f"ترجمة {len(plan['items'])} منشور إلى قناة "
+                    f"{plan.get('channel_title')} بنفس الأوقات:",
+                    f"Translate {len(plan['items'])} post(s) into "
+                    f"{plan.get('channel_title')} at the same times:"),
+                 ""]
+        lines += [f"- {it['text'][:140]}" for it in plan["items"]]
+        summary = "\n".join(lines)
+    elif plan["action"] in ai_assistant.CONTENT_ACTIONS:
+        summary = ai_assistant.summarize_content(plan, lang)
+    else:
+        summary = ai_assistant.summarize(
+            plan, posts, user_timezone(uid), lang)
     body = tr(lang,
               "فهمت طلبك كذا:\n\n" + summary +
               "\n\nما نفذت شيئًا بعد. اضغط تأكيد للتنفيذ، أو إلغاء "
@@ -6122,7 +6361,7 @@ async def ai_request_received(update, context, text: str):
     await render(update, context,
                  styled_text(tr(lang, "تأكيد طلب المساعد",
                                 "Confirm assistant request"),
-                             body, get_user_settings(uid)),
+                             body[:3500], get_user_settings(uid)),
                  reply_markup=InlineKeyboardMarkup([
                      [InlineKeyboardButton(
                          tr(lang, "تأكيد", "Confirm"),
@@ -6145,6 +6384,69 @@ async def ai_execute(update, context):
         await show_ai(update, context, notice=tr(
             lang, "ما فيه طلب بانتظار التأكيد.",
             "There is no request waiting for confirmation."))
+        return
+    if plan["action"] == "translate_channel":
+        channel = next((c for c in ai_own_channels(uid)
+                        if c["id"] == plan.get("channel_id")), None)
+        own = {p["id"]: p for p in ai_own_pending(uid)}
+        if channel is None or any(it["post_id"] not in own
+                                  for it in plan["items"]):
+            await show_ai(update, context, notice=tr(
+                lang, "تغيرت بياناتك، فما نفذت شيئًا.",
+                "Your data changed; nothing was changed."))
+            return
+        if await limit_hit(update, context, "posts",
+                           adding=len(plan["items"])):
+            return
+        new_posts = []
+        for it in plan["items"]:
+            source = own[it["post_id"]]
+            content = dict(source.get("content") or {})
+            if content.get("type") == "text":
+                content["text"] = it["text"]
+                caption = ""
+            else:
+                caption = it["text"][:1024]
+            new_posts.append(make_post(
+                channel, content,
+                core.parse_iso(source["scheduled_at"]), caption,
+                created_by=uid))
+        aput = getattr(store, "aput_many", None)
+        if aput is not None:
+            await aput("posts", new_posts)
+        else:
+            store.put_many("posts", new_posts)
+        await show_pending(update, context, notice=tr(
+            lang, f"ترجمت وجدولت {len(new_posts)} منشور في "
+                  f"{channel.get('title')} بنفس الأوقات.",
+            f"Translated and scheduled {len(new_posts)} post(s) "
+            f"in {channel.get('title')} at the same times."))
+        return
+    if plan["action"] == "rewrite_post":
+        own = {p["id"]: p for p in ai_own_pending(uid)}
+        post = own.get((plan.get("post_ids") or [""])[0])
+        if post is None:
+            await show_ai(update, context, notice=tr(
+                lang, "تغيرت منشوراتك، فما نفذت شيئًا.",
+                "Your posts changed; nothing was changed."))
+            return
+        if (post.get("content") or {}).get("type") == "text":
+            post["content"] = {**post["content"],
+                               "text": plan["text"]}
+            post["caption"] = ""
+        else:
+            post["caption"] = plan["text"][:1024]
+        content = post.get("content") or {}
+        post["content_hash"] = core.content_hash(
+            content.get("type", ""), content.get("file_unique_id", ""),
+            content.get("text", ""), post.get("caption", ""))
+        store.put("posts", post["id"], post)
+        await show_pending(update, context, notice=tr(
+            lang, "أعدت صياغة المنشور.", "Post rewritten."))
+        return
+    if plan["action"] in ("create_post", "create_posts",
+                          "recycle_post"):
+        await ai_pick_channel(update, context, plan)
         return
     own = {p["id"]: p for p in ai_own_pending(uid)}
     targets = [own[pid] for pid in plan.get("post_ids", [])
@@ -6202,6 +6504,399 @@ async def ai_execute(update, context):
         notice = tr(lang, "ما نفذت شيئًا.", "Nothing was changed.")
     await show_pending(update, context, notice=notice)
 
+
+
+async def ai_pick_channel(update, context, plan):
+    """Content plans schedule into one of the user's own channels."""
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    channels = ai_own_channels(uid)
+    if not channels:
+        await show_ai(update, context, notice=tr(
+            lang, "ما عندك قناة مضافة بعد. أضف قناة أولًا من "
+                  "«القنوات» ثم أعد الطلب.",
+            "You have no channel yet. Add one from Channels first."))
+        return
+    context.user_data["ai_plan"] = plan
+    rows = [[InlineKeyboardButton(
+        core.strip_emojis(c.get("title") or "قناة") or "قناة",
+        callback_data=f"ai_ch:{c['id']}")] for c in channels]
+    rows.append([InlineKeyboardButton("الرجوع", callback_data="ai")])
+    await render(update, context, tr(
+        lang, "المساعد الذكي\n\nلأي قناة أجدول؟",
+        "AI Assistant\n\nSchedule into which channel?"),
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+def _ai_when(day_offset: int, time_of_day: str, tz_name: str):
+    hour, minute = core.parse_time_of_day(time_of_day)
+    zone = core.tz(tz_name)
+    when = (core.now_tz(tz_name) + timedelta(days=day_offset)).replace(
+        hour=hour, minute=minute, second=0, microsecond=0)
+    if when <= datetime.now(zone):
+        when += timedelta(days=1)
+    return when
+
+
+async def ai_schedule_content(update, context, channel_id: str):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    plan = context.user_data.pop("ai_plan", None)
+    channel = next((c for c in ai_own_channels(uid)
+                    if c["id"] == channel_id), None)
+    if not plan or channel is None:
+        await show_ai(update, context)
+        return
+    if plan["action"] == "create_post" and not plan.get("new_time"):
+        context.user_data.update({
+            "channel": channel,
+            "content": {"type": "text", "text": plan["text"]},
+            "caption": ""})
+        context.user_data.pop("template_body", None)
+        await show_when(update, context, back_target="ai")
+        return
+    if plan["action"] == "create_post":
+        items = [{"text": plan["text"], "when": core.parse_iso(
+            plan["new_time"])}]
+    elif plan["action"] == "create_posts":
+        items = [{"text": it["text"],
+                  "when": _ai_when(it["day_offset"], it["time"],
+                                   user_timezone(uid))}
+                 for it in plan["posts"]]
+    elif plan["action"] == "recycle_post":
+        items = [{"text": plan["text"],
+                  "when": _ai_when(plan["day_offset"], plan["time"],
+                                   user_timezone(uid))}]
+    else:
+        await show_ai(update, context)
+        return
+    if await limit_hit(update, context, "posts", adding=len(items)):
+        return
+    posts = [make_post(channel, {"type": "text", "text": it["text"]},
+                       it["when"], "", created_by=uid)
+             for it in items]
+    aput = getattr(store, "aput_many", None)
+    if aput is not None:
+        await aput("posts", posts)
+    else:
+        store.put_many("posts", posts)
+    await show_pending(update, context, notice=tr(
+        lang, f"جدولت {len(posts)} منشور في "
+              f"{channel.get('title')}.",
+        f"Scheduled {len(posts)} post(s) in "
+        f"{channel.get('title')}."))
+
+
+# ------------------------------------------------- photo publish flow
+async def ai_photo_start(update, context):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    if not ai_assistant.api_key():
+        await show_ai(update, context)
+        return
+    context.user_data["state"] = "ai_photo_wait"
+    await render(update, context, tr(
+        lang,
+        "انشر صورة بوصف ذكي\n\n"
+        "أرسل الصورة واكتب معها طلبك، مثل:\n"
+        "«انشر لي هذي الصورة في قناة كهربيديا بكرة الساعة 8 "
+        "مساءً واكتب الوصف المناسب حسب ما تشوف»\n\n"
+        "أو «انشرها الحين في قناتي» للنشر الفوري. أعرض لك معاينة "
+        "كاملة قبل أي نشر.",
+        "Publish a photo with AI caption\n\n"
+        "Send the photo with your request, e.g. \"publish this in "
+        "my channel tomorrow at 8 pm with a fitting caption\", or "
+        "\"publish it now\". You get a full preview first."),
+        reply_markup=back_markup("ai"))
+
+
+async def _download_photo(context, file_id: str):
+    tg_file = await context.bot.get_file(file_id)
+    data = await tg_file.download_as_bytearray()
+    return ("image/jpeg", bytes(data))
+
+
+def _ai_match_channel(uid: int, name: str):
+    """Own channels matching a spoken name: exact, then contains."""
+    channels = ai_own_channels(uid)
+    wanted = (name or "").strip().lower()
+    if not wanted:
+        return channels if len(channels) == 1 else []
+    exact = [c for c in channels
+             if (c.get("title") or "").strip().lower() == wanted]
+    if exact:
+        return exact
+    return [c for c in channels
+            if wanted in (c.get("title") or "").lower()
+            or (c.get("title") or "").lower() in wanted]
+
+
+async def ai_photo_received(update, context, content: dict,
+                            request_text: str):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    if ai_assistant.is_forbidden_request(request_text):
+        await show_ai(update, context, notice=tr(
+            lang, "أرفض هذا الطلب. المساعد ينشر في قنواتك أنت فقط.",
+            "Refused. The assistant publishes only to your own "
+            "channels."))
+        return
+    remaining = ai_credits_remaining(uid)
+    if remaining is not None and remaining < 1:
+        await show_ai(update, context, notice=tr(
+            lang, "خلص رصيد طلباتك الذكية هذا الشهر. رقّ خطتك "
+                  "لرصيد أعلى أو انتظر الشهر الجاي.",
+            "Your smart-request balance this month is used up."))
+        return
+    channels = ai_own_channels(uid)
+    try:
+        image = await _download_photo(context, content["file_id"])
+        result = await asyncio.to_thread(
+            ai_assistant.call_gemini_photo_publish, image,
+            request_text, [c.get("title") or "" for c in channels],
+            user_timezone(uid), core.now_tz(user_timezone(uid)))
+    except Exception:
+        await show_ai(update, context, notice=tr(
+            lang, "ما قدرت أقرأ الصورة أو المساعد ما رد. ما خصمت "
+                  "شيئًا، جرّب مرة ثانية.",
+            "Could not read the photo or the assistant did not "
+            "respond. Nothing was charged; try again."))
+        return
+    ai_record_request(uid, credits=1, feature="photo_publish")
+    if result.get("clarify"):
+        context.user_data.update({"state": "ai_photo_text",
+                                  "ai_photo_content": content})
+        await render(update, context, tr(
+            lang, "المساعد الذكي\n\n" + result["clarify"]
+            + "\n\nاكتب التوضيح في رسالة، والصورة محفوظة عندي.",
+            "AI Assistant\n\n" + result["clarify"]
+            + "\n\nWrite the clarification; I kept the photo."),
+            reply_markup=back_markup("ai"))
+        return
+    plan = {"content": content, "caption": result["caption"],
+            "new_time": result["new_time"],
+            "immediate": result["immediate"]}
+    matches = _ai_match_channel(uid, result["channel_name"])
+    if len(matches) != 1:
+        context.user_data["ai_photo_plan"] = plan
+        rows = [[InlineKeyboardButton(
+            core.strip_emojis(c.get("title") or "قناة") or "قناة",
+            callback_data=f"ai_photo_ch:{c['id']}")]
+            for c in (matches or channels)]
+        rows.append([InlineKeyboardButton("إلغاء",
+                                          callback_data="ai_cancel")])
+        rows.append([InlineKeyboardButton("الرجوع",
+                                          callback_data="ai")])
+        await render(update, context, tr(
+            lang,
+            "ما تعرفت على القناة بالاسم، أو الاسم يطابق أكثر من "
+            "قناة من قنواتك. اختر القناة بزر:",
+            "I could not match that channel name to exactly one of "
+            "your channels. Pick it:"),
+            reply_markup=InlineKeyboardMarkup(rows))
+        return
+    plan["channel_id"] = matches[0]["id"]
+    context.user_data["ai_photo_plan"] = plan
+    await ai_photo_preview(update, context)
+
+
+async def ai_photo_preview(update, context):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    plan = context.user_data.get("ai_photo_plan") or {}
+    channel = next((c for c in ai_own_channels(uid)
+                    if c["id"] == plan.get("channel_id")), None)
+    if not plan or channel is None:
+        await show_ai(update, context)
+        return
+    when_text = tr(lang, "فورًا بعد التأكيد", "immediately") \
+        if plan.get("immediate") else core.format_dt(
+            plan.get("new_time"), user_timezone(uid))
+    caption = (f"{plan['caption']}\n\n"
+               + tr(lang, "القناة: ", "Channel: ")
+               + f"{channel.get('title')}\n"
+               + tr(lang, "الوقت: ", "Time: ") + when_text
+               + tr(lang, "\n\nما نُشر شيء بعد. أكد أو عدّل الوصف.",
+                    "\n\nNothing published yet. Confirm or edit."))
+    markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton(tr(lang, "تأكيد النشر", "Confirm"),
+                              callback_data="ai_photo_confirm"),
+         InlineKeyboardButton(tr(lang, "تعديل الوصف", "Edit caption"),
+                              callback_data="ai_photo_edit")],
+        [InlineKeyboardButton(tr(lang, "إلغاء", "Cancel"),
+                              callback_data="ai_cancel")],
+        [InlineKeyboardButton("الرجوع", callback_data="ai")],
+    ])
+    msg = await context.bot.send_photo(
+        update.effective_chat.id, plan["content"]["file_id"],
+        caption=caption[:1024], reply_markup=markup)
+    _remember_panel(context, msg)
+
+
+async def ai_photo_confirm(update, context):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    plan = context.user_data.pop("ai_photo_plan", None)
+    context.user_data.pop("state", None)
+    channel = next((c for c in ai_own_channels(uid)
+                    if plan and c["id"] == plan.get("channel_id")),
+                   None)
+    if not plan or channel is None:
+        await show_ai(update, context)
+        return
+    if await limit_hit(update, context, "posts"):
+        return
+    when = datetime.now(timezone.utc) if plan.get("immediate") \
+        else core.parse_iso(plan["new_time"])
+    post = make_post(channel, plan["content"], when,
+                     plan["caption"], created_by=uid)
+    store.put("posts", post["id"], post)
+    if plan.get("immediate"):
+        await publish_due(context.application)
+        notice = tr(lang, f"نشرت الصورة في {channel.get('title')}.",
+                    f"Published to {channel.get('title')}.")
+    else:
+        notice = tr(lang,
+                    f"جدولت الصورة في {channel.get('title')} "
+                    f"{core.format_dt(when, user_timezone(uid))}.",
+                    f"Scheduled in {channel.get('title')} for "
+                    f"{core.format_dt(when, user_timezone(uid))}.")
+    await show_pending(update, context, notice=notice)
+
+
+# ---------------------------------------------- batch captions flow
+async def ai_captions_start(update, context):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    if not ai_assistant.api_key():
+        await show_ai(update, context)
+        return
+    channels = ai_own_channels(uid)
+    if not channels:
+        await show_ai(update, context, notice=tr(
+            lang, "ما عندك قناة مضافة بعد. أضف قناة أولًا.",
+            "You have no channel yet. Add one first."))
+        return
+    rows = [[InlineKeyboardButton(
+        core.strip_emojis(c.get("title") or "قناة") or "قناة",
+        callback_data=f"ai_cap_ch:{c['id']}")] for c in channels]
+    rows.append([InlineKeyboardButton("الرجوع", callback_data="ai")])
+    await render(update, context, tr(
+        lang, "أوصاف دفعة صور\n\nلأي قناة الدفعة؟",
+        "Batch photo captions\n\nWhich channel is the batch for?"),
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def ai_captions_collect(update, context, channel_id: str):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    channel = next((c for c in ai_own_channels(uid)
+                    if c["id"] == channel_id), None)
+    if channel is None:
+        await show_ai(update, context)
+        return
+    context.user_data.update({"state": "ai_cap_collect",
+                              "ai_cap_channel": channel,
+                              "ai_cap_items": []})
+    await render(update, context, tr(
+        lang,
+        f"أوصاف دفعة صور لقناة {channel.get('title')}\n\n"
+        "أرسل الصور وحدة ورا الثانية، وأكتب وصفًا مختلفًا يناسب "
+        "كل صورة. كل صورة تخصم 1 من رصيدك الشهري. بعد ما تخلص "
+        "اضغط «تم، اكتب الأوصاف».",
+        f"Batch captions for {channel.get('title')}\n\nSend the "
+        "photos one by one; each gets its own fitting caption and "
+        "costs 1 monthly credit. Then tap Done."),
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("تم، اكتب الأوصاف",
+                                  callback_data="ai_cap_done")],
+            [InlineKeyboardButton("الرجوع", callback_data="ai")]]))
+
+
+async def ai_captions_generate(update, context):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    items = context.user_data.get("ai_cap_items") or []
+    if not items:
+        await show_ai(update, context, notice=tr(
+            lang, "ما أرسلت صورًا بعد.", "No photos sent yet."))
+        return
+    remaining = ai_credits_remaining(uid)
+    if remaining is not None and len(items) > remaining:
+        await show_ai(update, context, notice=tr(
+            lang,
+            f"الدفعة {len(items)} صورة وتحتاج {len(items)} من "
+            f"رصيدك والمتبقي {remaining}، فما نفذتها ولا خصمت "
+            "شيئًا. قلّل الصور أو رقّ خطتك.",
+            f"{len(items)} photos need {len(items)} credits, you "
+            f"have {remaining}. Nothing ran or was charged."))
+        return
+    try:
+        images = [await _download_photo(context, it["file_id"])
+                  for it in items]
+        captions = await asyncio.to_thread(
+            ai_assistant.call_gemini_captions, images, lang)
+    except Exception:
+        await show_ai(update, context, notice=tr(
+            lang, "المساعد ما رد أو ما قدرت أقرأ صورة. ما خصمت "
+                  "شيئًا، جرّب مرة ثانية.",
+            "The assistant did not respond. Nothing was charged."))
+        return
+    ai_record_request(uid, credits=len(items), feature="batch_captions")
+    for item, caption in zip(items, captions):
+        item["caption"] = caption
+    context.user_data.pop("state", None)
+    await ai_captions_review(update, context)
+
+
+async def ai_captions_review(update, context, notice: str = ""):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    items = context.user_data.get("ai_cap_items") or []
+    lines = [tr(lang, "مراجعة أوصاف الدفعة", "Review batch captions"),
+             ""]
+    if notice:
+        lines += [notice, ""]
+    for i, item in enumerate(items, start=1):
+        lines.append(f"{i}. {item.get('caption') or ''}")
+    lines += ["", tr(lang,
+                     "اضغط رقم أي وصف لتعديله، أو أكد للانتقال "
+                     "لاختيار مواعيد الجدولة.",
+                     "Tap a number to edit that caption, or confirm "
+                     "to choose schedule times.")]
+    number_rows = []
+    row = []
+    for i in range(1, len(items) + 1):
+        row.append(InlineKeyboardButton(
+            str(i), callback_data=f"ai_cap_edit:{i}"))
+        if len(row) == 5:
+            number_rows.append(row)
+            row = []
+    if row:
+        number_rows.append(row)
+    rows = number_rows + [
+        [InlineKeyboardButton(
+            tr(lang, "تأكيد وجدولة", "Confirm and schedule"),
+            callback_data="ai_cap_confirm"),
+         InlineKeyboardButton(tr(lang, "إلغاء", "Cancel"),
+                              callback_data="ai_cancel")],
+        [InlineKeyboardButton("الرجوع", callback_data="ai")]]
+    await render(update, context, "\n".join(lines)[:3500],
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def ai_captions_confirm(update, context):
+    items = context.user_data.pop("ai_cap_items", [])
+    channel = context.user_data.pop("ai_cap_channel", None)
+    if not items or channel is None:
+        await show_ai(update, context)
+        return
+    context.user_data.update({"channel": channel,
+                              "batch_items": items})
+    context.user_data.pop("batch_template", None)
+    context.user_data.pop("batch_template_id", None)
+    context.user_data.pop("batch_template_name", None)
+    await batch_ask_config(update, context)
 
 async def cmd_ai(update, context):
     if not await ensure_access(update, context):
@@ -7680,9 +8375,57 @@ async def _on_callback_inner(update: Update,
         await ai_ask(update, context)
     elif data == "ai_confirm":
         await ai_execute(update, context)
+    elif data.startswith("ai_idea:"):
+        ideas = context.user_data.get("ai_ideas") or []
+        index = int(data.split(":", 1)[1])
+        if 1 <= index <= len(ideas):
+            context.user_data["state"] = "ai_request"
+            await ai_request_received(
+                update, context,
+                f"اكتب منشورًا كاملًا عن: {ideas[index - 1]}")
+        else:
+            await show_ai(update, context)
+    elif data == "ai_photo":
+        await ai_photo_start(update, context)
+    elif data.startswith("ai_photo_ch:"):
+        plan = context.user_data.get("ai_photo_plan") or {}
+        plan["channel_id"] = data.split(":", 1)[1]
+        context.user_data["ai_photo_plan"] = plan
+        await ai_photo_preview(update, context)
+    elif data == "ai_photo_confirm":
+        await ai_photo_confirm(update, context)
+    elif data == "ai_photo_edit":
+        context.user_data["state"] = "ai_photo_caption"
+        await render(update, context, tr(
+            user_language(uid),
+            "اكتب الوصف الجديد للصورة في رسالة وحدة.",
+            "Write the new caption in one message."),
+            reply_markup=back_markup("ai"))
+    elif data == "ai_captions":
+        await ai_captions_start(update, context)
+    elif data.startswith("ai_cap_ch:"):
+        await ai_captions_collect(update, context,
+                                  data.split(":", 1)[1])
+    elif data == "ai_cap_done":
+        await ai_captions_generate(update, context)
+    elif data.startswith("ai_cap_edit:"):
+        context.user_data.update({
+            "state": "ai_cap_caption",
+            "ai_cap_edit_index": int(data.split(":", 1)[1])})
+        await render(update, context, tr(
+            user_language(uid),
+            "اكتب الوصف الجديد لهذي الصورة في رسالة وحدة.",
+            "Write the new caption for this photo."),
+            reply_markup=back_markup("ai"))
+    elif data == "ai_cap_confirm":
+        await ai_captions_confirm(update, context)
+    elif data.startswith("ai_ch:"):
+        await ai_schedule_content(update, context,
+                                  data.split(":", 1)[1])
     elif data == "ai_cancel":
-        context.user_data.pop("ai_plan", None)
-        context.user_data.pop("state", None)
+        for key in ("ai_plan", "ai_photo_plan", "ai_photo_content",
+                    "ai_cap_items", "ai_cap_channel", "state"):
+            context.user_data.pop(key, None)
         await show_ai(update, context, notice=tr(
             user_language(uid), "ألغيت الطلب، ما تغير شيء.",
             "Request cancelled; nothing changed."))
@@ -8300,7 +9043,99 @@ async def _on_message_inner(update: Update,
         return
     try:
         if state == "ai_request":
-            await ai_request_received(update, context, msg.text or "")
+            content = extract_content(msg)
+            if content and content["type"] == "photo" \
+                    and (msg.caption or "").strip():
+                context.user_data.pop("state", None)
+                await ai_photo_received(update, context, content,
+                                        msg.caption)
+            elif content and content["type"] == "photo":
+                context.user_data.update({
+                    "state": "ai_photo_text",
+                    "ai_photo_content": content})
+                await render(update, context, tr(
+                    user_language(uid),
+                    "استلمت الصورة. اكتب طلبك: في أي قناة ومتى "
+                    "أنشرها؟",
+                    "Got the photo. Which channel and when?"),
+                    reply_markup=back_markup("ai"))
+            else:
+                await ai_request_received(update, context,
+                                          msg.text or "")
+        elif state == "ai_photo_wait":
+            content = extract_content(msg)
+            if not content or content["type"] != "photo":
+                await render(update, context, tr(
+                    user_language(uid),
+                    "أرسل صورة مع طلبك مكتوبًا معها.",
+                    "Send a photo with your request as its caption."),
+                    reply_markup=back_markup("ai"))
+            elif (msg.caption or "").strip():
+                context.user_data.pop("state", None)
+                await ai_photo_received(update, context, content,
+                                        msg.caption)
+            else:
+                context.user_data.update({
+                    "state": "ai_photo_text",
+                    "ai_photo_content": content})
+                await render(update, context, tr(
+                    user_language(uid),
+                    "استلمت الصورة. اكتب طلبك: في أي قناة ومتى "
+                    "أنشرها؟ مثل: انشرها في قناة كهربيديا بكرة "
+                    "8 مساءً واكتب الوصف المناسب.",
+                    "Got the photo. Which channel and when?"),
+                    reply_markup=back_markup("ai"))
+        elif state == "ai_photo_text":
+            content = context.user_data.pop("ai_photo_content", None)
+            context.user_data.pop("state", None)
+            if content:
+                await ai_photo_received(update, context, content,
+                                        msg.text or "")
+            else:
+                await ai_photo_start(update, context)
+        elif state == "ai_photo_caption":
+            plan = context.user_data.get("ai_photo_plan") or {}
+            plan["caption"] = (msg.text or "").strip()[:1024]
+            context.user_data["ai_photo_plan"] = plan
+            context.user_data.pop("state", None)
+            await ai_photo_preview(update, context)
+        elif state == "ai_cap_collect":
+            content = extract_content(msg)
+            if (msg.text or "").strip() in ("تم", "done"):
+                await ai_captions_generate(update, context)
+            elif content and content["type"] == "photo":
+                items = context.user_data.setdefault(
+                    "ai_cap_items", [])
+                items.append(content)
+                await render(update, context, tr(
+                    user_language(uid),
+                    f"استلمت {len(items)} صورة. أرسل الباقي أو "
+                    "اضغط «تم، اكتب الأوصاف».",
+                    f"Got {len(items)} photo(s). Send more or tap "
+                    "Done."),
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton(
+                            "تم، اكتب الأوصاف",
+                            callback_data="ai_cap_done")],
+                        [InlineKeyboardButton(
+                            "الرجوع", callback_data="ai")]]))
+            else:
+                await render(update, context, tr(
+                    user_language(uid),
+                    "الدفعة صور فقط. أرسل صورة أو اضغط تم.",
+                    "Photos only. Send a photo or tap Done."),
+                    reply_markup=back_markup("ai"))
+        elif state == "ai_cap_caption":
+            items = context.user_data.get("ai_cap_items") or []
+            index = int(context.user_data.pop(
+                "ai_cap_edit_index", 0))
+            if 1 <= index <= len(items):
+                items[index - 1]["caption"] = \
+                    (msg.text or "").strip()[:1024]
+            context.user_data.pop("state", None)
+            await ai_captions_review(update, context, notice=tr(
+                user_language(uid), "عدّلت الوصف.",
+                "Caption updated."))
         elif state == "sched_content":
             await schedule_content_received(update, context)
         elif state == "resched_when":
