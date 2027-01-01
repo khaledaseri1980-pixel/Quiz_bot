@@ -13,8 +13,8 @@ This module is pure logic + bilingual copy so the four literal
 cases can be simulated in tests:
 
 1. 15 photos sent, scheduled-post limit 10.
-2. Captions asked for 15 photos, smart-request balance 10.
-3. 25 smart requests asked, balance 20.
+2. Captions asked for 15 photos, written-command balance 10.
+3. 25 written commands asked, balance 20.
 4. Balance finished mid-week.
 """
 from __future__ import annotations
@@ -35,7 +35,7 @@ def split_amount(requested: int, available: int) -> tuple[int, int]:
 
 
 def next_daily_reset(now_local: datetime) -> datetime:
-    """Next local midnight: when the daily smart-request cap resets."""
+    """Next local midnight: when the daily written-command cap resets."""
     return (now_local + timedelta(days=1)).replace(
         hour=0, minute=0, second=0, microsecond=0)
 
@@ -60,13 +60,13 @@ def overflow_text(kind: str, requested: int, available: int,
     """Choice screen copy: how much runs now, how much waits.
 
     kind: "posts" (scheduled-post capacity), "captions" (photo
-    captions) or "requests" (smart requests).
+    captions) or "requests" (written commands).
     """
     now, waiting = split_amount(requested, available)
     if _en(lang):
         what = {"posts": "scheduled posts",
                 "captions": "photo captions",
-                "requests": "smart requests"}.get(kind, "items")
+                "requests": "written commands"}.get(kind, "items")
         lines = [
             f"You asked for {requested} {what}, and your limit "
             f"right now allows {available}.",
@@ -94,7 +94,7 @@ def overflow_text(kind: str, requested: int, available: int,
         return "\n".join(lines)
     what = {"posts": "منشور مجدول",
             "captions": "وصف صورة",
-            "requests": "طلب ذكي"}.get(kind, "عنصر")
+            "requests": "أمر كتابي"}.get(kind, "عنصر")
     lines = [
         f"طلبت {requested} {what}، وحدك الحين يسمح بـ{available}.",
         "",
@@ -124,7 +124,7 @@ def exhausted_text(lang: str = "ar", daily_reset_label: str = "",
     free, and the pack/upgrade path.  Buttons are added by bot.py.
     """
     if _en(lang):
-        lines = ["Your smart-request balance is finished."]
+        lines = ["Your written-command balance is finished."]
         if daily_reset_label and not daily_left:
             lines += ["", f"Today's limit resets: "
                           f"{daily_reset_label} (your time)."]
@@ -149,7 +149,7 @@ def exhausted_text(lang: str = "ar", daily_reset_label: str = "",
             "that did not run.",
         ]
         return "\n".join(lines)
-    lines = ["خلص رصيد طلباتك الذكية."]
+    lines = ["خلص رصيد أوامرك الكتابية."]
     if daily_reset_label and not daily_left:
         lines += ["", f"حد اليوم يتجدد: {daily_reset_label} "
                       "بتوقيتك."]

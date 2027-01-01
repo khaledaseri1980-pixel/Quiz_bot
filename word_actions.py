@@ -543,7 +543,7 @@ def balance_text(bot, uid, lang="ar"):
     if plan not in ("free", "owner") and sub.get("expires_at"):
         lines.append("تنتهي: " + core.format_dt(
             sub["expires_at"], tz_name, lang))
-    lines.append("رصيد طلباتك الذكية هذا الشهر: "
+    lines.append("رصيد أوامرك الكتابية هذا الشهر: "
                  + ("بدون حد" if remaining is None else
                     f"{remaining} من {month_limit}"))
     if addons.get("ai_balance"):

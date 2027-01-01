@@ -1000,10 +1000,10 @@ ADDONS = {
                  "stars": 50, "kind": "posts", "amount": 100, "desc": "ترفع سعة منشوراتك المجدولة 100 فوق خطتك، ما تنتهي.", "desc_en": "Raises scheduled-post capacity by 100 above your plan; never expires."},
     "posts500": {"name": "500 منشور مجدول إضافي", "name_en": "500 extra scheduled posts",
                  "stars": 200, "kind": "posts", "amount": 500, "desc": "ترفع سعة منشوراتك المجدولة 500 فوق خطتك، ما تنتهي.", "desc_en": "Raises scheduled-post capacity by 500 above your plan; never expires."},
-    "ai100": {"name": "100 طلب ذكي إضافي", "name_en": "100 extra smart requests",
-              "stars": 50, "kind": "ai", "amount": 100, "desc": "100 طلب ذكي إضافي، ما ينتهي ويُستهلك بعد رصيد خطتك الشهري.", "desc_en": "100 extra smart requests; never expire, used after your monthly plan allowance."},
-    "ai500": {"name": "500 طلب ذكي إضافي", "name_en": "500 extra smart requests",
-              "stars": 200, "kind": "ai", "amount": 500, "desc": "500 طلب ذكي إضافي، ما ينتهي ويُستهلك بعد رصيد خطتك الشهري.", "desc_en": "500 extra smart requests; never expire, used after your monthly plan allowance."},
+    "ai100": {"name": "100 أمر كتابي إضافي", "name_en": "100 extra written commands",
+              "stars": 50, "kind": "ai", "amount": 100, "desc": "100 أمر كتابي إضافي، ما ينتهي ويُستهلك بعد رصيد خطتك الشهري.", "desc_en": "100 extra written commands; never expire, used after your monthly plan allowance."},
+    "ai500": {"name": "500 أمر كتابي إضافي", "name_en": "500 extra written commands",
+              "stars": 200, "kind": "ai", "amount": 500, "desc": "500 أمر كتابي إضافي، ما ينتهي ويُستهلك بعد رصيد خطتك الشهري.", "desc_en": "500 extra written commands; never expire, used after your monthly plan allowance."},
 }
 
 

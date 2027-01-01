@@ -771,7 +771,7 @@ def test_owner_report_features_and_dropoff(tmp_path, monkeypatch):
     bot.ai_record_request(UID, credits=3, feature="create_posts")
     asyncio.run(bot.show_owner_stats(make_update(), make_context()))
     text = seen[-1][0]
-    assert "استهلاك الطلبات بالكلام" in text
+    assert "استهلاك الأوامر الكتابية" in text
     assert "create_posts (1)" in text
     assert "تقرير الأسبوع ونقاط التوقف" in text
     assert "بلا قناة مضافة" in text
@@ -953,8 +953,9 @@ def test_plan_tiers_gates_and_limits(tmp_path, monkeypatch):
     # Every user-facing copy of the allowance must match the cap
     # actually enforced, in both languages.
     for key, limit in ai_assistant.MONTHLY_CREDIT_LIMITS.items():
-        assert f"{limit} طلب بالكلام بالشهر" in str(bot.PLAN_COPY[key])
-        assert f"{limit} word requests/month" in str(
+        unit = "أوامر كتابية" if limit == 10 else "أمر كتابي"
+        assert f"{limit} {unit} بالشهر" in str(bot.PLAN_COPY[key])
+        assert f"{limit} written commands/month" in str(
             bot.PLAN_COPY_EN[key])
     plans_feature = next(c for c in bot.FEATURE_CATEGORIES
                          if c[0] == "plans")
@@ -1120,11 +1121,11 @@ def test_addons_screen_organized_with_balance(tmp_path, monkeypatch):
     asyncio.run(bot.show_addons(make_update(), make_context()))
     text, markup = seen[-1]
     for section in ("قنوات إضافية", "منشورات مجدولة إضافية",
-                    "طلبات ذكية إضافية", "رصيدك الحالي"):
+                    "أوامر كتابية إضافية", "رصيدك الحالي"):
         assert section in text
-    assert "رصيد طلبات ذكية إضافي: 100" in text
+    assert "رصيد أوامر كتابية إضافي: 100" in text
     assert "يُستهلك بعد رصيد خطتك الشهري" in text
-    assert "500 طلب ذكي إضافي - 200 نجمة" in text
+    assert "500 أمر كتابي إضافي - 200 نجمة" in text
     cbs = callbacks(markup)
     for key in ("channel1", "posts100", "posts500", "ai100", "ai500"):
         assert f"addon_detail:{key}" in cbs

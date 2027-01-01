@@ -249,7 +249,7 @@ def test_short_video_cost_screen_then_preview_and_charge(
         make_update(), ctx, content,
         "انشر ذا الفيديو في قناة كهربيديا الحين واكتب الوصف"))
     # Cost shown first; Gemini not called, nothing charged.
-    assert "التكلفة: 2 طلب ذكي" in seen[-1][0]
+    assert "التكلفة: 2 أمر كتابي" in seen[-1][0]
     assert "ai_media_cost_confirm" in callbacks(seen[-1][1])
     assert "ai" in callbacks(seen[-1][1])  # back
     assert calls == [] and credits_used(fresh) == 0
@@ -260,7 +260,7 @@ def test_short_video_cost_screen_then_preview_and_charge(
     kind, _chat, _fid, caption, markup = ctx.bot.sent[-1]
     assert kind == "video"
     assert "معاينة قبل النشر" in caption
-    assert "تكلفة الوصف: 2 طلب ذكي" in caption
+    assert "تكلفة الوصف: 2 أمر كتابي" in caption
     assert "ai_photo_confirm" in callbacks(markup)
     assert fresh.list("posts") == []  # preview only
     # Double confirm cannot charge twice.
@@ -291,7 +291,7 @@ def test_pdf_caption_and_unreadable_pdf(tmp_path, monkeypatch):
     asyncio.run(bot.ai_photo_received(
         make_update(), ctx, content,
         "انشر ذا الملف في قناة كهربيديا الحين واكتب وصفه"))
-    assert "التكلفة: 1 طلب ذكي" in seen[-1][0]
+    assert "التكلفة: 1 أمر كتابي" in seen[-1][0]
     asyncio.run(bot.ai_media_cost_confirm(make_update(), ctx))
     assert calls[0][0]["mime"] == "application/pdf"
     assert ctx.bot.sent[-1][0] == "document"
@@ -318,7 +318,7 @@ def test_voice_transcript_in_preview(tmp_path, monkeypatch):
          "file_size": 300_000},
         "انشر ذي الرسالة الصوتية في قناة كهربيديا الحين "
         "وفرغها واكتب وصفها"))
-    assert "التكلفة: 2 طلب ذكي" in seen[-1][0]
+    assert "التكلفة: 2 أمر كتابي" in seen[-1][0]
     asyncio.run(bot.ai_media_cost_confirm(make_update(), ctx))
     kind, _c, _f, caption, _m = ctx.bot.sent[-1]
     assert kind == "voice"
@@ -364,7 +364,7 @@ def test_over_balance_queues_whole_no_charge(tmp_path, monkeypatch):
     asyncio.run(bot.overflow_media_resume(
         make_update(), ctx, queued[0]["id"]))
     assert fresh.list("limit_queue") == []
-    assert "التكلفة: 6 طلب ذكي" in seen[-1][0]
+    assert "التكلفة: 6 أمر كتابي" in seen[-1][0]
 
 
 def test_parallel_reservation_blocks_second(tmp_path, monkeypatch):

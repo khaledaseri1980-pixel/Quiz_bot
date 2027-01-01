@@ -353,7 +353,7 @@ def test_balance_and_plan_instant_answer(tmp_path, monkeypatch):
         make_update(), ctx, "كم باقي من رصيدي وخطتي؟"))
     text = seen[-1][0]
     assert "الاحترافية" in text or "pro" in text.lower()
-    assert "رصيد طلباتك الذكية" in text
+    assert "رصيد أوامرك الكتابية" in text
     assert "تنتهي" in text
 
 

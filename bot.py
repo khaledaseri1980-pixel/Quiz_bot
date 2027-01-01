@@ -156,7 +156,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-owner-new-alerts"
+BUILD_ID = "2027-01-01-written-command-name"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -1579,13 +1579,13 @@ PLAN_COPY = {
         "audience": "مناسبة لتجربة البوت وبدء جدولة قناة واحدة.",
         "sections": [
             ("ما تشمله خطتك", ["قناة واحدة", "10 منشورات مجدولة",
-                         "10 طلب بالكلام بالشهر"]),
+                         "10 أوامر كتابية بالشهر"]),
             ("النشر والجدولة", ["جدولة نصوص وصور وفيديو وملفات",
                                   "دفعة صور أو وسائط توزع على الأيام",
                                   "تكرار يومي أو كل كم يوم أو أسبوعي",
                                   "زر رابط واحد تحت المنشور",
                                   "قالب وصف واحد يُبنى بالأزرار"]),
-            ("الإدارة بالكلام", ["عرض المجدول وتعديل وصفه وتقديمه وتأخيره وحذفه",
+            ("الإدارة بأمر كتابي", ["عرض المجدول وتعديل وصفه وتقديمه وتأخيره وحذفه",
                                    "بحث في المجدول وتعديله بمرونة",
                                    "تثبيت آخر منشور وفك تثبيته",
                                    "إيقاف النشر مؤقتًا واستئنافه",
@@ -1600,16 +1600,16 @@ PLAN_COPY = {
         ],
     },
     "basic": {
-        "audience": "مناسبة لصاحب قناة ينشر بانتظام ويريد مساحة أكبر وقدرة على الكتابة والنشر بالكلام.",
+        "audience": "مناسبة لصاحب قناة ينشر بانتظام ويريد مساحة أكبر وقدرة على الكتابة والنشر بأمر كتابي.",
         "sections": [
             ("ما تشمله خطتك", ["3 قنوات", "100 منشور مجدول",
-                         "200 طلب بالكلام بالشهر"]),
+                         "200 أمر كتابي بالشهر"]),
             ("كل مزايا الخطة المجانية، إضافة إلى", ["إعفاء من الانضمام إلى قنواتنا ومن الإعلانات",
                                              "ما يصل إلى 4 أزرار روابط تحت المنشور",
                                              "ما يصل إلى 20 قالب وصف",
                                              "تنبيه فشل فوري مع زر إعادة محاولة",
                                              "تنبيه قبل نشر المنشور المهم"]),
-            ("الكتابة والنشر بالكلام", ["كتابة منشور ووصف صورة وفيديو وصوت وملف من محتواه، بتكلفة موزونة تظهر قبل التنفيذ",
+            ("الكتابة والنشر بأمر كتابي", ["كتابة منشور ووصف صورة وفيديو وصوت وملف من محتواه، بتكلفة موزونة تظهر قبل التنفيذ",
                                           "نشر صورة في قناة أو عدة قنوات أو كل قنواتك، بوصف مختلف لكل قناة",
                                           "إعادة صياغة واختصار وترجمة آخر منشور",
                                           "تعديل وصف منشور بعد نشره وحذفه من عدة قنوات",
@@ -1632,7 +1632,7 @@ PLAN_COPY = {
         "audience": "مناسبة لمن يدير قنوات نشطة وينشر محتوى كثيرًا ويريد إحصائيات وخطط محتوى كاملة.",
         "sections": [
             ("ما تشمله خطتك", ["10 قنوات", "1000 منشور مجدول",
-                         "800 طلب بالكلام بالشهر"]),
+                         "800 أمر كتابي بالشهر"]),
             ("كل مزايا الخطة الأساسية، إضافة إلى", ["ما يصل إلى 100 قالب وصف",
                                              "إعفاء من الانضمام إلى قنواتنا ومن الإعلانات",
                                              "إحصائيات القناة جداول ورسوم بيانية: مشتركون ونمو وتفاعلات وتعليقات مرصودة",
@@ -1653,7 +1653,7 @@ PLAN_COPY = {
         "audience": "مناسبة للفرق ومديري القنوات الذين لديهم قنوات ومحتوى كثير.",
         "sections": [
             ("ما تشمله خطتك", ["25 قناة", "5000 منشور مجدول",
-                         "2000 طلب بالكلام بالشهر"]),
+                         "2000 أمر كتابي بالشهر"]),
             ("المزايا", ["ما يصل إلى 500 قالب وصف",
                           "كل مزايا الاحترافية",
                           "إحصائيات وخطط محتوى وترجمة قنوات ومسابقات",
@@ -1661,14 +1661,14 @@ PLAN_COPY = {
                           "سلة محذوفات وتنبيهات فشل وقبل النشر"]),
             ("لمن تناسب", ["إدارة قنوات كثيرة من حساب واحد",
                              "محتوى مجدول لأسابيع أو أشهر مقبلة",
-                             "طلبات بالكلام بكثافة يومية دون قلق بشأن الرصيد"]),
+                             "أوامر كتابية بكثافة يومية دون قلق بشأن الرصيد"]),
         ],
     },
     "agency": {
         "audience": "مناسبة للوكالات ومديري حسابات كثيرة يديرون قنوات عملاء متعددين من حساب واحد.",
         "sections": [
             ("ما تشمله خطتك", ["60 قناة", "15000 منشور مجدول",
-                         "5000 طلب بالكلام بالشهر"]),
+                         "5000 أمر كتابي بالشهر"]),
             ("المزايا", ["ما يصل إلى 1000 قالب وصف",
                           "كل مزايا الفرق",
                           "إحصائيات وخطط محتوى وترجمة قنوات ومسابقات",
@@ -1676,7 +1676,7 @@ PLAN_COPY = {
                           "سلة محذوفات وتنبيهات فشل وقبل النشر"]),
             ("لمن تناسب", ["إدارة قنوات عملاء كثيرين من حساب واحد",
                              "محتوى مجدول لأشهر مقبلة لكل عميل",
-                             "طلبات بالكلام بكثافة عالية دون قلق بشأن الرصيد"]),
+                             "أوامر كتابية بكثافة عالية دون قلق بشأن الرصيد"]),
         ],
     },
 }
@@ -1690,14 +1690,14 @@ PLAN_COPY_EN = {
         "audience": "For trying the bot and scheduling one channel.",
         "sections": [
             ("What your plan includes", ["1 channel", "10 scheduled posts",
-                        "10 word requests/month"]),
+                        "10 written commands/month"]),
             ("Publishing and scheduling",
              ["Schedule text, photos, video and files",
               "Media batches spread across days",
               "Daily, every-few-days or weekly recurrence",
               "1 link button under a post",
               "1 caption template built with buttons"]),
-            ("Manage by words",
+            ("Manage by written command",
              ["View, edit, move earlier/later and delete scheduled posts",
               "Search scheduled posts and edit flexibly",
               "Pin and unpin the last post",
@@ -1713,17 +1713,17 @@ PLAN_COPY_EN = {
         ],
     },
     "basic": {
-        "audience": "For a channel owner who publishes regularly and wants more room plus writing and publishing by words.",
+        "audience": "For a channel owner who publishes regularly and wants more room plus writing and publishing by written command.",
         "sections": [
             ("What your plan includes", ["3 channels", "100 scheduled posts",
-                        "200 word requests/month"]),
+                        "200 written commands/month"]),
             ("Everything in Free, plus",
              ["No need to join our channels, and no ads",
               "Up to 4 link buttons under a post",
               "Up to 20 caption templates",
               "Instant failure alert with a retry button",
               "Alert before an important post publishes"]),
-            ("Write and publish by words",
+            ("Write and publish by written command",
              ["Write posts and caption photos, video, audio and files from their content, weighted cost shown first",
               "Publish a photo to one, several or all your channels, with a different caption each",
               "Rewrite, shorten and translate the last post",
@@ -1748,7 +1748,7 @@ PLAN_COPY_EN = {
         "audience": "For active channels with lots of content that need statistics and full content plans.",
         "sections": [
             ("What your plan includes", ["10 channels", "1000 scheduled posts",
-                        "800 word requests/month"]),
+                        "800 written commands/month"]),
             ("Everything in Basic, plus",
              ["Up to 100 caption templates",
               "No need to join our channels, and no ads",
@@ -1772,7 +1772,7 @@ PLAN_COPY_EN = {
         "audience": "For teams and channel managers with many channels and lots of content.",
         "sections": [
             ("What your plan includes", ["25 channels", "5000 scheduled posts",
-                        "2000 word requests/month"]),
+                        "2000 written commands/month"]),
             ("Features", ["Up to 500 caption templates",
                           "Every Professional feature, no exceptions",
                           "Statistics, content plans, channel translation and contests",
@@ -1780,14 +1780,14 @@ PLAN_COPY_EN = {
                           "Trash, failure alerts and pre-publish alerts"]),
             ("Best for", ["Managing many channels from one account",
                           "Content scheduled weeks or months ahead",
-                          "Heavy daily word requests without worrying about balance"]),
+                          "Heavy daily written commands without worrying about balance"]),
         ],
     },
     "agency": {
         "audience": "For agencies and account managers running many client channels from one account.",
         "sections": [
             ("What your plan includes", ["60 channels", "15000 scheduled posts",
-                        "5000 word requests/month"]),
+                        "5000 written commands/month"]),
             ("Features", ["Up to 1000 caption templates",
                           "Every Teams feature, no exceptions",
                           "Statistics, content plans, channel translation and contests",
@@ -1795,7 +1795,7 @@ PLAN_COPY_EN = {
                           "Trash, failure alerts and pre-publish alerts"]),
             ("Best for", ["Managing many client channels from one account",
                           "Content scheduled months ahead for each client",
-                          "Very heavy daily word requests without worrying about balance"]),
+                          "Very heavy daily written commands without worrying about balance"]),
         ],
     },
 }
@@ -1810,12 +1810,12 @@ def fair_use_lines(plan_key: str, lang: str = "ar") -> list:
     schedules = core.fair_limit(plan_key, "schedules_per_hour")
     library = MEDIA_LIBRARY_CAPS.get(plan_key, 100)
     if normalize_language(lang) == "en":
-        return [f"Smart requests: up to {daily}/day within the "
+        return [f"Written commands: up to {daily}/day within the "
                 "monthly balance",
                 f"Media library: up to {library} items",
                 f"Fair use: up to {actions} actions/minute and "
                 f"{schedules} posts created/hour (anti-spam)"]
-    return [f"الطلبات الذكية: بما يصل إلى {daily} يوميًا ضمن "
+    return [f"الأوامر الكتابية: بما يصل إلى {daily} يوميًا ضمن "
             "رصيد الشهر",
             f"مكتبة الوسائط: بما يصل إلى {library} عنصر",
             f"الاستخدام العادل: بما يصل إلى {actions} إجراء/دقيقة "
@@ -1895,7 +1895,7 @@ def invite_stats(uid: int) -> dict:
 
 
 def _grant_invite_requests(uid: int, invitee_id: int) -> bool:
-    """+INVITE_REWARD smart requests and +INVITE_POSTS_REWARD
+    """+INVITE_REWARD written commands and +INVITE_POSTS_REWARD
     permanent scheduled-post capacity, once per invitee (charge-id
     idempotency, same addons balances as purchased packs)."""
     charge_id = f"invite:{invitee_id}:{uid}"
@@ -1965,10 +1965,10 @@ async def maybe_reward_invite(context, uid: int) -> bool:
         for target, text in (
                 (int(inviter),
                  f"انضم صديق دعوته وبدأ يستخدم البوت. "
-                 f"أضفت لك {INVITE_REWARD} طلب ذكي مجاني و"
+                 f"أضفت لك {INVITE_REWARD} أمر كتابي مجاني و"
                  f"{INVITE_POSTS_REWARD} سعة جدولة إضافية دائمة."),
                 (uid,
-                 f"أهلًا بك. أضفت لك {INVITE_REWARD} طلب ذكي "
+                 f"أهلًا بك. أضفت لك {INVITE_REWARD} أمر كتابي "
                  f"مجاني و{INVITE_POSTS_REWARD} سعة جدولة "
                  "إضافية دائمة هدية الدعوة.")):
             try:
@@ -1989,7 +1989,7 @@ async def show_invite(update, context, back: str = "plans"):
                  "Invite friends to the bot. When a friend joins "
                  "through your link and actually starts using it "
                  "(adds a channel or schedules a post), you both "
-                 f"get {INVITE_REWARD} free smart requests and "
+                 f"get {INVITE_REWARD} free written commands and "
                  f"{INVITE_POSTS_REWARD} extra permanent "
                  "scheduled-post slots.", "",
                  "Your link (tap to copy):", link, "",
@@ -2001,7 +2001,7 @@ async def show_invite(update, context, back: str = "plans"):
         lines = ["رابط دعوتي", "",
                  "ادعُ أصحابك للبوت. إذا انضم صديقك من رابطك وبدأ "
                  "يستخدمه فعلًا (أضاف قناة أو جدول منشورًا)، "
-                 f"تأخذان أنت وهو {INVITE_REWARD} طلب ذكي مجاني و"
+                 f"تأخذان أنت وهو {INVITE_REWARD} أمر كتابي مجاني و"
                  f"{INVITE_POSTS_REWARD} سعة جدولة إضافية دائمة "
                  "لكل واحد.", "",
                  "رابطك (اضغطه للنسخ):", link, "",
@@ -2013,7 +2013,7 @@ async def show_invite(update, context, back: str = "plans"):
     share = ("https://t.me/share/url?url=" + _quote(link)
              + "&text=" + _quote(tr(
                  lang,
-                 "مدير قناتك في تلجرام بالكلام: قول للبوت وش تبي "
+                 "مدير قناتك في تلجرام بأمر كتابي: قول للبوت وش تبي "
                  "وهو يجدول منشوراتك، يكتب الوصف والهاشتاقات، "
                  "ينشر في قناة أو عدة قنوات، ويتابع إحصائيات "
                  "قناتك. ادخل من رابطي وابدأ استخدامه، وكل واحد "
@@ -2073,7 +2073,7 @@ async def show_plans(update: Update, context):
             lines.append(f"   {info['channels']} channels | "
                          f"{info['posts']} scheduled posts | "
                          f"{ai_assistant.MONTHLY_CREDIT_LIMITS[key]} "
-                         "smart requests/month, up to "
+                         "written commands/month, up to "
                          f"{ai_assistant.AI_DAILY_LIMITS[key]}/day | "
                          f"media library {MEDIA_LIBRARY_CAPS[key]}")
             lines.append("")
@@ -2092,7 +2092,7 @@ async def show_plans(update: Update, context):
                   "remaining time.",
                   "", "Add-on packs (one-time, never expire)", "",
                   "Extra channel, scheduled-post capacity, or "
-                  "smart requests on top of any plan.", "",
+                  "written commands on top of any plan.", "",
                   "Choose a plan or a pack:"]
         rows = []
         if plan in ("basic", "pro", "teams", "agency"):
@@ -2171,7 +2171,7 @@ async def show_plans(update: Update, context):
         lines.append(f"{info['name']} - {price}{suffix}")
         lines.append(
             f"   {info['channels']} قناة | {info['posts']} منشور مجدول"
-            f" | {ai_assistant.MONTHLY_CREDIT_LIMITS[key]} طلب ذكي/شهر"
+            f" | {ai_assistant.MONTHLY_CREDIT_LIMITS[key]} أمر كتابي/شهر"
             f" وبما يصل إلى {ai_assistant.AI_DAILY_LIMITS[key]} يوميًا"
             f" | مكتبة وسائط {MEDIA_LIBRARY_CAPS[key]}")
         lines.append("")
@@ -2197,7 +2197,7 @@ async def show_plans(update: Update, context):
         "",
         "باقات إضافية (دفعة واحدة، لا تنتهي)",
         "",
-        "قناة إضافية دائمة، أو سعة منشورات، أو طلبات ذكية، "
+        "قناة إضافية دائمة، أو سعة منشورات، أو أوامر كتابية، "
         "تُضاف إلى أي خطة، حتى المجانية.",
         "",
         "اختر خطة أو باقة:",
@@ -2995,10 +2995,10 @@ def addon_balance_lines(uid: int, lang: str = "ar") -> list[str]:
     if lang == "en":
         return [f"Extra permanent channels: {addons['extra_channels']}",
                 f"Extra scheduled-post capacity: {addons['posts_balance']}",
-                f"Extra smart-request balance: {addons['ai_balance']}"]
+                f"Extra written-command balance: {addons['ai_balance']}"]
     return [f"قنوات إضافية دائمة: {addons['extra_channels']}",
             f"سعة منشورات مجدولة إضافية: {addons['posts_balance']}",
-            f"رصيد طلبات ذكية إضافي: {addons['ai_balance']}"]
+            f"رصيد أوامر كتابية إضافي: {addons['ai_balance']}"]
 
 
 def addon_rows(lang: str = "ar"):
@@ -3017,7 +3017,7 @@ ADDON_SECTIONS = (
     ("قنوات إضافية", "Extra channels", ("channel1",)),
     ("منشورات مجدولة إضافية", "Extra scheduled posts",
      ("posts100", "posts500")),
-    ("طلبات ذكية إضافية", "Extra smart requests",
+    ("أوامر كتابية إضافية", "Extra written commands",
      ("ai100", "ai500")),
 )
 
@@ -3908,7 +3908,7 @@ async def show_owner_user_card(update, context, uid: int,
         f"مجدول قادم: {u['posts_pending']} | "
         f"منشور: {u['posts_published']} | "
         f"قوالب: {templates} | وسائط: {media}",
-        "طلبات ذكية هذا الشهر: "
+        "أوامر كتابية هذا الشهر: "
         + (f"مستعمل {used_ai} | متوفر بدون حد"
            if left_ai is None else
            f"مستعمل {used_ai} من {cap_ai} | متوفر {left_ai}"),
@@ -4189,7 +4189,7 @@ async def show_owner_stats(update, context):
     month = now_local.strftime("%Y-%m")
     day_docs = [d for d in usage if d.get("day") == today]
     month_docs = [d for d in usage if d.get("day") == month]
-    lines += ["", "استهلاك الطلبات بالكلام:",
+    lines += ["", "استهلاك الأوامر الكتابية:",
               f"- اليوم: {sum(int(d.get('count') or 0) for d in day_docs)} طلب"
               f" | {sum(int(d.get('credits') or 0) for d in day_docs)} رصيد",
               f"- هذا الشهر: {sum(int(d.get('count') or 0) for d in month_docs)} طلب"
@@ -4266,7 +4266,7 @@ async def show_owner_plan_stats(update, context):
             f"{title}: {c['users']} مستخدم ({pct}%)",
             f"قنوات {c['channels']} | مجموعات {c['groups']} | "
             f"مجدول قادم {c['pending']} | منشور {c['published']}",
-            f"طلبات ذكية هذا الشهر: مستعمل {c['ai_month']} | "
+            f"أوامر كتابية هذا الشهر: مستعمل {c['ai_month']} | "
             f"باقي {c['ai_left']} | قوالب {c['templates']} | "
             f"وسائط {c['media']}",
             f"إيراد {c['revenue']} نجمة | قرب انتهاء "
@@ -5898,7 +5898,7 @@ async def show_owner_group(update, context, group):
              ("كافة المستخدمين", "owner_users:0")],
             [("غير المشتركين", "ownl:free:0"),
              ("قريب انتهاء اشتراكهم", "ownl:expiring:0")],
-            [("أعلى استخدامًا للطلبات الذكية", "ownl:topai:0"),
+            [("أعلى استخدامًا للأوامر الكتابية", "ownl:topai:0"),
              ("أحدث المستخدمين", "ownl:new:0")],
             [("المحظورون", "ownl:banned:0"),
              ("إيرادات اليوم والشهر", "ownl:revenue:0")],
@@ -5985,7 +5985,7 @@ async def show_owner_today(update, context):
              f"اشتراكات مدفوعة فعالة: {d['active_paid']} "
              f"(التحويل {d['conversion_rate']}%)",
              f"إيرادات آخر يوم: {rev_today} نجمة",
-             f"طلبات ذكية اليوم: {ai_today}",
+             f"أوامر كتابية اليوم: {ai_today}",
              f"بلاغات مفتوحة بلا رد: {len(open_tickets)}",
              f"أخطاء نشر اليوم: {len(failed_today)}",
              f"تنتهي خلال 7 أيام: {d['expiring_7d']}",
@@ -6021,7 +6021,7 @@ async def show_owner_list(update, context, kind, page=0):
         rows = [u for u in users if u["plan"] == "free"]
         rows.sort(key=lambda u: -ai.get(u["id"], (0, 0))[0])
         lines = [f"- {_user_label(u)} | قنوات {u['channels_count']}"
-                 f"/1 | مجدول {u['posts_pending']}/10 | طلبات ذكية "
+                 f"/1 | مجدول {u['posts_pending']}/10 | أوامر كتابية "
                  f"{ai.get(u['id'], (0, 0))[0]}/10 هذا الشهر | "
                  f"آخر نشاط {_fmt_date(u['last_seen'])}"
                  for u in rows]
@@ -6042,7 +6042,7 @@ async def show_owner_list(update, context, kind, page=0):
                  f" رصيد ({ai.get(u['id'], (0, 0))[1]} طلب) | "
                  f"{core.PLANS[u['plan']]['name']}"
                  for u in rows if ai.get(u["id"], (0, 0))[0]]
-        title = "أعلى المستخدمين استخدامًا للطلبات الذكية هذا الشهر"
+        title = "أعلى المستخدمين استخدامًا للأوامر الكتابية هذا الشهر"
     elif kind == "new":
         def age(u):
             seen = core.parse_iso(u["first_seen"])
@@ -6768,7 +6768,7 @@ def dev_today_lines(users) -> str:
         + ("ظاهرة" if core.SETUP_SERVICE_VISIBLE
            else "مخفية مؤقتًا")
         + f" | طلبات مسجلة: {setup_count}\n"
-        f"سعة الطلبات الذكية شهريًا: مجاني {caps['free']} | "
+        f"سعة الأوامر الكتابية شهريًا: مجاني {caps['free']} | "
         f"أساسية {caps['basic']} | احترافية {caps['pro']} | "
         f"فرق {caps['teams']} | وكالات {caps['agency']}\n")
 
@@ -6823,7 +6823,7 @@ def dev_status_text() -> str:
         "الوسائط: " + ("Firebase Storage" if media_storage.enabled
                        else "معرف تلجرام file_id") + "\n"
         f"المنطقة الزمنية: {TZ_NAME}\n"
-        "المساعد الذكي: " + ("مفعّل (GEMINI_API_KEY مضبوط)"
+        "الأوامر الكتابية: " + ("مفعّل (GEMINI_API_KEY مضبوط)"
                              if ai_assistant.api_key()
                              else "غير مفعّل (GEMINI_API_KEY غير مضبوط)")
         + "\n"
@@ -7159,7 +7159,7 @@ TERMS_TEXT = (
     "4. بعد أول استخدام، الخطة المجانية تتطلب الانضمام إلى "
     "قنواتنا لمواصلة الاستخدام، وقد تظهر فيها إعلانات. الخطة "
     "المدفوعة تعفيك من الانضمام إلى قنواتنا ومن الإعلانات.\n"
-    "5. سعة الطلبات الذكية شهريًا: مجاني 10، أساسي 200، "
+    "5. سعة الأوامر الكتابية شهريًا: مجاني 10، أساسي 200، "
     "احترافي 800، فرق 2000، وكالات 5000، وبما يصل إلى "
     "يوميًا على الترتيب: 5، 50، 100، 200، 400. مكتبة "
     "الوسائط بما يصل إلى: 100، 1000، 5000، 20000، 50000 "
@@ -7183,7 +7183,7 @@ TERMS_TEXT_EN = (
     "4. After your first use, the free plan requires joining our "
     "channels to keep using it and may show ads. A paid plan means "
     "no need to join our channels and no ads.\n"
-    "5. Smart requests/month: Free 10, Basic 200, Professional 800, "
+    "5. Written commands/month: Free 10, Basic 200, Professional 800, "
     "Teams 2000, Agency 5000, up to per day respectively: "
     "5, 50, 100, 200, 400. Media library up to respectively: "
     "100, 1000, 5000, 20000, 50000 items. Anti-spam fair use: "
@@ -7206,7 +7206,7 @@ PRIVACY_TEXT = (
     "فقط لإعادة نشرها لك.\n"
     "4. الدفع يتم بالنجوم داخل تلجرام، ولا نستلم ولا نحفظ بيانات "
     "بطاقتك البنكية.\n"
-    "5. طلباتك بالكلام والوسائط والملفات اللي ترسلها للوصف تُعالج لتنفيذ "
+    "5. أوامرك الكتابية والوسائط والملفات اللي ترسلها للوصف تُعالج لتنفيذ "
     "طلبك فقط، والأرقام اللي تسجلها بنفسك (مثل المشاهدات) "
     "تنحفظ مع إحصائياتك.\n"
     "6. تقدر تصدّر بياناتك أو تحذفها من الإعدادات، أو تطلب المساعدة "
@@ -7229,7 +7229,7 @@ PRIVACY_TEXT_EN = (
     "IDs so the bot can publish them again for you.\n"
     "4. Payment uses Telegram Stars. We never receive or store your "
     "bank card details.\n"
-    "5. Your word requests and media/files you send for captions are "
+    "5. Your written commands and media/files you send for captions are "
     "processed only to carry out your request, and numbers you "
     "record yourself (such as views) are stored with your "
     "statistics.\n"
@@ -7373,18 +7373,18 @@ async def show_help(update: Update, context):
 
 
 FEATURE_CATEGORIES = [
-    ("word", "النشر بالكلام", "Publishing by words",
-     "1. اطلب بالكلام مباشرة\n"
-     "اكتب بلهجتك أو بالإنجليزية بدون أوامر، والبوت يفهم وينفذ "
+    ("word", "النشر بأمر كتابي", "Publishing by written command",
+     "1. اكتب أمرًا كتابيًا مباشرة\n"
+     "اكتب بلهجتك أو بالإنجليزية بدون صيغة ثابتة، والبوت يفهم وينفذ "
      "بعد معاينة وتأكيد منك.\n"
      "مثال: «جدول ذي الصورة بكرة 8 بالليل واكتب وصف مناسب»\n\n"
-     "2. إدارة المنشورات بالكلام\n"
+     "2. إدارة المنشورات بأمر كتابي\n"
      "حذف وتعديل وصف وتقديم وتأخير وإعادة نشر بهاشتاقات.\n"
      "مثال: «احذفها وارجع انشرها بهاشتاقات»\n\n"
      "3. تثبيت واستطلاع وتذكير\n"
      "ثبّت آخر منشور، سوّ استطلاع رأي، أو ذكّر نفسك بوقت.\n"
      "مثال: «سوّ استطلاع عن أفضل وقت للنشر وانشره»\n\n"
-     "4. إيقاف واستئناف بالكلام\n"
+     "4. إيقاف واستئناف بأمر كتابي\n"
      "أوقف النشر مدة تحددها، المجدول يتأجل ما ينحذف.\n"
      "مثال: «أوقف النشر أسبوع»\n\n"
      "5. نشر مشروط واحتفال بالمشتركين\n"
@@ -7404,17 +7404,17 @@ FEATURE_CATEGORIES = [
      "إلا بضغطتك.\n"
      "مثال: «اكتب ردًا على ذا التعليق وانشره»",
      "1. Just describe what you want\n"
-     "Write in your dialect or English, no commands; the bot acts "
+     "Write in your dialect or English, no fixed format; the bot acts "
      "after your preview and confirmation.\n"
      "Example: \"Schedule this tomorrow 8 pm, write a caption\"\n\n"
-     "2. Manage posts by words\n"
+     "2. Manage posts by written command\n"
      "Delete, edit captions, move earlier or later, repost with "
      "hashtags.\n"
      "Example: \"Delete it and repost with hashtags\"\n\n"
      "3. Pin, poll, and reminder\n"
      "Pin the last post, create a poll, or set yourself a reminder.\n"
      "Example: \"Make a poll about best posting time and post it\"\n\n"
-     "4. Pause and resume by words\n"
+     "4. Pause and resume by written command\n"
      "Pause publishing for a period you choose; scheduled posts "
      "wait, they are not deleted.\n"
      "Example: \"Pause publishing for a week\"\n\n"
@@ -7501,7 +7501,7 @@ FEATURE_CATEGORIES = [
      "مثال: «رتّب صوري حسب الموضوع»\n\n"
      "8. إنذار صمت القناة\n"
      "تنبيه إذا وقف نشر قناتك مدة تحددها، مرة وحدة لكل فترة "
-     "صمت، ويوقف بالكلام.\n"
+     "صمت، ويوقف بأمر كتابي.\n"
      "مثال: «نبهني إذا وقف النشر يوم»\n\n"
      "9. تجاوز السعة دون ضياع عملك\n"
      "طلبت أكثر من حدك؟ البوت يعرض كم يقدر ينفذ الآن وكم "
@@ -7540,7 +7540,7 @@ FEATURE_CATEGORIES = [
      "Example: \"Sort my photos by topic\"\n\n"
      "8. Channel silence alarm\n"
      "An alert if your channel stops publishing for a period "
-     "you set, once per silence period, stopped by words.\n"
+     "you set, once per silence period, stopped by written command.\n"
      "Example: \"Alert me if publishing stops for a day\"\n\n"
      "9. Over your limit, work never lost\n"
      "Asked for more than your limit? The bot shows how much "
@@ -7640,7 +7640,7 @@ FEATURE_CATEGORIES = [
      "كل منشور بحالته ووقته وقناته، مع بحث وتصفية.\n"
      "مثال: /log\n\n"
      "5. مشاهدات وأرقام تسجلها بنفسك\n"
-     "تلجرام ما يعطي المشاهدات للبوتات، فتسجلها بالكلام وتترتب "
+     "تلجرام ما يعطي المشاهدات للبوتات، فتسجلها بأمر كتابي وتترتب "
      "مع إحصائياتك: تصحيح وحذف بمعاينة، مقارنة أسبوعين، تنبيه "
      "نزول، هدف يتابع تقدمه، تذكير أسبوعي، وأي رقم آخر مثل "
      "المبيعات.\n"
@@ -7729,7 +7729,7 @@ FEATURE_CATEGORIES = [
      "\"Pick the contest winner\""),
     ("plans", "الخطط والمكافآت", "Plans and rewards",
      "1. خطط بالنجوم\n"
-     "طلبات ذكية شهريًا: مجاني 10، أساسي 200، احترافي 800، فرق 2000، وكالات 5000، وبما يصل إلى يوميًا 5، 50، 100، 200، 400. مكتبة وسائط بما يصل إلى 100، 1000، 5000، 20000، 50000. استخدام عادل ضد السبام يظهر بأرقامه في تفاصيل كل خطة والشروط. والإحصائيات للاحترافي وفوق.\n"
+     "أوامر كتابية شهريًا: مجاني 10، أساسي 200، احترافي 800، فرق 2000، وكالات 5000، وبما يصل إلى يوميًا 5، 50، 100، 200، 400. مكتبة وسائط بما يصل إلى 100، 1000، 5000، 20000، 50000. استخدام عادل ضد السبام يظهر بأرقامه في تفاصيل كل خطة والشروط. والإحصائيات للاحترافي وفوق.\n"
      "مثال: /plans\n\n"
      "2. باقات إضافية ما تنتهي\n"
      "قناة إضافية أو منشورات أو طلبات فوق أي خطة.\n"
@@ -7741,7 +7741,7 @@ FEATURE_CATEGORIES = [
      "خصم عند الاشتراك وعمولة للمسوّقين على المبيعات.\n"
      "مثال: عند الدفع اضغط «لديّ رمز خصم»",
      "1. Plans in Stars\n"
-     "Smart requests/month: Free 10, Basic 200, Professional 800, "
+     "Written commands/month: Free 10, Basic 200, Professional 800, "
      "Teams 2000, Agency 5000, up to 5, 50, 100, 200, 400/day. "
      "Media library up to 100, 1000, 5000, 20000, 50000. "
      "Anti-spam fair-use caps are shown with numbers in each "
@@ -7954,7 +7954,7 @@ HELP_GUIDE_TEXT = (
     "7. اختر أزرارًا جاهزة تحت المنشور أو بدون أزرار.\n"
     "8. راجع المعاينة واضغط تأكيد الجدولة، "
     "والبوت ينشر في الوقت المحدد.\n"
-    "9. أو اكتب طلبك بالكلام مباشرة، مثل: جدول ذي الصورة بكرة "
+    "9. أو اكتب أمرك الكتابي مباشرة، مثل: جدول ذي الصورة بكرة "
     "8 بالليل واكتب وصف مناسب. وكل المزايا مرتبة في /features.")
 HELP_GUIDE_TEXT_EN = (
     "How to use\n"
@@ -7974,7 +7974,7 @@ HELP_GUIDE_TEXT_EN = (
     "7. Choose ready-made buttons under the post, or no buttons.\n"
     "8. Review the preview and tap Confirm schedule. The bot "
     "publishes at the selected time.\n"
-    "9. Or write your request in words, e.g. schedule this photo "
+    "9. Or write your written command, e.g. schedule this photo "
     "tomorrow 8 PM with a fitting caption. All features are "
     "organised in /features.")
 
@@ -9754,10 +9754,10 @@ async def batch_confirm_screen(update: Update, context):
         + cycle_line + "\n"
         + tr(lang,
              f"التكلفة: {len(items)} من سعة الجدولة أثناء الانتظار، "
-             "وبدون طلبات ذكية. كل دورة جديدة تنحسب منشوراتها "
+             "وبدون أوامر كتابية. كل دورة جديدة تنحسب منشوراتها "
              "على السعة من جديد.",
              f"Cost: {len(items)} of scheduled-post capacity while "
-             "waiting, no smart requests. Each new cycle counts "
+             "waiting, no written commands. Each new cycle counts "
              "against capacity again."),
         reply_markup=InlineKeyboardMarkup(rows))
 
@@ -9949,11 +9949,11 @@ async def advance_batch_cycles(app) -> int:
                         user_language(uid),
                         f"دورة دفعتك الجاية ({len(items)} منشور) "
                         "تنتظر سعة جدولة. بتتجدول تلقائيًا إذا "
-                        "توفرت سعة، بدون طلبات ذكية إضافية.",
+                        "توفرت سعة، بدون أوامر كتابية إضافية.",
                         f"Your next batch cycle ({len(items)} posts) "
                         "is waiting for scheduled-post capacity. "
                         "It will schedule automatically when space "
-                        "frees up, with no extra smart requests."))
+                        "frees up, with no extra written commands."))
                 except Exception:
                     pass
             continue
@@ -10001,7 +10001,7 @@ async def batch_create(update: Update, context, text: str = ""):
         start = default_when(uid)
     # Direct words («انشر وحدة كل يوم وإذا خلصت كرر», «بشكل
     # عشوائي») set order/cycles; buttons set them in user_data.
-    # Either way scheduling itself costs no smart requests; a
+    # Either way scheduling itself costs no written commands; a
     # direct request is charged once by the request path.
     if text:
         opts = batch_cycles.parse_options(text) or {}
@@ -11610,9 +11610,9 @@ async def show_ai(update, context, notice: str = ""):
     used = ai_usage_today(uid)
     if not ai_assistant.api_key():
         body = tr(lang,
-                  "الطلبات بالكلام غير مفعّلة حاليًا.\n\n"
+                  "الأوامر الكتابية غير مفعّلة حاليًا.\n\n"
                   "تقدر تدير منشوراتك بالأزرار كالمعتاد.",
-                  "Requests in words are not enabled right now.\n\n"
+                  "Written commands are not enabled right now.\n\n"
                   "You can manage your posts with the buttons as usual.")
     else:
         remaining = ai_credits_remaining(uid)
@@ -11622,7 +11622,7 @@ async def show_ai(update, context, notice: str = ""):
                     "Your balance: unlimited (owner/admin).")
                  if limit is None else
                  tr(lang,
-                    f"رصيد طلباتك الذكية هذا الشهر: {remaining} "
+                    f"رصيد أوامرك الكتابية هذا الشهر: {remaining} "
                     f"من {month_limit} (طلبات اليوم: {used} من "
                     f"{limit}). الطلب العادي والصورة = 1، وكل "
                     "صورة في الدفعة = 1، وكل منشور في خطة "
@@ -11665,7 +11665,7 @@ async def show_ai(update, context, notice: str = ""):
     if notice:
         body = notice + "\n\n" + body
     await render(update, context,
-                 styled_text(tr(lang, "الطلبات بالكلام", "Requests in words"),
+                 styled_text(tr(lang, "الأوامر الكتابية", "Written commands"),
                              body, settings),
                  reply_markup=ai_menu(lang),
                  fresh=update.callback_query is None)
@@ -11680,11 +11680,11 @@ async def ai_ask(update, context):
     context.user_data["state"] = "ai_request"
     await render(update, context,
                  tr(lang,
-                    "الطلبات بالكلام\n\nاكتب طلبك الآن في رسالة وحدة، "
+                    "الأوامر الكتابية\n\nاكتب طلبك الآن في رسالة وحدة، "
                     "مثل: «قدم المنشور الثالث ساعتين».\n\n"
                     "ما أنفذ شيئًا إلا بعد ما أعرض لك الملخص وتضغط "
                     "تأكيد.",
-                    "Requests in words\n\nWrite your request in one "
+                    "Written commands\n\nWrite your request in one "
                     "message, e.g. \"move the third post two hours "
                     "earlier\".\n\nNothing runs until you see the "
                     "summary and tap confirm."),
@@ -11692,9 +11692,9 @@ async def ai_ask(update, context):
 
 
 _AI_ERRORS = {
-    "not_enabled": ("الطلبات بالكلام غير مفعّلة حاليًا، "
+    "not_enabled": ("الأوامر الكتابية غير مفعّلة حاليًا، "
                     "والأزرار تعمل كالمعتاد.",
-                    "Requests in words are not enabled right now; "
+                    "Written commands are not enabled right now; "
                     "the buttons work as usual."),
     "gemini_unavailable": ("المساعد ما رد الحين. جرّب مرة ثانية بعد "
                            "شوي، أو استخدم الأزرار.",
@@ -11887,7 +11887,7 @@ async def direct_ambiguous_options(update, context, text: str = "",
 # Khaled 2027-01-01: «ابغى لما اقول لبوت زر يوجهني له مثلا قلت
 # المساعدة يوجهني للمساعدة او قلت الجدولة يوجهني لها أو قلت
 # قنواتي يطلع لي قنواتي». Typing a screen/button name opens it
-# directly: navigation only, no Gemini and no smart-request credit.
+# directly: navigation only, no Gemini and no written-command credit.
 # Permissions are exactly the button's: the same action_map as
 # on_callback, owner screens owner-only.
 _WORD_NAV_ACTIONS = {"channels": "view", "schedule": "schedule",
@@ -12030,7 +12030,7 @@ async def try_word_navigation(update, context, text: str) -> bool:
 # literal button name opens/executes it from anywhere. Dispatch goes
 # through _on_callback_inner itself, so permissions, plan gates,
 # confirmations, shown costs and anti-spam are exactly the button's.
-# Navigation/pressing by words costs no smart-request credit; an
+# Navigation/pressing by words costs no written-command credit; an
 # action that itself charges shows its cost in its own confirmation
 # exactly as the button does. Payment buttons open their invoice
 # screen; paying stays the Telegram invoice tap. URL buttons cannot
@@ -12396,7 +12396,7 @@ async def ai_request_received(update, context, text: str):
     # «<نص طويل> انشر بعد دقيقتين وكرره ٣ مرات كل دقيقتين» as a
     # direct request: understood locally and exactly (seconds,
     # minutes, hours, counted repeats), no Gemini guess and no
-    # smart-request charge; confirmation shows the understanding.
+    # written-command charge; confirmation shows the understanding.
     try:
         _split = core.split_schedule_instruction(request_text)
     except ValueError as exc:
@@ -12560,7 +12560,7 @@ async def ai_request_received(update, context, text: str):
                          + _natural.strftime("%Y-%m-%d %H:%M")
                          + " بتوقيتك)")
     if batch_cycles.is_stop_request(request_text):
-        # Direct request: one smart request total, stops only
+        # Direct request: one written command total, stops only
         # the requester's own cycles.
         remaining = ai_credits_remaining(uid)
         if remaining is not None and remaining < 1:
@@ -12583,11 +12583,11 @@ async def ai_request_received(update, context, text: str):
         await render(update, context, tr(
             lang,
             (f"أوقفت {len(cycles)} دورة دفعة. المنشورات "
-             "المجدولة الحالية تبقى. (طلب ذكي واحد)"
+             "المجدولة الحالية تبقى. (أمر كتابي واحد)"
              if cycles else
              "ما عندك دورات دفعات شغالة."),
             (f"Stopped {len(cycles)} batch cycle(s). Already "
-             "scheduled posts stay. (One smart request)"
+             "scheduled posts stay. (One written command)"
              if cycles else "You have no active batch cycles.")),
             reply_markup=main_menu_for(uid))
         return
@@ -13045,7 +13045,7 @@ async def ai_request_received(update, context, text: str):
         context.user_data.pop("ai_credit_prepaid", 0))
     cost = max(0, cost - _prepaid)
     if remaining is not None and cost > remaining:
-        # e.g. 25 smart requests, balance 20: show the split and
+        # e.g. 25 written commands, balance 20: show the split and
         # let the user choose.  Nothing charged yet.
         if remaining < 1:
             await show_exhausted(update, context, lang)
@@ -13214,7 +13214,7 @@ async def ai_request_received(update, context, text: str):
 
 
 async def overflow_plan_confirm(update, context):
-    """Partial smart request: run what the balance allows now
+    """Partial written command: run what the balance allows now
     (posts-list plans truncate), queue the rest as a saved draft
     that resumes on renewal/pack/upgrade.  Charges only the part
     that runs now."""
@@ -13440,8 +13440,8 @@ async def ai_plan_preview(update, context, plan, lang):
     _cost = core.safe_int(context.user_data.get("ai_last_cost") or 0)
     _cost_line = tr(
         lang,
-        f"\n\nتكلفة الطلب: {_cost} طلب ذكي.",
-        f"\n\nRequest cost: {_cost} smart request(s).") \
+        f"\n\nتكلفة الأمر: {_cost} أمر كتابي.",
+        f"\n\nCommand cost: {_cost} written command(s).") \
         if _cost else ""
     body = tr(lang,
               "فهمت طلبك كذا:\n\n" + summary + _cost_line +
@@ -13989,7 +13989,7 @@ async def ai_growth_execute(update, context, plan):
 async def ai_execute(update, context):
     """Execute with automatic refund: if nothing happened (data
     changed, frozen channel, limit, unknown action) or execution
-    raised, the charged smart requests return exactly, including
+    raised, the charged written commands return exactly, including
     any purchased pack balance. Compound plans refund the failed
     steps' share. A plan deferred to channel/time picking keeps
     its receipt until it actually schedules or is cancelled."""
@@ -14033,9 +14033,9 @@ async def ai_execute(update, context):
                 await context.bot.send_message(
                     update.effective_chat.id, tr(
                         lang,
-                        f"رجعت لك {done} طلب ذكي لأن ذا الجزء "
+                        f"رجعت لك {done} أمر كتابي لأن ذا الجزء "
                         "ما تنفذ.",
-                        f"Refunded {done} smart request(s) "
+                        f"Refunded {done} written command(s) "
                         "because that part did not run."))
             except Exception:
                 pass
@@ -14361,8 +14361,8 @@ async def ai_pick_channel(update, context, plan):
         callback_data=f"ai_ch:{c['id']}")] for c in channels]
     rows.append([InlineKeyboardButton("الرجوع", callback_data="ai")])
     await render(update, context, tr(
-        lang, "الطلبات بالكلام\n\nلأي قناة أجدول؟",
-        "Requests in words\n\nSchedule into which channel?"),
+        lang, "الأوامر الكتابية\n\nلأي قناة أجدول؟",
+        "Written commands\n\nSchedule into which channel?"),
         reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -14858,9 +14858,9 @@ async def _ai_media_execute(update, context, content, request_text,
         context.user_data.update({"state": "ai_photo_text",
                                   "ai_photo_content": content})
         await render(update, context, tr(
-            lang, "الطلبات بالكلام\n\n" + result["clarify"]
+            lang, "الأوامر الكتابية\n\n" + result["clarify"]
             + "\n\nاكتب التوضيح في رسالة، والوسائط محفوظة عندي.",
-            "Requests in words\n\n" + result["clarify"]
+            "Written commands\n\n" + result["clarify"]
             + "\n\nWrite the clarification; I kept the media."),
             reply_markup=back_markup("ai"))
         return
@@ -15004,7 +15004,7 @@ async def ai_photo_preview(update, context):
     if plan.get("media_cost"):
         body += tr(
             lang,
-            f"\n\nتكلفة الوصف: {plan['media_cost']} طلب ذكي "
+            f"\n\nتكلفة الوصف: {plan['media_cost']} أمر كتابي "
             "(انخصمت عند نجاح الوصف، والنشر أو الجدولة بدون "
             "تكلفة إضافية).",
             f"\n\nCaption cost: {plan['media_cost']} smart "
@@ -15884,7 +15884,7 @@ async def show_views_record_prompt(update, context, ch_id: str):
     await render(update, context, tr(
         lang,
         f"سجل مشاهدات {ch.get('title')}\n\n"
-        "اختر نوع المشاهدات، أو اكتبها بالكلام مثل: "
+        "اختر نوع المشاهدات، أو اكتبها بأمر كتابي مثل: "
         "«مشاهدات قناتي 5000» أو «مشاهدات منشور المحرك 300».\n\n"
         "المشاهدات ما يوفرها تلجرام للبوت، فتسجلها أنت يدويًا "
         "وتترتب مع إحصائياتك بتاريخها.",
@@ -17176,7 +17176,7 @@ async def copy_post(update, context, post_id: str):
     clone["created_at"] = core.iso(datetime.now(timezone.utc))
     store.put("posts", clone["id"], clone)
     await post_detail(update, context, clone["id"], notice=(
-        "نسخت المنشور. غيّر موعده أو عدّل وصفه من الطلبات بالكلام، "
+        "نسخت المنشور. غيّر موعده أو عدّل وصفه من الأوامر الكتابية، "
         "والأصلي مثل ما هو."))
 
 
@@ -18015,7 +18015,7 @@ async def plan_expiry_alerts(app: Application):
     """Expiry notice 3 days before and on the last day, once per
     event, plus one freeze notice per freeze episode.  Explains
     that what exceeds the plan freezes and is never deleted, and
-    that monthly smart requests return to the free capacity."""
+    that monthly written commands return to the free capacity."""
     marker = store.get("settings", "plan_alerts") or {
         "id": "plan_alerts"}
     sent = marker.get("sent", {})
@@ -18052,14 +18052,14 @@ async def plan_expiry_alerts(app: Application):
                     "إذا لم تجدد، يرجع حسابك إلى الخطة "
                     "المجانية: ما فوق ما تشمله من قنوات "
                     "ومنشورات مجدولة يتجمد ولا ينحذف، ويرجع "
-                    "يعمل إذا جددت أو اشتريت باقة. وطلباتك "
-                    "بالكلام ترجع إلى سعة المجانية، 10 طلبات "
+                    "يعمل إذا جددت أو اشتريت باقة. وأوامرك "
+                    "الكتابية ترجع إلى سعة المجانية، 10 أوامر "
                     "بالشهر، وباقاتك الدائمة تبقى كما هي.",
                     "If you do not renew, your account returns "
                     "to the free plan: channels and scheduled "
                     "posts above what it includes freeze and "
                     "are never deleted, and work again when "
-                    "you renew or buy a pack. Smart requests "
+                    "you renew or buy a pack. Written commands "
                     "return to the free capacity, 10 a month, "
                     "and permanent packs stay yours.")
                 markup = InlineKeyboardMarkup([
@@ -19772,14 +19772,14 @@ async def _on_callback_inner(update: Update,
         doc = store.get("loyalty", str(uid)) or {}
         points = core.safe_int(doc.get("points") or 0)
         rows = [[InlineKeyboardButton(
-            "تحويل 100 نقطة إلى 50 طلبًا ذكيًا",
+            "تحويل 100 نقطة إلى 50 أمرًا كتابيًا",
             callback_data="loyalty_convert")],
             [InlineKeyboardButton("الرجوع", callback_data="plans")]]
         await render(update, context,
                      f"نقاط ولائك: {points} نقطة.\n"
                      "كل شهر اشتراك مدفوع يكسبك نقاطًا بحد أقصى "
                      "100 نقطة شهريًا، و100 نقطة تتحول إلى 50 "
-                     "طلبًا ذكيًا. النقاط لا تتحول لنجوم ولا "
+                     "أمرًا كتابيًا. النقاط لا تتحول لنجوم ولا "
                      "تنتقل لحساب آخر.",
                      reply_markup=InlineKeyboardMarkup(rows))
     elif data == "loyalty_convert":
@@ -19807,7 +19807,7 @@ async def _on_callback_inner(update: Update,
                 [("loyalty", str(uid)), ("addons", str(uid))],
                 _convert):
             await render(update, context,
-                         "حوّلت 100 نقطة إلى 50 طلبًا ذكيًا.",
+                         "حوّلت 100 نقطة إلى 50 أمرًا كتابيًا.",
                          reply_markup=back_markup("plans"))
         else:
             await render(update, context,
@@ -21366,10 +21366,10 @@ async def _on_message_inner(update: Update,
                 await render(update, context, tr(
                     user_language(uid),
                     "استلمت رسالتك الصوتية. أفرّغها وأعتبرها "
-                    "طلبك مقابل طلبين ذكيين، وبعدها أعرض فهمي "
+                    "طلبك مقابل أمرين كتابيين، وبعدها أعرض فهمي "
                     "للتأكيد قبل أي تنفيذ. ما خصمت شيئًا بعد.",
                     "Voice note received. Transcribing it as "
-                    "your request costs 2 smart requests; "
+                    "your request costs 2 written commands; "
                     "nothing charged yet."),
                     reply_markup=InlineKeyboardMarkup([
                         [InlineKeyboardButton(

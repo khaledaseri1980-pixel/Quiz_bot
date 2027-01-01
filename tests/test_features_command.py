@@ -30,14 +30,14 @@ def test_features_categories_menu_ar_en():
                     "stats", "ads", "plans", "safety", "protect"]
     ar_menu = bot.features_menu("ar")
     assert labels(ar_menu) == [
-        "النشر بالكلام", "الإدارة", "الأتمتة",
+        "النشر بأمر كتابي", "الإدارة", "الأتمتة",
         "الكتابة والمحتوى", "الإحصائيات والتقارير", "الإعلانات",
         "الخطط والمكافآت", "الأمان والتحكم", "الحماية والإدارة",
         "قناة الشرح والتحديثات", "الرجوع"]
     assert callbacks(ar_menu) == \
         [f"features:{k}" for k in keys] + ["home"]
     en_menu = bot.features_menu("en")
-    assert labels(en_menu)[0] == "Publishing by words"
+    assert labels(en_menu)[0] == "Publishing by written command"
     assert labels(en_menu)[-1] == "Back"
     assert all(core.strip_emojis(x) == x
                for x in labels(ar_menu) + labels(en_menu))

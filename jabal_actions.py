@@ -471,7 +471,7 @@ async def show_bot_name(B, update, context, ch_id, notice=""):
            "Telegram name does not change, nor in the member "
            "list."),
         _t(B, lang,
-           "تقدر تغيره بالكلام أيضًا: «غير اسمك في مجموعتي "
+           "تقدر تغيره بأمر كتابي أيضًا: «غير اسمك في مجموعتي "
            "إلى حارس المجموعة» أو «ارجع لاسمك الافتراضي في "
            "المجموعة»، وتظهر لك معاينة قبل الحفظ.",
            "You can also say: \"call yourself Group Guard in "
@@ -2120,13 +2120,13 @@ async def show_protect(B, update, context, ch_id=None, notice="", section=""):
            "مؤقتًا. الصور المشتبهة افتراضيًا تنبيه لك بلا حذف، "
            "والحذف التلقائي خيارك وحدك بعد تحذير. فحص الصور "
            f"اليوم: {core.safe_int(ch.get('image_scans_today'))} من "
-           f"{IMAGE_AD_DAILY_CAP}، وكل فحص طلب ذكي واحد.",
+           f"{IMAGE_AD_DAILY_CAP}، وكل فحص أمر كتابي واحد.",
            "Raid mode temporarily blocks links, media and new "
            "accounts. Suspected photos alert you without deletion "
            "by default; auto-delete is your opt-in after a "
            "warning. Photo scans today: "
            f"{core.safe_int(ch.get('image_scans_today'))} of "
-           f"{IMAGE_AD_DAILY_CAP}, one smart request each."),
+           f"{IMAGE_AD_DAILY_CAP}, one written command each."),
         _t(B, lang,
            f"تعليقات انحذفت بالحماية: "
            f"{core.safe_int(ch.get('moderated_count'))}",
@@ -4823,7 +4823,7 @@ async def scan_suspected_ad_photo(B, update, context, ch, msg):
                    _image_decision_id(ch["id"], msg.chat.id,
                                       msg.message_id)):
         return False
-    # Each scan costs the channel owner one smart request, as the
+    # Each scan costs the channel owner one written command, as the
     # screen states; no balance / daily cap reached = no scan.
     owner = core.safe_int(ch.get("added_by"), 0)
     if owner and hasattr(B, "ai_credits_remaining"):
@@ -4983,7 +4983,7 @@ async def show_image_ad(B, update, context, ch_id, notice=""):
         "القوي فقط، وقد يحذف صورًا غير إعلانية للاشتباه بها. "
         "يطلب تأكيدًا قبل التفعيل.\n\n"
         f"حد الفحص {IMAGE_AD_DAILY_CAP} صورة يوميًا للقناة، وكل "
-        f"فحص طلب ذكي واحد، والتنبيهات بحد "
+        f"فحص أمر كتابي واحد، والتنبيهات بحد "
         f"{IMAGE_AD_ALERT_CAP} يوميًا حتى لا تغرق. المشرفون "
         "والموثوقون مستثنون في الوضعين. الصور البريئة والشك "
         "الضعيف تُترك بلا تنبيه.",
@@ -4996,7 +4996,7 @@ async def show_image_ad(B, update, context, ch_id, notice=""):
         "strong suspicion, and it may delete non-advertising "
         "photos it suspects. It asks for confirmation first.\n\n"
         f"Scan cap {IMAGE_AD_DAILY_CAP} photos a day per channel, "
-        f"one smart request each, alerts capped at "
+        f"one written command each, alerts capped at "
         f"{IMAGE_AD_ALERT_CAP} a day. Admins and trusted members "
         "are exempt in both modes. Innocent photos and weak "
         "suspicion are left alone.")
@@ -5644,12 +5644,12 @@ async def show_publish_plus(B, update, context, ch_id, notice=""):
         "قابلة للضبط، والافتراضي الأخف. المعاينة ترسل لك "
         "المنشور كما سيظهر في القناة بالضبط قبل موعده. "
         "السلسلة المرقمة والنشر المشروط والمحتوى الموسمي "
-        "وترجمة القناة موجودة بالكلام من قبل، فلم نكررها.",
+        "وترجمة القناة موجودة بأمر كتابي من قبل، فلم نكررها.",
         "Advanced publishing with full flexibility: every "
         "option toggles with adjustable values, lightest "
         "defaults. Preview sends the post exactly as it will "
         "appear. Numbered series, conditional posts, seasonal "
-        "packs and channel translation already exist by words, "
+        "packs and channel translation already exist by written command, "
         "so they are not duplicated here.")
     await B.render(update, context,
                    (notice + "\n\n" if notice else "") + body,
@@ -5696,11 +5696,11 @@ async def show_audience(B, update, context, ch_id, notice=""):
     body = _t(
         B, lang,
         "جمهور وإعلانات بمرونة كاملة وافتراضي أخف. المسابقات "
-        "موجودة بالكلام من قبل بسحب عشوائي موثق، فلم نكررها. "
+        "موجودة بأمر كتابي من قبل بسحب عشوائي موثق، فلم نكررها. "
         "الهدايا بلا دفع تلقائي من البوت؛ الجائزة يحددها "
         "صاحب القناة ويسلمها بنفسه.",
         "Audience and ads with full flexibility and lightest "
-        "defaults. Contests already exist by words with a "
+        "defaults. Contests already exist by written command with a "
         "documented random draw, so they are not duplicated. "
         "Giveaways have no automatic bot payout; the owner "
         "sets and delivers the prize.")
@@ -5710,7 +5710,7 @@ async def show_audience(B, update, context, ch_id, notice=""):
 
 
 def comment_topics(samples):
-    """Cheap local topic/tone summary; no smart-request cost."""
+    """Cheap local topic/tone summary; no written-command cost."""
     import collections
     stop = {"في", "من", "إلى", "على", "أن", "ما", "لا", "هو",
             "هي", "the", "and", "for", "with", "this", "that"}
@@ -6783,10 +6783,10 @@ async def on_callback_extra(B, update, context, data):
         await B.render(update, context, _t(
             B, lang,
             "اختر قناة ثانية تُترجم لها منشورات هذه القناة "
-            "النصية تلقائيًا عند النشر. كل فحص ترجمة طلب ذكي "
+            "النصية تلقائيًا عند النشر. كل فحص ترجمة أمر كتابي "
             "واحد، وتقدر توقفها متى شئت.",
             "Pick a second channel your text posts auto-translate "
-            "to on publish. One smart request per translation; "
+            "to on publish. One written command per translation; "
             "turn it off any time."),
             reply_markup=InlineKeyboardMarkup(rows))
     elif head == "auto_translate_set":
@@ -6815,11 +6815,11 @@ async def on_callback_extra(B, update, context, data):
         await B.render(update, context, _t(
             B, lang,
             "قوالب موسمية جاهزة تنضاف لقوالب قناتك وتعدّلها "
-            "متى شئت. المحتوى الموسمي الكامل بالكلام موجود "
+            "متى شئت. المحتوى الموسمي الكامل بأمر كتابي موجود "
             "من قبل.",
             "Ready seasonal templates added to your channel "
             "templates, editable any time. Full seasonal packs "
-            "by words already exist."),
+            "by written command already exist."),
             reply_markup=InlineKeyboardMarkup(rows))
     elif head == "seasonal_add":
         ch = canonical_channel(B, arg)
@@ -7129,10 +7129,10 @@ async def on_callback_extra(B, update, context, data):
         lines = [_t(B, lang,
                     f"تحليل تعليقات {ch.get('title')} من "
                     f"{result['total']} تعليقًا مرصودًا، بلا "
-                    "تكلفة طلبات ذكية:",
+                    "تكلفة أوامر كتابية:",
                     f"Comment analysis for {ch.get('title')} "
                     f"from {result['total']} tracked comments, "
-                    "no smart-request cost:"), "",
+                    "no written-command cost:"), "",
                  _t(B, lang, "أكثر المواضيع طلبًا:",
                     "Most requested topics:")]
         lines += [f"- {w}: {c}" for w, c in result["topics"]] or [

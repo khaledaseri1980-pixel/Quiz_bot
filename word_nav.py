@@ -53,8 +53,12 @@ SCREENS = {
         "سوق الإعلانات", "سوق الإعلانات المضمون", "سوق الاعلانات",
         "ad marketplace", "ads market", "marketplace")),
     "ai": ("اوصف للبوت ما تريد", "Describe what you want", (
-        "اوصف للبوت ما تريد", "الطلبات الذكية", "طلب ذكي",
-        "describe what you want", "smart requests")),
+        "اوصف للبوت ما تريد", "الأوامر الكتابية", "أمر كتابي",
+        "الطلبات بالكلام", "طلب بالكلام", "الطلبات الذكية",
+        "طلب ذكي", "النشر بالكلام",
+        "describe what you want", "written commands",
+        "requests in words", "smart requests", "word requests",
+        "publishing by words")),
     "help": ("المساعدة", "Help", (
         "المساعدة", "مساعدة", "الدعم", "شرح الاستخدام",
         "help", "support")),

@@ -12,7 +12,7 @@ Ordered, numbered posts, strongest first, ready to publish at once or schedule w
 
 ---
 
-## موصى به 1: اطلب بالكلام مباشرة
+## موصى به 1: اكتب أمرًا كتابيًا مباشرة
 
 ليش نوصي بها: أسرع طريقة تدير قناتك: تكتب بلهجتك والبوت ينفذ بعد معاينة وتأكيد، بدون حفظ أوامر.
 
@@ -114,35 +114,35 @@ Ordered, numbered posts, strongest first, ready to publish at once or schedule w
 
 ---
 
-## منشور 1 | Post 1 — النشر بالكلام | Publishing by words
+## منشور 1 | Post 1 — النشر بأمر كتابي | Publishing by written command
 
-1. اطلب بالكلام مباشرة
-اكتب بلهجتك أو بالإنجليزية بدون أوامر، والبوت يفهم وينفذ بعد معاينة وتأكيد منك.
+1. اكتب أمرًا كتابيًا مباشرة
+اكتب بلهجتك أو بالإنجليزية بدون صيغة ثابتة، والبوت يفهم وينفذ بعد معاينة وتأكيد منك.
 مثال: «جدول ذي الصورة بكرة 8 بالليل واكتب وصف مناسب»
 
 --- English ---
 
 1. Just describe what you want
-Write in your dialect or English, no commands; the bot acts after your preview and confirmation.
+Write in your dialect or English, no fixed format; the bot acts after your preview and confirmation.
 Example: "Schedule this tomorrow 8 pm, write a caption"
 
 ---
 
-## منشور 2 | Post 2 — النشر بالكلام | Publishing by words
+## منشور 2 | Post 2 — النشر بأمر كتابي | Publishing by written command
 
-2. إدارة المنشورات بالكلام
+2. إدارة المنشورات بأمر كتابي
 حذف وتعديل وصف وتقديم وتأخير وإعادة نشر بهاشتاقات.
 مثال: «احذفها وارجع انشرها بهاشتاقات»
 
 --- English ---
 
-2. Manage posts by words
+2. Manage posts by written command
 Delete, edit captions, move earlier or later, repost with hashtags.
 Example: "Delete it and repost with hashtags"
 
 ---
 
-## منشور 3 | Post 3 — النشر بالكلام | Publishing by words
+## منشور 3 | Post 3 — النشر بأمر كتابي | Publishing by written command
 
 3. تثبيت واستطلاع وتذكير
 ثبّت آخر منشور، سوّ استطلاع رأي، أو ذكّر نفسك بوقت.
@@ -156,21 +156,21 @@ Example: "Make a poll about best posting time and post it"
 
 ---
 
-## منشور 4 | Post 4 — النشر بالكلام | Publishing by words
+## منشور 4 | Post 4 — النشر بأمر كتابي | Publishing by written command
 
-4. إيقاف واستئناف بالكلام
+4. إيقاف واستئناف بأمر كتابي
 أوقف النشر مدة تحددها، المجدول يتأجل ما ينحذف.
 مثال: «أوقف النشر أسبوع»
 
 --- English ---
 
-4. Pause and resume by words
+4. Pause and resume by written command
 Pause publishing for a period you choose; scheduled posts wait, they are not deleted.
 Example: "Pause publishing for a week"
 
 ---
 
-## منشور 5 | Post 5 — النشر بالكلام | Publishing by words
+## منشور 5 | Post 5 — النشر بأمر كتابي | Publishing by written command
 
 5. نشر مشروط واحتفال بالمشتركين
 منشور ينزل إذا وصل المشتركون رقمًا تحدده، واحتفال تلقائي عند كل عتبة.
@@ -184,7 +184,7 @@ Example: "Publish it when subscribers reach 1000"
 
 ---
 
-## منشور 6 | Post 6 — النشر بالكلام | Publishing by words
+## منشور 6 | Post 6 — النشر بأمر كتابي | Publishing by written command
 
 6. وضع إجازة وإعلان موحد
 محتوى خفيف أقل تكرارًا والعادي يتأجل، أو إعلان واحد لكل قنواتك.
@@ -198,7 +198,7 @@ Example: "Schedule my two-week vacation, light content"
 
 ---
 
-## منشور 7 | Post 7 — النشر بالكلام | Publishing by words
+## منشور 7 | Post 7 — النشر بأمر كتابي | Publishing by written command
 
 7. مسابقة للمتابعين
 منشور مسابقة بشروط ومدة، مشاركون من تعليقات النقاش إن وصلت للبوت، فائز عشوائي بعد تأكيدك وإعلان بمعاينة.
@@ -212,7 +212,7 @@ Example: "Run a contest for my followers", then "Pick the contest winner"
 
 ---
 
-## منشور 8 | Post 8 — النشر بالكلام | Publishing by words
+## منشور 8 | Post 8 — النشر بأمر كتابي | Publishing by written command
 
 8. منشورا احتمالين وجدولة حول حدث
 منشور فوز ومنشور خسارة جاهزان، ضغطة وحدة وقت النتيجة تنشر المختار. أو منشورات قبل مباراة وبعدها بمواعيدك.
@@ -226,7 +226,7 @@ Example: "Prepare two posts if my team wins or loses"
 
 ---
 
-## منشور 9 | Post 9 — النشر بالكلام | Publishing by words
+## منشور 9 | Post 9 — النشر بأمر كتابي | Publishing by written command
 
 9. رد تعليق ينشر بعد تأكيدك
 الصق تعليقًا والبوت يكتب ردًا بأسلوبك ويعرضه، ولا ينشره إلا بضغطتك.
@@ -411,13 +411,13 @@ Example: "Sort my photos by topic"
 ## منشور 22 | Post 22 — الأتمتة | Automation
 
 8. إنذار صمت القناة
-تنبيه إذا وقف نشر قناتك مدة تحددها، مرة وحدة لكل فترة صمت، ويوقف بالكلام.
+تنبيه إذا وقف نشر قناتك مدة تحددها، مرة وحدة لكل فترة صمت، ويوقف بأمر كتابي.
 مثال: «نبهني إذا وقف النشر يوم»
 
 --- English ---
 
 8. Channel silence alarm
-An alert if your channel stops publishing for a period you set, once per silence period, stopped by words.
+An alert if your channel stops publishing for a period you set, once per silence period, stopped by written command.
 Example: "Alert me if publishing stops for a day"
 
 ---
@@ -621,13 +621,13 @@ Example: "Prepare my channel profile for advertisers"
 ## منشور 37 | Post 37 — الإحصائيات والتقارير | Statistics and reports
 
 7. مشاهدات وأرقام تسجلها بنفسك
-تلجرام ما يعطي المشاهدات للبوتات، فتسجلها بالكلام وتترتب مع إحصائياتك: تصحيح وحذف بمعاينة، مقارنة أسبوعين، تنبيه نزول، هدف يتابع تقدمه، تذكير أسبوعي، وأي رقم آخر مثل المبيعات.
+تلجرام ما يعطي المشاهدات للبوتات، فتسجلها بأمر كتابي وتترتب مع إحصائياتك: تصحيح وحذف بمعاينة، مقارنة أسبوعين، تنبيه نزول، هدف يتابع تقدمه، تذكير أسبوعي، وأي رقم آخر مثل المبيعات.
 مثال: «مشاهدات قناتي 5000» أو «هدفي 1000 مشترك»
 
 --- English ---
 
 7. Views and numbers you record yourself
-Telegram gives no views to bots, so you record them by words and they are arranged with your statistics: correct or delete with preview, compare two weeks, low alert, a tracked goal, weekly reminder, and any other number like sales.
+Telegram gives no views to bots, so you record them by written command and they are arranged with your statistics: correct or delete with preview, compare two weeks, low alert, a tracked goal, weekly reminder, and any other number like sales.
 Example: "My channel views 5000" or "My goal 1000 subscribers"
 
 ---
@@ -635,13 +635,13 @@ Example: "My channel views 5000" or "My goal 1000 subscribers"
 ## منشور 38 | Post 38 — الخطط والمكافآت | Plans and rewards
 
 1. خطط بالنجوم
-مجاني وأساسي واحترافي وفرق ووكالات، والإحصائيات للاحترافي وفوق. الطلبات الذكية شهريًا: مجاني 10، أساسي 200، احترافي 800، فرق 2000، وكالات 5000.
+مجاني وأساسي واحترافي وفرق ووكالات، والإحصائيات للاحترافي وفوق. الأوامر الكتابية شهريًا: مجاني 10، أساسي 200، احترافي 800، فرق 2000، وكالات 5000.
 مثال: /plans
 
 --- English ---
 
 1. Plans in Stars
-Free, Basic, Professional, Teams, and Agency; statistics for Professional and above. Smart requests monthly: Free 10, Basic 200, Professional 800, Teams 2000, Agency 5000.
+Free, Basic, Professional, Teams, and Agency; statistics for Professional and above. Written commands monthly: Free 10, Basic 200, Professional 800, Teams 2000, Agency 5000.
 Example: /plans
 
 ---
@@ -847,7 +847,7 @@ Example: "feature index"
 أهلًا بك في قناة شرح بوت النشر والحماية. هنا كل ميزة وطريقة استخدامها بمثال، مرتبة من الأقوى للأضعف.
 
 - سلسلة موصى به: أقوى المزايا التي ننصحك تبدأ بها (أول منشورات القناة)
-- النشر بالكلام
+- النشر بأمر كتابي
 - الإدارة
 - الأتمتة
 - الكتابة والمحتوى
@@ -859,7 +859,7 @@ Example: "feature index"
 - أسئلة شائعة وحلول مشاكل
 - تحديثات البوت
 
-ابدأ من سلسلة موصى به، وبعدها تصفح فئتك. روابط المنشورات تنضاف هنا بعد نشرها في القناة: [رابط موصى به] [رابط النشر بالكلام] [رابط الحماية] [رابط الأسئلة الشائعة]
+ابدأ من سلسلة موصى به، وبعدها تصفح فئتك. روابط المنشورات تنضاف هنا بعد نشرها في القناة: [رابط موصى به] [رابط النشر بأمر كتابي] [رابط الحماية] [رابط الأسئلة الشائعة]
 
 Welcome to the publishing and protection bot guide channel. Start with the Recommended series, then browse your category. Post links are added here after publishing.
 
@@ -888,7 +888,7 @@ workspace/video-projects/d3bf1f8d-e145-58b7-8d81-d2c437f24706/final/alnashr-alti
 س: أضفت قناة مسجلة عند غيري؟ ج: القناة سجل واحد في البوت، يصلك طلب انضمام للمالك ويوافق عليك برتبة.
 س: ليش ما انحذف تعليق مخالف؟ ج: الحماية لازم مفعلة، والبوت مشرف في مجموعة النقاش، والتعليق وصل للبوت. التعليقات قبل التفعيل ما تنحذف.
 س: وين المشاهدات في الإحصائيات؟ ج: تلجرام ما يعطي المشاهدات للبوت. سجلها بنفسك والبوت يرتبها مع إحصائياتك.
-س: كيف ألغي منشور مجدول؟ ج: من «المجدولة» أو بالكلام: «احذف منشور بكرة». المحذوف يرجع من سلة المحذوفات خلال 7 أيام.
+س: كيف ألغي منشور مجدول؟ ج: من «المجدولة» أو بأمر كتابي: «احذف منشور بكرة». المحذوف يرجع من سلة المحذوفات خلال 7 أيام.
 س: طلبت أكثر من حدي، مثل 15 صورة وحدي 10؟ ج: البوت يعرض كم يقدر ينفذ الآن وكم ينتظر، وتختار تنفيذ الممكن الآن وحفظ الباقي في قائمة انتظار تنفذ عند تجدد الحد أو شراء باقة أو ترقية، أو إلغاء. ما ينخصم شيء عن ما لم ينفذ، ومجدولاتك القائمة تبقى تنشر.
 س: يقدر البوت يوصف فيديو أو ملف أو صوت؟ ج: إيه، من محتواه نفسه، والتكلفة موزونة حسب المدة أو الحجم وتظهر قبل التنفيذ. الحد 10 دقائق و14 ميجا، والمشفر أو غير المقروء يرفض بدون خصم.
 Q: Can it caption video, files or audio? A: Yes, from the content itself, weighted by duration or size and shown before anything runs. Caps: 10 minutes and 14 MB; encrypted or unreadable files are refused with no charge.
@@ -939,7 +939,7 @@ Clearer channel management: one dashboard, monthly publishing calendar, copy set
 
 وش الجديد: معاينة بصرية لآخر منشور مجدول كما سيظهر، تثبيت مجدول وفك بعد مدة، حذف مجدول لمنشور مؤقت، استطلاع مجدول بإغلاق تلقائي، قوالب موسمية جاهزة، ترجمة تلقائية لقناة ثانية، ورابط الجزء السابق في السلسلة.
 
-وجمهور وإعلانات: تبادل إعلاني بموافقة الطرفين، هدايا للجمهور بزر مشاركة وسحب موثق، تحليل تعليقات الجمهور بلا تكلفة طلبات ذكية، استبيان رضا دوري، صفحة قناة عامة، وتنبيه منافس.
+وجمهور وإعلانات: تبادل إعلاني بموافقة الطرفين، هدايا للجمهور بزر مشاركة وسحب موثق، تحليل تعليقات الجمهور بلا تكلفة أوامر كتابية، استبيان رضا دوري، صفحة قناة عامة، وتنبيه منافس.
 
 وسوق إعلانات مضمون: الدفع بالنجوم محجوز عند البوت ولا يصل صاحب القناة إلا بعد إتمام المدة والتحقق من بقاء الإعلان ظاهرًا. موافقة صاحب القناة قبل الدفع، ورفضه بلا خصم، وحذف مبكر يعني ردًا نسبيًا تلقائيًا. نسبة البوت 10% بشفافية وحصة صاحب القناة 90%، ولا دفع خارج النجوم.
 
@@ -963,11 +963,11 @@ Yearly discounted plans at 10 months' price, an Agency plan at 2500 Stars monthl
 
 تحديث جديد في البوت.
 
-وش الجديد: إهداء اشتراك لغيرك بالنجوم مع كود هدية آمن يستخدم مرة واحدة، ونقاط ولاء عن كل شهر اشتراك مدفوع بحد أقصى 100 نقطة شهريًا تتحول إلى طلبات ذكية، بسجل واضح وبلا تحويل لنجوم.
+وش الجديد: إهداء اشتراك لغيرك بالنجوم مع كود هدية آمن يستخدم مرة واحدة، ونقاط ولاء عن كل شهر اشتراك مدفوع بحد أقصى 100 نقطة شهريًا تتحول إلى أوامر كتابية، بسجل واضح وبلا تحويل لنجوم.
 
 وين تلقاها: الاشتراك ومقارنة الخطط.
 
-Gift subscriptions with one-time secure codes, and loyalty points for each paid month capped at 100 points monthly, convertible to smart requests with a clear ledger.
+Gift subscriptions with one-time secure codes, and loyalty points for each paid month capped at 100 points monthly, convertible to written commands with a clear ledger.
 
 ## تحديث 2027-01-01: ترقية فورية وتقسيمة أوضح
 
