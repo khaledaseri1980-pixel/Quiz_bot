@@ -179,7 +179,7 @@ def test_start_menu_core_only_moved_sections(tmp_path, monkeypatch):
     import store as store_module
     monkeypatch.setattr(bot, "store",
                         store_module.JsonStore(str(tmp_path / "d.json")))
-    core_labels = ["القنوات", "جدولة منشور", "دفعة صور/وسائط",
+    core_labels = ["القنوات والمجموعات", "جدولة منشور", "دفعة صور/وسائط",
                    "مكتبة الوسائط", "القوالب", "المجدولة",
                    "الاشتراك", "للإعلانات",
         "اوصف للبوت ما تريد"]

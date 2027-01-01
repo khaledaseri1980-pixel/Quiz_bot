@@ -150,6 +150,6 @@ def test_owner_dashboard_only_owner_export(tmp_path, monkeypatch):
 
 def test_start_menu_stays_publishing_core_only():
     assert labels(bot.main_menu("owner")) == [
-        "القنوات", "جدولة منشور", "دفعة صور/وسائط", "مكتبة الوسائط",
+        "القنوات والمجموعات", "جدولة منشور", "دفعة صور/وسائط", "مكتبة الوسائط",
         "القوالب", "المجدولة", "الاشتراك", "للإعلانات",
         "اوصف للبوت ما تريد"]

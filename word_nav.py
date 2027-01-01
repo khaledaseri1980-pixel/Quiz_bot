@@ -24,9 +24,10 @@ SCREENS = {
     "home": ("القائمة الرئيسية", "Main menu", (
         "القائمة الرئيسية", "الرئيسية", "القائمة", "البداية",
         "main menu", "home", "menu", "start")),
-    "channels": ("القنوات", "Channels", (
+    "channels": ("القنوات والمجموعات", "Channels and groups", (
         "القنوات", "قنواتي", "قنوات", "إدارة القنوات",
-        "channels", "my channels")),
+        "المجموعات", "مجموعاتي", "مجموعات", "قنواتي ومجموعاتي",
+        "channels", "my channels", "groups", "my groups")),
     "schedule": ("جدولة منشور", "Schedule a post", (
         "الجدولة", "جدولة", "جدولة منشور", "جدولة منشور جديد",
         "schedule", "scheduling", "schedule a post")),

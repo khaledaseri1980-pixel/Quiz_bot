@@ -41,7 +41,7 @@ def test_language_persists_and_translates_ui(tmp_path, monkeypatch):
     assert bot.user_language(uid) == "en"
     settings = bot.get_user_settings(uid)
     main = labels(bot.main_menu(None, "en", settings))
-    for label in ("Channels", "Schedule a post"):
+    for label in ("Channels & groups", "Schedule a post"):
         assert label in main
     for moved in ("Settings", "Terms and Privacy",
                   "Change language", "Help", "Statistics",
@@ -103,7 +103,7 @@ def test_appearance_layouts_styles_and_labels():
     assert max(len(row) for row in compact.inline_keyboard) == 3
     settings["label_style"] = "clear"
     clear = labels(bot.main_menu(None, "ar", settings))
-    assert "إدارة القنوات" in clear
+    assert "إدارة القنوات والمجموعات" in clear
     assert "المنشورات المجدولة" in clear
     settings["appearance_style"] = "organized"
     assert "────────────" in bot.styled_text("عنوان", "نص", settings)

@@ -87,6 +87,12 @@ def _back(B, lang, target="jb:hub"):
 
 
 # ------------------------------------------------------------ channels
+def is_group_doc(ch):
+    """Standalone group record (Khaled 2027-01-01: include groups
+    only where group nature fits).  Legacy docs are channels."""
+    return (ch or {}).get("chat_type") in ("group", "supergroup")
+
+
 def canonical_channels(B):
     """One record per Telegram channel, earliest adder wins.
 
@@ -191,21 +197,25 @@ def own_channels(B, uid):
             if c.get("added_by") == uid]
 
 
-async def verify_member(bot, chat_id, user_id):
+async def verify_member(bot, chat_id, user_id, chat_type=None):
     """(ok, reason): real Telegram admin with posting permission.
 
     Creator counts. A plain member, an admin without posting
-    permission, or someone Telegram cannot confirm is refused."""
+    permission, or someone Telegram cannot confirm is refused.
+    Groups: can_post_messages is channel-only, an admin posts by
+    nature, so that check applies to channels only."""
+    group = chat_type in ("group", "supergroup")
+    noun = "المجموعة" if group else "القناة"
     try:
         member = await bot.get_chat_member(chat_id, user_id)
     except TelegramError as exc:
-        return False, f"تعذر التحقق من إشرافيتك في القناة: {exc}"
+        return False, f"تعذر التحقق من إشرافيتك في {noun}: {exc}"
     status = getattr(member, "status", "")
     if status == "creator":
         return True, ""
     if status != "administrator":
-        return False, "أنت مو مشرف في هذي القناة."
-    if getattr(member, "can_post_messages", None) is False:
+        return False, f"أنت مو مشرف في هذي {noun}."
+    if not group and getattr(member, "can_post_messages", None) is False:
         return False, "أنت مشرف لكن بدون صلاحية نشر الرسائل."
     return True, ""
 
@@ -218,12 +228,13 @@ async def is_creator(bot, chat_id, user_id):
     return getattr(member, "status", "") == "creator"
 
 
-async def verify_bot_member(bot, chat_id):
+async def verify_bot_member(bot, chat_id, chat_type=None):
     try:
         bot_id = getattr(bot, "id", None) or (await bot.get_me()).id
     except TelegramError as exc:
         return False, f"تعذر التحقق من البوت: {exc}"
-    return await verify_member(bot, chat_id, bot_id)
+    return await verify_member(bot, chat_id, bot_id,
+                               chat_type=chat_type)
 
 
 async def recheck_channel_access(B, bot, ch, notify=True):
@@ -234,9 +245,11 @@ async def recheck_channel_access(B, bot, ch, notify=True):
     lost adminship are suspended until the owner re-approves them.
     Returns the updated channel doc."""
     changed = []
-    ok, _reason = await verify_member(bot, ch["chat_id"],
-                                      ch.get("added_by"))
-    bot_ok, _breason = await verify_bot_member(bot, ch["chat_id"])
+    ok, _reason = await verify_member(
+        bot, ch["chat_id"], ch.get("added_by"),
+        chat_type=ch.get("chat_type"))
+    bot_ok, _breason = await verify_bot_member(
+        bot, ch["chat_id"], chat_type=ch.get("chat_type"))
     was_ok = ch.get("owner_access_ok", True)
     was_bot_ok = ch.get("bot_access_ok", True)
     ch["owner_access_ok"] = ok
@@ -246,7 +259,8 @@ async def recheck_channel_access(B, bot, ch, notify=True):
     for entry in staff:
         if entry.get("rank") in TELEGRAM_ADMIN_RANKS:
             sok, _ = await verify_member(
-                bot, ch["chat_id"], int(entry.get("user_id") or 0))
+                bot, ch["chat_id"], int(entry.get("user_id") or 0),
+                chat_type=ch.get("chat_type"))
             if entry.get("access_ok", True) and not sok:
                 changed.append(entry)
             entry["access_ok"] = sok
@@ -2765,10 +2779,17 @@ async def index_publish_preview(B, update, context, ch_id):
 
 
 def _channel_by_discussion(B, group_id):
+    # A standalone group record wins over a channel that merely
+    # links the same group as its discussion, so the group's own
+    # protection settings govern it.
+    fallback = None
     for ch in canonical_channels(B):
-        if ch.get("discussion_group_id") == group_id:
+        if is_group_doc(ch) and ch.get("chat_id") == group_id:
             return ch
-    return None
+        if fallback is None and \
+                ch.get("discussion_group_id") == group_id:
+            fallback = ch
+    return fallback
 
 
 # --------------------------------------------------------------- state
@@ -4582,12 +4603,17 @@ async def show_dashboard(B, update, context, ch_id=None, notice=""):
     drafts = [d for d in B.store.list("shared_drafts")
               if d.get("channel_doc") == ch["id"]
               and d.get("status") == "pending"]
+    _grp = is_group_doc(ch)
     lines = [
-        _t(B, lang, f"لوحة قناة {ch.get('title')}",
-           f"Channel dashboard: {ch.get('title')}"),
         _t(B, lang,
-           f"المشتركون: {ch.get('subscribers') or 'غير معروف بعد'}",
-           f"Subscribers: {ch.get('subscribers') or 'unknown yet'}"),
+           f"لوحة {'مجموعة' if _grp else 'قناة'} {ch.get('title')}",
+           f"{'Group' if _grp else 'Channel'} dashboard: "
+           f"{ch.get('title')}"),
+        _t(B, lang,
+           f"{'الأعضاء' if _grp else 'المشتركون'}: "
+           f"{ch.get('subscribers') or 'غير معروف بعد'}",
+           f"{'Members' if _grp else 'Subscribers'}: "
+           f"{ch.get('subscribers') or 'unknown yet'}"),
         _t(B, lang,
            f"منشورات مجدولة: {pending} | منشورة: {published}",
            f"Scheduled: {pending} | Published: {published}"),
@@ -4601,11 +4627,13 @@ async def show_dashboard(B, update, context, ch_id=None, notice=""):
            f"Staff: {len(staff_of(ch))} members"),
         _t(B, lang,
            f"الهدف الشهري: منشورات {published}/"
-           f"{ch.get('goal_posts') or '-'} | مشتركون "
+           f"{ch.get('goal_posts') or '-'} | "
+           f"{'أعضاء' if _grp else 'مشتركون'} "
            f"{ch.get('subscribers') or '-'}/"
            f"{ch.get('goal_subscribers') or '-'}",
            f"Monthly goal: posts {published}/"
-           f"{ch.get('goal_posts') or '-'} | subscribers "
+           f"{ch.get('goal_posts') or '-'} | "
+           f"{'members' if _grp else 'subscribers'} "
            f"{ch.get('subscribers') or '-'}/"
            f"{ch.get('goal_subscribers') or '-'}"),
         _t(B, lang, f"مسودات بانتظار الاعتماد: {len(drafts)}",
@@ -4617,14 +4645,19 @@ async def show_dashboard(B, update, context, ch_id=None, notice=""):
          _btn(_t(B, lang, "الحماية", "Protection"),
               f"jb:door_protect:{ch['id']}")],
         [_btn(_t(B, lang, "الإدارة", "Management"),
-              f"jb:door_manage:{ch['id']}"),
-         _btn(_t(B, lang, "جمهور وإعلانات", "Audience and ads"),
-              f"jb:audience:{ch['id']}")],
-        [_btn(_t(B, lang, "سوق الإعلانات المضمون",
-                 "Guaranteed ad marketplace"),
-              f"jb:ads_market:{ch['id']}")],
-        _back(B, lang, "jb:hub"),
+              f"jb:door_manage:{ch['id']}")],
     ]
+    if not _grp:
+        # Channel-only: audience/ads and the ad marketplace do
+        # not fit a group's nature, so they never show for one.
+        rows[1].append(_btn(
+            _t(B, lang, "جمهور وإعلانات", "Audience and ads"),
+            f"jb:audience:{ch['id']}"))
+        rows.append([_btn(
+            _t(B, lang, "سوق الإعلانات المضمون",
+               "Guaranteed ad marketplace"),
+            f"jb:ads_market:{ch['id']}")])
+    rows.append(_back(B, lang, "jb:hub"))
     await B.render(update, context,
                    (notice + "\n\n" if notice else "")
                    + "\n".join(lines),
@@ -5369,6 +5402,13 @@ async def owner_emergency_do(B, update, context):
 
 
 # ------------------------------------------------ extra callbacks
+CHANNEL_ONLY_HEADS = frozenset({
+    "ads_market", "ads_offer", "ads_browse", "ads_buy",
+    "ads_approve", "ads_reject", "audience", "ad_exchange",
+    "ad_exchange_approve", "giveaway", "giveaway_draw",
+    "public_page", "competitor_set"})
+
+
 async def on_callback_extra(B, update, context, data):
     uid = update.effective_user.id
     lang = _lang(B, uid)
@@ -5376,6 +5416,16 @@ async def on_callback_extra(B, update, context, data):
     head = parts[1] if len(parts) > 1 else ""
     arg = parts[2] if len(parts) > 2 else ""
     arg2 = parts[3] if len(parts) > 3 else ""
+    if head in CHANNEL_ONLY_HEADS:
+        _target = canonical_channel(B, arg)
+        if _target is not None and is_group_doc(_target):
+            await show_dashboard(B, update, context, _target["id"],
+                                 notice=_t(
+                B, lang,
+                "ذي ميزة قنوات، ما تناسب المجموعة.",
+                "That is a channel feature; it does not fit "
+                "a group."))
+            return True
     if head == "protection":
         await show_protection_home(B, update, context)
     elif head == "inspect_pick":

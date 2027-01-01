@@ -85,7 +85,7 @@ def test_invalid_or_missing_contact_never_blocks_menus(monkeypatch):
         assert bot.ads_url() == ""
         main = bot.main_menu("owner")
         assert labels(main) == [
-            "القنوات", "جدولة منشور", "دفعة صور/وسائط",
+            "القنوات والمجموعات", "جدولة منشور", "دفعة صور/وسائط",
             "مكتبة الوسائط", "القوالب", "المجدولة",
             "الاشتراك", "للإعلانات",
         "اوصف للبوت ما تريد"]
