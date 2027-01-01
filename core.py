@@ -8,8 +8,10 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import ipaddress
 import re
 import uuid
+from urllib.parse import urlparse
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -438,6 +440,109 @@ def preset_button(key: str, url: str) -> list[list[dict]]:
             "أرسل الرابط بس، ولازم يبدأ بـ https:// مثل:\n"
             "https://t.me/YourChannel")
     return [[{"text": strip_emojis(label), "url": url}]]
+
+
+# Warn-only link check (owner decision 2027-01-01: suspicious button
+# links are allowed, with a warning only, never blocked). Heuristics
+# stay conservative so ordinary links pass without a warning.
+_SHORTENER_HOSTS = {
+    "bit.ly", "tinyurl.com", "t.co", "goo.gl", "rb.gy", "cutt.ly",
+    "is.gd", "ow.ly", "buff.ly", "shorturl.at", "rebrand.ly",
+    "bl.ink", "tiny.cc", "s.id", "short.io",
+}
+_SUSPICIOUS_TLDS = {
+    "zip", "mov", "click", "loan", "quest", "sbs", "cfd", "gq",
+    "tk", "ml", "cf", "ga", "buzz", "rest", "work", "top",
+}
+# brand token -> official registrable domains that may carry it
+_BRAND_DOMAINS = {
+    "google": {"google.com", "google.com.sa", "youtube.com"},
+    "youtube": {"youtube.com", "youtu.be"},
+    "telegram": {"telegram.org", "t.me"},
+    "whatsapp": {"whatsapp.com", "wa.me"},
+    "facebook": {"facebook.com", "fb.com"},
+    "instagram": {"instagram.com"},
+    "paypal": {"paypal.com"},
+    "apple": {"apple.com", "icloud.com"},
+    "microsoft": {"microsoft.com", "live.com", "outlook.com"},
+    "amazon": {"amazon.com", "amazon.sa", "amazon.ae"},
+    "netflix": {"netflix.com"},
+    "binance": {"binance.com"},
+    "alrajhi": {"alrajhibank.com.sa"},
+    "rajhi": {"alrajhibank.com.sa"},
+    "stcpay": {"stcpay.com.sa"},
+    "snapchat": {"snapchat.com"},
+    "tiktok": {"tiktok.com"},
+}
+_LEET = str.maketrans({"0": "o", "1": "l", "3": "e", "4": "a",
+                       "5": "s", "7": "t", "@": "a"})
+
+
+def _registrable(host: str) -> str:
+    parts = [p for p in host.split(".") if p]
+    if len(parts) >= 3 and parts[-2] in ("com", "net", "org", "gov",
+                                         "edu") and len(parts[-1]) == 2:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:]) if len(parts) >= 2 else host
+
+
+def suspicious_link_reasons(url: str) -> list[str]:
+    """Arabic reasons a button link looks like phishing; [] = clean.
+
+    Warning only: callers must still let the user continue."""
+    url = (url or "").strip()
+    if not url or url.lower().startswith("tg://"):
+        return []
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return ["الرابط ما فيه نطاق واضح"]
+    reasons: list[str] = []
+    if parsed.scheme.lower() == "http":
+        reasons.append("الرابط غير مشفر (http بدل https)")
+    if parsed.username or parsed.password:
+        reasons.append("الرابط فيه اسم مستخدم قبل النطاق، "
+                       "وهذي حيلة تخفي النطاق الحقيقي")
+    try:
+        ipaddress.ip_address(host)
+        reasons.append("الرابط يستخدم رقم IP بدل اسم موقع")
+        return reasons
+    except ValueError:
+        pass
+    if "xn--" in host:
+        reasons.append("النطاق مكتوب بصيغة مشفرة (punycode) "
+                       "قد تخفي حروفًا تشبه علامة معروفة")
+    if host in _SHORTENER_HOSTS or _registrable(host) in _SHORTENER_HOSTS:
+        reasons.append("رابط مختصر يخفي وجهته الحقيقية")
+    tld = host.rsplit(".", 1)[-1]
+    if tld in _SUSPICIOUS_TLDS:
+        reasons.append(f"امتداد النطاق (.{tld}) غير مألوف "
+                       "ويُستخدم كثيرًا في التصيد")
+    registrable = _registrable(host)
+    squashed = re.sub(r"[^a-z0-9]", "", host.translate(_LEET))
+    for brand, official in _BRAND_DOMAINS.items():
+        if brand in squashed and registrable not in official:
+            reasons.append(
+                f"النطاق يشبه اسم «{brand}» لكنه مو النطاق الرسمي")
+            break
+    labels = host.split(".")
+    if len(labels) >= 5:
+        reasons.append("النطاق فيه فروع كثيرة تخفي اسمه الحقيقي")
+    if host.count("-") >= 3:
+        reasons.append("النطاق فيه شرطات كثيرة، "
+                       "علامة شائعة في روابط التصيد")
+    return reasons
+
+
+def suspicious_buttons(rows) -> list[tuple[dict, list[str]]]:
+    """(button, reasons) for every suspicious button in rows."""
+    out = []
+    for row in rows or []:
+        for btn in row:
+            reasons = suspicious_link_reasons(btn.get("url", ""))
+            if reasons:
+                out.append((btn, reasons))
+    return out
 
 
 def buttons_preview_text(rows) -> str:

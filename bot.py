@@ -53,7 +53,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-channel-stats-tables"
+BUILD_ID = "2027-01-01-suspicious-link-warning"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -5581,14 +5581,32 @@ async def ask_buttons(update: Update, context):
 
 
 async def preview_buttons(update: Update, context):
-    """Show the real buttons and ask to confirm before saving."""
+    """Show the real buttons and ask to confirm before saving.
+
+    Suspicious links get a clear warning here, before scheduling or
+    publishing, with continue/edit choices. Warning only, never a
+    block (owner decision 2027-01-01)."""
     context.user_data["state"] = "sched_buttons_preview"
     rows = context.user_data.get("buttons") or []
     markup_rows = [[InlineKeyboardButton(
         core.strip_emojis(btn["text"]) or "رابط", url=btn["url"])
                     for btn in row] for row in rows]
+    suspicious = core.suspicious_buttons(rows)
+    text = core.buttons_preview_text(rows)
+    if suspicious:
+        lines = ["", "تنبيه: رابط يبدو مريبًا"]
+        for btn, reasons in suspicious:
+            lines.append(f"- زر «{btn['text']}»: {btn['url']}")
+            lines.extend(f"  {reason}." for reason in reasons)
+        lines.append(
+            "تأكد إن الرابط من مصدر تثق فيه قبل ما ينشر، "
+            "لأن متابعينك بيضغطونه من قناتك. تقدر تكمل "
+            "إذا أنت متأكد، أو تعدّل الأزرار.")
+        text += "\n" + "\n".join(lines)
     markup_rows.append([
-        InlineKeyboardButton("تأكيد الجدولة", callback_data="btn:confirm"),
+        InlineKeyboardButton(
+            "متابعة رغم التحذير" if suspicious else "تأكيد الجدولة",
+            callback_data="btn:confirm"),
         InlineKeyboardButton("أضف زرًا آخر", callback_data="btn:add")])
     markup_rows.append([
         InlineKeyboardButton("تعديل الأزرار", callback_data="btn:edit")])
@@ -5596,9 +5614,8 @@ async def preview_buttons(update: Update, context):
         "بدون أزرار، تخطى", callback_data="btn:none")])
     markup_rows.append([InlineKeyboardButton(
         "الرجوع", callback_data="btn:edit")])
-    await render(update, context,
-        core.buttons_preview_text(rows),
-        reply_markup=InlineKeyboardMarkup(markup_rows))
+    await render(update, context, text,
+                 reply_markup=InlineKeyboardMarkup(markup_rows))
 
 
 async def confirm_schedule(update: Update, context):

@@ -317,7 +317,7 @@ def test_entry_points_direct_button_on_start(tmp_path, monkeypatch):
     assert ("ai", "المساعد الذكي") in bot.BOT_COMMANDS["ar"]
     # Back from the assistant screen returns home.
     assert bot.ai_menu("ar").inline_keyboard[-1][0].callback_data == "home"
-    assert bot.BUILD_ID == "2027-01-01-channel-stats-tables"
+    assert bot.BUILD_ID == "2027-01-01-suspicious-link-warning"
     assert bot.BUILD_ID in bot.dev_status_text()
 
 
