@@ -182,7 +182,7 @@ def test_start_menu_core_only_moved_sections(tmp_path, monkeypatch):
     core_labels = ["القنوات والمجموعات", "جدولة منشور", "دفعة صور/وسائط",
                    "مكتبة الوسائط", "القوالب", "المجدولة",
                    "الاشتراك", "للإعلانات",
-        "اوصف للبوت ما تريد"]
+        "اوصف للبوت ما تريد", "قناة الشرح والتحديثات"]
     for role in (None, "owner", "admin", "editor", "viewer"):
         assert labels(bot.main_menu(role)) == core_labels
     moved = {"المساعدة", "الشروط والخصوصية", "الإعدادات",

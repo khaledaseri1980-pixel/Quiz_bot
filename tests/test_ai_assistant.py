@@ -302,14 +302,18 @@ def test_clarify_and_gemini_failure_change_nothing(
 def test_entry_points_direct_button_on_start(tmp_path, monkeypatch):
     setup_bot(tmp_path, monkeypatch)
     menu = bot.main_menu(None, "ar", dict(bot.DEFAULT_USER_SETTINGS))
-    # Eight core buttons unchanged, plus one full-width direct
-    # request row underneath; no /ai typing needed.
+    # Eight core buttons unchanged, plus one last row underneath:
+    # direct request beside the guide channel; no /ai typing needed.
     assert labels(menu)[:8] == [
         "القنوات والمجموعات", "جدولة منشور", "دفعة صور/وسائط", "مكتبة الوسائط",
         "القوالب", "المجدولة", "الاشتراك", "للإعلانات"]
-    assert labels(menu)[-1] == "اوصف للبوت ما تريد"
+    assert labels(menu)[-2] == "اوصف للبوت ما تريد"
+    assert labels(menu)[-1] == "قناة الشرح والتحديثات"
     assert menu.inline_keyboard[-1][0].callback_data == "ai"
-    assert len(menu.inline_keyboard[-1]) == 1
+    assert menu.inline_keyboard[-1][1].url == \
+        "https://t.me/AutomaticPostingGuide"
+    assert len(menu.inline_keyboard[-1]) == 2
+    assert len(menu.inline_keyboard) == 5
     assert all(core.strip_emojis(x) == x for x in labels(menu))
     # Duplicate settings entry removed; /ai command deleted too:
     # direct chat and the start button are the only entries.

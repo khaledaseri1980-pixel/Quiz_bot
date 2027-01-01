@@ -598,6 +598,7 @@ DYNAMIC_TEMPLATES = (
     ('Group commands', 'jb:gcmd:{}'),
     ('Group commands:', 'jb:gcmd_toggle:{}'),
     ('Guaranteed ad marketplace', 'jb:ads_market:{}'),
+    ('Guide & updates', ''),
     ('Guide and updates channel', ''),
     ('Hidden links:', 'jb:protect_toggle:{}:hidden_link_lock'),
     ('I have a discount code', 'discount_enter:addon:{}'),

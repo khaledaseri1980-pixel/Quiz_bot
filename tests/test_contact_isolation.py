@@ -88,7 +88,7 @@ def test_invalid_or_missing_contact_never_blocks_menus(monkeypatch):
             "القنوات والمجموعات", "جدولة منشور", "دفعة صور/وسائط",
             "مكتبة الوسائط", "القوالب", "المجدولة",
             "الاشتراك", "للإعلانات",
-        "اوصف للبوت ما تريد"]
+        "اوصف للبوت ما تريد", "قناة الشرح والتحديثات"]
         # Ads stays a normal button; only tapping it explains the link.
         assert "ads" in callbacks(main)
         help_menu = bot.help_menu()

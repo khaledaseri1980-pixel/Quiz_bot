@@ -101,7 +101,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-new-user-sim50"
+BUILD_ID = "2027-01-01-our-channels-after-first-use"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -1520,7 +1520,7 @@ PLAN_COPY = {
                                    "إنذار صمت إذا وقف نشر قناتك"]),
             ("أدوات", ["سلة محذوفات 7 أيام", "مكتبة وسائط",
                         "سجل نشر", "رابط دعوة يكسبك طلبات مجانية وسعة جدولة إضافية"]),
-            ("ملاحظة", ["تتطلب الاشتراك في @EnglishIdiomDaily و@Kahrabidia",
+            ("ملاحظة", ["بعد أول استخدام، الانضمام إلى قنواتنا @EnglishIdiomDaily و@Kahrabidia لمواصلة الاستخدام المجاني",
                          "قد تظهر فيها إعلانات"]),
         ],
     },
@@ -1529,7 +1529,7 @@ PLAN_COPY = {
         "sections": [
             ("ما تشمله خطتك", ["3 قنوات", "100 منشور مجدول",
                          "300 طلب بالكلام بالشهر"]),
-            ("كل مزايا الخطة المجانية، إضافة إلى", ["إعفاء من الاشتراك الإجباري ومن الإعلانات",
+            ("كل مزايا الخطة المجانية، إضافة إلى", ["إعفاء من الانضمام إلى قنواتنا ومن الإعلانات",
                                              "ما يصل إلى 4 أزرار روابط تحت المنشور",
                                              "ما يصل إلى 20 قالب وصف",
                                              "تنبيه فشل فوري مع زر إعادة محاولة",
@@ -1559,7 +1559,7 @@ PLAN_COPY = {
             ("ما تشمله خطتك", ["10 قنوات", "1000 منشور مجدول",
                          "1500 طلب بالكلام بالشهر"]),
             ("كل مزايا الخطة الأساسية، إضافة إلى", ["ما يصل إلى 100 قالب وصف",
-                                             "إعفاء من الاشتراك الإجباري ومن الإعلانات",
+                                             "إعفاء من الانضمام إلى قنواتنا ومن الإعلانات",
                                              "إحصائيات القناة جداول ورسوم بيانية: مشتركون ونمو وتفاعلات وتعليقات مرصودة",
                                              "مراجعة أسعار إعلانات قناتك وملف تعريف جاهز للمعلنين",
                                              "أفضل وقت للنشر من بيانات قناتك"]),
@@ -1582,7 +1582,7 @@ PLAN_COPY = {
             ("المزايا", ["ما يصل إلى 500 قالب وصف",
                           "كل مزايا الاحترافية كاملة بدون استثناء",
                           "إحصائيات وخطط محتوى وترجمة قنوات ومسابقات",
-                          "إعفاء من الاشتراك الإجباري ومن الإعلانات",
+                          "إعفاء من الانضمام إلى قنواتنا ومن الإعلانات",
                           "سلة محذوفات وتنبيهات فشل وقبل النشر"]),
             ("لمن تناسب", ["إدارة قنوات كثيرة من حساب واحد",
                              "محتوى مجدول لأسابيع أو أشهر مقبلة",
@@ -1618,7 +1618,7 @@ PLAN_COPY_EN = {
               "Silence alarm if your channel stops publishing"]),
             ("Tools", ["7-day trash", "Media library", "Publishing log",
                        "Invite link that earns free requests and post slots"]),
-            ("Note", ["Requires joining @EnglishIdiomDaily and @Kahrabidia",
+            ("Note", ["After your first use, join our channels @EnglishIdiomDaily and @Kahrabidia to keep using the free plan",
                       "May show ads"]),
         ],
     },
@@ -1628,7 +1628,7 @@ PLAN_COPY_EN = {
             ("What your plan includes", ["3 channels", "100 scheduled posts",
                         "300 word requests/month"]),
             ("Everything in Free, plus",
-             ["Exempt from forced joining and ads",
+             ["No need to join our channels, and no ads",
               "Up to 4 link buttons under a post",
               "Up to 20 caption templates",
               "Instant failure alert with a retry button",
@@ -1661,7 +1661,7 @@ PLAN_COPY_EN = {
                         "1500 word requests/month"]),
             ("Everything in Basic, plus",
              ["Up to 100 caption templates",
-              "Exempt from forced joining and ads",
+              "No need to join our channels, and no ads",
               "Channel statistics as tables and charts: subscribers, growth, tracked reactions and comments",
               "Ad-price review for your channel and a ready advertiser profile",
               "Best publishing time from your channel data"]),
@@ -1686,7 +1686,7 @@ PLAN_COPY_EN = {
             ("Features", ["Up to 500 caption templates",
                           "Every Professional feature, no exceptions",
                           "Statistics, content plans, channel translation and contests",
-                          "Exempt from forced joining and ads",
+                          "No need to join our channels, and no ads",
                           "Trash, failure alerts and pre-publish alerts"]),
             ("Best for", ["Managing many channels from one account",
                           "Content scheduled weeks or months ahead",
@@ -1956,8 +1956,8 @@ async def show_plans(update: Update, context):
                   "- Templates, buttons, notifications, statistics, "
                   "and a publishing log.",
                   "",
-                  "Forced joining and ads", "",
-                  "Free plan only. Any paid plan exempts you.",
+                  "Our channels and ads", "",
+                  "Free plan only, after your first use. Any paid plan exempts you.",
                   "",
                   "Payment and renewal", "",
                   "Payment uses Telegram Stars and activates immediately.",
@@ -2052,9 +2052,9 @@ async def show_plans(update: Update, context):
         "- تجهيز دفعات محتوى لأيام أو أسابيع من مرة واحدة.",
         "- قوالب وأزرار وتنبيهات وإحصائيات وسجل نشر.",
         "",
-        "الاشتراك الإجباري والإعلانات",
+        "قنواتنا والإعلانات",
         "",
-        "للخطة المجانية فقط، وأي خطة مدفوعة تعفيك منها.",
+        "للخطة المجانية فقط وبعد أول استخدام، وأي خطة مدفوعة تعفيك منها.",
         "",
         "الدفع والتجديد",
         "",
@@ -3125,11 +3125,11 @@ async def _warn_owner_once(app, key: str, text: str):
 
 
 async def missing_forced_channels(context, uid: int) -> list[dict]:
-    """Forced channels a free user has not joined yet.
+    """Our channels a free user has not joined yet.
 
     Paid plans and owner/admin never reach here (exempt). Membership
     is cached 12h. If Telegram cannot answer (e.g. the bot is not an
-    admin of a forced channel yet) we fail open and warn the owner
+    admin of one of our channels yet) we fail open and warn the owner
     once a day instead of locking every free user out.
     """
     doc = _tap_get("users", uid) or {}
@@ -3148,7 +3148,7 @@ async def missing_forced_channels(context, uid: int) -> list[dict]:
             print(f"[forced-join] cannot check @{ch['username']}: {exc}")
             await _warn_owner_once(
                 context.application, "forced_" + ch["username"],
-                f"ما قدرت أتحقق من الاشتراك الإجباري في @{ch['username']}. "
+                f"ما قدرت أتحقق من الانضمام إلى قنواتنا في @{ch['username']}. "
                 "أضف البوت أدمن في القناة عشان يشتغل التحقق. "
                 "حاليًا أسمح للمستخدمين المجانيين بالدخول بدون تحقق.")
             continue
@@ -3202,18 +3202,22 @@ def forced_join_text(missing, lang="ar", just_checked=False) -> str:
         missing_block = header + forced_join_missing_text(missing, lang) \
             + "\n\n"
     return tr(lang,
-        "الاشتراك في القنوات لاستخدام الخطة المجانية\n\n"
+        "انضم إلى قنواتنا لمواصلة الاستخدام المجاني\n\n"
         + missing_block
-        + f"اشترك أولًا في {names}، ثم اضغط «تحققت من الاشتراك».\n\n"
+        + "جرّبت البوت وأكملت أول استخدام، وأهلًا بك. "
+        f"للمتابعة في الخطة المجانية انضم إلى قنواتنا {names}، "
+        "ثم اضغط «تحققت من الاشتراك».\n\n"
         + core.PAID_EXEMPTION_NOTE + "\n"
-        "يعني: إذا اشتركت في أي خطة مدفوعة، ما نطلب منك الاشتراك "
-        "في هذي القنوات، وما تظهر لك إعلانات داخل البوت. "
-        "الاشتراك الإجباري والإعلانات للخطة المجانية فقط.",
-        "Join the channels to use the free plan\n\n"
+        "يعني: إذا اشتركت في أي خطة مدفوعة، ما نطلب منك الانضمام "
+        "إلى قنواتنا، وما تظهر لك إعلانات داخل البوت. "
+        "الانضمام إلى قنواتنا والإعلانات للخطة المجانية فقط.",
+        "Join our channels to keep using the free plan\n\n"
         + missing_block
-        + f"Join {names} first, then tap I have joined.\n\n"
-        "A paid subscription exempts you from forced channel joining "
-        "and from in-bot ads. Forced joining and ads apply to the "
+        + "You have tried the bot and completed your first use, "
+        f"welcome. To continue on the free plan, join our channels "
+        f"{names}, then tap I have joined.\n\n"
+        "A paid plan means no need to join our channels and no "
+        "in-bot ads. Joining our channels and ads apply to the "
         "free plan only.")
 
 
@@ -3225,16 +3229,54 @@ async def show_forced_join(update, context, missing, just_checked=False):
                  fresh=update.callback_query is None)
 
 
-async def ensure_access(update, context) -> bool:
-    """Free-plan forced-join gate; paid/owner/admin are exempt.
+def first_real_use_done(uid: int, context=None) -> bool:
+    """True once the user has really used the bot: added a channel
+    or group of their own, or scheduled a post (Khaled 2027-01-01:
+    the join-our-channels gate comes after the first real use).
 
-    A membership verified in this session (same 12h window the stored
-    forced_verified_at already allowed) skips the plan/doc/member
-    checks entirely on internal navigation taps."""
+    The marker is persisted on first detection, so deleting the
+    channel and posts afterwards cannot reset the gate. Staff
+    access to someone else's channel is not the user's own use."""
+    if context is not None and context.user_data.get("_first_use_done"):
+        return True
+    doc = _tap_get("users", uid) or {}
+    if doc.get("first_use_at"):
+        if context is not None:
+            context.user_data["_first_use_done"] = True
+        return True
+    used = any(str(ch.get("added_by")) == str(uid)
+               for ch in _tap_list("channels")) or any(
+        str(p.get("created_by")) == str(uid)
+        for p in _tap_list("posts"))
+    if used:
+        doc = dict(doc)
+        doc.setdefault("id", str(uid))
+        doc.setdefault("user_id", uid)
+        doc["first_use_at"] = core.iso(datetime.now(timezone.utc))
+        store.put("users", str(uid), doc)
+        if context is not None:
+            context.user_data["_first_use_done"] = True
+            cached = context.user_data.get("_tracked_user")
+            if isinstance(cached, dict) and \
+                    cached.get("user_id") == uid:
+                cached["first_use_at"] = doc["first_use_at"]
+    return used
+
+
+async def ensure_access(update, context) -> bool:
+    """Free-plan join-our-channels gate; paid/owner/admin exempt.
+
+    Deferred until after the first real use (adding a channel or
+    group, or scheduling a post): before that a free user browses,
+    adds and schedules once with no gate. A membership verified in
+    this session (same 12h window the stored forced_verified_at
+    already allowed) skips the checks on internal navigation."""
     if context.user_data.get("_forced_ok_until", 0) > time.monotonic():
         return True
     uid = update.effective_user.id
     if not core.needs_forced_join(user_plan(uid)):
+        return True
+    if not first_real_use_done(uid, context):
         return True
     missing = await missing_forced_channels(context, uid)
     if not missing:
@@ -6460,15 +6502,23 @@ def main_menu(role: str | None, lang: str = "ar",
                                     "الإعلانات", "Advertising"),
                               callback_data="ads"),
     ])
-    # One full-width row under the eight core buttons: the direct
-    # request entry, labelled with Khaled's line. Tapping it only
-    # explains with examples; users can also just type or send a
-    # photo with their request in chat, no command needed.
-    rows.append([InlineKeyboardButton(
+    # Last row under the eight core buttons: the direct request
+    # entry, labelled with Khaled's line, beside the guide channel
+    # button Khaled asked to show on /start itself. Sharing one row
+    # keeps the main screen at five rows with no extra crowding.
+    # Tapping describe only explains with examples; users can also
+    # just type or send a photo with their request in chat.
+    last_row = [InlineKeyboardButton(
         label("اوصف للبوت ما تريد", "Describe what you want",
               "اوصف للبوت ما تريد وينفذه لك",
               "Describe what you want and it is done"),
-        callback_data="ai")])
+        callback_data="ai")]
+    if GUIDE_CHANNEL:
+        last_row.append(InlineKeyboardButton(
+            tr(lang, "قناة الشرح والتحديثات",
+               "Guide & updates"),
+            url=f"https://t.me/{GUIDE_CHANNEL}"))
+    rows.append(last_row)
     return reflow_markup(InlineKeyboardMarkup(rows),
                          settings.get("appearance_layout", "balanced"))
 
@@ -6502,21 +6552,34 @@ async def show_home(update: Update, context: ContextTypes.DEFAULT_TYPE,
         plan_name = (plan_names_en.get(plan, plan) if lang == "en"
                      else core.plan_limits(plan)["name"])
     title = tr(lang, "بوت أتمتة القنوات", "Channel Automation Bot")
+    # Khaled: the bot's own guide channel must show on /start itself,
+    # as one clear line (the @username is tappable in Telegram) plus
+    # the button in the last menu row. Hidden entirely if unset or
+    # invalid, so no broken link ever shows.
+    guide_line = ""
+    if GUIDE_CHANNEL:
+        guide_line = tr(
+            lang,
+            f"شرح كامل بالأمثلة وتحديثات البوت في قناة الشرح "
+            f"والتحديثات: @{GUIDE_CHANNEL}\n",
+            f"Full guide with examples and bot updates in the guide "
+            f"and updates channel: @{GUIDE_CHANNEL}\n")
     if settings.get("appearance_style") == "minimal":
-        body = tr(lang, f"خطتك: {plan_name}",
-                  f"Your plan: {plan_name}")
+        body = guide_line + tr(lang, f"خطتك: {plan_name}",
+                               f"Your plan: {plan_name}")
     else:
         body = tr(lang,
                   "جدولة منشورات، دفعات صور يومية، قوالب، مكتبة وسائط.\n"
                   "أو اوصف للبوت ما تريد مباشرة في المحادثة، "
                   "وينفذه لك بعد تأكيدك.\n"
                   "المساعدة والإعدادات والشروط والسجل والإحصائيات "
-                  "تلقاها في زر الأوامر / تحت.\n"
-                  f"خطتك: {plan_name} • التخزين: {store.backend}",
+                  "تلقاها في زر الأوامر / تحت.\n",
                   "Schedule posts, daily photo batches, templates, "
                   "and a media library.\n"
                   "Help, settings, terms, log, and statistics are in "
-                  "the / command menu below.\n"
+                  "the / command menu below.\n") + guide_line + tr(
+                  lang,
+                  f"خطتك: {plan_name} • التخزين: {store.backend}",
                   f"Your plan: {plan_name} • Storage: {store.backend}")
     text = styled_text(title, body, settings)
     if notice:
@@ -6626,9 +6689,9 @@ TERMS_TEXT = (
     "3. الاشتراكات المدفوعة بالنجوم لمدة 30 يوم، والتجديد يضيف "
     "30 يوم فوق المدة الباقية. الباقات الإضافية دفعة وحدة "
     "وما تنتهي.\n"
-    "4. الخطة المجانية تتطلب الاشتراك في قنوات صاحب البوت، وقد "
-    "تظهر فيها إعلانات. الاشتراك المدفوع يعفيك من الاشتراك "
-    "الإجباري ومن الإعلانات.\n"
+    "4. بعد أول استخدام، الخطة المجانية تتطلب الانضمام إلى "
+    "قنواتنا لمواصلة الاستخدام، وقد تظهر فيها إعلانات. الخطة "
+    "المدفوعة تعفيك من الانضمام إلى قنواتنا ومن الإعلانات.\n"
     "5. حدود الخطط والاستخدام العادل مطبقة لمنع إساءة الاستخدام، "
     "ويحق لصاحب البوت إيقاف أي حساب مسيء.\n"
     "6. النشر المجدول يعتمد على توفر تلجرام والاستضافة، وقد يتأخر "
@@ -6644,9 +6707,9 @@ TERMS_TEXT_EN = (
     "3. Paid subscriptions use Telegram Stars for 30 days. Renewing "
     "adds 30 days to any remaining time. Add-on packs are one-time "
     "and never expire.\n"
-    "4. The free plan requires joining the bot owner's channels and "
-    "may show ads. A paid subscription exempts you from forced "
-    "joining and ads.\n"
+    "4. After your first use, the free plan requires joining our "
+    "channels to keep using it and may show ads. A paid plan means "
+    "no need to join our channels and no ads.\n"
     "5. Plan limits and fair-use limits prevent abuse. The bot owner "
     "may suspend abusive accounts.\n"
     "6. Scheduled publishing depends on Telegram and hosting "
