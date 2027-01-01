@@ -16,6 +16,9 @@ services:
       # FIREBASE_STORAGE_BUCKET intentionally absent: Storage is
       # optional (Blaze billing); media uses Telegram file_id in
       # Firestore by default. Add it manually only if you opt in.
+      # Optional AI assistant (/ai); unset = assistant disabled.
+      - key: GEMINI_API_KEY
+        sync: false
       - key: AUTOMATION_CONTACT_USERNAME
         sync: false
       - key: AUTOMATION_ADS_USERNAME

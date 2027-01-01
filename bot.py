@@ -36,6 +36,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           PreCheckoutQueryHandler, filters)
 from telegram.request import HTTPXRequest
 
+import ai_assistant
 import core
 from store import make_store
 
@@ -50,7 +51,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2026-12-31-welcome-intro"
+BUILD_ID = "2027-01-01-ai-assistant"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -3627,6 +3628,10 @@ def dev_status_text() -> str:
         "الوسائط: " + ("Firebase Storage" if media_storage.enabled
                        else "معرف تلجرام file_id") + "\n"
         f"المنطقة الزمنية: {TZ_NAME}\n"
+        "المساعد الذكي: " + ("مفعّل (GEMINI_API_KEY مضبوط)"
+                             if ai_assistant.api_key()
+                             else "غير مفعّل (GEMINI_API_KEY غير مضبوط)")
+        + "\n"
         f"المالكون المضبوطون: {len(OWNER_IDS)}\n"
         f"المستخدمون: {counts['users']} | القنوات: {counts['channels']}\n"
         f"المنشورات: {counts['posts']} (مجدول قادم: {pending})\n"
@@ -4204,7 +4209,8 @@ def settings_menu(uid: int, settings: dict) -> InlineKeyboardMarkup:
                               callback_data="settings:export"),
          InlineKeyboardButton("حذف بياناتي",
                               callback_data="settings:delete")],
-        [InlineKeyboardButton("إعادة تعيين الإعدادات",
+        [InlineKeyboardButton("المساعد الذكي", callback_data="ai"),
+         InlineKeyboardButton("إعادة تعيين الإعدادات",
                               callback_data="settings:reset")],
     ]
     # Help, terms/privacy, log and statistics have their own "/"
@@ -5907,6 +5913,301 @@ async def execute_pending_cancel(update: Update, context):
     await execute_pending_bulk(update, context)
 
 
+
+# ---------------------------------------------------------------- AI assistant
+# Entry points: /ai command and a Settings button, so the /start menu
+# keeps exactly its eight publishing buttons. Gemini interprets the
+# request into one allow-listed action (ai_assistant.py); nothing runs
+# until the user confirms the exact summary. The assistant only ever
+# sees and touches the requesting user's own pending posts, owner
+# included (unlimited quota only, no owner powers via the assistant).
+def ai_own_pending(user_id: int) -> list[dict]:
+    # Strictly the requester's own posts, owner included: the
+    # assistant has no owner powers and cannot see or touch other
+    # users' data. Owner management stays in the button panel.
+    posts = [p for p in _tap_list("posts")
+             if p.get("status") == "pending"
+             and p.get("created_by") == user_id]
+    posts.sort(key=lambda p: p.get("scheduled_at") or "")
+    return posts
+
+
+def ai_usage_today(user_id: int) -> int:
+    day = core.now_tz(user_timezone(user_id)).strftime("%Y-%m-%d")
+    doc = store.get("ai_usage",
+                    ai_assistant.usage_doc_id(user_id, day)) or {}
+    return int(doc.get("count") or 0)
+
+
+def ai_record_request(user_id: int) -> int:
+    day = core.now_tz(user_timezone(user_id)).strftime("%Y-%m-%d")
+    doc_id = ai_assistant.usage_doc_id(user_id, day)
+    doc = store.get("ai_usage", doc_id) or {
+        "id": doc_id, "user_id": user_id, "day": day, "count": 0}
+    doc["count"] = int(doc.get("count") or 0) + 1
+    doc["updated_at"] = core.iso(datetime.now(timezone.utc))
+    store.put("ai_usage", doc_id, doc)
+    return doc["count"]
+
+
+def ai_menu(lang: str = "ar") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            tr(lang, "اكتب طلبك", "Write your request"),
+            callback_data="ai_ask")],
+        [InlineKeyboardButton(
+            tr(lang, "عرض المجدولة", "Show scheduled"),
+            callback_data="pending")],
+        [InlineKeyboardButton("الرجوع", callback_data="settings")],
+    ])
+
+
+async def show_ai(update, context, notice: str = ""):
+    clear_if_command(update, context)
+    uid = update.effective_user.id
+    settings = get_user_settings(uid)
+    lang = settings["language"]
+    limit = ai_assistant.daily_limit(user_plan(uid),
+                                     unlimited=is_unlimited(uid))
+    used = ai_usage_today(uid)
+    if not ai_assistant.api_key():
+        body = tr(lang,
+                  "المساعد الذكي غير مفعّل بعد.\n\n"
+                  "يحتاج صاحب البوت يضيف مفتاح Gemini في إعدادات "
+                  "الاستضافة (متغير البيئة GEMINI_API_KEY في Render)، "
+                  "وبعدها يشتغل هنا مباشرة بدون أي خطوة منك.\n\n"
+                  "تقدر تدير منشوراتك بالأزرار كالمعتاد.",
+                  "The AI assistant is not enabled yet.\n\n"
+                  "The bot owner needs to add a Gemini key in the "
+                  "hosting settings (the GEMINI_API_KEY environment "
+                  "variable in Render); then it works here directly.\n\n"
+                  "You can manage your posts with the buttons as usual.")
+    else:
+        quota = (tr(lang, "طلبات اليوم: بدون حد (مالك/أدمن).",
+                    "Today's requests: unlimited (owner/admin).")
+                 if limit is None else
+                 tr(lang,
+                    f"طلبات اليوم: {used} من {limit}.",
+                    f"Today's requests: {used} of {limit}."))
+        body = tr(lang,
+                  "اكتب طلبك بكلامك العادي، وأفهمه وأعرض لك وش "
+                  "بسوي بالضبط قبل أي تنفيذ.\n\n"
+                  "أمثلة:\n"
+                  "- خلي وصف الصورة الخامسة: منشور اليوم\n"
+                  "- قدم منشور بكرة ساعتين\n"
+                  "- احذف آخر ثلاثة منشورات مجدولة\n"
+                  "- جدول الدفعة كل يومين الساعة 8 مساءً\n\n"
+                  + quota,
+                  "Write your request in plain words; I will show "
+                  "exactly what I will do before anything runs.\n\n"
+                  "Examples:\n"
+                  "- Set the fifth photo's caption to: today's post\n"
+                  "- Move tomorrow's post two hours earlier\n"
+                  "- Delete the last three scheduled posts\n"
+                  "- Space the batch every two days at 8 pm\n\n"
+                  + quota)
+    if notice:
+        body = notice + "\n\n" + body
+    await render(update, context,
+                 styled_text(tr(lang, "المساعد الذكي", "AI Assistant"),
+                             body, settings),
+                 reply_markup=ai_menu(lang),
+                 fresh=update.callback_query is None)
+
+
+async def ai_ask(update, context):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    if not ai_assistant.api_key():
+        await show_ai(update, context)
+        return
+    context.user_data["state"] = "ai_request"
+    await render(update, context,
+                 tr(lang,
+                    "المساعد الذكي\n\nاكتب طلبك الآن في رسالة وحدة، "
+                    "مثل: «قدم المنشور الثالث ساعتين».\n\n"
+                    "ما أنفذ شيئًا إلا بعد ما أعرض لك الملخص وتضغط "
+                    "تأكيد.",
+                    "AI Assistant\n\nWrite your request in one "
+                    "message, e.g. \"move the third post two hours "
+                    "earlier\".\n\nNothing runs until you see the "
+                    "summary and tap confirm."),
+                 reply_markup=back_markup("ai"))
+
+
+_AI_ERRORS = {
+    "not_enabled": ("المساعد الذكي غير مفعّل بعد. يحتاج صاحب البوت "
+                    "يضيف GEMINI_API_KEY في Render.",
+                    "The AI assistant is not enabled yet. The owner "
+                    "needs to add GEMINI_API_KEY in Render."),
+    "gemini_unavailable": ("المساعد ما رد الحين. جرّب مرة ثانية بعد "
+                           "شوي، أو استخدم الأزرار.",
+                           "The assistant did not respond. Try again "
+                           "shortly, or use the buttons."),
+    "bad_position": ("ما لقيت المنشور اللي تقصده في مجدولاتك. "
+                     "اعرض المجدولة وتأكد من الرقم، ثم جرّب ثانية.",
+                     "I could not find that post in your scheduled "
+                     "posts. Check the number and try again."),
+    "bad_caption": ("الوصف طويل بزيادة (الحد 1024 حرف). قصّره "
+                    "وجرّب ثانية.",
+                    "That caption is too long (1024 characters max)."),
+    "bad_time": ("ما فهمت الوقت المطلوب. اكتبه بوضوح، مثل: بكرة "
+                 "8 مساءً، أو قدمه ساعتين.",
+                 "I did not understand that time. Write it clearly, "
+                 "e.g. tomorrow 8 pm, or two hours earlier."),
+    "past_time": ("الوقت الجديد صار في الماضي، فما نفذت شيئًا. "
+                  "اختر وقتًا قادمًا.",
+                  "That new time is in the past, so nothing was "
+                  "changed. Pick a future time."),
+}
+
+
+async def ai_request_received(update, context, text: str):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    request_text = (text or "").strip()
+    context.user_data.pop("state", None)
+    if not request_text:
+        await ai_ask(update, context)
+        return
+    if ai_assistant.is_forbidden_request(request_text):
+        await show_ai(update, context, notice=tr(
+            lang,
+            "أرفض هذا الطلب. المساعد يشتغل على منشوراتك أنت فقط، "
+            "وما عنده أي أمر يوصل لبيانات مستخدمين آخرين أو "
+            "صلاحيات المالك.",
+            "I refuse that request. The assistant only works on "
+            "your own posts and has no command that reaches other "
+            "users' data or owner powers."))
+        return
+    if not ai_assistant.api_key():
+        await show_ai(update, context)
+        return
+    limit = ai_assistant.daily_limit(user_plan(uid),
+                                     unlimited=is_unlimited(uid))
+    if limit is not None and ai_usage_today(uid) >= limit:
+        await show_ai(update, context, notice=tr(
+            lang,
+            f"وصلت حد طلبات المساعد اليوم ({limit}). "
+            "يرجع بكرة، أو رقّ خطتك لحد أعلى.",
+            f"You reached today's assistant limit ({limit}). "
+            "It resets tomorrow, or upgrade for a higher limit."))
+        return
+    posts = ai_own_pending(uid)
+    ai_record_request(uid)
+    try:
+        action = await asyncio.to_thread(
+            ai_assistant.call_gemini, request_text, posts,
+            user_timezone(uid))
+        plan = ai_assistant.validate_action(
+            action, posts, user_timezone(uid))
+    except ValueError as exc:
+        ar, en = _AI_ERRORS.get(str(exc),
+                                _AI_ERRORS["gemini_unavailable"])
+        await show_ai(update, context, notice=tr(lang, ar, en))
+        return
+    if plan["action"] == "clarify":
+        await show_ai(update, context, notice=plan["message"])
+        return
+    context.user_data["ai_plan"] = plan
+    summary = ai_assistant.summarize(plan, posts, user_timezone(uid),
+                                     lang)
+    body = tr(lang,
+              "فهمت طلبك كذا:\n\n" + summary +
+              "\n\nما نفذت شيئًا بعد. اضغط تأكيد للتنفيذ، أو إلغاء "
+              "للتراجع.",
+              "Here is what I understood:\n\n" + summary +
+              "\n\nNothing has run yet. Tap confirm to execute, or "
+              "cancel to back out.")
+    await render(update, context,
+                 styled_text(tr(lang, "تأكيد طلب المساعد",
+                                "Confirm assistant request"),
+                             body, get_user_settings(uid)),
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(
+                         tr(lang, "تأكيد", "Confirm"),
+                         callback_data="ai_confirm"),
+                      InlineKeyboardButton(
+                          tr(lang, "إلغاء", "Cancel"),
+                          callback_data="ai_cancel")],
+                     [InlineKeyboardButton("الرجوع",
+                                           callback_data="ai")],
+                 ]))
+
+
+async def ai_execute(update, context):
+    """Run the confirmed plan, re-verifying ownership and state."""
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    plan = context.user_data.pop("ai_plan", None)
+    context.user_data.pop("state", None)
+    if not plan:
+        await show_ai(update, context, notice=tr(
+            lang, "ما فيه طلب بانتظار التأكيد.",
+            "There is no request waiting for confirmation."))
+        return
+    own = {p["id"]: p for p in ai_own_pending(uid)}
+    targets = [own[pid] for pid in plan.get("post_ids", [])
+               if pid in own]
+    if len(targets) != len(plan.get("post_ids", [])):
+        await show_ai(update, context, notice=tr(
+            lang,
+            "تغيرت منشوراتك من وقت الملخص، فما نفذت شيئًا. "
+            "أعد الطلب عشان أتحقق من جديد.",
+            "Your posts changed since the summary, so nothing was "
+            "changed. Send the request again."))
+        return
+    kind = plan["action"]
+    if kind == "list_pending":
+        await show_pending(update, context)
+        return
+    if kind == "set_caption":
+        post = targets[0]
+        post["caption"] = plan["caption"]
+        content = post.get("content") or {}
+        post["content_hash"] = core.content_hash(
+            content.get("type", ""), content.get("file_unique_id", ""),
+            content.get("text", ""), plan["caption"])
+        store.put("posts", post["id"], post)
+        notice = tr(lang, "غيّرت وصف المنشور.",
+                    "Caption updated.")
+    elif kind == "reschedule_post":
+        post = targets[0]
+        post["scheduled_at"] = plan["new_time"]
+        post["next_retry_at"] = None
+        store.put("posts", post["id"], post)
+        notice = tr(lang,
+                    "نقلت المنشور إلى: " + core.format_dt(
+                        plan["new_time"], user_timezone(uid)),
+                    "Post moved to: " + core.format_dt(
+                        plan["new_time"], user_timezone(uid)))
+    elif kind == "reschedule_batch":
+        for post, when in zip(targets, plan["new_times"]):
+            post["scheduled_at"] = when
+            post["next_retry_at"] = None
+        await store.aput_many("posts", targets)
+        notice = tr(lang,
+                    f"وزعت {len(targets)} منشور، منشور كل "
+                    f"{plan['interval_days']} يوم الساعة "
+                    f"{plan['time_of_day']}.",
+                    f"Re-spaced {len(targets)} posts, one every "
+                    f"{plan['interval_days']} day(s) at "
+                    f"{plan['time_of_day']}.")
+    elif kind == "delete_posts":
+        await store.adelete_many("posts",
+                                 [p["id"] for p in targets])
+        notice = tr(lang, f"حذفت {len(targets)} منشور مجدول.",
+                    f"Deleted {len(targets)} scheduled post(s).")
+    else:
+        notice = tr(lang, "ما نفذت شيئًا.", "Nothing was changed.")
+    await show_pending(update, context, notice=notice)
+
+
+async def cmd_ai(update, context):
+    if not await ensure_access(update, context):
+        return
+    await show_ai(update, context)
+
 async def post_detail(update: Update, context, post_id: str,
                       notice: str = ""):
     p = store.get("posts", post_id)
@@ -7373,6 +7674,18 @@ async def _on_callback_inner(update: Update,
         await show_language(update, context)
     elif data.startswith("lang:"):
         await set_language(update, context, data.split(":", 1)[1])
+    elif data == "ai":
+        await show_ai(update, context)
+    elif data == "ai_ask":
+        await ai_ask(update, context)
+    elif data == "ai_confirm":
+        await ai_execute(update, context)
+    elif data == "ai_cancel":
+        context.user_data.pop("ai_plan", None)
+        context.user_data.pop("state", None)
+        await show_ai(update, context, notice=tr(
+            user_language(uid), "ألغيت الطلب، ما تغير شيء.",
+            "Request cancelled; nothing changed."))
     elif data == "settings":
         await show_settings(update, context)
     elif data == "appearance":
@@ -7986,7 +8299,9 @@ async def _on_message_inner(update: Update,
         await add_channel(update, context, ref)
         return
     try:
-        if state == "sched_content":
+        if state == "ai_request":
+            await ai_request_received(update, context, msg.text or "")
+        elif state == "sched_content":
             await schedule_content_received(update, context)
         elif state == "resched_when":
             await post_apply_reschedule(
@@ -8162,6 +8477,7 @@ BOT_COMMANDS = {
         ("log", "سجل النشر"),
         ("stats", "الإحصائيات"),
         ("plans", "الاشتراك والخطط"),
+        ("ai", "المساعد الذكي"),
         ("myid", "رقم حسابي"),
     ],
     "en": [
@@ -8174,6 +8490,7 @@ BOT_COMMANDS = {
         ("log", "Publishing log"),
         ("stats", "Statistics"),
         ("plans", "Subscription and plans"),
+        ("ai", "AI assistant"),
         ("myid", "My account ID"),
     ],
 }
@@ -8408,6 +8725,7 @@ def register_handlers(app):
     app.add_handler(CommandHandler("log", _current_command(cmd_log)))
     app.add_handler(CommandHandler("stats", _current_command(cmd_stats)))
     app.add_handler(CommandHandler("plans", _current_command(show_plans)))
+    app.add_handler(CommandHandler("ai", _current_command(cmd_ai)))
     app.add_handler(CommandHandler(
         "devtools", _current_command(cmd_devtools)))
     app.add_handler(CommandHandler(

@@ -22,7 +22,7 @@ from copy import deepcopy
 
 COLLECTIONS = ("channels", "templates", "posts", "media", "roles", "logs",
                "settings", "subscriptions", "payments", "users",
-               "discount_codes")
+               "discount_codes", "ai_usage")
 
 
 class JsonStore:
