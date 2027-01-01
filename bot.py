@@ -3566,7 +3566,7 @@ async def show_welcome(update, context):
         fresh=update.callback_query is None)
 
 # ---------------------------------------------------------------- owner
-_OWNER_SNAPSHOT: dict = {"at": 0.0, "data": None, "store_id": None}
+_OWNER_SNAPSHOT: dict = {"at": 0.0, "data": None, "store": None}
 _OWNER_SNAPSHOT_TTL = 15.0
 _OWNER_COLLECTIONS = ("users", "subscriptions", "payments", "channels",
                       "posts", "logs", "discount_codes", "ai_usage",
@@ -3577,7 +3577,7 @@ _OWNER_COLLECTIONS = ("users", "subscriptions", "payments", "channels",
 def invalidate_owner_snapshot() -> None:
     _OWNER_SNAPSHOT["at"] = 0.0
     _OWNER_SNAPSHOT["data"] = None
-    _OWNER_SNAPSHOT["store_id"] = None
+    _OWNER_SNAPSHOT["store"] = None
 
 
 async def _store_list(name: str) -> list[dict]:
@@ -3624,7 +3624,8 @@ async def owner_snapshot(force: bool = False) -> dict:
     import time as _time
     now = _time.monotonic()
     cached = _OWNER_SNAPSHOT["data"]
-    if _OWNER_SNAPSHOT.get("store_id") != id(store):
+    # Hold the object itself: a bare id() can be reused by a new store.
+    if _OWNER_SNAPSHOT.get("store") is not store:
         cached = None
     if cached is not None and not force and \
             now - _OWNER_SNAPSHOT["at"] < _OWNER_SNAPSHOT_TTL:
@@ -3639,13 +3640,13 @@ async def owner_snapshot(force: bool = False) -> dict:
     data = _build_owner_snapshot(dict(zip(_OWNER_COLLECTIONS, values)))
     _OWNER_SNAPSHOT["at"] = _time.monotonic()
     _OWNER_SNAPSHOT["data"] = data
-    _OWNER_SNAPSHOT["store_id"] = id(store)
+    _OWNER_SNAPSHOT["store"] = store
     return data
 
 
 def owner_dashboard_data() -> dict:
     cached = _OWNER_SNAPSHOT["data"]
-    if cached is not None and _OWNER_SNAPSHOT.get("store_id") == id(store):
+    if cached is not None and _OWNER_SNAPSHOT.get("store") is store:
         return cached["dashboard"]
     return core.owner_dashboard(
         store.list("users"), store.list("subscriptions"),
@@ -3655,7 +3656,7 @@ def owner_dashboard_data() -> dict:
 
 def owner_users_data() -> list[dict]:
     cached = _OWNER_SNAPSHOT["data"]
-    if cached is not None and _OWNER_SNAPSHOT.get("store_id") == id(store):
+    if cached is not None and _OWNER_SNAPSHOT.get("store") is store:
         return cached["users"]
     return core.owner_users(
         store.list("users"), store.list("subscriptions"),
