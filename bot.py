@@ -52,7 +52,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-gemini-model-fix"
+BUILD_ID = "2027-01-01-direct-intent-fix"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -6643,7 +6643,10 @@ _AI_ERRORS = {
 # a free message that reads like a request goes straight to the
 # assistant; an ambiguous one gets option buttons, never a guess.
 _REQUEST_WORDS = (
-    "انشر", "انشري", "نشر", "جدول", "جدولة", "احذف", "حذف",
+    "انشر", "انشري", "انشى", "انشئ", "نشر", "جدول", "جدولة",
+    "نزل", "نزّل", "حطها", "حط", "ارفعها", "ارفع", "جدولها",
+    "ضيفها", "ابعثها", "ارسلها", "ودها", "على قناة", "في قناة",
+    "قناتي", "قناة", "احذف", "حذف",
     "قدم", "أخر", "اخر المنشور", "أجل", "اجل", "عدل", "عدّل",
     "غير وصف", "غيّر", "اكتب", "صياغة", "أعد صياغة", "اعادة صياغة",
     "ترجم", "ترجمة", "اقترح", "أفكار", "افكار", "خطة محتوى",
@@ -6662,33 +6665,81 @@ _REQUEST_WORDS = (
     "what is scheduled", "show scheduled", "hashtags",
     "repost", "recycle", "seasonal", "trash",
 )
-_MEDIA_REQUEST_WORDS = (
-    "انشر", "نشر", "جدول", "جدولة", "وصف", "اكتب", "قناة",
-    "قناتي", "بكرة", "اليوم", "الحين", "الساعة", "مساء", "صباح",
-    "publish", "schedule", "caption", "channel", "tomorrow",
-    "today", "now", "at ",
+# Publish/schedule verbs for fuzzy matching: a typo or colloquial
+# form close to one of these («انشى» for «انشر») is still a request.
+_PUBLISH_VERBS = (
+    "انشر", "انشري", "جدول", "جدولة", "نزل", "حطها", "ارفعها",
+    "جدولها", "ضيفها", "ابعثها", "ارسلها", "publish", "schedule",
 )
+_GREETINGS = {
+    "الو", "ألو", "هلا", "مرحبا", "مرحبًا", "سلام", "السلام عليكم",
+    "هاي", "hi", "hello", "hey", "شكرا", "شكرًا", "شكرا لك",
+    "تمام", "اوكي", "ok",
+}
+
+
+def _normalize_ar(text: str) -> str:
+    """Loose Arabic normalisation for intent matching."""
+    cleaned = (text or "").strip().lower()
+    for src, dst in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"),
+                     ("ى", "ي"), ("ة", "ه"), ("ؤ", "و"),
+                     ("ئ", "ي"), ("ـ", "")):
+        cleaned = cleaned.replace(src, dst)
+    cleaned = re.sub(r"[ً-ٰٟ]", "", cleaned)  # diacritics
+    cleaned = re.sub(r"[^\w\s:/.@-]", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _fuzzy_publish_verb(cleaned: str) -> bool:
+    """True when a word is a typo/colloquial near-miss of a verb."""
+    import difflib
+    verbs = [_normalize_ar(v) for v in _PUBLISH_VERBS]
+    for token in cleaned.split():
+        if len(token) < 4:
+            continue
+        for verb in verbs:
+            if difflib.SequenceMatcher(
+                    None, token, verb).ratio() >= 0.72:
+                return True
+    return False
+
+
+def is_greeting_only(text: str) -> bool:
+    return _normalize_ar(text) in {
+        _normalize_ar(g) for g in _GREETINGS}
 
 
 def looks_like_request(text: str) -> bool:
-    """Heuristic gate for direct chat: request-like or ambiguous."""
-    cleaned = (text or "").strip().lower()
-    if not cleaned:
+    """Heuristic gate for direct chat: request-like or ambiguous.
+
+    Wide on purpose: typos and colloquial publish verbs, and any
+    mention of a channel, count as a request — the assistant
+    confirms before executing, so a false positive only costs a
+    preview, while a false negative tells the user «ما فهمت».
+    """
+    cleaned = _normalize_ar(text)
+    if not cleaned or is_greeting_only(text):
         return False
     if "t.me/" in cleaned:
         return True
-    return any(word in cleaned for word in _REQUEST_WORDS)
+    if any(_normalize_ar(word) in cleaned
+           for word in _REQUEST_WORDS):
+        return True
+    return _fuzzy_publish_verb(cleaned)
 
 
 def media_caption_looks_like_request(caption: str) -> bool:
-    cleaned = (caption or "").strip().lower()
-    if not cleaned:
-        return False
-    return any(word in cleaned for word in _MEDIA_REQUEST_WORDS)
+    """Media with any written caption goes to the assistant.
+
+    Only media with no text at all is ambiguous (option buttons);
+    the assistant reads the caption and confirms before acting.
+    """
+    return bool((caption or "").strip())
 
 
 async def direct_ambiguous_options(update, context, text: str = "",
-                                   content: dict | None = None):
+                                   content: dict | None = None,
+                                   greeting: bool = False):
     """Ambiguous free message: offer buttons instead of guessing."""
     uid = update.effective_user.id
     lang = user_language(uid)
@@ -6718,12 +6769,20 @@ async def direct_ambiguous_options(update, context, text: str = "",
                 tr(lang, "جدولة منشور بالأزرار", "Schedule with buttons"),
                 callback_data="schedule")]]
         body = tr(lang,
+                  ("هلا فيك. اوصف للبوت ما تريد مباشرة، مثل:\n"
+                   "- انشر الصورة في قناتي بكرة 8 مساءً واكتب الوصف\n"
+                   "- قدم منشور بكرة ساعتين\n"
+                   "- اكتب منشورًا عن موضوع\n\n"
+                   "أو اختر بزر:") if greeting else
                   "ما فهمت طلبك بالضبط، وما أبغى أخمن.\n\n"
                   "اوصف للبوت ما تريد مباشرة، مثل:\n"
                   "- انشر الصورة في قناتي بكرة 8 مساءً واكتب الوصف\n"
                   "- قدم منشور بكرة ساعتين\n"
                   "- اكتب منشورًا عن موضوع\n\n"
                   "أو اختر بزر:",
+                  ("Hello. Describe what you want directly, e.g. "
+                   "\"publish this in my channel tomorrow 8 pm\", "
+                   "or pick:") if greeting else
                   "I did not quite get that, and I will not guess.\n\n"
                   "Describe what you want directly, e.g. \"publish "
                   "this in my channel tomorrow 8 pm\", or pick:")
@@ -6747,7 +6806,22 @@ async def direct_chat_received(update, context):
                                            content=content)
         return
     text = (msg.text or "").strip()
-    if looks_like_request(text):
+    pending_media = context.user_data.get("direct_media_content")
+    if pending_media and text and not is_greeting_only(text):
+        # Media sent first, request written right after it in a
+        # separate message («انشى ذي الصورة على قناة كهربيديا»):
+        # attach the pending media instead of calling it ambiguous.
+        context.user_data.pop("direct_media_content", None)
+        await ai_photo_received(update, context, pending_media, text)
+    elif is_greeting_only(text):
+        # Greeting alone: friendly options, no Gemini, no credit.
+        await direct_ambiguous_options(update, context, text=text,
+                                       greeting=True)
+    elif text:
+        # Khaled: «خلي التواصل مباشرة مع جيماني». No local word
+        # gate rejects a message: Gemini reads it and decides.
+        # Security guards, confirmation and credit limits inside
+        # ai_request_received still apply.
         await ai_request_received(update, context, text)
     else:
         await direct_ambiguous_options(update, context, text=text)

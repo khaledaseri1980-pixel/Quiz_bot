@@ -158,9 +158,9 @@ def test_ambiguous_message_gets_option_buttons(tmp_path, monkeypatch):
     ctx = make_context()
     asyncio.run(bot._on_message_inner(
         make_update(text="مرحبا"), ctx))
-    assert calls == []  # no guessing, no Gemini spend
+    assert calls == []  # greeting: no Gemini spend, no credit
     text, markup = seen[-1]
-    assert "ما فهمت طلبك" in text
+    assert "هلا فيك" in text
     assert "direct_text_request" in callbacks(markup)
     assert "schedule" in callbacks(markup)
     assert "home" in callbacks(markup)
@@ -182,5 +182,123 @@ def test_request_heuristics():
     assert not bot.looks_like_request("شكرًا لك")
     assert bot.media_caption_looks_like_request(
         "انشرها بكرة 8 مساءً واكتب الوصف المناسب")
-    assert not bot.media_caption_looks_like_request("صورة جميلة")
+    # Media with any caption goes to the assistant; only media
+    # with no text at all is ambiguous.
+    assert bot.media_caption_looks_like_request("صورة جميلة")
     assert not bot.media_caption_looks_like_request("")
+    # Khaled live case 2027-01-01: typo + colloquial.
+    assert bot.looks_like_request("انشى ذي الصورة على قناة كهربيديا")
+    assert bot.looks_like_request("نزّلها على قناتي")
+    assert bot.looks_like_request("حطها في القناة بكرة")
+    assert bot.looks_like_request("ارفعها الحين")
+    assert bot.looks_like_request("انشرها على قناة كهربيديا")
+    assert not bot.looks_like_request("الو")
+    assert bot.is_greeting_only("الو")
+
+
+def test_khaled_typo_photo_caption_goes_to_assistant(
+        tmp_path, monkeypatch):
+    """«انشى ذي الصورة على قناة كهربيديا» with a photo (live case)."""
+    fresh, seen = setup_bot(tmp_path, monkeypatch)
+    fresh.put("channels", "ch1", {
+        "id": "ch1", "title": "كهربيديا", "added_by": UID,
+        "chat_id": -1001})
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
+    received = {}
+
+    async def fake_download(context, file_id, content_type="photo"):
+        return ("image/jpeg", b"fake")
+
+    monkeypatch.setattr(bot, "_download_photo", fake_download)
+    monkeypatch.setattr(
+        ai_assistant, "call_gemini_photo_publish",
+        lambda image, text, titles, tz, now: received.update(
+            text=text, titles=titles) or {
+            "caption": "وصف مناسب", "channel_name": "كهربيديا",
+            "new_time": "", "immediate": True})
+
+    class FakeBot:
+        async def send_photo(self, chat_id, file_id, caption=None,
+                             reply_markup=None):
+            seen.append((caption, reply_markup))
+            return SimpleNamespace(message_id=60, chat_id=99)
+
+    ctx = make_context()
+    ctx.bot = FakeBot()
+    asyncio.run(bot._on_message_inner(
+        make_update(caption="انشى ذي الصورة على قناة كهربيديا",
+                    photo=True), ctx))
+    assert received["text"] == "انشى ذي الصورة على قناة كهربيديا"
+    assert "وصف مناسب" in seen[-1][0]
+    assert "ai_photo_confirm" in callbacks(seen[-1][1])
+    assert fresh.list("posts") == []  # confirmation still required
+
+
+def test_photo_then_separate_text_request_attaches(
+        tmp_path, monkeypatch):
+    """Photo first, request as the next message (Khaled's screenshot:
+    the image and «انشى ذي الصورة...» were separate bubbles)."""
+    fresh, seen = setup_bot(tmp_path, monkeypatch)
+    fresh.put("channels", "ch1", {
+        "id": "ch1", "title": "كهربيديا", "added_by": UID,
+        "chat_id": -1001})
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
+    received = {}
+
+    async def fake_download(context, file_id, content_type="photo"):
+        return ("image/jpeg", b"fake")
+
+    monkeypatch.setattr(bot, "_download_photo", fake_download)
+    monkeypatch.setattr(
+        ai_assistant, "call_gemini_photo_publish",
+        lambda image, text, titles, tz, now: received.update(
+            text=text) or {
+            "caption": "وصف مناسب", "channel_name": "كهربيديا",
+            "new_time": "", "immediate": True})
+
+    class FakeBot:
+        async def send_photo(self, chat_id, file_id, caption=None,
+                             reply_markup=None):
+            seen.append((caption, reply_markup))
+            return SimpleNamespace(message_id=60, chat_id=99)
+
+    ctx = make_context()
+    ctx.bot = FakeBot()
+    # Photo with no caption: option buttons, media kept pending.
+    asyncio.run(bot._on_message_inner(make_update(photo=True), ctx))
+    assert "direct_media_request" in callbacks(seen[-1][1])
+    # The request arrives as its own message: attach the photo.
+    asyncio.run(bot._on_message_inner(
+        make_update(text="انشى ذي الصورة على قناة كهربيديا"), ctx))
+    assert received["text"] == "انشى ذي الصورة على قناة كهربيديا"
+    assert "ai_photo_confirm" in callbacks(seen[-1][1])
+    assert "direct_media_content" not in ctx.user_data
+
+
+def test_alo_alone_is_ambiguous(tmp_path, monkeypatch):
+    fresh, seen = setup_bot(tmp_path, monkeypatch)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
+    calls = []
+    monkeypatch.setattr(
+        ai_assistant, "call_gemini",
+        lambda *a, **k: calls.append(a) or {"action": "list_pending"})
+    ctx = make_context()
+    asyncio.run(bot._on_message_inner(make_update(text="الو"), ctx))
+    assert calls == []
+    assert "direct_text_request" in callbacks(seen[-1][1])
+
+
+def test_any_text_goes_straight_to_gemini(tmp_path, monkeypatch):
+    """Khaled: «خلي التواصل مباشرة مع جيماني» — no local word gate,
+    even wording the old heuristic would have rejected."""
+    fresh, seen = setup_bot(tmp_path, monkeypatch)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
+    calls = []
+    monkeypatch.setattr(
+        ai_assistant, "call_gemini",
+        lambda text, posts, tz, *a, **k: calls.append(text)
+        or {"action": "list_pending"})
+    ctx = make_context()
+    asyncio.run(bot._on_message_inner(
+        make_update(text="ذي الصورة ودي تطلع عند الناس بكرة"), ctx))
+    assert calls == ["ذي الصورة ودي تطلع عند الناس بكرة"]
