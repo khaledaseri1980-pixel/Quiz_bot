@@ -2957,6 +2957,23 @@ async def on_state(B, update, context, state, text):
                              ch["id"] if ch else "")
 
 
+
+    elif state == "jb_event_trigger":
+        ch_id = context.user_data.pop("jb_channel", "")
+        context.user_data.pop("state", None)
+        ch = canonical_channel(B, ch_id)
+        if ch and ch.get("added_by") == uid:
+            if text.strip().lower() in ("إيقاف", "off"):
+                ch["event_trigger"] = {}
+            elif "|" in text:
+                keyword, post_text = [x.strip()
+                                      for x in text.split("|", 1)]
+                if keyword and post_text:
+                    ch["event_trigger"] = {
+                        "keyword": keyword[:100],
+                        "text": post_text[:2000]}
+            B.store.put("channels", ch["id"], ch)
+        await show_publish_plus(B, update, context, ch_id)
     elif state == "jb_ads_offer":
         ch_id = context.user_data.pop("jb_channel", "")
         context.user_data.pop("state", None)
@@ -4877,7 +4894,40 @@ async def show_publish_plus(B, update, context, ch_id, notice=""):
          _btn(_t(B, lang, "قوالب موسمية جاهزة",
                  "Ready seasonal templates"),
               f"jb:seasonal_templates:{ch['id']}")],
-        _back(B, lang, f"jb:dashboard:{ch['id']}"),
+        [_btn(_t(B, lang, "إيقاف جدولة القناة مؤقتًا: ",
+                 "Pause channel scheduling: ")
+              + state("paused"),
+              f"jb:pub_toggle:{ch['id']}:paused"),
+         _btn(_t(B, lang, "موافقة قبل النشر: ",
+                 "Approval before publishing: ")
+              + state("approval_before_publish"),
+              f"jb:pub_toggle:{ch['id']}:approval_before_publish")],
+        [_btn(_t(B, lang, "مهلة الموافقة بالدقائق: ",
+                 "Approval lead minutes: ")
+              + str(ch.get("approval_minutes") or 60),
+              f"jb:pub_cycle:{ch['id']}:approval_minutes"),
+         _btn(_t(B, lang, "عند عدم الرد: ", "If no reply: ")
+              + _t(B, lang,
+                   "ينشر" if ch.get("approval_default") == "publish"
+                   else "يوقف",
+                   "publish" if ch.get("approval_default")
+                   == "publish" else "hold"),
+              f"jb:approval_default:{ch['id']}")],
+        [_btn(_t(B, lang, "تذكير قبل النشر بالدقائق: ",
+                 "Reminder before publishing minutes: ")
+              + str(ch.get("reminder_minutes") or 60),
+              f"jb:pub_cycle:{ch['id']}:reminder_minutes"),
+         _btn(_t(B, lang, "ترحيب مجدول بعد ساعات: ",
+                 "Scheduled welcome after hours: ")
+              + str(ch.get("welcome_delay_hours") or "-"),
+              f"jb:pub_cycle:{ch['id']}:welcome_delay_hours")],
+        [_btn(_t(B, lang, "نشر عند حدث بكلمة",
+                 "Publish on event keyword"),
+              f"jb:event_trigger:{ch['id']}"),
+         _btn(_t(B, lang, "نسخ أحدث مجدول لقنواتي بفارق",
+                 "Copy latest scheduled to my channels staggered"),
+              f"jb:stagger_copy:{ch['id']}")],
+        _back(B, lang, f"jb:door_publish:{ch['id']}"),
     ]
     body = _t(
         B, lang,
@@ -5820,7 +5870,11 @@ async def on_callback_extra(B, update, context, data):
         ch = canonical_channel(B, arg)
         cycles = {"unpin_after_hours": [None, 6, 24, 72, 168],
                   "delete_after_hours": [None, 6, 24, 72, 168],
-                  "poll_close_hours": [None, 6, 24, 72, 168]}
+                  "poll_close_hours": [None, 6, 24, 72, 168],
+                  "approval_minutes": [15, 30, 60, 180, 720],
+                  "reminder_minutes": [15, 30, 60, 180, 720],
+                  "welcome_delay_hours": [None, 1, 6, 24, 72],
+                  "stagger_minutes": [5, 15, 30, 60, 180]}
         if ch and channel_can(B, ch, uid, "manage_channels") \
                 and arg2 in cycles:
             values = cycles[arg2]

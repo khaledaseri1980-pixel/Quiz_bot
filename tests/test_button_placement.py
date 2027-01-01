@@ -48,6 +48,7 @@ def test_each_command_screen_only_own_branches(tmp_path, monkeypatch):
     help_menu = bot.help_menu()
     assert callbacks(help_menu) == [
         "help_guide", "jb:index", "jb:support", "jb:security",
+        "guide_search", "diagnose", "tour", "service_status",
         "home"]
     assert not {"settings", "language", "legal", "plans", "log",
                 "stats"} & set(callbacks(help_menu))

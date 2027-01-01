@@ -98,7 +98,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-organized-plus"
+BUILD_ID = "2027-01-01-support-plus"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -6086,10 +6086,36 @@ def help_menu(lang: str = "ar",
                              callback_data="jb:security"),
         InlineKeyboardButton("تواصل معنا", url=contact) if contact else
         InlineKeyboardButton("تواصل معنا", callback_data="contact")])
+    rows.append([
+        InlineKeyboardButton("بحث في الشرح",
+                             callback_data="guide_search"),
+        InlineKeyboardButton("عندي مشكلة",
+                             callback_data="diagnose")])
+    rows.append([
+        InlineKeyboardButton("جولة تعريفية",
+                             callback_data="tour"),
+        InlineKeyboardButton("حالة الخدمة",
+                             callback_data="service_status")])
     rows.append([InlineKeyboardButton("الرجوع", callback_data="home")])
     return reflow_markup(InlineKeyboardMarkup(rows),
                          settings.get("appearance_layout", "balanced"))
 
+
+
+GUIDE_TOPICS = [
+    ("جدولة منشور", "جدولة منشور: القنوات ثم جدولة منشور، "
+     "اختر القناة والوقت والمحتوى، أو اكتب طلبك مباشرة."),
+    ("حماية النقاش", "حماية النقاش: /protection ثم حماية مجموعة "
+     "النقاش، والبوت لازم مشرف في المجموعة."),
+    ("الاشتراك والخطط", "الاشتراك: زر الاشتراك يعرض الخطط "
+     "والسنوي المخفض وباقة الوكالات وهدية الاشتراك."),
+    ("سوق الإعلانات", "سوق الإعلانات المضمون: لوحة القناة ثم "
+     "سوق الإعلانات، والدفع محجوز حتى إتمام المدة والتحقق."),
+    ("القوالب", "القوالب: زر القوالب لإنشاء قالب وإعادة استخدامه "
+     "بمتغيرات بالأزرار."),
+    ("الإحصائيات", "الإحصائيات: من لوحة القناة والإدارة، "
+     "والمشاهدات اليدوية موضحة أنها من تسجيلك."),
+]
 
 TERMS_TEXT = (
     "الشروط والأحكام\n\n"
@@ -7014,6 +7040,16 @@ def settings_menu(uid: int, settings: dict) -> InlineKeyboardMarkup:
         # Backup lives inside Settings now, not on the main menu.
         rows.append([InlineKeyboardButton(
             "نسخة احتياطية", callback_data="settings:backup")])
+    rows.append([
+        InlineKeyboardButton("بحث في الشرح",
+                             callback_data="guide_search"),
+        InlineKeyboardButton("عندي مشكلة",
+                             callback_data="diagnose")])
+    rows.append([
+        InlineKeyboardButton("جولة تعريفية",
+                             callback_data="tour"),
+        InlineKeyboardButton("حالة الخدمة",
+                             callback_data="service_status")])
     rows.append([InlineKeyboardButton("الرجوع", callback_data="home")])
     return reflow_markup(InlineKeyboardMarkup(rows),
                          settings.get("appearance_layout", "balanced"))
@@ -17073,6 +17109,77 @@ async def _on_callback_inner(update: Update,
     elif data.startswith("features:"):
         await show_feature_category(
             update, context, data.split(":", 1)[1])
+
+    elif data == "guide_search":
+        context.user_data["state"] = "guide_search"
+        await render(update, context,
+                     "اكتب كلمة من الشرح الذي تبحث عنه، مثل: "
+                     "جدولة أو حماية أو اشتراك.",
+                     reply_markup=back_markup("help"))
+    elif data == "diagnose":
+        uid = update.effective_user.id
+        channels = [c for c in store.list("channels")
+                    if c.get("added_by") == uid]
+        lines = ["تشخيص تلقائي لحسابك:", "",
+                 f"الخطة: {core.PLANS[user_plan(uid)]['name']}",
+                 f"قنواتك المسجلة: {len(channels)}"]
+        for ch in channels[:5]:
+            lines.append(
+                f"- {ch.get('title')}: الحماية "
+                f"{'مفعّلة' if ch.get('protection_on') else 'معطّلة'}"
+                f" | الجدولة "
+                f"{'موقوفة مؤقتًا' if ch.get('paused') else 'تعمل'}")
+        if not channels:
+            lines.append("لا قناة مسجلة بعد. أضف قناتك من زر "
+                         "القنوات واجعل البوت مشرفًا فيها.")
+        lines.append("")
+        lines.append("إن بقيت المشكلة تواصل مع الدعم على حساب "
+                     "المالك من شاشة المساعدة.")
+        await render(update, context, "\n".join(lines),
+                     reply_markup=back_markup("help"))
+    elif data == "tour":
+        await render(update, context,
+                     "جولة تعريفية حتى أول منشور:\n\n"
+                     "1. أضف قناتك من زر القنوات واجعل البوت "
+                     "مشرفًا فيها.\n"
+                     "2. اضغط جدولة منشور واختر القناة.\n"
+                     "3. اكتب المحتوى واختر الوقت.\n"
+                     "4. راجع المعاينة ثم أكد الجدولة.\n\n"
+                     "أو اكتب طلبك مباشرة هنا وسينفذه البوت.",
+                     reply_markup=InlineKeyboardMarkup([
+                         [InlineKeyboardButton(
+                             "ابدأ بإضافة قناة",
+                             callback_data="channels")],
+                         [InlineKeyboardButton(
+                             "الرجوع", callback_data="help")]]))
+    elif data == "service_status":
+        age = None
+        try:
+            import time as _time
+            age = _time.monotonic() - _LAST_SCHEDULER_TICK \
+                if _LAST_SCHEDULER_TICK else None
+        except Exception:
+            age = None
+        await render(update, context,
+                     "حالة الخدمة:\n"
+                     f"البوت: يعمل\n"
+                     f"المجدول: {'يعمل' if age is not None and age < 120 else 'يتحقق'}\n"
+                     f"التخزين: {store.backend}\n"
+                     "ساعات الدعم: يوميًا من 9 صباحًا إلى "
+                     "11 مساءً بتوقيت السعودية، وخارجها يصلك "
+                     "رد تلقائي بموعد الرد.",
+                     reply_markup=back_markup("help"))
+    elif data.startswith("support_rate:"):
+        uid = update.effective_user.id
+        score = data.split(":", 1)[1]
+        store.put("support_tickets", f"rate-{uid}-"
+                  f"{int(datetime.now(timezone.utc).timestamp())}",
+                  {"id": f"rate-{uid}", "user_id": uid,
+                   "type": "rating", "score": score,
+                   "at": core.iso(datetime.now(timezone.utc))})
+        await render(update, context,
+                     "شكرًا لتقييمك الدعم.",
+                     reply_markup=back_markup("help"))
     elif data == "help":
         await show_help(update, context)
     elif data == "help_guide":
@@ -18004,6 +18111,26 @@ async def _on_message_inner(update: Update,
             reply_markup=back_markup("home",
                 "الرجوع" if lang == "ar" else "Back"))
         return
+    if context.user_data.get("state") == "guide_search":
+        context.user_data.pop("state", None)
+        query = (msg.text or "").strip()
+        matches = [body for title, body in GUIDE_TOPICS
+                   if query and (query in title or query in body)]
+        if matches:
+            await render(update, context, "\n\n".join(matches[:3]),
+                         reply_markup=back_markup("help"))
+        else:
+            contact = contact_url()
+            rows = [[InlineKeyboardButton(
+                "الدعم على حساب المالك", url=contact)]] \
+                if contact else []
+            rows.append([InlineKeyboardButton(
+                "الرجوع", callback_data="help")])
+            await render(update, context,
+                         "ما وجدت شرحًا مطابقًا. حوّلتك للدعم "
+                         "على حساب المالك.",
+                         reply_markup=InlineKeyboardMarkup(rows))
+        return
     if context.user_data.get("state") == "gift_redeem":
         context.user_data.pop("state", None)
         code = (msg.text or "").strip().upper()
@@ -18583,6 +18710,121 @@ def start_health_server(port: int | None = None):
     return server, thread
 
 
+
+async def verify_ad_deals(bot):
+    """Verify live ads still visible; refund/credit automatically."""
+    import ads_market
+    for deal in store.list("ad_deals"):
+        if deal.get("status") != "live":
+            continue
+        ch = store.get("channels", deal.get("channel_doc"))
+        visible = False
+        if ch and deal.get("message_id"):
+            try:
+                forwarded = await bot.forward_message(
+                    deal["channel_owner"], ch.get("chat_id"),
+                    deal["message_id"])
+                visible = True
+                try:
+                    await bot.delete_message(
+                        deal["channel_owner"], forwarded.message_id)
+                except Exception:
+                    pass
+            except Exception:
+                visible = False
+        deal, action = ads_market.verify_outcome(deal, visible)
+        store.put("ad_deals", deal["id"], deal)
+        if action == "refund" and deal.get("charge_id"):
+            try:
+                await bot.refund_star_payment(
+                    deal["advertiser"], deal["charge_id"])
+            except Exception:
+                pass
+            for target in (deal["advertiser"],
+                           deal["channel_owner"]):
+                try:
+                    await bot.send_message(
+                        target,
+                        "حذف الإعلان قبل إتمام مدته، ورد المبلغ "
+                        "المستحق للمعلن تلقائيًا.")
+                except Exception:
+                    pass
+        elif action == "credit_owner":
+            balance_doc = store.get("ad_balances",
+                                    str(deal["channel_owner"])) or {
+                "id": str(deal["channel_owner"]), "balance": 0}
+            balance_doc["balance"] = int(
+                balance_doc.get("balance") or 0) + int(
+                deal.get("owner_credited") or 0)
+            store.put("ad_balances", balance_doc["id"], balance_doc)
+            for target, text in (
+                    (deal["channel_owner"],
+                     f"اكتمل الإعلان وأضيفت حصتك "
+                     f"{deal['owner_credited']} نجمة لرصيدك داخل "
+                     "البوت."),
+                    (deal["advertiser"],
+                     "اكتملت مدة إعلانك وتم التحقق من بقائه.")):
+                try:
+                    await bot.send_message(target, text)
+                except Exception:
+                    pass
+
+
+async def approval_reminder_check(app):
+    """Approval-before-publish and custom reminder minutes."""
+    now = datetime.now(timezone.utc)
+    for post in store.list("posts"):
+        if post.get("status") != "pending":
+            continue
+        ch = store.get("channels", post.get("channel_doc"))
+        if not ch:
+            continue
+        when = core.parse_iso(post.get("scheduled_at"))
+        if not when:
+            continue
+        owner = ch.get("added_by")
+        if ch.get("approval_before_publish") \
+                and not post.get("approved") \
+                and not post.get("approval_sent"):
+            lead = int(ch.get("approval_minutes") or 60)
+            if now >= when - timedelta(minutes=lead):
+                post["approval_sent"] = True
+                store.put("posts", post["id"], post)
+                try:
+                    await app.bot.send_message(
+                        owner,
+                        f"منشور بانتظار موافقتك قبل النشر في "
+                        f"{ch.get('title')}. إن لم ترد يتصرف "
+                        "البوت حسب اختيارك المسبق.",
+                        reply_markup=InlineKeyboardMarkup([[
+                            InlineKeyboardButton(
+                                "موافقة على النشر",
+                                callback_data=f"jb:approve_post:{post['id']}"),
+                            InlineKeyboardButton(
+                                "إيقاف المنشور",
+                                callback_data=f"jb:hold_post:{post['id']}")]]))
+                except Exception:
+                    pass
+        if ch.get("approval_before_publish") \
+                and not post.get("approved") and now >= when \
+                and ch.get("approval_default") != "publish":
+            post["status"] = "held"
+            store.put("posts", post["id"], post)
+            continue
+        reminder = int(ch.get("reminder_minutes") or 0)
+        if reminder and not post.get("reminder_sent") \
+                and when - timedelta(minutes=reminder) <= now < when:
+            post["reminder_sent"] = True
+            store.put("posts", post["id"], post)
+            try:
+                await app.bot.send_message(
+                    owner,
+                    f"تذكير: منشورك في {ch.get('title')} ينشر "
+                    f"بعد {reminder} دقيقة تقريبًا.")
+            except Exception:
+                pass
+
+
 async def scheduler_loop(app: Application):
     global _LAST_SCHEDULER_TICK
     tick = 0
@@ -18593,6 +18835,7 @@ async def scheduler_loop(app: Application):
                 bot_module(), app)
             await publish_due(app)
             await verify_ad_deals(app.bot)
+            await approval_reminder_check(app)
             await promote_limit_queue(app)
             await advance_batch_cycles(app)
             await word_actions.reminders_check(bot_module(), app)

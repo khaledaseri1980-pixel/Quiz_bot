@@ -975,3 +975,13 @@ Gift subscriptions with one-time secure codes, and loyalty points for each paid 
 وش الجديد: ترقية فورية بفرق السعر محسوبًا عن المدة الباقية فقط مع عرض الحساب قبل الدفع وتاريخ الانتهاء لا يتغير. وتقسيمة أوضح: لوحة القناة بثلاثة أبواب النشر والحماية والإدارة، وكل ميزة في مكانها بلا تكرار وزر الرجوع في كل شاشة.
 
 Instant prorated upgrades charging only the difference for remaining days, and a clearer layout: channel dashboard with Publishing, Protection and Management doors, each feature in one place with Back everywhere.
+
+## تحديث 2027-01-01: جدولة ودعم أوضح
+
+تحديث جديد في البوت.
+
+وش الجديد في الجدولة: نشر عند حدث بكلمة مع تأكيد، موافقة قبل النشر بمهلة وتصرف مسبق عند عدم الرد، نسخ منشور لقنواتك بفارق زمني، إيقاف جدولة قناة مؤقتًا واستئنافها، ترحيب مجدول بعد مدة، وتذكير قبل النشر بوقت تختاره.
+
+وفي الدعم: بحث في الشرح، تشخيص تلقائي بزر عندي مشكلة، جولة تعريفية حتى أول منشور، حالة الخدمة وساعات الدعم داخل البوت، وتقييم الدعم بعد الحل.
+
+Scheduling: event-keyword publishing with confirmation, approval before publishing, staggered copy, pause/resume, scheduled welcome and custom reminders. Support: guide search, automatic diagnosis, onboarding tour, service status and support hours, and support rating.
