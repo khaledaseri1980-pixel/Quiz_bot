@@ -50,6 +50,7 @@ import stats_flex
 import jabal_actions
 import limit_overflow
 import batch_cycles
+import pending_state
 import plan_freeze
 import media_caption
 import word_nav
@@ -8633,7 +8634,8 @@ async def delete_my_data(update, context):
         "channels": ("added_by",), "posts": ("created_by",),
         "templates": ("added_by",), "media": ("added_by",),
         "roles": ("user_id",), "addons": ("user_id",),
-        "ai_usage": ("user_id",), "trash": ("created_by", "user_id"),
+        "ai_usage": ("user_id",), "ai_pending": ("user_id",),
+        "trash": ("created_by", "user_id"),
         "logs": ("created_by",), "reactions": ("user_id",),
         "comments": ("user_id",), "reminders": ("user_id",),
         "conditional_posts": ("user_id", "created_by"),
@@ -19170,6 +19172,25 @@ async def apply_post_button(update, context, rows):
 
 
 # ---------------------------------------------------------------- callbacks
+async def _with_pending(update, context, handler):
+    """Run a private-chat update with the waiting request restored before
+    and saved after (see pending_state)."""
+    user = getattr(update, "effective_user", None)
+    chat = getattr(update, "effective_chat", None)
+    if user is None or getattr(chat, "type", "private") != "private":
+        return await handler(update, context)
+    if not pending_state.begin(store, user.id, context.user_data):
+        await render(update, context, tr(
+            user_language(user.id),
+            "ما قدرت أوصل للتخزين، فما نفذت شيئًا. جرّب بعد قليل.",
+            "Storage is unavailable, so nothing ran. Try again shortly."))
+        return None
+    try:
+        return await handler(update, context)
+    finally:
+        pending_state.end(store, user.id, context.user_data)
+
+
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Tap entry point: ack first, prefetch in parallel, then handle.
 
@@ -19204,7 +19225,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await query.answer()
             except TelegramError:
                 pass
-        await _on_callback_inner(update, context)
+        await _with_pending(update, context, _on_callback_inner)
         if ack_task is not None and not ack_task.done():
             # One loop turn so the ack actually starts sending even
             # when this tap needed no other await (stale tap).
@@ -21218,7 +21239,7 @@ async def _on_callback_inner(update: Update,
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     token = _TAP_CACHE.set(_new_tap_cache())
     try:
-        await _on_message_inner(update, context)
+        await _with_pending(update, context, _on_message_inner)
     finally:
         _TAP_CACHE.reset(token)
 
@@ -22656,7 +22677,7 @@ def _current_command(handler):
         misses0 = getattr(store, "misses", 0)
         head = "command"
         try:
-            await _wrapped_inner(update, context)
+            await _with_pending(update, context, _wrapped_inner)
         finally:
             _record_tap_stats(head, started, hits0, misses0)
             _TAP_CACHE.reset(token)
