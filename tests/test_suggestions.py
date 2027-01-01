@@ -45,11 +45,11 @@ def test_owner_dashboard_in_settings_not_main(tmp_path, monkeypatch):
         assert "المسؤولون والرتب" not in labels(bot.main_menu(role))
     owner_id = next(iter(bot.OWNER_IDS), 424242)
     monkeypatch.setattr(bot, "OWNER_IDS", {owner_id})
-    labs = labels(bot.settings_menu(owner_id,
-                                    bot.get_user_settings(owner_id)))
+    labs = labels(bot.settings_menu(
+        owner_id, bot.get_user_settings(owner_id), "admin"))
     assert "لوحة المالك" in labs and "المسؤولون والرتب" in labs
-    regular = labels(bot.settings_menu(987654,
-                                       bot.get_user_settings(987654)))
+    regular = labels(bot.settings_menu(
+        987654, bot.get_user_settings(987654), "admin"))
     assert "لوحة المالك" not in regular
     assert "المسؤولون والرتب" not in regular
 

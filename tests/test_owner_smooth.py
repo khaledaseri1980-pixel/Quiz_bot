@@ -61,12 +61,12 @@ def test_owner_command_owner_only_and_buttons(tmp_path, monkeypatch):
     assert "المستخدمون والمشتركون" not in labels(captured["markup"])
     # /owner is hidden from the public command menu.
     assert "owner" not in [c for c, _ in bot.BOT_COMMANDS["ar"]]
-    # Settings shows the owner dashboard first for the owner only.
+    # Settings administration door shows owner dashboard for owner.
     owner_settings = labels(bot.settings_menu(
-        OWNER, dict(bot.DEFAULT_USER_SETTINGS)))
+        OWNER, dict(bot.DEFAULT_USER_SETTINGS), "admin"))
     assert owner_settings[0] == "لوحة المالك"
     assert "لوحة المالك" not in labels(bot.settings_menu(
-        999, dict(bot.DEFAULT_USER_SETTINGS)))
+        999, dict(bot.DEFAULT_USER_SETTINGS), "admin"))
 
 
 def test_owner_snapshot_reads_each_collection_once(tmp_path, monkeypatch):

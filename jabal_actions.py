@@ -2069,7 +2069,7 @@ def _moderate_ok(B, ch, uid):
     return bool(ch) and channel_can(B, ch, uid, "moderate")
 
 
-async def show_protect(B, update, context, ch_id=None, notice=""):
+async def show_protect(B, update, context, ch_id=None, notice="", section=""):
     uid = update.effective_user.id
     lang = _lang(B, uid)
     if ch_id is None:
@@ -2234,10 +2234,44 @@ async def show_protect(B, update, context, ch_id=None, notice=""):
               f"jb:inspect:{ch['id']}")],
         _back(B, lang, "jb:protection"),
     ]
+    # Split the 18-row screen into four doors; old
+    # jb:protect:<id> opens the doors, every toggle/list
+    # callback below is unchanged.
+    sections = {
+        "basics": (("الأساسيات", "Basics"), rows[0:6]),
+        "links": (("الروابط والترحيب", "Links and welcome"),
+                  rows[6:11]),
+        "members": (("الأعضاء والمحتوى", "Members and content"),
+                    rows[11:15]),
+        "more": (("المزيد", "More"), rows[15:17]),
+    }
+    if section in sections:
+        (ar, en), sec_rows = sections[section]
+        await B.render(
+            update, context,
+            (notice + "\n\n" if notice else "")
+            + lines[0] + "\n\n" + _t(B, lang, ar, en),
+            reply_markup=InlineKeyboardMarkup(
+                list(sec_rows) + [_back(B, lang,
+                                        f"jb:protect:{ch['id']}")]))
+        return
+    door_rows = [
+        [_btn(_t(B, lang, "الأساسيات", "Basics"),
+              f"jb:protect_sec:{ch['id']}:basics"),
+         _btn(_t(B, lang, "الروابط والترحيب",
+                 "Links and welcome"),
+              f"jb:protect_sec:{ch['id']}:links")],
+        [_btn(_t(B, lang, "الأعضاء والمحتوى",
+                 "Members and content"),
+              f"jb:protect_sec:{ch['id']}:members"),
+         _btn(_t(B, lang, "المزيد", "More"),
+              f"jb:protect_sec:{ch['id']}:more")],
+        _back(B, lang, "jb:protection"),
+    ]
     await B.render(update, context,
                    (notice + "\n\n" if notice else "")
                    + "\n\n".join(lines),
-                   reply_markup=InlineKeyboardMarkup(rows))
+                   reply_markup=InlineKeyboardMarkup(door_rows))
 
 
 async def show_list(B, update, context, ch_id, field, notice=""):
@@ -2846,6 +2880,9 @@ async def on_callback(B, update, context, data):
         await show_protect(B, update, context)
     elif head == "protect":
         await show_protect(B, update, context, arg)
+    elif head == "protect_sec":
+        await show_protect(B, update, context, arg,
+                           section=arg2)
     elif head == "protect_toggle":
         ch = canonical_channel(B, arg)
         if ch and channel_can(B, ch, uid, "moderate") \

@@ -64,9 +64,14 @@ def test_each_command_screen_only_own_branches(tmp_path, monkeypatch):
     settings = bot.settings_menu(987654, bot.get_user_settings(987654))
     assert not {"help", "legal", "legal_terms", "legal_privacy",
                 "log", "stats", "plans"} & set(callbacks(settings))
-    # Language/backup/appearance are settings branches themselves.
-    assert "language" in callbacks(settings)
-    assert "appearance" in callbacks(settings)
+    # Settings split into doors; duplicates (help/invite) removed.
+    assert callbacks(settings) == [
+        "settings:sec:general", "settings:sec:publishing",
+        "settings:sec:data", "home"]
+    general = bot.settings_menu(
+        987654, bot.get_user_settings(987654), "general")
+    assert "language" in callbacks(general)
+    assert "appearance" in callbacks(general)
 
     log = bot.log_markup("all", 2, 3)
     assert all(c.startswith("log") or c == "home"

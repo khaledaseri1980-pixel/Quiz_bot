@@ -98,9 +98,16 @@ def test_help_settings_language_have_only_own_branches():
     assert not {"settings", "language", "legal", "plans", "log",
                 "stats"} & set(help_callbacks)
     settings = bot.settings_menu(1, dict(bot.DEFAULT_USER_SETTINGS))
-    for target in ("language", "settings:timezone",
-                   "settings:notifications", "home"):
-        assert target in callbacks(settings)
+    assert callbacks(settings) == [
+        "settings:sec:general", "settings:sec:publishing",
+        "settings:sec:data", "home"]
+    general = bot.settings_menu(
+        1, dict(bot.DEFAULT_USER_SETTINGS), "general")
+    publishing = bot.settings_menu(
+        1, dict(bot.DEFAULT_USER_SETTINGS), "publishing")
+    assert "language" in callbacks(general)
+    assert "settings:timezone" in callbacks(general)
+    assert "settings:notifications" in callbacks(publishing)
     assert not {"legal", "help", "log", "stats", "plans"} & \
         set(callbacks(settings))
     language = bot.language_menu("ar")
@@ -134,10 +141,11 @@ def test_backup_moved_into_settings(tmp_path, monkeypatch):
     owner_id = next(iter(bot.OWNER_IDS), 424242)
     monkeypatch.setattr(bot, "OWNER_IDS", {owner_id})
     owner_settings = bot.settings_menu(
-        owner_id, bot.get_user_settings(owner_id))
+        owner_id, bot.get_user_settings(owner_id), "data")
     assert "نسخة احتياطية" in labels(owner_settings)
     assert "settings:backup" in callbacks(owner_settings)
-    regular = bot.settings_menu(987654, bot.get_user_settings(987654))
+    regular = bot.settings_menu(
+        987654, bot.get_user_settings(987654), "data")
     assert "settings:backup" not in callbacks(regular)
     menu = bot.backup_settings_menu()
     assert callbacks(menu) == ["settings:backup_download",
@@ -198,7 +206,9 @@ def test_start_menu_core_only_moved_sections(tmp_path, monkeypatch):
     owner_id = next(iter(bot.OWNER_IDS), 424242)
     monkeypatch.setattr(bot, "OWNER_IDS", {owner_id})
     settings = labels(bot.settings_menu(
-        owner_id, bot.get_user_settings(owner_id)))
+        owner_id, bot.get_user_settings(owner_id), "general")) + \
+        labels(bot.settings_menu(
+            owner_id, bot.get_user_settings(owner_id), "admin"))
     for label in ("اللغة", "لوحة المالك", "المسؤولون والرتب"):
         assert label in settings
     for label in ("المساعدة", "الشروط والخصوصية", "سجل النشر",

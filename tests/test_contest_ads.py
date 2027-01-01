@@ -323,7 +323,8 @@ def test_ad_price_currency_from_request_and_setting(
     assert contest_ads_actions.resolve_currency(
         bot, UID, {}, "en") == "USD"
     # Settings screen offers the currency choice, no emojis.
-    markup = bot.settings_menu(UID, bot.get_user_settings(UID))
+    markup = bot.settings_menu(
+        UID, bot.get_user_settings(UID), "general")
     labels = [b.text for row in markup.inline_keyboard
               for b in row]
     assert "عملة أسعار الإعلانات" in labels

@@ -130,6 +130,10 @@ def estimate_cost(content: dict) -> tuple[int, str]:
         raise MediaCaptionError("too_big")
     duration = _duration(content)
     if kind == "photo":
+        # Native photos are small; a photo *document* can be a
+        # 14MB original, so price it by size instead of a flat 1.
+        if content.get("type") == "document":
+            return min(3, 1 + size // (5 * 1024 * 1024)), kind
         return 1, kind
     if kind == "video":
         if duration > MAX_VIDEO_SECONDS:
@@ -137,15 +141,17 @@ def estimate_cost(content: dict) -> tuple[int, str]:
         if duration:
             minutes = math.ceil(duration / 60)
             return min(11, 1 + minutes), kind
-        # Duration unknown (old scheduled media): size proxy so a
-        # huge file cannot burn cost at the 2-credit floor.
-        return min(11, 2 + size // (2 * 1024 * 1024)), kind
+        # Duration unknown (document video): it may run far past
+        # the 10-minute cap at small size, so price at the cap;
+        # the cost screen shows it before any charge.
+        return 11, kind
     if kind == "audio":
         if duration > MAX_AUDIO_SECONDS:
             raise MediaCaptionError("too_long_audio")
         if duration:
             return min(10, math.ceil(duration / 60)), kind
-        return min(10, 1 + size // (1024 * 1024)), kind
+        # Unknown duration: price at the cap, shown beforehand.
+        return 10, kind
     if kind == "pdf":
         return min(7, max(1, math.ceil(size / (2 * 1024 * 1024)))), kind
     return min(5, max(1, math.ceil(size / (200 * 1024)))), kind
@@ -155,23 +161,27 @@ def cost_explanation(kind: str, cost: int, lang: str = "ar") -> str:
     en = str(lang or "").lower().startswith("en")
     if en:
         rule = {
-            "photo": "photo = 1 request",
+            "photo": "native photo = 1 request; a photo file is priced by size, up to 3",
             "video": "video = 2 requests for the first minute, "
                      "+1 per extra started minute, max 11 "
-                     "(10-minute cap)",
+                     "(10-minute cap; unknown duration is priced "
+                     "at the 11 cap and shown before charging)",
             "audio": "audio = 1 request per started minute, "
-                     "max 10 (10-minute cap)",
+                     "max 10 (10-minute cap; unknown duration is "
+                     "priced at the 10 cap and shown first)",
             "pdf": "PDF = 1 request per started 2 MB, max 7",
             "text": "text file = 1 per started 200 KB, max 5",
             "docx": "Word file = 1 per started 200 KB, max 5",
         }.get(kind, "")
         return f"Cost: {cost} smart request(s) ({rule})."
     rule = {
-        "photo": "الصورة = طلب واحد",
+        "photo": "الصورة العادية = طلب واحد، والصورة كملف حسب الحجم بسقف 3",
         "video": "الفيديو = طلبان لأول دقيقة وطلب لكل دقيقة "
-                 "إضافية بدأت، بسقف 11 (حد 10 دقائق)",
+                 "إضافية بدأت، بسقف 11 (حد 10 دقائق؛ وإذا "
+                 "المدة غير معروفة يُسعّر بالسقف 11 ويُعرض قبل الخصم)",
         "audio": "الصوت = طلب لكل دقيقة بدأت، بسقف 10 "
-                 "(حد 10 دقائق)",
+                 "(حد 10 دقائق؛ وإذا المدة غير معروفة يُسعّر "
+                 "بالسقف 10 ويُعرض قبل الخصم)",
         "pdf": "الملف PDF = طلب لكل 2 ميجا بدأت، بسقف 7",
         "text": "الملف النصي = طلب لكل 200 كيلو بدأت، بسقف 5",
         "docx": "ملف وورد = طلب لكل 200 كيلو بدأت، بسقف 5",

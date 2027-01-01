@@ -30,6 +30,17 @@ services:
       # same GEMINI_API_KEY, free daily cap enforced in code.
       - key: GEMINI_STRONG_MODEL
         sync: false
+      # Optional second model layer, OFF unless all three are set
+      # by the owner in Render (never in code/chat): an
+      # OpenAI-compatible endpoint used as text fallback with the
+      # same prompt/validation when Gemini cannot answer.
+      # SECOND_AI_BASE_URL example shape: https://api.openai.com/v1
+      - key: SECOND_AI_API_KEY
+        sync: false
+      - key: SECOND_AI_BASE_URL
+        sync: false
+      - key: SECOND_AI_MODEL
+        sync: false
       - key: AUTOMATION_CONTACT_USERNAME
         sync: false
       - key: AUTOMATION_ADS_USERNAME

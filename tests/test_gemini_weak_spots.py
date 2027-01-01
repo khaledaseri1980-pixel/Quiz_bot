@@ -83,7 +83,8 @@ def test_caption_and_translate_prompts_forbid_invention():
             def read(self):
                 body = {"candidates": [{"content": {"parts": [
                     {"text": '{"captions":["وصف"],'
-                             '"text":"translated"}'}]}}]}
+                             '"text":"translated 50% @chan '
+                             'https://t.me/x"}'}]}}]}
                 return json.dumps(body).encode()
         return Resp()
 

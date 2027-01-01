@@ -79,7 +79,11 @@ def test_settings_defaults_update_and_reset(tmp_path, monkeypatch):
 def test_settings_menu_has_all_suggested_sections(tmp_path, monkeypatch):
     fresh_store(tmp_path, monkeypatch)
     uid = 910003
-    labs = labels(bot.settings_menu(uid, bot.get_user_settings(uid)))
+    labs = []
+    for _sec in ("general", "publishing", "data"):
+        labs += labels(bot.settings_menu(
+            uid, bot.get_user_settings(uid), _sec))
+    labs += labels(bot.settings_menu(uid, bot.get_user_settings(uid)))
     for label in ("اللغة", "المنطقة الزمنية", "وقت النشر الافتراضي",
                   "التكرار الافتراضي", "التنبيهات", "منع التكرار",
                   "القالب الافتراضي", "المظهر", "تصدير بياناتي",
