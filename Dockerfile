@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     && useradd -m botuser && mkdir -p /app/data && chown -R botuser /app
-COPY bot.py .
+COPY *.py ./
+COPY assets ./assets
 USER botuser
 CMD ["python", "bot.py"]
