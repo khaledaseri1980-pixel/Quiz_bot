@@ -566,7 +566,8 @@ async def handle(B, update, context, ch):
     markup = _undo_markup(
         B, ch, actor_id, chat_id, action, target_id,
         reply.message_id if reply else None)
-    await jb._send(B, bot, chat_id, note, markup)
+    await jb._send(B, bot, chat_id,
+                   jb.signed_text(ch, note), markup)
     return True
 
 
@@ -639,7 +640,8 @@ async def on_callback(B, update, context, data):
             await _log(B, context.bot, ch, pending["actor_id"],
                        pending.get("action") or "warn",
                        "تراجع فوري: " + note)
-            await jb._send(B, context.bot, pending["chat_id"], note)
+            await jb._send(B, context.bot, pending["chat_id"],
+                           jb.signed_text(ch, note))
             return True
         if head == "gcmd_no":
             await jb._send(B, context.bot, pending["chat_id"],

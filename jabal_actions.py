@@ -380,26 +380,135 @@ def ranks_explanation(lang="ar"):
         "- متابع: عرض فقط.")
 
 
+# ------------------------------------------- custom bot display name
+# Khaled 2027-01-01: owner-chosen name shown at the top of the
+# bot's own group messages (welcome, rules, warnings, protection
+# actions). Telegram's real bot name never changes; the screen
+# says so plainly.
+BOT_NAME_MAX = 32
+_BOT_NAME_FORBIDDEN = (
+    "telegram", "تلجرام", "تليجرام", "botfather", "support",
+    "دعم", "admin", "administrator", "مشرف", "owner", "مالك",
+    "official", "رسمي", "verified", "موثق", "موثّق",
+    "إدارة", "ادارة", "management", "security", "أمني", "امني")
+
+
+def clean_bot_display_name(raw):
+    """(name, error_ar) — strict: no links, usernames, markup,
+    control/format characters, or impersonation words."""
+    raw = str(raw or "")
+    if any(unicodedata.category(c).startswith("C")
+           and c not in "\t" for c in raw):
+        return "", "الاسم فيه رموز مخفية غير مسموحة."
+    name = " ".join(raw.split())
+    if not name:
+        return "", "اكتب اسمًا أولًا."
+    if len(name) > BOT_NAME_MAX:
+        return "", f"الاسم أطول من {BOT_NAME_MAX} حرفًا."
+    if any(unicodedata.category(c).startswith("C") for c in name):
+        return "", "الاسم فيه رموز مخفية غير مسموحة."
+    if any(c in name for c in "@\\/._*`[]()~>#+=|{}!?:;\"'<>"):
+        return "", "الاسم بلا روابط أو يوزرات أو رموز تنسيق."
+    if extract_urls(name) or "http" in name.lower() \
+            or "www" in name.lower():
+        return "", "الاسم بلا روابط."
+    low = name.lower()
+    if any(w in low for w in _BOT_NAME_FORBIDDEN):
+        return "", ("الاسم يوحي بانتحال جهة رسمية أو مشرف، "
+                    "اختر اسمًا آخر.")
+    if not any(c.isalpha() for c in name):
+        return "", "الاسم يحتاج حروفًا."
+    return name, ""
+
+
+def bot_display_name(ch):
+    """Stored name re-cleaned on every read, so malformed or
+    restored data can never inject links or markup."""
+    name, _err = clean_bot_display_name(
+        (ch or {}).get("bot_display_name"))
+    return name
+
+
+def signed_text(ch, text):
+    """Prefix the owner's chosen name to a bot group message."""
+    name = bot_display_name(ch)
+    text = str(text or "")
+    if not name or text.startswith(name + "\n"):
+        return text
+    return f"{name}\n{text}"
+
+
+def _bot_name_owner_ok(ch, uid):
+    return bool(ch) and core.safe_int(ch.get("added_by")) == \
+        core.safe_int(uid) and bool(core.safe_int(uid))
+
+
+async def show_bot_name(B, update, context, ch_id, notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    ch = canonical_channel(B, ch_id)
+    if not _bot_name_owner_ok(ch, uid):
+        await show_hub(B, update, context)
+        return
+    name = bot_display_name(ch)
+    current = name or _t(B, lang, "الافتراضي (بلا اسم مخصص)",
+                         "Default (no custom name)")
+    lines = [
+        _t(B, lang, f"اسم البوت في {ch.get('title')}",
+           f"Bot name in {ch.get('title')}"),
+        _t(B, lang,
+           "الاسم اللي تختاره يظهر أول رسائل البوت داخل "
+           "مجموعتك أو قناتك: الترحيب والقوانين والتحذيرات "
+           "وإجراءات الحماية. اسم البوت الأصلي في تلجرام "
+           "ما يتغير، ولا يتغير في قائمة الأعضاء.",
+           "Your chosen name appears at the top of the bot's "
+           "messages in your group or channel: welcome, rules, "
+           "warnings and protection actions. The bot's real "
+           "Telegram name does not change, nor in the member "
+           "list."),
+        _t(B, lang, f"الحالي: {current}", f"Current: {current}"),
+    ]
+    if name:
+        lines += ["", _t(B, lang, "معاينة:", "Preview:"),
+                  signed_text(ch, welcome_text(
+                      ch, _t(B, lang, "عضو جديد", "new member"),
+                      lang))]
+    rows = [[_btn(_t(B, lang, "تغيير الاسم", "Change name"),
+                  f"jb:botname_edit:{ch['id']}")]]
+    if name:
+        rows.append([_btn(
+            _t(B, lang, "الرجوع للافتراضي", "Back to default"),
+            f"jb:botname_clear:{ch['id']}")])
+    rows.append(_back(B, lang, f"jb:protect:{ch['id']}"))
+    await B.render(update, context,
+                   (notice + "\n\n" if notice else "")
+                   + "\n\n".join(lines),
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+
 def rules_text(ch, lang="ar"):
     title = (ch or {}).get("title") or "القناة"
     custom = (ch or {}).get("rules_text") or ""
     if custom:
-        return custom
+        return signed_text(ch, custom)
     if lang == "en":
-        return (f"Rules of {title}\n\n"
+        text_en = (f"Rules of {title}\n\n"
                 "1. Respect everyone; no insults or harassment.\n"
                 "2. No spam, ads, or suspicious links.\n"
                 "3. Never share verification codes or passwords; "
                 "admins never ask for them.\n"
                 "4. Stay on the channel topic.\n"
                 "5. Repeated violations may lead to a ban.")
-    return (f"قوانين {title}\n\n"
+        return signed_text(ch, text_en)
+    text_ar = (f"قوانين {title}\n\n"
             "1. الاحترام للجميع، بدون إساءة أو مضايقة.\n"
             "2. ممنوع السبام والإعلانات والروابط المشبوهة.\n"
             "3. لا تشارك رمز التحقق أو كلمة المرور أبدًا، "
             "والمشرفون ما يطلبونها.\n"
             "4. خلك في موضوع القناة.\n"
             "5. تكرار المخالفة قد يؤدي للحظر.")
+    return signed_text(ch, text_ar)
 
 
 def security_text(lang="ar"):
@@ -1782,6 +1891,10 @@ async def show_protect(B, update, context, ch_id=None, notice=""):
               f"jb:protect_adv:{ch['id']}"),
          _btn(_t(B, lang, "أوامر المجموعة", "Group commands"),
               f"jb:gcmd:{ch['id']}")],
+        [_btn(_t(B, lang, "اسم البوت هنا: ", "Bot name here: ")
+              + (bot_display_name(ch)
+                 or _t(B, lang, "الافتراضي", "default")),
+              f"jb:botname:{ch['id']}")],
         [_btn(_t(B, lang, "أعضاء موثوقون", "Trusted members"),
               f"jb:trusted:{ch['id']}"),
          _btn(_t(B, lang, "سجل قرارات الصور",
@@ -1900,14 +2013,17 @@ async def show_list(B, update, context, ch_id, field, notice=""):
 def welcome_text(ch, name, lang="ar"):
     custom = (ch or {}).get("welcome_text") or ""
     if custom:
-        return custom.replace("{name}", name or "").replace(
-            "{channel}", (ch or {}).get("title") or "")
+        return signed_text(ch, custom.replace(
+            "{name}", name or "").replace(
+            "{channel}", (ch or {}).get("title") or ""))
     if lang == "en":
-        return (f"Welcome {name} to the discussion of "
-                f"{(ch or {}).get('title')}. Please read the "
-                "pinned rules and keep links clean.")
-    return (f"أهلًا بك {name} في نقاش {(ch or {}).get('title')}. "
-            "اقرأ القوانين المثبتة وخلك من الروابط المشبوهة.")
+        return signed_text(ch, f"Welcome {name} to the "
+                           f"discussion of {(ch or {}).get('title')}. "
+                           "Please read the pinned rules and "
+                           "keep links clean.")
+    return signed_text(
+        ch, f"أهلًا بك {name} في نقاش {(ch or {}).get('title')}. "
+        "اقرأ القوانين المثبتة وخلك من الروابط المشبوهة.")
 
 
 # ------------------------------------------------------- staff log UI
@@ -2531,6 +2647,59 @@ async def on_callback(B, update, context, data):
             await show_list(B, update, context, ch["id"], field)
         else:
             await show_hub(B, update, context)
+    elif head == "botname":
+        await show_bot_name(B, update, context, arg)
+    elif head == "botname_edit":
+        if not _bot_name_owner_ok(canonical_channel(B, arg), uid):
+            await show_hub(B, update, context)
+            return
+        context.user_data.update({"state": "jb_bot_name",
+                                  "jb_channel": arg})
+        await B.render(update, context, _t(
+            B, lang,
+            f"اكتب الاسم اللي يظهر أول رسائل البوت هنا، "
+            f"بحد {BOT_NAME_MAX} حرفًا، بلا روابط أو يوزرات "
+            "أو كلمات توحي بجهة رسمية. تظهر لك معاينة قبل "
+            "الحفظ، واسم البوت الأصلي في تلجرام ما يتغير.",
+            f"Write the name shown atop the bot's messages "
+            f"here, up to {BOT_NAME_MAX} characters, no links, "
+            "usernames or official-sounding words. You preview "
+            "before saving; the real Telegram name never "
+            "changes."),
+            reply_markup=InlineKeyboardMarkup(
+                [_back(B, lang, f"jb:botname:{arg}")]))
+    elif head == "botname_do":
+        ch = canonical_channel(B, arg)
+        pending = context.user_data.pop("jb_bot_name_pending", "")
+        name, err = clean_bot_display_name(pending)
+        if _bot_name_owner_ok(ch, uid) and name and not err:
+            ch["bot_display_name"] = name
+            B.store.put("channels", ch["id"], ch)
+            await log_staff_notify(
+                B, context.bot, ch, uid, "اسم البوت",
+                f"صار الاسم الظاهر: {name}")
+            await show_bot_name(B, update, context, arg, notice=_t(
+                B, lang, "حفظت الاسم.", "Name saved."))
+        else:
+            await show_bot_name(B, update, context, arg,
+                                notice=err or _t(
+                                    B, lang, "ما انحفظ الاسم.",
+                                    "Name was not saved."))
+    elif head == "botname_cancel":
+        context.user_data.pop("jb_bot_name_pending", None)
+        await show_bot_name(B, update, context, arg, notice=_t(
+            B, lang, "ألغيت التغيير.", "Change cancelled."))
+    elif head == "botname_clear":
+        ch = canonical_channel(B, arg)
+        if _bot_name_owner_ok(ch, uid):
+            ch.pop("bot_display_name", None)
+            B.store.put("channels", ch["id"], ch)
+            await log_staff_notify(
+                B, context.bot, ch, uid, "اسم البوت",
+                "رجع الاسم للافتراضي")
+        await show_bot_name(B, update, context, arg, notice=_t(
+            B, lang, "رجع الاسم للافتراضي.",
+            "Back to the default name."))
     elif head == "welcome_edit":
         if not _moderate_ok(B, canonical_channel(B, arg), uid):
             await show_hub(B, update, context)
@@ -2810,6 +2979,42 @@ async def on_state(B, update, context, state, text):
             ch["rules_text"] = text[:3500]
             B.store.put("channels", ch["id"], ch)
         await show_rules(B, update, context, ch_id)
+    elif state == "jb_bot_name":
+        ch_id = context.user_data.pop("jb_channel", "")
+        context.user_data.pop("state", None)
+        ch = canonical_channel(B, ch_id)
+        if not _bot_name_owner_ok(ch, uid):
+            await show_hub(B, update, context)
+            return
+        name, err = clean_bot_display_name(text)
+        if err:
+            await show_bot_name(B, update, context, ch_id,
+                                notice=err)
+            return
+        context.user_data["jb_bot_name_pending"] = name
+        preview_ch = dict(ch, bot_display_name=name)
+        rows = [[_btn(_t(B, lang, "اعتماد الاسم", "Use this name"),
+                      f"jb:botname_do:{ch_id}"),
+                 _btn(_t(B, lang, "إلغاء", "Cancel"),
+                      f"jb:botname_cancel:{ch_id}")]]
+        await B.render(update, context, _t(
+            B, lang,
+            "معاينة قبل الحفظ:\n\n"
+            + signed_text(preview_ch, welcome_text(
+                preview_ch, "عضو جديد", lang))
+            + "\n\n" + signed_text(
+                preview_ch, "حذفت رسالتك لمخالفة حماية النقاش.")
+            + "\n\nاسم البوت الأصلي في تلجرام ما يتغير.",
+            "Preview before saving:\n\n"
+            + signed_text(preview_ch, welcome_text(
+                preview_ch, "new member", lang))
+            + "\n\n" + signed_text(
+                preview_ch,
+                "Your message was deleted for breaking "
+                "discussion protection.")
+            + "\n\nThe bot's real Telegram name does not "
+              "change."),
+            reply_markup=InlineKeyboardMarkup(rows))
     elif state == "jb_welcome_text":
         ch_id = context.user_data.pop("jb_channel", "")
         context.user_data.pop("state", None)
@@ -3560,8 +3765,11 @@ async def on_group_message(B, update, context):
                               f"jb:verify_join:{ch['id']}:{member.id}")]]
                 await _send(
                     B, context.bot, chat_id,
-                    f"أهلًا {getattr(member, 'first_name', '')}، "
-                    "اضغط زر التحقق عشان تقدر تتكلم في المجموعة.",
+                    signed_text(
+                        ch, f"أهلًا "
+                        f"{getattr(member, 'first_name', '')}، "
+                        "اضغط زر التحقق عشان تقدر تتكلم في "
+                        "المجموعة."),
                     InlineKeyboardMarkup(rows))
     if new_members and ch.get("welcome_enabled"):
         names = [getattr(m, "first_name", "") or ""
@@ -3611,7 +3819,7 @@ async def on_group_message(B, update, context):
         await log_staff_notify(B, context.bot, ch, uid, "بلاغ نقاش",
                                f"بلاغ على رسالة {reply.message_id}")
         await _send(B, context.bot, chat_id,
-                    "وصل بلاغك لطاقم القناة.")
+                    signed_text(ch, "وصل بلاغك لطاقم القناة."))
         return True
     # Rate limit against flooding (per user, per group, minute).
     limit = int(ch.get("rate_limit_per_minute") or 0) \
@@ -3739,9 +3947,9 @@ async def on_group_message(B, update, context):
         limiter = getattr(B, "RATE_LIMITER", None)
         if limiter is None or limiter.allow(
                 f"suswarn:{chat_id}:{uid}", 1, window_seconds=600):
-            await _send(B, context.bot, chat_id,
-                        "تحذير: الرابط في الرسالة السابقة مشبوه، "
-                        "لا تفتحه ولا تدخل بياناتك فيه.")
+            await _send(B, context.bot, chat_id, signed_text(
+                ch, "تحذير: الرابط في الرسالة السابقة مشبوه، "
+                "لا تفتحه ولا تدخل بياناتك فيه."))
         log_protection(B, ch, uid, "warn_suspicious_link", reason)
         return True
     if delete:
@@ -3780,7 +3988,9 @@ async def on_group_message(B, update, context):
                         f"warn:{chat_id}:{uid}", 1,
                         window_seconds=600):
                     await _send(B, context.bot, chat_id,
-                                "حذفت رسالتك لمخالفة حماية النقاش.")
+                                signed_text(
+                                    ch, "حذفت رسالتك لمخالفة "
+                                    "حماية النقاش."))
             elif action == "restrict":
                 hours = penalty_config(ch)["restrict_hours"]
                 try:
@@ -3791,9 +4001,10 @@ async def on_group_message(B, update, context):
                         until_date=datetime.now(timezone.utc)
                         + timedelta(hours=hours))
                     await _send(
-                        B, context.bot, chat_id,
-                        "قيّدتك " + _duration_label("ar", hours)
-                        + " لتكرار المخالفة.")
+                        B, context.bot, chat_id, signed_text(
+                            ch, "قيّدتك "
+                            + _duration_label("ar", hours)
+                            + " لتكرار المخالفة."))
                 except TelegramError:
                     pass
             elif action == "ban":
@@ -3827,7 +4038,8 @@ async def on_group_message(B, update, context):
                 if limiter is None or limiter.allow(
                         f"autoreply:{chat_id}:{keyword}", 1):
                     await _send(B, context.bot, chat_id,
-                                rule.get("reply") or "")
+                                signed_text(
+                                    ch, rule.get("reply") or ""))
                 break
     return False
 
@@ -4572,7 +4784,8 @@ COPYABLE_SETTINGS = (
     "lock_links", "lock_forwards", "lock_media", "lock_comments",
     "moderation_links", "banned_words", "link_allow", "link_block",
     "forward_allow", "forward_block", "welcome_enabled",
-    "welcome_text", "raid_mode", "disguised_links",
+    "welcome_text", "bot_display_name", "raid_mode",
+    "disguised_links",
     "quarantine_mode", "image_ad_mode", "daily_summary",
     "trusted_members", "penalty_warn", "penalty_restrict",
     "penalty_ban", "penalty_restrict_after", "penalty_ban_after",
@@ -5294,7 +5507,8 @@ PROTECTION_FIELDS = (
     "penalty_ban", "penalty_restrict_after", "penalty_ban_after",
     "penalty_restrict_hours", "profile_watch", "new_account_watch",
     "rate_limit_per_minute", "auto_replies",
-    "periodic_welcome_days", "protection_on")
+    "periodic_welcome_days", "protection_on",
+    "bot_display_name")
 
 
 async def protection_backup(B, update, context):
