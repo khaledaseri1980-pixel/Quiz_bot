@@ -49,6 +49,7 @@ import stats_flex
 import jabal_actions
 import limit_overflow
 import batch_cycles
+import plan_freeze
 import media_caption
 import core
 from store import make_store
@@ -97,7 +98,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-template-capacity"
+BUILD_ID = "2027-01-01-plan-freeze"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -366,6 +367,7 @@ DEFAULT_USER_SETTINGS = {
     "owner_notify_referral": True,
     "auto_backup": True,
     "ad_currency": "",  # "" auto: SAR Arabic, USD English
+    "active_channel_ids": [],  # channels kept active when over capacity
 }
 
 # Exact Arabic UI button labels -> English. Dynamic labels are handled
@@ -582,6 +584,10 @@ def get_user_settings(user_id: int) -> dict:
         settings["default_recurrence"] = "none"
     if not isinstance(settings.get("default_template_id"), str):
         settings["default_template_id"] = ""
+    _active = settings.get("active_channel_ids")
+    settings["active_channel_ids"] = (
+        [x for x in _active if isinstance(x, str)][:50]
+        if isinstance(_active, list) else [])
     for _key, _default in DEFAULT_USER_SETTINGS.items():
         if isinstance(_default, bool) and \
                 not isinstance(settings.get(_key), bool):
@@ -1081,6 +1087,173 @@ def plan_limit(user_id: int, kind: str):
     if kind == "posts":
         return base + addons["posts_balance"]
     return base
+
+
+# ------------------------------------------------ plan freeze
+# Khaled 2027-01-01: «جمّد ما فوق السعة ولا تحذفه».  Channels and
+# scheduled posts above what the current plan includes freeze
+# (never delete) until renewal, a pack, or pending falling back
+# within capacity.  See plan_freeze.py for the pure logic.
+def own_channel_docs(uid: int) -> list[dict]:
+    return sorted(
+        (c for c in _tap_list("channels")
+         if c.get("added_by") == uid),
+        key=lambda c: (str(c.get("created_at") or ""),
+                       str(c.get("id") or "")))
+
+
+def active_channel_ids(uid: int) -> list[str]:
+    return plan_freeze.active_channel_ids(
+        own_channel_docs(uid), plan_limit(uid, "channels"),
+        get_user_settings(uid).get("active_channel_ids"))
+
+
+def channel_frozen(ch: dict | None) -> bool:
+    if not ch:
+        return False
+    owner = ch.get("added_by")
+    if not owner or is_unlimited(int(owner)):
+        return False
+    return ch.get("id") not in active_channel_ids(int(owner))
+
+
+def frozen_channel_id_set(all_channels=None) -> set:
+    docs = all_channels if all_channels is not None \
+        else _tap_list("channels")
+    owners = {int(c["added_by"]) for c in docs if c.get("added_by")}
+    active = {uid: set(active_channel_ids(uid)) for uid in owners}
+    return {c["id"] for c in docs
+            if c.get("added_by")
+            and not is_unlimited(int(c["added_by"]))
+            and c["id"] not in active[int(c["added_by"])]}
+
+
+def frozen_posts(posts=None) -> set:
+    docs = posts if posts is not None else _tap_list("posts")
+    creators = {p.get("created_by") for p in docs
+                if p.get("status") == "pending"}
+    capacity = {}
+    for creator in creators:
+        capacity[creator] = (None if not creator else
+                             plan_limit(int(creator), "posts"))
+    return plan_freeze.frozen_post_ids(
+        docs, capacity, frozen_channel_id_set())
+
+
+def freeze_summary(uid: int, frozen_ids=None) -> dict:
+    own = own_channel_docs(uid)
+    active = set(active_channel_ids(uid))
+    frozen_ch = [c for c in own if c["id"] not in active]
+    posts = [p for p in _tap_list("posts")
+             if p.get("created_by") == uid
+             and p.get("status") == "pending"]
+    if frozen_ids is None:
+        frozen_ids = frozen_posts()
+    return {"channels": own, "active": active,
+            "frozen_channels": frozen_ch,
+            "pending": len(posts),
+            "frozen_posts": sum(1 for p in posts
+                                 if p["id"] in frozen_ids)}
+
+
+async def show_freeze(update, context, notice: str = ""):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    info = freeze_summary(uid)
+    cap_ch = plan_limit(uid, "channels")
+    cap_posts = plan_limit(uid, "posts")
+    lines = [tr(lang, "القنوات الفعالة والمجمدة",
+                "Active and frozen channels"), ""]
+    if not info["frozen_channels"] and not info["frozen_posts"]:
+        lines.append(tr(
+            lang,
+            "كل قنواتك ومنشوراتك المجدولة ضمن ما تشمله خطتك، "
+            "ولا شيء مجمد.",
+            "All your channels and scheduled posts are within "
+            "what your plan includes; nothing is frozen."))
+    else:
+        lines.append(tr(
+            lang,
+            f"ما تشمله خطتك الحالية: {cap_ch} قناة و"
+            f"{cap_posts} منشور مجدول. ما فوق ذلك مجمد ولا "
+            "ينحذف: قنواته وإعداداته وطاقمه ومنشوراته محفوظة، "
+            "ويرجع يعمل إذا جددت أو اشتريت باقة أو نقص "
+            "المعلق عن سعتك.",
+            f"Your current plan includes {cap_ch} channel(s) and "
+            f"{cap_posts} scheduled post(s). Anything above that "
+            "is frozen, never deleted: channels, settings, staff "
+            "and posts are kept, and it works again when you "
+            "renew, buy a pack, or pending falls within "
+            "capacity."))
+        lines.append(tr(
+            lang,
+            f"المجمد الآن: {len(info['frozen_channels'])} قناة "
+            f"و{info['frozen_posts']} منشور.",
+            f"Frozen now: {len(info['frozen_channels'])} "
+            f"channel(s) and {info['frozen_posts']} post(s)."))
+    lines += ["", tr(
+        lang,
+        "اختر القنوات التي تبقى فعالة ضمن سعتك:",
+        "Choose which channels stay active within your "
+        "capacity:")]
+    rows = []
+    for ch in info["channels"]:
+        state = tr(lang, "فعالة", "Active") \
+            if ch["id"] in info["active"] else tr(
+                lang, "مجمدة", "Frozen")
+        rows.append([InlineKeyboardButton(
+            f"{core.strip_emojis(ch.get('title') or '') or 'قناة'}"
+            f" - {state}",
+            callback_data=f"freeze_ch:{ch['id']}")])
+    rows.append([InlineKeyboardButton(
+        tr(lang, "تجديد الاشتراك", "Renew subscription"),
+        callback_data="plans"),
+        InlineKeyboardButton(
+            tr(lang, "شراء باقة", "Buy a pack"),
+            callback_data="addons")])
+    rows.append([InlineKeyboardButton(
+        tr(lang, "الرجوع", "Back"), callback_data="home")])
+    await render(update, context,
+                 (notice + "\n\n" if notice else "")
+                 + "\n".join(lines),
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def toggle_active_channel(update, context, ch_id: str):
+    uid = update.effective_user.id
+    own = own_channel_docs(uid)
+    if ch_id not in {c["id"] for c in own}:
+        await show_freeze(update, context)
+        return
+    capacity = plan_limit(uid, "channels")
+    selected = [cid for cid in active_channel_ids(uid)]
+    if ch_id in selected:
+        if len(selected) <= 1 and capacity:
+            await show_freeze(update, context, notice=tr(
+                user_language(uid),
+                "اختر قناة بديلة أولًا حتى لا تبقى بلا قناة "
+                "فعالة.",
+                "Choose a replacement channel first so one stays "
+                "active."))
+            return
+        selected.remove(ch_id)
+    else:
+        if capacity is not None and len(selected) >= capacity:
+            if capacity == 1:
+                selected = [ch_id]
+            else:
+                await show_freeze(update, context, notice=tr(
+                    user_language(uid),
+                    "بلغت عدد القنوات الفعالة في خطتك. أوقف "
+                    "قناة أولًا أو جدّد أو اشترِ باقة قناة.",
+                    "Your active-channel capacity is full. "
+                    "Deactivate one first, renew, or buy a "
+                    "channel pack."))
+                return
+        else:
+            selected.append(ch_id)
+    update_user_setting(uid, "active_channel_ids", selected)
+    await show_freeze(update, context)
 
 
 def visible(doc: dict, user_id: int, field: str) -> bool:
@@ -1747,6 +1920,15 @@ async def show_plans(update: Update, context):
             "Add-on packs", callback_data="addons"),
             InlineKeyboardButton("My invite link",
                                  callback_data="invite:plans")])
+        _over = (plan_limit(uid, "channels") is not None
+                 and (channel_count(uid) > plan_limit(uid, "channels")
+                      or pending_count(uid) > plan_limit(uid, "posts")))
+        _fr = freeze_summary(uid) if _over else {
+            "frozen_channels": [], "frozen_posts": 0}
+        if _fr["frozen_channels"] or _fr["frozen_posts"]:
+            rows.append([InlineKeyboardButton(
+                "Active and frozen channels",
+                callback_data="freeze")])
         rows.append([InlineKeyboardButton("Back",
                                           callback_data="home")])
         await render(update, context, "\n".join(lines),
@@ -1829,6 +2011,14 @@ async def show_plans(update: Update, context):
         "الباقات الإضافية", callback_data="addons"),
         InlineKeyboardButton("رابط دعوتي",
                              callback_data="invite:plans")])
+    _over = (plan_limit(uid, "channels") is not None
+             and (channel_count(uid) > plan_limit(uid, "channels")
+                  or pending_count(uid) > plan_limit(uid, "posts")))
+    _fr = freeze_summary(uid) if _over else {
+        "frozen_channels": [], "frozen_posts": 0}
+    if _fr["frozen_channels"] or _fr["frozen_posts"]:
+        rows.append([InlineKeyboardButton(
+            "القنوات الفعالة والمجمدة", callback_data="freeze")])
     rows.append([InlineKeyboardButton("الرجوع",
                                       callback_data="home")])
     await render(update, context, "\n".join(lines),
@@ -7035,6 +7225,7 @@ def channel_picker(prefix: str, user_id: int,
         core.strip_emojis(ch.get("title") or "قناة") or "قناة",
         callback_data=f"{prefix}:{ch['id']}")]
         for ch in channels_for(user_id) if not ch.get("paused")
+        and not channel_frozen(ch)
         and jabal_actions.channel_can(
             bot_module(), ch, user_id, "schedule_post")]
     rows.append([InlineKeyboardButton("الرجوع", callback_data=back_target)])
@@ -7873,6 +8064,23 @@ async def advance_batch_cycles(app) -> int:
             store.delete("batch_cycles", doc["id"])
             continue
         ch = store.get("channels", doc.get("channel_id") or "")
+        if ch and channel_frozen(ch):
+            if int(doc.get("frozen_notified_for") or 0) != done:
+                doc["frozen_notified_for"] = done
+                store.put("batch_cycles", doc["id"], doc)
+                try:
+                    await app.bot.send_message(uid, tr(
+                        user_language(uid),
+                        "دورة دفعتك تنتظر لأن القناة مجمدة فوق "
+                        "ما تشمله خطتك. ما انحذف شيء، وتكمل "
+                        "إذا جددت أو اشتريت باقة قناة.",
+                        "Your batch cycle is waiting because the "
+                        "channel is frozen above your plan. "
+                        "Nothing was deleted; it resumes when you "
+                        "renew or buy a channel pack."))
+                except Exception:
+                    pass
+            continue
         if not ch or not jabal_actions.channel_can(
                 bot_module(), ch, uid, "schedule_post"):
             store.delete("batch_cycles", doc["id"])
@@ -8107,6 +8315,8 @@ async def promote_limit_queue(app) -> int:
                 ch = store.get("channels",
                                (payload.get("channel") or {}).get(
                                    "id", ""))
+                if ch and channel_frozen(ch):
+                    continue  # frozen, kept waiting, never deleted
                 if not ch or not jabal_actions.channel_can(
                         bot_module(), ch, uid, "schedule"):
                     # Channel gone or the user's rank was removed
@@ -11203,6 +11413,19 @@ async def ai_schedule_content(update, context, channel_id: str,
                     if c["id"] == channel_id), None)
     if not plan or channel is None:
         await show_ai(update, context)
+        return
+    if channel_frozen(channel):
+        await show_ai(update, context, notice=tr(
+            lang,
+            "هذه القناة مجمدة لأنها فوق ما تشمله خطتك "
+            "الحالية، فما جدولت فيها. بياناتها محفوظة ولا "
+            "تنحذف؛ جدّد أو اشترِ باقة قناة أو اخترها قناة "
+            "فعالة من شاشة القنوات الفعالة والمجمدة.",
+            "This channel is frozen because it is above what "
+            "your current plan includes, so nothing was "
+            "scheduled. Its data is kept, never deleted; renew, "
+            "buy a channel pack, or make it your active "
+            "channel."))
         return
     if plan["action"] in ("create_post", "shorten_post",
                           "welcome_post", "style_caption") \
@@ -14338,8 +14561,32 @@ def buttons_markup(post: dict) -> InlineKeyboardMarkup | None:
     return InlineKeyboardMarkup(rows) if rows else None
 
 
+_PUBLISHING = set()
+
+
 async def publish_post(app: Application, post: dict) -> bool:
+    pid = post.get("id")
+    if pid in _PUBLISHING:
+        return False  # renewal/manual race cannot double-post
+    _PUBLISHING.add(pid)
+    try:
+        return await _publish_post_inner(app, post)
+    finally:
+        _PUBLISHING.discard(pid)
+
+
+async def _publish_post_inner(app: Application, post: dict) -> bool:
+    fresh = store.get("posts", post.get("id", ""))
+    if not fresh or fresh.get("status") != "pending":
+        return False  # already handled; renewal race cannot double-post
+    post = fresh
     ch = store.get("channels", post.get("channel_doc", ""))
+    creator0 = post.get("created_by")
+    cap0 = plan_limit(int(creator0), "posts") if creator0 else None
+    if channel_frozen(ch) or (cap0 is not None
+                              and pending_count(int(creator0)) > cap0
+                              and post["id"] in frozen_posts()):
+        return False  # frozen above plan capacity; kept, not deleted
     if not ch:
         return False  # channel record gone: never publish blind
     if ch.get("paused") or ch.get("emergency_stopped"):
@@ -14498,7 +14745,40 @@ async def publish_post(app: Application, post: dict) -> bool:
 
 
 async def publish_due(app: Application):
-    for post in core.due_posts(await store.alist("posts")):
+    posts = await store.alist("posts")
+    frozen = frozen_posts(posts)
+    now = datetime.now(timezone.utc)
+    # Unfrozen posts whose moment passed while frozen shift as a
+    # queue, preserving spacing, never a mass burst.
+    revived = [p for p in posts if p.get("status") == "pending"
+               and p.get("frozen") and p["id"] not in frozen
+               and (core.parse_iso(p.get("scheduled_at") or "")
+                    or now) <= now]
+    by_creator = {}
+    for post in revived:
+        by_creator.setdefault(post.get("created_by"), []).append(post)
+    shifted = {}
+    for items in by_creator.values():
+        shifted.update(plan_freeze.shifted_times(items, now))
+    for post in posts:
+        if post.get("status") != "pending":
+            continue
+        is_frozen = post["id"] in frozen
+        changed = False
+        if is_frozen and not post.get("frozen"):
+            post["frozen"] = True
+            changed = True
+        elif not is_frozen and post.get("frozen"):
+            post.pop("frozen", None)
+            changed = True
+            if post["id"] in shifted:
+                post["scheduled_at"] = core.iso(shifted[post["id"]])
+                post["next_retry_at"] = None
+        if changed:
+            store.put("posts", post["id"], post)
+    for post in core.due_posts(posts):
+        if post["id"] in frozen:
+            continue
         creator = post.get("created_by")
         if creator and is_banned(int(creator)):
             continue  # stays pending; resumes if unbanned
@@ -14554,6 +14834,134 @@ async def alert_admins(app: Application, text: str):
             await app.bot.send_message(uid, text)
         except TelegramError:
             pass
+
+
+
+async def plan_expiry_alerts(app: Application):
+    """Expiry notice 3 days before and on the last day, once per
+    event, plus one freeze notice per freeze episode.  Explains
+    that what exceeds the plan freezes and is never deleted, and
+    that monthly smart requests return to the free capacity."""
+    marker = store.get("settings", "plan_alerts") or {
+        "id": "plan_alerts"}
+    sent = marker.get("sent", {})
+    changed = False
+    now = datetime.now(timezone.utc)
+    _frozen_ids = frozen_posts()
+    for sub in store.list("subscriptions"):
+        uid = sub.get("user_id")
+        plan = sub.get("plan")
+        if not uid or plan not in core.PLANS or plan == "free":
+            continue
+        uid = int(uid)
+        if is_unlimited(uid) or is_banned(uid):
+            continue
+        expiry = core.parse_iso(sub.get("expires_at") or "")
+        kind = plan_freeze.expiry_notice_kind(expiry, now)
+        if kind:
+            key = f"{uid}:{kind}:{sub.get('expires_at')}"
+            if key not in sent:
+                sent[key] = core.iso(now)
+                changed = True
+                lang = user_language(uid)
+                when = core.format_dt(
+                    expiry, user_timezone(uid), lang)
+                plan_name = core.PLANS[plan]["name"]
+                head = tr(
+                    lang,
+                    f"اشتراكك ({plan_name}) ينتهي {when}.",
+                    f"Your subscription ({plan_name}) ends "
+                    f"{when}.")
+                body = tr(
+                    lang,
+                    "إذا لم تجدد، يرجع حسابك إلى الخطة "
+                    "المجانية: ما فوق ما تشمله من قنوات "
+                    "ومنشورات مجدولة يتجمد ولا ينحذف، ويرجع "
+                    "يعمل إذا جددت أو اشتريت باقة. وطلباتك "
+                    "بالكلام ترجع إلى سعة المجانية، 10 طلبات "
+                    "بالشهر، وباقاتك الدائمة تبقى كما هي.",
+                    "If you do not renew, your account returns "
+                    "to the free plan: channels and scheduled "
+                    "posts above what it includes freeze and "
+                    "are never deleted, and work again when "
+                    "you renew or buy a pack. Smart requests "
+                    "return to the free capacity, 10 a month, "
+                    "and permanent packs stay yours.")
+                markup = InlineKeyboardMarkup([
+                    [InlineKeyboardButton(
+                        tr(lang, "تجديد الاشتراك",
+                           "Renew subscription"),
+                        callback_data="plans")],
+                    [InlineKeyboardButton(
+                        tr(lang, "القنوات الفعالة والمجمدة",
+                           "Active and frozen channels"),
+                        callback_data="freeze")],
+                    [InlineKeyboardButton(
+                        tr(lang, "الرجوع", "Back"),
+                        callback_data="home")]])
+                try:
+                    await send_pace(uid)
+                    await app.bot.send_message(
+                        uid, head + "\n\n" + body,
+                        reply_markup=markup)
+                except TelegramError:
+                    pass
+        # One freeze notice per episode.
+        info = freeze_summary(uid, _frozen_ids)
+        frozen_now = bool(info["frozen_channels"]
+                          or info["frozen_posts"])
+        fkey = f"{uid}:frozen"
+        if frozen_now and fkey not in sent:
+            sent[fkey] = core.iso(now)
+            changed = True
+            lang = user_language(uid)
+            text = tr(
+                lang,
+                "تجمّد ما فوق ما تشمله خطتك الحالية: "
+                f"{len(info['frozen_channels'])} قناة و"
+                f"{info['frozen_posts']} منشور مجدول. "
+                "لا شيء انحذف؛ القنوات وإعداداتها وطاقمها "
+                "ومنشوراتها محفوظة، ويرجع كل شيء يعمل إذا "
+                "جددت أو اشتريت باقة أو نقص المعلق عن سعتك. "
+                "وتقدر تختار أي قناة تبقى فعالة.",
+                "What exceeds your current plan is now frozen: "
+                f"{len(info['frozen_channels'])} channel(s) and "
+                f"{info['frozen_posts']} scheduled post(s). "
+                "Nothing was deleted; channels, settings, "
+                "staff and posts are kept, and everything "
+                "works again when you renew, buy a pack, or "
+                "pending falls within capacity. You can choose "
+                "which channel stays active.")
+            markup = InlineKeyboardMarkup([
+                [InlineKeyboardButton(
+                    tr(lang, "تجديد الاشتراك",
+                       "Renew subscription"),
+                    callback_data="plans"),
+                 InlineKeyboardButton(
+                     tr(lang, "شراء باقة", "Buy a pack"),
+                     callback_data="addons")],
+                [InlineKeyboardButton(
+                    tr(lang, "اختيار القناة الفعالة",
+                       "Choose active channel"),
+                    callback_data="freeze")],
+                [InlineKeyboardButton(
+                    tr(lang, "الرجوع", "Back"),
+                    callback_data="home")]])
+            try:
+                await send_pace(uid)
+                await app.bot.send_message(
+                    uid, text, reply_markup=markup)
+            except TelegramError:
+                pass
+        elif not frozen_now and fkey in sent:
+            sent.pop(fkey, None)
+            changed = True
+    if changed:
+        # Bound marker growth: keep the newest 5000 entries.
+        if len(sent) > 5000:
+            sent = dict(list(sent.items())[-5000:])
+        marker["sent"] = sent
+        store.put("settings", "plan_alerts", marker)
 
 
 async def low_stock_check(app: Application):
@@ -15885,6 +16293,11 @@ async def _on_callback_inner(update: Update,
                                      data.split(":", 1)[1])
     elif data == "plans":
         await show_plans(update, context)
+    elif data == "freeze":
+        await show_freeze(update, context)
+    elif data.startswith("freeze_ch:"):
+        await toggle_active_channel(
+            update, context, data.split(":", 1)[1])
     elif data == "addons":
         await show_addons(update, context)
     elif data.startswith("invite:"):
@@ -17403,6 +17816,7 @@ async def scheduler_loop(app: Application):
             await pre_publish_alerts(app)
             tick += 1
             if tick % 120 == 0:  # hourly checks
+                await plan_expiry_alerts(app)
                 await low_stock_check(app)
                 await pack5_actions.silence_check(
                     bot_module(), app)

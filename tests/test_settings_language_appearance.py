@@ -172,6 +172,7 @@ def test_dedup_setting_can_disable_duplicate_gate(tmp_path, monkeypatch):
     assert asyncio.run(bot.publish_post(FakeApp(), dict(post))) is False
     assert all(chat_id != -1001 for chat_id, _ in sent)
     sent.clear()
+    fresh.put("posts", post["id"], post)
     bot.update_user_setting(uid, "dedup_days", 0)
     assert asyncio.run(bot.publish_post(FakeApp(), dict(post))) is True
     assert sent and sent[0][0] == -1001

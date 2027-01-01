@@ -29,6 +29,7 @@ from telegram import (ChatPermissions, InlineKeyboardButton,
 from telegram.error import TelegramError
 
 import core
+import plan_freeze
 
 RANKS = ("manager", "supervisor", "editor", "vip", "viewer")
 
@@ -1212,7 +1213,8 @@ def moderation_verdict(B, ch, msg):
     username = ("@" + author.username
                 if author is not None
                 and getattr(author, "username", None) else "")
-    if author is not None and is_blacklisted(
+    if int(ch.get("_protection_rank", 1)) >= 1 \
+            and author is not None and is_blacklisted(
             B, ch.get("added_by"), getattr(author, "id", None),
             username, channel_doc=ch.get("id")):
         return True, "blacklist"
@@ -2657,6 +2659,16 @@ async def on_group_message(B, update, context):
             return True
     if ch is None:
         return False
+    # Enforcement follows the channel owner's CURRENT plan: a
+    # downgrade to free keeps only lock-links, banned words,
+    # welcome and reports running.  Advanced settings stay stored
+    # untouched and resume on renewal (Khaled 2027-01-01).
+    _owner = ch.get("added_by")
+    _rank = plan_rank(B, int(_owner)) if _owner else 0
+    _protected = [c for c in own_channels(B, _owner)
+                  if c.get("protection_on")]
+    _first = not _protected or _protected[0].get("id") == ch.get("id")
+    ch = plan_freeze.effective_protection(ch, _rank, _first)
     # Welcome new discussion members.
     new_members = getattr(msg, "new_chat_members", None) or []
     if new_members and (ch.get("profile_watch")
@@ -2758,8 +2770,10 @@ async def on_group_message(B, update, context):
                     "وصل بلاغك لطاقم القناة.")
         return True
     # Rate limit against flooding (per user, per group, minute).
-    limit = int(ch.get("rate_limit_per_minute") or 0)
-    if not limit and any(ch.get(k) for k in (
+    limit = int(ch.get("rate_limit_per_minute") or 0) \
+        if int(ch.get("_protection_rank", 1)) >= 1 else 0
+    if not limit and int(ch.get("_protection_rank", 1)) >= 1 \
+            and any(ch.get(k) for k in (
             "lock_links", "moderation_links", "banned_words",
             "welcome_enabled", "auto_replies")):
         limit = 20  # reasonable default once protection is on
@@ -2788,7 +2802,9 @@ async def on_group_message(B, update, context):
             return False
         ch["moderated_count"] = int(
             ch.get("moderated_count") or 0) + 1
-        B.store.put("channels", ch["id"], ch)
+        _stored = B.store.get("channels", ch["id"]) or dict(ch)
+        _stored["moderated_count"] = ch["moderated_count"]
+        B.store.put("channels", ch["id"], _stored)
         # Graduated penalties chosen by the owner: delete+warn,
         # then restrict, then ban (mode caps the maximum).
         mode = ch.get("penalty_mode") or "warn"

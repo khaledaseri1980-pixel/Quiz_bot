@@ -1,0 +1,156 @@
+"""Freeze what exceeds plan capacity; never delete it.
+
+Khaled 2027-01-01: «جمّد ما فوق السعة ولا تحذفه».  When a
+subscription ends or a plan is lowered, channels and scheduled
+posts above what the current plan includes stop publishing until
+the user renews, buys a pack, or pending posts fall back within
+capacity.  Data, settings, staff and templates are kept untouched.
+Pure logic only; bot.py owns storage and Telegram.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+# Protection features that keep running on the free plan.  Every
+# other protection setting is preserved but not enforced until the
+# channel owner is paid again (simulation fix, Khaled 2027-01-01).
+FREE_PROTECTION_FIELDS = (
+    "lock_links", "moderation_links", "banned_words",
+    "welcome_enabled")
+ADVANCED_PROTECTION_FIELDS = (
+    "ad_detection", "profile_watch", "new_account_watch",
+    "lock_media", "lock_comments", "lock_forwards",
+    "competitor_usernames", "forward_block", "forward_allow",
+    "forward_strict", "link_strict", "auto_replies",
+    "rate_limit_per_minute", "penalty_mode", "periodic_welcome")
+
+
+def _channel_key(ch):
+    return (str(ch.get("created_at") or ""), str(ch.get("id") or ""))
+
+
+def active_channel_ids(channels, capacity, selected=None):
+    """Ids of the owner's channels that stay active.
+
+    The user's own selection wins; remaining places fill with the
+    oldest channels.  capacity None means unlimited."""
+    own = sorted(channels or [], key=_channel_key)
+    if capacity is None:
+        return [c["id"] for c in own]
+    capacity = max(0, int(capacity))
+    own_ids = [c["id"] for c in own]
+    chosen = [cid for cid in (selected or []) if cid in own_ids]
+    for cid in own_ids:
+        if len(chosen) >= capacity:
+            break
+        if cid not in chosen:
+            chosen.append(cid)
+    return chosen[:capacity]
+
+
+def _post_key(post):
+    return (str(post.get("scheduled_at") or ""),
+            str(post.get("created_at") or ""),
+            str(post.get("id") or ""))
+
+
+def frozen_post_ids(posts, capacity_by_creator, frozen_channels):
+    """Pending posts that must not publish right now.
+
+    A post in a frozen channel is frozen.  Otherwise the nearest
+    posts up to the creator's capacity stay eligible and the rest
+    freeze, in scheduled order."""
+    frozen = set()
+    by_creator = {}
+    for post in posts or []:
+        if post.get("status") != "pending":
+            continue
+        if post.get("channel_doc") in (frozen_channels or set()):
+            frozen.add(post["id"])
+        else:
+            by_creator.setdefault(post.get("created_by"),
+                                  []).append(post)
+    for creator, items in by_creator.items():
+        capacity = (capacity_by_creator or {}).get(creator)
+        if capacity is None:
+            continue
+        items.sort(key=_post_key)
+        for post in items[max(0, int(capacity)):]:
+            frozen.add(post["id"])
+    return frozen
+
+
+def shifted_times(posts, now, min_gap_minutes=5):
+    """New times for unfrozen posts whose moment passed frozen.
+
+    The whole queue shifts by one delta so original spacing (a
+    post a day stays a post a day) survives, with a minimum gap so
+    nothing publishes in a mass burst."""
+    items = sorted(posts or [], key=_post_key)
+    if not items:
+        return {}
+    def parse(value):
+        try:
+            return datetime.fromisoformat(
+                str(value).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+    first = parse(items[0].get("scheduled_at"))
+    if first is None:
+        return {}
+    if first.tzinfo is None:
+        first = first.replace(tzinfo=timezone.utc)
+    delta = (now + timedelta(minutes=min_gap_minutes)) - first
+    if delta.total_seconds() <= 0:
+        delta = timedelta(0)
+    out = {}
+    previous = None
+    for post in items:
+        when = parse(post.get("scheduled_at"))
+        if when is None:
+            continue
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        new = when + delta
+        if previous is not None and new < previous + timedelta(
+                minutes=min_gap_minutes):
+            new = previous + timedelta(minutes=min_gap_minutes)
+        out[post["id"]] = new
+        previous = new
+    return out
+
+
+def expiry_notice_kind(expires_at, now):
+    """'pre3' three days before, 'expiry' on the last day (with a
+    one-day catch-up if the bot was down), else None."""
+    if expires_at is None:
+        return None
+    left = expires_at - now
+    if timedelta(days=2) < left <= timedelta(days=3):
+        return "pre3"
+    if timedelta(days=-1) <= left <= timedelta(days=1):
+        return "expiry"
+    return None
+
+
+def effective_protection(channel, owner_rank, first_protected=True):
+    """Channel copy with only the protection the owner's current
+    plan includes.  Stored settings are never modified."""
+    ch = dict(channel or {})
+    ch["_protection_rank"] = owner_rank
+    if owner_rank >= 1:
+        if owner_rank < 2:
+            # Profile / new-account watch are Professional+.
+            ch["profile_watch"] = False
+            ch["new_account_watch"] = False
+        return ch
+    for field in ADVANCED_PROTECTION_FIELDS:
+        ch[field] = False if field != "penalty_mode" else "warn"
+    if not first_protected:
+        # Free covers one discussion group; other groups keep
+        # welcome and reports only.
+        for field in FREE_PROTECTION_FIELDS:
+            if field != "welcome_enabled":
+                ch[field] = False
+        ch["banned_words"] = []
+    return ch
