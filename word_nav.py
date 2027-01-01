@@ -100,12 +100,14 @@ AMBIGUOUS = {
 
 # Leading directing verbs/phrases, Arabic dialect + fusha + English.
 _VERBS = (
-    "افتح لي", "افتح", "ودني على", "ودني ل", "ودني", "وجهني ل",
+    "افتح لي", "افتحلي", "افتح", "ودني على", "ودني ل", "ودني",
+    "وديني ل", "وديني", "روحني ل", "روحني", "وجهني ل",
     "وجهني", "روح ل", "روح", "اذهب إلى", "اذهب الى", "اذهب",
-    "ابغى", "أبغى", "ابغا", "اريد", "أريد", "عرض", "اعرض",
-    "ورني", "أرني", "هات", "جيب", "خذني ل", "خذني",
-    "open", "show me", "show", "go to", "take me to",
-    "i want", "please open",
+    "ابغى اشوف", "ابغى أشوف", "ابغى", "أبغى", "ابغا", "اريد",
+    "أريد", "عايز", "بدي", "بغيت", "عرض", "اعرض",
+    "ورني", "أرني", "هات", "جيب لي", "جيب", "خذني ل", "خذني",
+    "وين", "open", "show me", "show", "go to", "take me to",
+    "i want", "please open", "please", "plz", "pls",
 )
 
 _DIACRITICS = re.compile(r"[ً-ٰٟـ]")
@@ -166,6 +168,10 @@ def match(text: str):
                             "not", "no", "dont", "don"}:
         return None, []
     norm = _strip_verb(full)
+    if norm in _ALIAS_INDEX and norm not in _AMBIG_INDEX:
+        keys = _ALIAS_INDEX[norm]
+        if len(keys) == 1:
+            return next(iter(keys)), []
     # «إلى/لـ» left over after a verb: «ودني للمساعدة» -> «المساعدة»,
     # «روح إلى الحماية» -> «الحماية».
     if norm.startswith("لل") and len(norm) > 2:

@@ -148,11 +148,11 @@ _AR_NUMBERS = {
     "اربعين": 40, "خمسين": 50, "ستين": 60,
 }
 _UNIT_SECONDS = {
-    "ثانية": 1, "ثواني": 1, "ثوانٍ": 1, "ثوان": 1, "second": 1,
+    "ثانية": 1, "ثانيه": 1, "ثواني": 1, "ثوانٍ": 1, "ثوان": 1, "second": 1,
     "seconds": 1, "sec": 1, "secs": 1,
-    "دقيقة": 60, "دقائق": 60, "دقايق": 60, "minute": 60,
+    "دقيقة": 60, "دقيقه": 60, "دقائق": 60, "دقايق": 60, "minute": 60,
     "minutes": 60, "min": 60, "mins": 60,
-    "ساعة": 3600, "ساعات": 3600, "hour": 3600, "hours": 3600,
+    "ساعة": 3600, "ساعه": 3600, "ساعات": 3600, "hour": 3600, "hours": 3600,
     "يوم": 86400, "أيام": 86400, "ايام": 86400, "day": 86400,
     "days": 86400,
     "أسبوع": 604800, "اسبوع": 604800, "أسابيع": 604800,
@@ -390,7 +390,7 @@ def parse_recurrence(text: str) -> dict | None:
     # interval floored at 30s (adjusted flag so the confirmation
     # explains), repeats capped, and a sub-daily repeat with no
     # count is capped too instead of running forever.
-    count = None
+    count = 2 if re.search(r"مرتين\b", s) else None
     cm = re.search(
         r"(?:كرر\w*\s+)?(\d+|" + "|".join(
             sorted(_AR_NUMBERS, key=len, reverse=True))
@@ -537,7 +537,7 @@ def split_schedule_instruction(text: str) -> dict | None:
     if m.group("repeat"):
         rest = _norm_digits(m.group("rest") or "").strip().lower()
         if not re.fullmatch(
-                r"(?:(?:\d+|" + "|".join(
+                r"(?:مرتين\s+|(?:\d+|" + "|".join(
                     sorted(_AR_NUMBERS, key=len, reverse=True))
                 + r")\s*(?:مرات|مرة)\s+)?كل\s+.+"
                 r"|كل\s+.+\s+(?:\d+|" + "|".join(
@@ -1353,6 +1353,52 @@ def owner_dashboard(users, subscriptions, payments, channels, posts,
         "failed_logs": sum(1 for log in _dicts(logs)
                            if log.get("status") == "failed"),
     }
+
+
+def plan_category_stats(user_rows, payments, ai_usage,
+                        month: str) -> dict:
+    """Per-plan owner statistics (Khaled 2027-01-01: فرز لكل فئة
+    والكل). Each category: users, channels, pending scheduled,
+    published, smart requests this month, revenue stars.
+    Revenue is attributed by the payment's own plan when known,
+    else by the payer's current plan; manual grants excluded.
+    Malformed docs never crash or widen a category."""
+    cats = {key: {"users": 0, "channels": 0, "pending": 0,
+                  "published": 0, "ai_month": 0, "revenue": 0}
+            for key in PLANS}
+    plan_of = {}
+    for r in _dicts(user_rows):
+        uid = _doc_user_id({"id": r.get("id")})
+        if not uid or uid in plan_of:
+            continue
+        plan = str(r.get("plan") or "free").strip().lower()
+        if plan not in PLANS:
+            plan = "free"
+        plan_of[uid] = plan
+        c = cats[plan]
+        c["users"] += 1
+        c["channels"] += max(0, safe_int(r.get("channels_count")))
+        c["pending"] += max(0, safe_int(r.get("posts_pending")))
+        c["published"] += max(0, safe_int(r.get("posts_published")))
+    for d in _dicts(ai_usage):
+        if str(d.get("day") or "") != str(month):
+            continue
+        uid = safe_int(d.get("user_id"))
+        plan = plan_of.get(uid)
+        if plan:
+            cats[plan]["ai_month"] += max(
+                0, safe_int(d.get("credits") or d.get("count")))
+    for pay in _dicts(payments):
+        if safe_bool(pay.get("manual")):
+            continue
+        plan = str(pay.get("plan") or "").strip().lower()
+        if plan not in PLANS:
+            plan = plan_of.get(safe_int(pay.get("user_id")), "free")
+        cats[plan]["revenue"] += safe_int(pay.get("stars"))
+    total = {k: sum(c[k] for c in cats.values())
+             for k in ("users", "channels", "pending", "published",
+                       "ai_month", "revenue")}
+    return {"categories": cats, "all": total}
 
 
 def csv_safe_cell(value):

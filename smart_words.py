@@ -67,6 +67,8 @@ _NATURAL = [
     (("العصر", "عصرا"), (16, 0), None),
     (("بعد المغرب", "المغرب"), (19, 0), None),
     (("بعد العشاء", "العشاء"), (21, 0), None),
+    (("الليلة", "الليله", "بليل", "بالليل"), (21, 0), None),
+    (("tomorrow morning",), (9, 0), None),
     (("آخر الليل", "اخر الليل"), (23, 0), None),
     # weekday: Mon=0 .. Sun=6; Thursday=3, Sunday=6
     (("آخر الأسبوع", "اخر الاسبوع", "نهاية الأسبوع",
@@ -96,6 +98,8 @@ def natural_time(text: str, now: datetime | None = None,
         if idx < 0:
             return True
         before = low[max(0, idx - 24):idx]
+        if "بعد صلاة" in before or "بعد صلاه" in before:
+            return False
         after = low[idx + len(phrase):idx + len(phrase) + 12]
         if any(w in before for w in (" عن ", "صلاة", "صلاه", "موضوع")):
             return True
@@ -116,6 +120,20 @@ def natural_time(text: str, now: datetime | None = None,
                                "tomorrow")) else now
         when = day.replace(hour=hour, minute=minute, second=0,
                            microsecond=0)
+        # Explicit weekday («يوم الجمعة الصبح») names that day:
+        # today if still ahead, else next week -- never tomorrow.
+        _wd = {"الاثنين": 0, "الثلاثاء": 1, "الأربعاء": 2,
+               "الاربعاء": 2, "الخميس": 3, "الجمعة": 4,
+               "السبت": 5, "الأحد": 6, "الاحد": 6}
+        for _name, _num in _wd.items():
+            if f"يوم {_name}" in low:
+                delta = (_num - now.weekday()) % 7
+                when = (now + timedelta(days=delta)).replace(
+                    hour=hour, minute=minute, second=0,
+                    microsecond=0)
+                if when <= now:
+                    when += timedelta(days=7)
+                return when
         if when <= now:
             when += timedelta(days=1)
         return when
@@ -149,8 +167,8 @@ def resolve_references(text: str, memory: dict | None,
                                   f"قناة «{titles[index]}»")
     last_time = str(memory.get("last_time") or "").strip()
     if last_time and re.search(
-            r"نفس الوقت|نفس توقيت|زي أمس|زي امس|مثل أمس", out):
-        out = re.sub(r"نفس الوقت( حق أمس| حق امس)?|نفس توقيت|"
+            r"نفس الوقت|نفس وقت|نفس توقيت|زي أمس|زي امس|مثل أمس", out):
+        out = re.sub(r"نفس الوقت( حق أمس| حق امس)?|نفس وقت( أمس| امس)?|نفس توقيت|"
                      r"زي أمس|زي امس|مثل أمس",
                      f"الساعة {last_time}", out)
     last_channel = str(memory.get("last_channel") or "").strip()
@@ -222,12 +240,15 @@ def suggestions(plan: dict, lang: str = "ar") -> list[tuple[str, str]]:
 def is_undo_request(text: str) -> bool:
     cleaned = re.sub(r"[\s.!؟?،,؛:…]+$", "", (text or "").strip())
     return bool(re.fullmatch(
-        r"\s*(تراجع|ارجع|رجّع|رجع|undo|الغ آخر إجراء|ألغ آخر إجراء)\s*",
+        r"\s*(تراجع|ارجع|رجّع|رجع|undo|الغ آخر إجراء|ألغ آخر إجراء|"
+        r"الغي آخر اجراء|ألغي آخر إجراء|رجع اللي حذفته|"
+        r"استرجع اللي حذفته)\s*",
         cleaned, re.IGNORECASE))
 
 
 def archive_query(text: str):
-    m = re.search(r"(?:ابحث|دور|دوّر|فتش)\s+(?:في\s+)?الأرشيف\s+"
+    m = re.search(r"(?:ابحث|دور|دوّر|فتش)\s+(?:في\s+|ب)?"
+                  r"(?:الأرشيف|الارشيف|أرشيف|ارشيف)\s+"
                   r"(?:عن\s+)?(.+)", text or "")
     return m.group(1).strip()[:100] if m else None
 
@@ -236,7 +257,7 @@ def shortcut_learn(text: str):
     """«احفظ اختصار كهرب = كهربيديا» -> (alias, target) or None.
     Only an explicit save command teaches anything (consent)."""
     m = re.fullmatch(
-        r"\s*(?:احفظ|علّم|علم)\s+اختصار\s+(.{1,30}?)\s*=\s*(.{1,60})\s*",
+        r"\s*(?:احفظ|علّم|علم)\s+اختصار[:：]?\s+(.{1,30}?)\s*=\s*(.{1,60})\s*",
         text or "")
     if not m:
         return None
@@ -255,7 +276,10 @@ def apply_shortcuts(text: str, shortcuts: dict | None) -> str:
     return out
 
 
-_NUMBER_WORDS = {"واحدة": 1, "واحد": 1, "اثنتين": 2, "ثنتين": 2,
+_NUMBER_WORDS = {"واحدة": 1, "واحد": 1, "وحده": 1, "وحدة": 1,
+                 "تنتين": 2, "اثنين": 2, "اثنعش": 12, "تسعه": 9,
+                 "سبعه": 7, "اربعه": 4, "عشره": 10, "سته": 6,
+                 "خمسه": 5, "ثلاثه": 3, "اثنتين": 2, "ثنتين": 2,
                  "الثانية": 2, "ثمنية": 8, "ثمانيه": 8, "ثمنيه": 8,
                  "الحادية عشرة": 11, "اثنتي عشرة": 12,
                  "الثانية عشرة": 12,
@@ -269,6 +293,9 @@ _NUMBER_WORDS = {"واحدة": 1, "واحد": 1, "اثنتين": 2, "ثنتين"
 def numbers_in_words(text: str) -> str:
     """«الساعة ثمانية» -> «الساعة 8» (only after ساعة/الساعة)."""
     out = text or ""
+    out = re.sub(r"(الساعة|الساعه|ساعة|ساعه)\s*([٠-٩])",
+                 lambda m: m.group(1) + " " + str(
+                     "٠١٢٣٤٥٦٧٨٩".index(m.group(2))), out)
     for word, num in sorted(_NUMBER_WORDS.items(),
                             key=lambda kv: -len(kv[0])):
         out = re.sub(r"(الساعة|الساعه|ساعة|ساعه)\s+" + re.escape(word) +
@@ -278,8 +305,10 @@ def numbers_in_words(text: str) -> str:
 
 def is_negated_publish(text: str) -> bool:
     value = (text or "").strip()
-    if re.match(r"(لا|ما|مو|مش)\s+(تنشر|تجدول|تحذف|ترسل|تمسح)\b",
-                value):
+    value = re.sub(r"^(أبدًا|ابدا|أبدا)\s+", "", value)
+    if re.match(r"(لا|ما|مو|مش)\s+(تنشر|تجدول|تحذف|ترسل|تمسح|"
+                r"تكتب|تثبت|تعدل)(ون|ين|ه|ها|هم|ي)?"
+                r"(?=\s|$|[.!؟?،,])", value):
         return True
     # Egyptian negation: «ما تنشرش», «متحذفش», «اوعى تنشر».
     if re.match(r"(اوعى|إياك|اياك|حاسب)\s+\S+", value):
@@ -313,31 +342,60 @@ def descriptive_match(name: str, titles: list[str]):
 
 
 def relative_time(text: str, now=None, tz_name="Asia/Riyadh"):
-    """«بعد ساعتين/نص ساعة/ربع ساعة/3 ساعات» exact local time."""
+    """«بعد ساعتين/نص ساعة/ربع ساعة/3 ساعات/خمس دقايق/يومين» exact.
+
+    Dialect units (دقايق), number words (ثلاث ساعات), duals
+    (دقيقتين/يومين), singulars (دقيقة/يوم/أسبوع) and seconds all
+    resolve locally; «ساعة إلا ربع» is 45 minutes, not 60.
+    """
     low = (text or "").translate(
         str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
-    minutes = None
+    seconds = None
+    _words = {"واحد": 1, "واحدة": 1, "اثنين": 2, "اثنتين": 2,
+              "ثلاث": 3, "ثلاثة": 3, "أربع": 4, "اربعة": 4,
+              "أربعة": 4, "خمس": 5, "خمسة": 5, "ست": 6, "ستة": 6,
+              "سبع": 7, "سبعة": 7, "ثمان": 8, "ثماني": 8,
+              "ثمانية": 8, "تسع": 9, "تسعة": 9, "عشر": 10,
+              "عشرة": 10, "عشرين": 20, "ثلاثين": 30,
+              "أربعين": 40, "اربعين": 40, "خمسين": 50, "ستين": 60}
+    _units = {"ثانية": 1, "ثواني": 1, "ثوان": 1, "دقيقة": 60,
+              "دقائق": 60, "دقايق": 60, "ساعة": 3600,
+              "ساعات": 3600, "يوم": 86400, "أيام": 86400,
+              "ايام": 86400, "أسبوع": 604800, "اسبوع": 604800,
+              "أسابيع": 604800}
+    _duals = {"ثانيتين": 2, "دقيقتين": 120, "ساعتين": 7200,
+              "يومين": 172800, "أسبوعين": 1209600,
+              "اسبوعين": 1209600}
     if re.search(r"بعد\s+ساعتين\s+ونص", low):
-        minutes = 150
+        seconds = 150 * 60
     elif re.search(r"بعد\s+ساعة\s+ونص", low):
-        minutes = 90
+        seconds = 90 * 60
     elif re.search(r"بعد\s+ساعة\s+وربع", low):
-        minutes = 75
+        seconds = 75 * 60
+    elif re.search(r"بعد\s+ساعة\s+إلا\s+ربع", low):
+        seconds = 45 * 60
     elif "ربع ساعة" in low:
-        minutes = 15
+        seconds = 15 * 60
     elif "نص ساعة" in low or "نصف ساعة" in low:
-        minutes = 30
+        seconds = 30 * 60
     else:
-        m = re.search(r"بعد\s+(\d+)\s*(ساعة|ساعات|دقيقة|دقائق)", low)
+        m = re.search(
+            r"بعد\s+(\d+|" + "|".join(
+                sorted(_words, key=len, reverse=True)) + r")?\s*("
+            + "|".join(sorted(_units, key=len, reverse=True))
+            + r")(?![\w])", low)
         if m:
-            minutes = int(m.group(1)) * (60 if "ساع" in m.group(2)
-                                          else 1)
-        elif "بعد ساعتين" in low:
-            minutes = 120
-        elif "بعد ساعة" in low:
-            minutes = 60
-    if not minutes or minutes > 60 * 24 * 30:
+            raw = m.group(1)
+            count = 1 if raw is None else (
+                int(raw) if raw.isdigit() else _words[raw])
+            seconds = count * _units[m.group(2)]
+        else:
+            for dual, secs in _duals.items():
+                if f"بعد {dual}" in low:
+                    seconds = secs
+                    break
+    if not seconds or seconds > 60 * 60 * 24 * 30:
         return None
     tz = ZoneInfo(tz_name)
     now = (now or datetime.now(tz)).astimezone(tz)
-    return now + timedelta(minutes=minutes)
+    return now + timedelta(seconds=seconds)
