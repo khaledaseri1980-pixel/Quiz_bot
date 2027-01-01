@@ -101,7 +101,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-smart-request-limits"
+BUILD_ID = "2027-01-01-scheduling-automation-meaning"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -3392,6 +3392,10 @@ async def show_welcome(update, context):
         "أهلًا بك في بوت أتمتة القنوات\n\n"
         "جهّز منشوراتك مرة وحدة، والبوت ينشرها في قناتك "
         "في الوقت اللي تختاره.\n\n"
+        "الجدولة: تجهّز المنشور الآن، ويُنشر في الوقت الذي "
+        "تختاره دون حضورك. والأتمتة: أعمال متكررة تتم وحدها "
+        "بقواعد تضعها مرة واحدة، مثل صورة كل يوم أو حذف "
+        "الروابط المخالفة.\n\n"
         "كيف تبدأ؟\n\n"
         "1. أضف البوت أدمن في قناتك بصلاحية نشر.\n\n"
         "2. ارفع نصًا أو صورة أو مقطعًا.\n\n"
@@ -3405,6 +3409,10 @@ async def show_welcome(update, context):
         "Welcome to the Channel Automation Bot\n\n"
         "Prepare your posts once, and the bot publishes them to "
         "your channel at the time you choose.\n\n"
+        "Scheduling: prepare a post now and it is published at "
+        "the time you choose, without you being there. Automation: "
+        "repeated work happens by itself under rules you set once, "
+        "such as one photo a day or removing violating links.\n\n"
         "How to start\n\n"
         "1. Add the bot as a channel admin with posting permission.\n\n"
         "2. Upload text, a photo, or a video.\n\n"
@@ -6988,6 +6996,13 @@ def help_menu(lang: str = "ar",
 
 
 GUIDE_TOPICS = [
+    ("معنى الجدولة والأتمتة",
+     "الجدولة: تجهّز المنشور الآن وتختار وقت نشره، فينشره "
+     "البوت في ذلك الوقت دون حضورك. مثال: تجهّز منشور الغد "
+     "اليوم، فيظهر غدًا 8 مساءً.\n"
+     "الأتمتة: تجعل الأعمال المتكررة تتم وحدها وفق قواعد "
+     "تضعها مرة واحدة. مثال: دفعة صور تُنشر صورة كل يوم، "
+     "وحماية تحذف الروابط المخالفة تلقائيًا."),
     ("جدولة منشور", "جدولة منشور: القنوات ثم جدولة منشور، "
      "اختر القناة والوقت والمحتوى، أو اكتب طلبك مباشرة."),
     ("حماية النقاش", "حماية النقاش: /protection ثم حماية مجموعة "
@@ -7782,6 +7797,11 @@ async def show_feature_category(update: Update, context, key: str):
 
 HELP_GUIDE_TEXT = (
     "شرح الاستخدام\n"
+    "الجدولة: تجهّز المنشور الآن وتختار وقت نشره، فينشره "
+    "البوت في ذلك الوقت دون حضورك، مثل منشور تجهّزه اليوم "
+    "ليظهر غدًا 8 مساءً.\n"
+    "الأتمتة: أعمال متكررة تتم وحدها بقواعد تضعها مرة "
+    "واحدة، مثل صورة كل يوم أو حذف الروابط المخالفة.\n"
     "1. افتح البوت واضغط /start.\n"
     "2. أضف البوت أدمن في قناتك بصلاحية نشر.\n"
     "3. من القنوات أضف معرف قناتك، مثل @channel.\n"
@@ -7797,6 +7817,10 @@ HELP_GUIDE_TEXT = (
     "8 بالليل واكتب وصف مناسب. وكل المزايا مرتبة في /features.")
 HELP_GUIDE_TEXT_EN = (
     "How to use\n"
+    "Scheduling: prepare a post now, choose its time, and the "
+    "bot publishes it then without you, e.g. prepared today for "
+    "tomorrow 8 PM. Automation: repeated work done by itself "
+    "under rules set once, e.g. one photo a day.\n"
     "1. Open the bot and tap /start.\n"
     "2. Add the bot as a channel admin with posting permission.\n"
     "3. In Channels, add your channel username, such as @channel.\n"

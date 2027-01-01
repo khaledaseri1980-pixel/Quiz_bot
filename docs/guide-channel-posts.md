@@ -1038,3 +1038,22 @@ English:
 
 English:
 4. Audience contests and giveaways. A contest with your terms and duration and a documented random draw from commenters or share-button participants, with a fingerprint of the participant list, its count and the draw method, and the winner announced after your confirmation. The channel owner delivers the prize; the bot does not pay automatically. Example: "Run a contest for my followers", then "Pick the contest winner".
+
+---
+
+## منشور 57 — ما معنى الجدولة والأتمتة؟
+
+ما معنى الجدولة والأتمتة؟
+
+الجدولة: تجهّز المنشور الآن وتختار وقت نشره، فينشره البوت في ذلك الوقت دون حضورك.
+
+مثال: تجهّز منشور الغد اليوم، فيظهر في قناتك غدًا 8 مساءً وأنت مشغول أو نائم.
+
+الأتمتة: تجعل الأعمال المتكررة تتم وحدها وفق قواعد تضعها مرة واحدة، بدل أن تكررها بنفسك كل مرة.
+
+مثال: ترفع دفعة صور مرة واحدة فتُنشر صورة كل يوم، وتفعّل حماية النقاش فتحذف الروابط المخالفة تلقائيًا.
+
+الفرق باختصار: الجدولة تختار متى يُنشر المنشور، والأتمتة تجعل العمل المتكرر يتم وحده.
+
+English:
+What do scheduling and automation mean? Scheduling: prepare a post now and choose its publish time; the bot publishes it then without you, e.g. prepared today for tomorrow 8 PM. Automation: repeated work happens by itself under rules you set once, e.g. a photo batch published one a day, or discussion protection removing violating links automatically. In short: scheduling chooses when a post is published; automation makes repeated work happen by itself.
