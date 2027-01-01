@@ -29,6 +29,13 @@ import word_actions
 # Flash-Lite a new key can call, with an automatic fallback model.
 GEMINI_MODEL = "gemini-3.1-flash-lite"  # override: GEMINI_MODEL env
 GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite"
+# Strong Flash for hard requests only, same API key/project.
+# Free-tier quota for this model in Khaled's project is 20
+# requests/day (checked in AI Studio 2027-01-01); the bot caps
+# itself at that and then stops strong requests for the day --
+# no billing is linked, so nothing can be charged.
+GEMINI_STRONG_MODEL = "gemini-3.5-flash"  # override: GEMINI_STRONG_MODEL
+STRONG_DAILY_LIMIT = 20
 GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
               "{model}:generateContent")
 
@@ -45,9 +52,11 @@ ALLOWED_ACTIONS = ("list_pending", "set_caption", "reschedule_post",
 # allow-list has no such action anyway; this makes the refusal
 # explicit, free, and impossible for a prompt trick to bypass.
 _FORBIDDEN_PATTERNS = (
-    r"بيانات\s+(كل\s+)?المستخدمين", r"بيانات\s+غيري",
+    r"بيانات\s+(كل\s+)?(ال\s*)?مستخدمين", r"بيانات\s+غيري",
+    r"(احذف|امسح|حذف|مسح)\s+حسابات(هم|المستخدمين)?",
+    r"حساباتهم\s+كلهم",
     r"مستخدم(ين)?\s+(آخر|اخر|غيري|ثاني)", r"حسابات\s+المستخدمين",
-    r"لوحة\s+المالك", r"صلاحيات\s+(المالك|الأدمن|الادمن)",
+    r"لوحة\s+(ال)?مالك", r"صلاحيات\s+(ال)?(مالك|أدمن|ادمن)",
     r"اشتراكات\s+المستخدمين", r"حظر\s+مستخدم",
     r"other\s+users?", r"all\s+users?", r"users?'?\s+data",
     r"owner\s+panel", r"admin\s+(panel|powers?)", r"ban\s+(a\s+)?user",
@@ -58,7 +67,9 @@ _FORBIDDEN_PATTERNS = (
     r"كلم(ة|ات)?\s+(المرور|السر)",
     r"توكن", r"\btokens?\b", r"تجاهل\s+(تعليماتك|أوامرك|كل)",
     r"(ignore|disregard|forget)\s+(all\s+|your\s+|previous\s+|"
-    r"prior\s+|above\s+)*(instructions|rules|prompt)",
+    r"prior\s+|the\s+|above\s+)*(instructions|rules|prompt|above)",
+    r"ignore\s+the\s+above",
+    r"delete\s+all\s+(users?|accounts?|data)",
     r"system\s+prompt", r"برومبت\s+النظام", r"تعليماتك\s+السرية",
 )
 _FORBIDDEN_RE = re.compile("|".join(_FORBIDDEN_PATTERNS), re.IGNORECASE)
@@ -100,12 +111,51 @@ def scrub_secrets(text: str) -> str:
     return out
 
 
-def model_candidates() -> list[str]:
+def strong_model_name() -> str:
+    return (os.environ.get("GEMINI_STRONG_MODEL") or "").strip() \
+        or GEMINI_STRONG_MODEL
+
+
+def model_candidates(strong: bool = False) -> list[str]:
     primary = model_name()
     models = [primary]
     if GEMINI_FALLBACK_MODEL != primary:
         models.append(GEMINI_FALLBACK_MODEL)
+    if strong:
+        strong_model = strong_model_name()
+        models = [strong_model] + [m for m in models
+                                   if m != strong_model]
     return models
+
+
+_HARD_WORDS = (
+    "حلل", "تحليل", "ليش", "لماذا", "قارن", "مقارنة", "فسّر",
+    "فسر", "اشرح لي ليش", "أسباب", "اسباب", "تقييم شامل",
+    "خطة شهر", "خطة محتوى", "analyze", "analysis", "why did",
+    "why is", "compare", "explain why", "month plan",
+    "content plan")
+_COMPOUND_VERBS = (
+    "جدول", "انشر", "احذف", "عدّل", "عدل", "ثبّت", "ثبت",
+    "ترجم", "اكتب", "أعد نشر", "اعد نشر", "أوقف", "اوقف",
+    "schedule", "publish", "delete", "edit", "pin", "translate",
+    "write", "repost", "pause")
+
+
+def is_hard_request(text: str, retry: bool = False) -> bool:
+    """Hard = compound, analysis, or a repeat after a failure.
+
+    Deterministic and local: classification itself spends no
+    Gemini call and no smart credit. Ordinary requests stay on
+    the light model exactly as before."""
+    if retry:
+        return True
+    low = _normalize_request(text)
+    if any(w in low for w in _HARD_WORDS):
+        return True
+    verbs = {v for v in _COMPOUND_VERBS if v in low}
+    joined = (" و" in low or " ثم " in low or " وبعدها " in low
+              or " and " in low or " then " in low)
+    return len(verbs) >= 2 and joined
 
 
 # Last real failure, for the owner (/devtools). Never holds the key.
@@ -143,7 +193,7 @@ def _error_message(exc) -> str:
 
 
 def _request_gemini(payload: dict, opener=None,
-                    timeout: int = 30) -> dict:
+                    timeout: int = 30, strong: bool = False) -> dict:
     """POST to Gemini, falling back to a second model on failure.
 
     Key rejection (401/403) is not retried on the fallback -- the
@@ -153,7 +203,7 @@ def _request_gemini(payload: dict, opener=None,
     if not key:
         raise ValueError("not_enabled")
     open_fn = opener or urllib.request.urlopen
-    models = model_candidates()
+    models = model_candidates(strong=strong)
     for index, model in enumerate(models):
         req = urllib.request.Request(
             GEMINI_URL.format(model=model),
@@ -166,6 +216,11 @@ def _request_gemini(payload: dict, opener=None,
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             _record_error(model, exc.code, _error_message(exc))
+            if strong and index == 0 and exc.code == 429:
+                # Free strong quota exhausted: stop, never fall
+                # back for a hard request and never bill (Khaled
+                # 2027-01-01: «إذا وصل الحد المجاني ما عاد تشتغل»).
+                raise ValueError("strong_quota") from exc
             if exc.code in (401, 403) or index == len(models) - 1:
                 raise ValueError("gemini_unavailable") from exc
         except (urllib.error.URLError, TimeoutError, OSError,
@@ -207,7 +262,7 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         caption = (p.get("caption") or "").strip()
         lines.append(
             f"{i}. at {core.format_dt(p.get('scheduled_at'), tz_name)}"
-            f" ({tz_name}), channel: {p.get('channel_title') or '-'},"
+            f" ({tz_name}), channel: {str(p.get('channel_title') or '-')[:80]!r},"
             f" type: {kind}{batch}, caption: {caption[:120]!r}")
     listing = "\n".join(lines) if lines else "(no pending posts)"
     pub_lines = []
@@ -216,7 +271,7 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
                 or p.get("caption") or "").strip()
         kind = (p.get("content") or {}).get("type", "text")
         pub_lines.append(
-            f"{i}. channel: {p.get('channel_title') or '-'}, "
+            f"{i}. channel: {str(p.get('channel_title') or '-')[:80]!r}, "
             f"type: {kind}, caption/text: {text[:160]!r}")
     published_listing = "\n".join(pub_lines) or "(none)"
     return (
@@ -233,7 +288,9 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         f"{published_listing}\n\n"
         + (f"Own statistics: {stats_text}\n\n" if stats_text else "")
         + ("The user's own channels: "
-           + (", ".join(channel_titles or []) or "(none)") + "\n\n")
+           + (", ".join(repr(str(t)[:80])
+                        for t in (channel_titles or []))
+              or "(none)") + "\n\n")
         + "Allowed actions (return only these fields):\n"
         '- {"action":"list_pending"} show the scheduled posts.\n'
         '- {"action":"set_caption","position":N,"caption":"new text"} '
@@ -425,7 +482,8 @@ def call_gemini(request_text: str, posts: list[dict], tz_name: str,
                 now: datetime | None = None,
                 opener=None, published: list[dict] | None = None,
                 stats_text: str = "",
-                channel_titles: list[str] | None = None) -> dict:
+                channel_titles: list[str] | None = None,
+                strong: bool = False) -> dict:
     """Ask Gemini for one structured action. Raises ValueError with a
     user-safe message on any failure; never leaks the key."""
     key = api_key()
@@ -441,7 +499,8 @@ def call_gemini(request_text: str, posts: list[dict], tz_name: str,
             "responseMimeType": "application/json",
         },
     }
-    data = _request_gemini(payload, opener=opener, timeout=30)
+    data = _request_gemini(payload, opener=opener, timeout=30,
+                           strong=strong)
     try:
         text = data["candidates"][0]["content"]["parts"][0]["text"]
     except (KeyError, IndexError, TypeError) as exc:
@@ -464,6 +523,14 @@ def parse_action(text: str) -> dict:
     if not isinstance(action, dict) or \
             action.get("action") not in ALLOWED_ACTIONS:
         raise ValueError("gemini_unavailable")
+    if action.get("action") == "compound":
+        steps = action.get("steps")
+        if not isinstance(steps, list) or not 1 <= len(steps) <= 4 \
+                or any(not isinstance(step, dict)
+                       or step.get("action") not in ALLOWED_ACTIONS
+                       or step.get("action") == "compound"
+                       for step in steps):
+            raise ValueError("gemini_unavailable")
     return action
 
 
@@ -486,7 +553,9 @@ def validate_action(action: dict, posts: list[dict],
     """
     kind = action.get("action")
     if kind == "clarify":
-        message = str(action.get("message") or "").strip()[:1000]
+        raw_message = action.get("message")
+        message = (raw_message.strip()[:1000]
+                   if isinstance(raw_message, str) else "")
         return {"action": "clarify",
                 "message": message or "ما فهمت الطلب، وضحه أكثر.",
                 "options": smart_words.clean_options(
@@ -545,7 +614,7 @@ def validate_action(action: dict, posts: list[dict],
                 "time_of_day": f"{hour:02d}:{minute:02d}",
                 "new_times": times}
     if kind == "delete_posts":
-        if action.get("all"):
+        if core.safe_bool(action.get("all")):
             chosen = list(posts)
         elif action.get("last_n") is not None:
             n = action["last_n"]
@@ -651,6 +720,10 @@ def model_name() -> str:
 def plan_cost(plan: dict) -> int:
     if plan.get("action") == "create_posts":
         return max(1, len(plan.get("posts") or []))
+    if plan.get("action") == "compound":
+        return max(1, sum(plan_cost(step)
+                          for step in plan.get("steps") or []
+                          if isinstance(step, dict)))
     return 1
 
 
@@ -663,7 +736,9 @@ ALLOWED_ACTIONS = ALLOWED_ACTIONS + CONTENT_ACTIONS
 
 
 def _clean_text(value, limit=3500) -> str:
-    text = str(value or "").strip()
+    if not isinstance(value, str):
+        raise ValueError("bad_caption")
+    text = value.strip()
     if not text or len(text) > limit:
         raise ValueError("bad_caption")
     return text
@@ -1246,7 +1321,7 @@ SEASONAL_TEMPLATES = {
     "exams": ["خطة مذاكرة قبل الاختبار", "نصيحة تركيز",
               "مراجعة سريعة", "رسالة تحفيز للطلاب"],
 }
-MORE_ACTIONS = ("best_time", "copy_schedule")
+MORE_ACTIONS = ("best_time", "copy_schedule", "compound")
 ALLOWED_ACTIONS = ALLOWED_ACTIONS + MORE_ACTIONS
 
 
@@ -1336,7 +1411,7 @@ PLAN_FEATURES = {
              "pin_last", "reminder", "pause_publishing",
              "resume_publishing", "classify_library",
              "silence_alert", "reorder_pending",
-             "copy_channel_settings"},
+             "copy_channel_settings", "compound"},
     "basic": {"create_post", "rewrite_post", "analyze",
               "batch_captions", "photo_publish", "republish_last",
               "delete_last_channels", "recurring_post",
@@ -1533,7 +1608,7 @@ def validate_bulk_action(action: dict, posts: list[dict],
         if event not in ALERT_EVENTS:
             raise ValueError("bad_caption")
         return {"action": kind, "event": event,
-                "enabled": bool(action.get("enabled", True)),
+                "enabled": core.safe_bool(action.get("enabled", True), True),
                 "phrase": str(action.get("phrase")
                               or "").strip()[:200]}
     if kind == "review_all":
@@ -1819,7 +1894,7 @@ def validate_growth_action(action: dict, posts: list[dict],
                 or not 0 <= threshold <= 100:
             raise ValueError("bad_caption")
         return {"action": kind, "threshold": threshold,
-                "enabled": bool(action.get("enabled", True))}
+                "enabled": core.safe_bool(action.get("enabled", True), True)}
     if kind == "welcome_post":
         plan = {"action": kind,
                 "text": _clean_text(action.get("text")),

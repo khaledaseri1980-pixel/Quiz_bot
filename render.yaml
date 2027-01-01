@@ -26,6 +26,10 @@ services:
         sync: false
       - key: GEMINI_MODEL
         sync: false
+      # Optional override for complex-request processing;
+      # same GEMINI_API_KEY, free daily cap enforced in code.
+      - key: GEMINI_STRONG_MODEL
+        sync: false
       - key: AUTOMATION_CONTACT_USERNAME
         sync: false
       - key: AUTOMATION_ADS_USERNAME
