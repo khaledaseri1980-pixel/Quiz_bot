@@ -12,6 +12,9 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 FEE_PERCENT = 10
+WITHDRAW_MIN_STARS = 1000
+WITHDRAW_HOLD_DAYS = 21
+STAR_WITHDRAW_USD = 0.013
 BANNED_PATTERNS = [
     r"ربح\s*مضمون|guaranteed\s*(profit|returns?)|double\s*your\s*(money|crypto|stars)",
     r"استثمار\s*مضمون|عائد\s*(يومي\s*)?مضمون|عائد\s*ثابت",
@@ -23,6 +26,57 @@ BANNED_PATTERNS = [
     r"bit\s*\.\s*ly|tinyurl|cutt\s*\.\s*ly|t\s*\.\s*co/|shorturl",
     r"قرض\s*فوري|بطاقه\s*ائتمان\s*مجانيه",
 ]
+
+
+def _safe_amount(value, default=1000):
+    try:
+        amount = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return amount if 10 <= amount <= 100000 else default
+
+
+def payout_notice(amount=None, share=None, lang="ar"):
+    """Explicit payout disclosure for the channel owner.
+
+    Only sanitised numbers are interpolated; no user text enters the
+    notice, so a crafted amount cannot inject wording or links.
+    """
+    if share is None:
+        amount = _safe_amount(amount)
+        share = split_amount(amount)["owner_share"]
+    else:
+        try:
+            share = int(share)
+        except (TypeError, ValueError, OverflowError):
+            share = 900
+        share = share if 0 < share <= 100000 else 900
+        amount = _safe_amount(amount, default=1000)
+    usd = share * STAR_WITHDRAW_USD
+    if lang == "en":
+        return (
+            "Explicit payout notice: your 90% share is an in-bot "
+            "balance, not Stars in your account. Withdrawal is in "
+            "TON via Fragment only after your balance reaches "
+            f"{WITHDRAW_MIN_STARS} Stars and Telegram's "
+            f"{WITHDRAW_HOLD_DAYS}-day hold; a Star is worth "
+            f"${STAR_WITHDRAW_USD:.3f} at withdrawal, less than its "
+            "purchase price, and TON network fees are deducted, so "
+            "you actually receive less than the Star count. "
+            f"Example: a {amount}-Star ad gives you {share} Stars "
+            f"in-bot, worth about ${usd:.2f} at withdrawal before "
+            "network fees.")
+    return (
+        "تنبيه صريح عن الاستلام: حصتك 90% رصيد داخل البوت، "
+        "وليست نجومًا في حسابك. السحب يكون بعملة TON عبر "
+        f"Fragment بعد بلوغ رصيدك {WITHDRAW_MIN_STARS} نجمة "
+        f"وانقضاء حجز تلجرام {WITHDRAW_HOLD_DAYS} يومًا، وقيمة "
+        f"النجمة عند السحب {STAR_WITHDRAW_USD:.3f} دولار، وهي "
+        "أقل من سعر شرائها، وتُخصم رسوم شبكة TON عند "
+        "التحويل، فما تستلمه فعليًا أقل من عدد النجوم. "
+        f"مثال: إعلان بمبلغ {amount} نجمة حصتك منه {share} "
+        f"نجمة داخل البوت، قيمتها عند السحب نحو {usd:.2f} "
+        "دولار قبل رسوم الشبكة.")
 
 
 def _normalize(text):

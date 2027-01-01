@@ -101,7 +101,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-everything-by-words"
+BUILD_ID = "2027-01-01-payout-notice"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -2716,7 +2716,9 @@ async def on_successful_payment(update: Update, context):
                      "والتحقق من بقائه ظاهرًا."),
                     (deal["channel_owner"],
                      "نشر الإعلان في قناتك. حصتك 90% تضاف "
-                     "لرصيدك بعد إتمام المدة والتحقق.")):
+                     "لرصيدك بعد إتمام المدة والتحقق.\n"
+                     + ads_market.payout_notice(
+                         deal.get("amount")))):
                 try:
                     await context.bot.send_message(target, text)
                 except Exception:
@@ -20638,7 +20640,8 @@ async def _publish_ad_deal(bot, deal):
              "والتحقق من بقائه ظاهرًا."),
             (deal["channel_owner"],
              "نشر الإعلان في قناتك. حصتك 90% تضاف "
-             "لرصيدك بعد إتمام المدة والتحقق.")):
+             "لرصيدك بعد إتمام المدة والتحقق.\n"
+             + ads_market.payout_notice(deal.get("amount")))):
         try:
             await bot.send_message(target, text)
         except Exception:
@@ -20755,7 +20758,11 @@ async def verify_ad_deals(bot):
                             "حذف الإعلان قبل إتمام مدته. "
                             + (note if target == deal["advertiser"]
                                else "أضيفت حصتك التناسبية "
-                                    "لرصيدك داخل البوت."))
+                                    f"{owner_share} نجمة لرصيدك "
+                                    "داخل البوت.\n"
+                                    + ads_market.payout_notice(
+                                        deal.get("amount"),
+                                        share=owner_share)))
                     except Exception:
                         pass
             elif action == "credit_owner":
@@ -20766,7 +20773,10 @@ async def verify_ad_deals(bot):
                         (deal["channel_owner"],
                          f"اكتمل الإعلان وأضيفت حصتك "
                          f"{deal.get('owner_credited')} نجمة "
-                         "لرصيدك داخل البوت."),
+                         "لرصيدك داخل البوت.\n"
+                         + ads_market.payout_notice(
+                             deal.get("amount"),
+                             share=deal.get("owner_credited"))),
                         (deal["advertiser"],
                          "اكتملت مدة إعلانك وتم التحقق من بقائه.")):
                     try:

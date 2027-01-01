@@ -99,3 +99,26 @@ def test_prorated_upgrade_only_remaining():
     assert up["remaining_days"] == 15
     assert up["amount"] == 125  # (400-150) * 15/30
     assert core.prorated_upgrade(sub, "basic") is None
+
+
+def test_payout_notice_explicit_example():
+    text = ads_market.payout_notice(1000)
+    for needle in ("90%", "رصيد داخل البوت", "TON", "Fragment",
+                   "1000 نجمة", "21 يومًا", "0.013 دولار",
+                   "أقل من سعر شرائها", "رسوم شبكة TON",
+                   "أقل من عدد النجوم", "900", "11.70"):
+        assert needle in text
+    small = ads_market.payout_notice(100)
+    assert "90 نجمة" in small and "1.17" in small
+
+
+def test_payout_notice_injection_and_malformed_safe():
+    for bad in ("<script>alert(1)</script>", -5, 10 ** 30, None,
+                float("inf"), "1000 نجمة http://evil.example"):
+        text = ads_market.payout_notice(bad)
+        assert "script" not in text and "evil" not in text
+        assert "900" in text  # falls back to the 1000 example
+    prop = ads_market.payout_notice(1000, share="x;DROP")
+    assert "900" in prop
+    en = ads_market.payout_notice(1000, lang="en")
+    assert "in-bot balance" in en and "$11.70" in en

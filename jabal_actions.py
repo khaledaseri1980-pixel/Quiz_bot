@@ -3549,8 +3549,9 @@ async def on_state(B, update, context, state, text):
                     f"السعر {deal['amount']} نجمة لمدة "
                     f"{deal['days']} أيام، حصتك "
                     f"{deal['owner_share']} ونسبة البوت "
-                    f"{deal['fee']}.\nنص الإعلان:\n"
-                    f"{deal['ad_text']}",
+                    f"{deal['fee']}.\n"
+                    + ads_market.payout_notice(deal['amount'])
+                    + f"\nنص الإعلان:\n{deal['ad_text']}",
                     InlineKeyboardMarkup(rows))
         await _send(B, context.bot, update.effective_chat.id,
                     "أرسلت إعلانك لموافقة صاحب القناة. لا تدفع "
@@ -6738,6 +6739,7 @@ async def on_callback_extra(B, update, context, data):
         await show_door(B, update, context,
                         head.split("_", 1)[1], arg)
     elif head == "ads_market":
+        import ads_market
         ch = canonical_channel(B, arg)
         if not ch or channel_rank(B, ch, uid) is None:
             await show_hub(B, update, context)
@@ -6765,16 +6767,19 @@ async def on_callback_extra(B, update, context, data):
             f"وحصة صاحب القناة 90%. رفض صاحب القناة قبل الدفع "
             f"بلا أي خصم. حذف مبكر يعني ردًا نسبيًا تلقائيًا. "
             f"لا دفع خارج النجوم. رصيدك داخل البوت: {balance} "
-            "نجمة، ويطلب سحبه من الدعم.",
+            "نجمة، ويطلب سحبه من الدعم.\n"
+            + ads_market.payout_notice(),
             f"Guaranteed ad marketplace: Stars are held by the "
             f"bot and reach the channel owner only after the "
             f"full period with visibility verified. Bot fee "
             f"10% transparently, owner share 90%. Owner "
             f"rejection before payment costs nothing. Early "
             f"deletion refunds proportionally. Stars only. "
-            f"Your in-bot balance: {balance} Stars."),
+            f"Your in-bot balance: {balance} Stars.\n"
+            + ads_market.payout_notice(lang="en")),
             reply_markup=InlineKeyboardMarkup(rows))
     elif head == "ads_offer":
+        import ads_market
         ch = canonical_channel(B, arg)
         if not ch or ch.get("added_by") != uid:
             await show_hub(B, update, context)
@@ -6786,11 +6791,13 @@ async def on_callback_extra(B, update, context, data):
             "اكتب السعر بالنجوم والمدة بالأيام وأنواع الإعلانات "
             "المقبولة، مثل: 100 3 تقنية وتعليم. أو اكتب إيقاف "
             "لإيقاف العرض متى شئت. حصتك 90% بعد إتمام المدة "
-            "والتحقق، ونسبة البوت 10%.",
+            "والتحقق، ونسبة البوت 10%.\n"
+            + ads_market.payout_notice(),
             "Write price in Stars, days, and accepted ad types, "
             "e.g. 100 3 tech and education. Or write off to "
             "stop anytime. Your share is 90% after the full "
-            "verified period; bot fee 10%."),
+            "verified period; bot fee 10%.\n"
+            + ads_market.payout_notice(lang="en")),
             reply_markup=InlineKeyboardMarkup(
                 [_back(B, lang, f"jb:ads_market:{arg}")]))
     elif head == "ads_browse":
