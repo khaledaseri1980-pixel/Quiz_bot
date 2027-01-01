@@ -1043,7 +1043,13 @@ def _parse_model_time(value, tz_name: str):
     text = re.sub(r"^(\d{4}-\d{2}-\d{2})[Tt ](\d{2}:\d{2})"
                   r"(:\d{2})?([+-]\d{2}:?\d{2}|[Zz])?$",
                   r"\1 \2", text)
-    return core.parse_when(text, tz_name)
+    try:
+        return core.parse_when(text, tz_name)
+    except ValueError as exc:
+        # keep the time error readable instead of «the assistant did
+        # not respond»
+        raise ValueError("past_time" if "الماضي" in str(exc)
+                         else "bad_time") from exc
 
 
 def _post_at(posts: list[dict], position) -> dict:
