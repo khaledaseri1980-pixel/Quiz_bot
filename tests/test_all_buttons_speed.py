@@ -111,7 +111,7 @@ def test_template_ready_choices(monkeypatch):
     ctx.user_data["template_name"] = "توقيع القناة"
     asyncio.run(bot.show_template_body_choices(upd(), ctx))
     assert "tpl_body:0" in cbs(seen[-1][1])
-    assert "tpl_body_type" in cbs(seen[-1][1])
+    assert "tpl_build" in cbs(seen[-1][1])
 
 
 def test_link_choices_and_builder_append(monkeypatch):

@@ -52,7 +52,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-last-post-context"
+BUILD_ID = "2027-01-01-template-buttons"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -5786,33 +5786,60 @@ TEMPLATE_EXAMPLE_BODY = ("{title}\n\n"
                          "التاريخ: {date}\n"
                          "#قناتي")
 
+# Variables are inserted with buttons, never typed: the user presses
+# «العنوان» and the bot puts it in place and fills it at publish time.
+TEMPLATE_VARIABLES = [
+    ("العنوان", "وصف منشورك اللي ترسله"),
+    ("القناة", "اسم قناتك"),
+    ("التاريخ", "تاريخ النشر"),
+    ("الرقم", "رقم المنشور في الدفعة"),
+    ("العدد", "عدد منشورات الدفعة كلها"),
+]
+
+
+def display_template(body: str) -> str:
+    """Show a template without braces: [العنوان] instead of {title}."""
+    names = {"title": "العنوان", "channel": "القناة", "date": "التاريخ",
+             "n": "الرقم", "total": "العدد"}
+    def repl(m):
+        key = core.TEMPLATE_ALIASES.get(m.group(1), m.group(1))
+        return f"[{names[key]}]" if key in names else m.group(0)
+    return re.sub(r"\{(\w+)\}", repl, body or "")
+
+
 TEMPLATES_HELP_TEXT = (
     "القوالب\n\n"
     "وش فكرتها؟\n"
-    "القالب نص وصف جاهز تكتبه مرة وحدة، وبعدها تطبقه على منشورات "
-    "كثيرة بدل ما تعيد كتابة نفس الكلام كل مرة، مثل توقيع القناة "
-    "والهاشتاقات والروابط وترقيم المنشورات.\n\n"
-    "مثال على قالب:\n"
-    + TEMPLATE_EXAMPLE_BODY + "\n\n"
-    "إذا كان وصف صورتك «كيف يعمل المحرك؟» والقناة «كهربيديا» "
-    "وهي الصورة الثالثة من 15، يطلع المنشور كذا:\n"
+    "وصف جاهز تجهّزه مرة وحدة، والبوت يطبقه على منشوراتك كل مرة "
+    "بدل ما تعيد كتابة نفس الكلام، مثل توقيع قناتك وهاشتاقاتها "
+    "وترقيم منشوراتك.\n\n"
+    "مثال: تجهّز القالب كذا، والكلمات بين المعقوفتين أزرار تضغطها "
+    "والبوت يعبّيها بنفسه عند النشر:\n"
+    "[العنوان]\n\n"
+    "منشور [الرقم] من [العدد] في [القناة]\n"
+    "التاريخ: [التاريخ]\n"
+    "#قناتي\n\n"
+    "فإذا كان وصف صورتك «كيف يعمل المحرك؟» وقناتك «كهربيديا» "
+    "وهي الصورة الثالثة من 15، يطلع المنشور جاهزًا كذا:\n"
     "كيف يعمل المحرك؟\n\n"
     "منشور 3 من 15 في كهربيديا\n"
     "التاريخ: 2027-01-05\n"
     "#قناتي\n\n"
-    "المتغيرات اللي يعبّيها البوت تلقائيًا:\n"
-    "{title} وصف المنشور أو نصه اللي أرسلته\n"
-    "{channel} اسم القناة\n"
-    "{date} تاريخ النشر\n"
-    "{n} رقم العنصر في الدفعة\n"
-    "{total} عدد عناصر الدفعة كلها\n\n"
+    "الأزرار اللي تقدر تضيفها لقالبك:\n"
+    "- العنوان: وصف منشورك اللي ترسله.\n"
+    "- القناة: اسم قناتك.\n"
+    "- التاريخ: تاريخ النشر.\n"
+    "- الرقم: رقم المنشور في الدفعة، مثل 3.\n"
+    "- العدد: عدد منشورات الدفعة كلها، مثل 15.\n"
+    "ما تحتاج تكتب أقواسًا ولا تحفظ أي صيغة، اضغط الزر وينضاف "
+    "لمكانه.\n\n"
     "متى يفيدك؟\n"
-    "- سلسلة صور يومية مرقمة: منشور {n} من {total}.\n"
-    "- توقيع ثابت تحت كل منشور: اسم القناة وهاشتاقاتها.\n"
+    "- سلسلة صور يومية مرقمة تلقائيًا.\n"
+    "- توقيع ثابت تحت كل منشور.\n"
     "- وصف موحد لمنتجات أو دروس أو إعلانات متكررة.\n\n"
     "كيف تنشئ قالبًا؟\n"
-    "اضغط «قالب جديد»، واختر الاسم والنص الجاهز بالأزرار. "
-    "الكتابة بنفسك اختيارية بس.\n\n"
+    "اضغط «قالب جديد» واختر الاسم، ثم اختر نصًا جاهزًا أو "
+    "«أبني قالبي بالأزرار» وركّبه بنفسك.\n\n"
     "كيف تستخدمه؟\n"
     "في «الجدولة» أرسل المنشور، ثم اضغط «تطبيق قالب» واختره قبل "
     "تحديد الوقت. وفي «مجموعة صور» اختر «اختر قالبًا للدفعة» فينطبق "
@@ -5870,7 +5897,8 @@ async def template_detail(update: Update, context, tpl_id: str):
             [InlineKeyboardButton("حذف", callback_data=f"tpl_del:{tpl_id}")],
             [InlineKeyboardButton("الرجوع", callback_data="templates")]]
     await render(update, context,
-        f"{t.get('name')}\n\nنص القالب:\n{t.get('body')}\n\n"
+        f"{t.get('name')}\n\nنص القالب، والكلمات بين المعقوفتين "
+        f"يعبّيها البوت عند النشر:\n{display_template(t.get('body'))}\n\n"
         f"مثال على شكله بعد التطبيق:\n{sample}",
         reply_markup=InlineKeyboardMarkup(rows))
 
@@ -8912,18 +8940,45 @@ async def show_template_name_choices(update, context):
 
 async def show_template_body_choices(update, context):
     name = context.user_data.get("template_name", "قالب")
-    rows = [[InlineKeyboardButton(label, callback_data=f"tpl_body:{i}")]
-            for i, (label, _body) in enumerate(TEMPLATE_BODY_CHOICES)]
-    rows.append([InlineKeyboardButton(
-        "أكتب نص القالب بنفسي (اختياري)",
-        callback_data="tpl_body_type")])
+    rows = [[InlineKeyboardButton("أبني قالبي بالأزرار",
+                                  callback_data="tpl_build")]]
+    rows += [[InlineKeyboardButton(label, callback_data=f"tpl_body:{i}")]
+             for i, (label, _body) in enumerate(TEMPLATE_BODY_CHOICES)]
     rows.append([InlineKeyboardButton("الرجوع",
                                       callback_data="tpl_add")])
     await render(update, context,
-        f"اسم القالب: {name}\n\nاختر نص القالب الجاهز بزر. "
-        "المتغيرات مثل {title} و{n} و{channel} يعبّيها البوت "
-        "تلقائيًا عند النشر.",
+        f"اسم القالب: {name}\n\nاختر نصًا جاهزًا بزر، أو ابْنِ قالبك "
+        "بنفسك بالأزرار: تضغط «العنوان» أو «القناة» فينضاف لمكانه، "
+        "والبوت يعبّيه تلقائيًا عند النشر. ما تحتاج تكتب أقواسًا "
+        "ولا تحفظ أي صيغة.",
         reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_template_builder(update, context, notice: str = ""):
+    """Build a template by pressing buttons; typing own words is
+    optional and appends to the draft. No braces are ever shown."""
+    context.user_data["state"] = "template_build"
+    parts = context.user_data.setdefault("template_parts", [])
+    draft = display_template("".join(parts)).strip()
+    rows = [[InlineKeyboardButton(name, callback_data=f"tpl_var:{i}")
+             for i, (name, _desc) in
+             enumerate(TEMPLATE_VARIABLES[start:start + 3], start)]
+            for start in range(0, len(TEMPLATE_VARIABLES), 3)]
+    rows.append([InlineKeyboardButton("سطر جديد",
+                                      callback_data="tpl_newline"),
+                 InlineKeyboardButton("حذف آخر إضافة",
+                                      callback_data="tpl_undo")])
+    rows.append([InlineKeyboardButton("حفظ القالب",
+                                      callback_data="tpl_build_save")])
+    rows.append([InlineKeyboardButton("الرجوع", callback_data="tpl_add")])
+    text = ((notice + "\n\n") if notice else "") + (
+        "ابْنِ قالبك بالأزرار\n\n"
+        "اضغط زرًا فينضاف لمكانه في النص، والبوت يعبّيه بنفسه عند "
+        "النشر. وتقدر تكتب كلامك بنفسك في أي وقت فينضاف بعد آخر "
+        "شيء.\n\n"
+        "قالبك الحين:\n" + (draft if draft else "(فارغ، اضغط زرًا للبدء)"))
+    await render(update, context, text,
+                 reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def save_template(update, context, body: str):
@@ -9305,12 +9360,34 @@ async def _on_callback_inner(update: Update,
         idx = int(data.split(":", 1)[1])
         await save_template(update, context,
                             TEMPLATE_BODY_CHOICES[idx][1])
-    elif data == "tpl_body_type":
-        context.user_data["state"] = "template_body"
-        await render(update, context,
-            "اكتب نص القالب بنفسك (اختياري). تقدر تستخدم {title} "
-            "و{channel} و{date} و{n} و{total}.",
-            reply_markup=back_markup("tpl_add"))
+    elif data == "tpl_build":
+        context.user_data["template_parts"] = []
+        await show_template_builder(update, context)
+    elif data.startswith("tpl_var:"):
+        idx = int(data.split(":", 1)[1])
+        name = TEMPLATE_VARIABLES[idx][0]
+        parts = context.user_data.setdefault("template_parts", [])
+        if parts and not parts[-1].endswith(("\n", " ")):
+            parts.append(" ")
+        parts.append("{" + name + "}")
+        await show_template_builder(update, context)
+    elif data == "tpl_newline":
+        context.user_data.setdefault("template_parts", []).append("\n")
+        await show_template_builder(update, context)
+    elif data == "tpl_undo":
+        parts = context.user_data.setdefault("template_parts", [])
+        if parts:
+            parts.pop()
+        await show_template_builder(update, context)
+    elif data == "tpl_build_save":
+        body = "".join(context.user_data.get("template_parts", [])).strip()
+        if not body:
+            await show_template_builder(
+                update, context,
+                notice="القالب فارغ. اضغط زرًا مثل «العنوان» أولًا.")
+        else:
+            context.user_data.pop("template_parts", None)
+            await save_template(update, context, body)
     elif data.startswith("media_query:"):
         keywords = context.user_data.get("media_keywords", [])
         idx = int(data.split(":", 1)[1])
@@ -9922,9 +9999,9 @@ async def _on_callback_inner(update: Update,
         rows.append([InlineKeyboardButton(
             "الرجوع", callback_data="batch_done")])
         await render(update, context,
-            "اختر قالب وصف ينطبق على كل عناصر الدفعة.\n"
-            "{title} يصير وصف كل صورة، و{n} رقمها، و{total} عددها "
-            "الكلي، و{channel} اسم القناة، و{date} تاريخ نشرها.\n"
+            "اختر قالب وصف ينطبق على كل عناصر الدفعة، والبوت يعبّي "
+            "العنوان ورقم كل صورة وعددها واسم القناة وتاريخ النشر "
+            "تلقائيًا.\n"
             + ("ما عندك قوالب بعد، أنشئ واحدًا من «القوالب» أولًا."
                if len(rows) <= 2 else ""),
             reply_markup=InlineKeyboardMarkup(rows))
@@ -10553,8 +10630,14 @@ async def _on_message_inner(update: Update,
         elif state == "template_name":
             context.user_data["template_name"] = (msg.text or "").strip() or "قالب"
             await show_template_body_choices(update, context)
-        elif state == "template_body":
-            await save_template(update, context, msg.text or "")
+        elif state == "template_build":
+            typed = (msg.text or "").strip()
+            if typed:
+                parts = context.user_data.setdefault("template_parts", [])
+                if parts and not parts[-1].endswith(("\n", " ")):
+                    parts.append(" ")
+                parts.append(typed)
+            await show_template_builder(update, context)
         elif state == "media_search":
             query = (msg.text or "").strip()
             context.user_data.update({"media_query": query,

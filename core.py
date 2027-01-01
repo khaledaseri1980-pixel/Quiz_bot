@@ -199,12 +199,18 @@ def parse_recurrence(text: str) -> dict | None:
 
 _PLACEHOLDER = re.compile(r"\{(\w+)\}")
 
+# Arabic variable names users insert with buttons; the old English
+# spellings keep working for templates written by hand earlier.
+TEMPLATE_ALIASES = {"العنوان": "title", "الوصف": "title",
+                    "القناة": "channel", "التاريخ": "date",
+                    "الرقم": "n", "العدد": "total"}
+
 
 def render_template(body: str, variables: dict | None = None) -> str:
     variables = variables or {}
 
     def repl(m: re.Match) -> str:
-        key = m.group(1)
+        key = TEMPLATE_ALIASES.get(m.group(1), m.group(1))
         return str(variables[key]) if key in variables else m.group(0)
 
     return _PLACEHOLDER.sub(repl, body or "")
