@@ -54,11 +54,11 @@ def test_owner_command_owner_only_and_buttons(tmp_path, monkeypatch):
     captured = setup(tmp_path, monkeypatch)
     asyncio.run(bot.cmd_owner(make_update(OWNER), ctx()))
     labs = labels(captured["markup"])
-    assert "إحصائيات المستخدمين" in labs
-    assert "أكواد الخصم والإحالة" in labs
+    assert "المستخدمون والمشتركون" in labs
+    assert "المال والشركاء" in labs
     # Non-owner is denied and never sees the owner buttons.
     asyncio.run(bot.cmd_owner(make_update(999), ctx()))
-    assert "إحصائيات المستخدمين" not in labels(captured["markup"])
+    assert "المستخدمون والمشتركون" not in labels(captured["markup"])
     # /owner is hidden from the public command menu.
     assert "owner" not in [c for c, _ in bot.BOT_COMMANDS["ar"]]
     # Settings shows the owner dashboard first for the owner only.

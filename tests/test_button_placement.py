@@ -140,11 +140,9 @@ def test_owner_dashboard_only_owner_export(tmp_path, monkeypatch):
 
     asyncio.run(bot.show_owner_dashboard(Update(), Context()))
     assert callbacks(captured["markup"]) == [
-        "owner_users:0", "owner_plans", "owner_stats",
-        "owner_payments:0", "owner_broadcast", "owner_alerts",
-        "owner_codes", "owner_export_menu", "jb:owner_update",
-        "jb:owner_tickets", "jb:owner_security", "owner_dash",
-        "settings"]
+        "owner_group:today", "owner_group:users",
+        "owner_group:channels", "owner_group:money",
+        "owner_group:system", "owner_dash", "settings"]
     for forbidden in ("نسخة احتياطية الآن", "المسؤولون والرتب"):
         assert forbidden not in labels(captured["markup"])
     assert_no_emoji(captured["markup"])

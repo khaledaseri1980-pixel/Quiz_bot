@@ -98,7 +98,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-channel-picker-fix"
+BUILD_ID = "2027-01-01-owner-lists"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -237,6 +237,8 @@ def _record_tap_stats(head: str, started: float, hits0: int,
     _TAP_STATS["slowest_ms"] = max(_TAP_STATS["slowest_ms"], ms)
     _TAP_STATS["avg_ms"] += (ms - _TAP_STATS["avg_ms"]) / _TAP_STATS["count"]
     _TAP_STATS["last_head"] = head
+    _heads = _TAP_STATS.setdefault("heads", {})
+    _heads[head] = _heads.get(head, 0) + 1
     _TAP_STATS["last_cache_hits"] = getattr(store, "hits", 0) - hits0
     _TAP_STATS["last_cache_misses"] = getattr(store, "misses", 0) - misses0
 
@@ -3691,7 +3693,7 @@ async def anti_spam_ok(update, context, limit_multiplier=1) -> bool:
     uid = update.effective_user.id
     if is_unlimited(uid):
         return True
-    limit = core.fair_limit(user_plan(uid), "actions_per_minute") * limit_multiplier
+    limit = core.fair_limit(user_plan(uid), "actions_per_minute") * limit_multiplier * owner_controls()["fair_multiplier"]
     if RATE_LIMITER.allow(uid, limit):
         return True
     wait = RATE_LIMITER.retry_after_seconds(uid)
@@ -3792,7 +3794,8 @@ async def show_welcome(update, context):
 _OWNER_SNAPSHOT: dict = {"at": 0.0, "data": None, "store_id": None}
 _OWNER_SNAPSHOT_TTL = 15.0
 _OWNER_COLLECTIONS = ("users", "subscriptions", "payments", "channels",
-                      "posts", "logs", "discount_codes")
+                      "posts", "logs", "discount_codes", "ai_usage",
+                      "ad_deals", "setup_requests", "support_tickets")
 
 
 def invalidate_owner_snapshot() -> None:
@@ -3931,32 +3934,14 @@ async def show_owner_dashboard(update, context):
                 f"- {_user_label(u)} | "
                 f"{core.PLANS[u['plan']]['name']} | "
                 f"آخر نشاط {_fmt_date(u['last_seen'])}")
+    rows = [[InlineKeyboardButton(t, callback_data=f"owner_group:{k}")]
+            for k, t in OWNER_GROUPS]
+    rows.append([InlineKeyboardButton("تحديث",
+                                      callback_data="owner_dash")])
+    rows.append([InlineKeyboardButton("الرجوع",
+                                      callback_data="settings")])
     await render(update, context, "\n".join(lines),
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("إحصائيات المستخدمين",
-                                  callback_data="owner_users:0"),
-             InlineKeyboardButton("الخطط والاشتراكات",
-                                  callback_data="owner_plans")],
-            [InlineKeyboardButton("الإحصائيات التفصيلية",
-                                  callback_data="owner_stats"),
-             InlineKeyboardButton("المدفوعات",
-                                  callback_data="owner_payments:0")],
-            [InlineKeyboardButton("رسالة جماعية",
-                                  callback_data="owner_broadcast"),
-             InlineKeyboardButton("التنبيهات",
-                                  callback_data="owner_alerts")],
-            [InlineKeyboardButton("أكواد الخصم والإحالة",
-                                  callback_data="owner_codes"),
-             InlineKeyboardButton("تصدير البيانات",
-                                  callback_data="owner_export_menu")],
-            [InlineKeyboardButton("إعلان تحديث",
-                                  callback_data="jb:owner_update"),
-             InlineKeyboardButton("بلاغات الدعم",
-                                  callback_data="jb:owner_tickets")],
-            [InlineKeyboardButton("تحذير أمني للمستخدمين",
-                                  callback_data="jb:owner_security"),
-             InlineKeyboardButton("تحديث", callback_data="owner_dash")],
-            [InlineKeyboardButton("الرجوع", callback_data="settings")]]))
+                 reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def cmd_owner(update, context):
@@ -4113,6 +4098,9 @@ async def show_owner_user_card(update, context, uid: int,
             rows.append([InlineKeyboardButton(
                 "إلغاء الاشتراك",
                 callback_data=f"owner_cancel_sub:{uid}")])
+        rows.append([InlineKeyboardButton(
+            "تعليق مؤقت بمدة",
+            callback_data=f"ownc:suspend:{uid}")])
         if u.get("banned"):
             rows.append([InlineKeyboardButton(
                 "إلغاء الحظر", callback_data=f"owner_unban:{uid}")])
@@ -4220,6 +4208,7 @@ async def do_owner_grant(update, context, uid: int, plan: str,
         return await deny(update, context)
     if uid in OWNER_IDS:
         return await show_owner_user_card(update, context, uid)
+    _owner_log("منح اشتراك", f"{uid} {plan} {days} يوم")
     sub = core.grant_subscription(subscription(uid), plan, days)
     sub["user_id"] = uid
     store.put("subscriptions", str(uid), sub)
@@ -4298,6 +4287,7 @@ async def do_owner_ban(update, context, uid: int, ban: bool):
     doc = store.get("users", str(uid)) or {
         "id": str(uid), "user_id": uid, "username": "",
         "first_name": "", "settings": dict(DEFAULT_USER_SETTINGS)}
+    _owner_log("حظر" if ban else "فك حظر", str(uid))
     doc["banned"] = ban
     doc["banned_at"] = core.iso(datetime.now(timezone.utc)) if ban else ""
     doc["banned_by"] = update.effective_user.id if ban else ""
@@ -4462,7 +4452,8 @@ async def show_owner_payments(update, context, page: int = 0):
 BROADCAST_AUDIENCES = (
     ("all", "كل المستخدمين"), ("free", "المجانيون"),
     ("paid", "المدفوعون"), ("basic", "الأساسية"),
-    ("pro", "الاحترافية"), ("teams", "الفرق"))
+    ("pro", "الاحترافية"), ("teams", "الفرق"),
+    ("agency", "الوكالات"))
 
 
 async def show_owner_broadcast(update, context):
@@ -4549,6 +4540,15 @@ async def do_owner_broadcast(update, context):
                 failed += 1
         except TelegramError:
             failed += 1
+    _arc = store.get("settings", "broadcast_archive") or {
+        "id": "broadcast_archive", "entries": []}
+    _arc["entries"] = (list(_arc.get("entries") or [])[-49:] + [{
+        "at": core.iso(datetime.now(timezone.utc)),
+        "audience": audience, "text": text[:500],
+        "sent": sent, "failed": failed,
+        "recipients": [int(r) for r in recipients][:500]}])
+    store.put("settings", "broadcast_archive", _arc)
+    _owner_log("بث جماعي", f"{audience} نجح {sent} فشل {failed}")
     context.user_data.pop("owner_bc_text", None)
     context.user_data.pop("owner_bc_audience", None)
     await render(update, context,
@@ -5778,6 +5778,868 @@ async def owner_code_text_received(update, context, state: str,
     return await show_owner_codes(update, context)
 
 
+# ------------------------------------------------ owner lists (2027-01-01)
+# Khaled: four owner-list rounds, all owner-only, grouped so the
+# dashboard stays uncluttered. Existing screens are reused (all
+# users, payments, tickets, search, alerts, conversion in the
+# dashboard) instead of duplicated.
+OWNER_GROUPS = (
+    ("today", "لوحة اليوم"),
+    ("users", "المستخدمون والمشتركون"),
+    ("channels", "القنوات والإعلانات"),
+    ("money", "المال والشركاء"),
+    ("system", "النظام والدعم"),
+)
+_PROTECTION_KEYS = (
+    "lock_links", "link_strict", "disguised_links", "hidden_link_lock",
+    "invite_lock", "lock_forwards", "forward_strict", "lock_media",
+    "lock_animated", "lock_comments", "mass_mention_lock",
+    "long_repeat_lock", "ad_detection", "fake_watch",
+    "impersonation_watch", "new_account_watch", "profile_watch",
+    "mass_join_alert", "raid_mode", "daily_summary")
+CHURN_REASONS = (
+    ("price", "السعر"), ("unused", "ما استخدمته كفاية"),
+    ("missing", "ميزة ناقصة"), ("hard", "صعب الاستخدام"),
+    ("other", "سبب آخر"))
+_STAR_SAR = 0.013 * 3.75  # payout $0.013/star, approx SAR
+
+
+def _owner_log(action: str, detail: str = ""):
+    try:
+        doc = store.get("settings", "owner_action_log") or {
+            "id": "owner_action_log", "entries": []}
+        entries = list(doc.get("entries") or [])[-199:]
+        entries.append({"at": core.iso(datetime.now(timezone.utc)),
+                        "action": str(action)[:80],
+                        "detail": str(detail)[:200]})
+        doc["entries"] = entries
+        store.put("settings", "owner_action_log", doc)
+    except Exception:
+        pass
+
+
+def _paid_by_user(payments):
+    out = {}
+    for p in payments or []:
+        if p.get("manual") or core.is_refund_payment(p):
+            continue
+        uid = p.get("user_id")
+        if not str(uid or "").isdigit():
+            continue
+        e = out.setdefault(int(uid), {"total": 0, "last": 0,
+                                      "last_at": ""})
+        e["total"] += int(p.get("stars") or 0)
+        if (p.get("paid_at") or "") >= e["last_at"]:
+            e["last"] = int(p.get("stars") or 0)
+            e["last_at"] = p.get("paid_at") or ""
+    return out
+
+
+def _ai_month_by_user(usage, month):
+    out = {}
+    for d in usage or []:
+        if d.get("day") != month:
+            continue
+        uid = d.get("user_id")
+        if str(uid or "").isdigit():
+            out[int(uid)] = (int(d.get("credits") or 0),
+                             int(d.get("count") or 0))
+    return out
+
+
+async def _owner_page(update, context, title, lines, page, back,
+                      extra_rows=None, per_page=10):
+    pages = max(1, (len(lines) + per_page - 1) // per_page)
+    page = min(max(0, page), pages - 1)
+    chunk = lines[page * per_page:(page + 1) * per_page]
+    body = [f"{title} ({len(lines)}) - صفحة {page + 1} من {pages}",
+            ""] + (chunk or ["لا شيء هنا بعد."])
+    rows = list(extra_rows or [])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(
+            "السابق", callback_data=f"{back}:{page - 1}"))
+    if page < pages - 1:
+        nav.append(InlineKeyboardButton(
+            "التالي", callback_data=f"{back}:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton(
+        "الرجوع", callback_data="owner_group:users"
+        if back.startswith("ownl:") else "owner_dash")])
+    await render(update, context, "\n".join(body)[:3900],
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_owner_group(update, context, group):
+    if not _is_owner(update):
+        return await deny(update, context)
+    menus = {
+        "users": [
+            [("المشتركون المدفوعون", "ownl:paid:0"),
+             ("كافة المستخدمين", "owner_users:0")],
+            [("غير المشتركين", "ownl:free:0"),
+             ("قريب انتهاء اشتراكهم", "ownl:expiring:0")],
+            [("أعلى استخدامًا للطلبات الذكية", "ownl:topai:0"),
+             ("أحدث المستخدمين", "ownl:new:0")],
+            [("المحظورون", "ownl:banned:0"),
+             ("إيرادات اليوم والشهر", "ownl:revenue:0")],
+            [("التحويل وأسباب عدم التجديد", "ownl:churn:0"),
+             ("الخاملون من شهر", "ownl:inactive:0")],
+            [("أكثر المزايا استخدامًا", "ownl:features:0"),
+             ("بحث عن مستخدم", "owner_search")],
+            [("وصلوا حدهم", "ownl:atlimit:0"),
+             ("رسالة جماعية موجهة", "owner_broadcast")],
+            [("الخطط والاشتراكات", "owner_plans")]],
+        "channels": [
+            [("قنوات البوت كلها", "ownl:channels:0"),
+             ("أعلى القنوات مشتركين", "ownl:topchannels:0")],
+            [("قنوات أزيل البوت منها", "ownl:removed:0"),
+             ("صفقات سوق الإعلانات", "ownl:deals:0")],
+            [("قنوات بلا نشر من أسبوع", "ownl:silent:0"),
+             ("استبيانات الرضا", "ownl:surveys:0")],
+            [("بلاغات إعلانات السوق", "ownl:adreports:0"),
+             ("طلبات إعداد القناة", "ownl:setup:0")]],
+        "money": [
+            [("آخر عمليات الدفع", "owner_payments:0"),
+             ("إيرادات اليوم والشهر", "ownl:revenue:0")],
+            [("أكواد الخصم المستخدمة وباقيها", "ownl:codes:0"),
+             ("أعلى الشركاء وعمولاتهم", "ownl:partners:0")],
+            [("أكواد الخصم والإحالة", "owner_codes"),
+             ("تقرير أسبوعي ملفًا", "ownl:weekly")],
+            [("الهدف الشهري", "ownl:goal:0"),
+             ("مقارنة شهر بشهر", "ownl:compare:0")],
+            [("أفضل يوم وساعة مبيعات", "ownl:besttime:0"),
+             ("نسخة احتياطية عند الطلب", "ownl:backup")],
+            [("تصدير البيانات", "owner_export_menu")]],
+        "system": [
+            [("تقييمات الدعم", "ownl:ratings:0"),
+             ("بلاغات الدعم المفتوحة", "jb:owner_tickets")],
+            [("أكثر الأخطاء تكرارًا", "ownl:errors:0")],
+            [("استهلاك Gemini اليوم", "ownl:gemini:0"),
+             ("مصدر المستخدمين الجدد", "ownl:source:0")],
+            [("التنبيهات", "owner_alerts"),
+             ("سجل إجراءات المالك", "ownl:actionlog:0")],
+            [("إعلان تحديث", "jb:owner_update"),
+             ("تحذير أمني للمستخدمين", "jb:owner_security")],
+            [("الإحصائيات التفصيلية", "owner_stats"),
+             ("تحكم المالك", "ownc:menu")]],
+    }
+    if group == "today":
+        return await show_owner_today(update, context)
+    if group not in menus:
+        return await show_owner_dashboard(update, context)
+    title = dict(OWNER_GROUPS)[group]
+    rows = [[InlineKeyboardButton(t, callback_data=c)
+             for t, c in row] for row in menus[group]]
+    rows.append([InlineKeyboardButton("الرجوع",
+                                      callback_data="owner_dash")])
+    await render(update, context, title,
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def show_owner_today(update, context):
+    if not _is_owner(update):
+        return await deny(update, context)
+    snap = await owner_snapshot()
+    cols, d = snap["collections"], snap["dashboard"]
+    now = datetime.now(timezone.utc)
+    today = core.now_tz(TZ_NAME).strftime("%Y-%m-%d")
+    rev_today = sum(int(p.get("stars") or 0)
+                    for p in cols["payments"]
+                    if not p.get("manual")
+                    and not core.is_refund_payment(p)
+                    and str(p.get("paid_at") or "")[:10] >=
+                    (now - timedelta(days=1)).strftime("%Y-%m-%d"))
+    usage = cols.get("ai_usage") or []
+    ai_today = sum(int(x.get("count") or 0) for x in usage
+                   if x.get("day") == today)
+    open_tickets = [t for t in cols.get("support_tickets") or []
+                    if t.get("status") == "open"]
+    failed_today = [l for l in cols["logs"]
+                    if l.get("status") == "failed"
+                    and str(l.get("published_at") or "")[:10] ==
+                    now.strftime("%Y-%m-%d")]
+    lines = ["لوحة اليوم", "",
+             f"مستخدمون جدد اليوم: {d['active_today']} نشط، "
+             f"جدد آخر 7 أيام: {d['new_users_7d']}",
+             f"اشتراكات مدفوعة فعالة: {d['active_paid']} "
+             f"(التحويل {d['conversion_rate']}%)",
+             f"إيرادات آخر يوم: {rev_today} نجمة",
+             f"طلبات ذكية اليوم: {ai_today}",
+             f"بلاغات مفتوحة بلا رد: {len(open_tickets)}",
+             f"أخطاء نشر اليوم: {len(failed_today)}",
+             f"تنتهي خلال 7 أيام: {d['expiring_7d']}",
+             f"القنوات المدارة: {d['channels']}"]
+    await render(update, context, "\n".join(lines),
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(
+                         "تحديث", callback_data="owner_group:today")],
+                     [InlineKeyboardButton(
+                         "الرجوع", callback_data="owner_dash")]]))
+
+
+async def show_owner_list(update, context, kind, page=0):
+    if not _is_owner(update):
+        return await deny(update, context)
+    snap = await owner_snapshot()
+    cols, users = snap["collections"], snap["users"]
+    now = datetime.now(timezone.utc)
+    month = core.now_tz(TZ_NAME).strftime("%Y-%m")
+    paid = _paid_by_user(cols["payments"])
+    ai = _ai_month_by_user(cols.get("ai_usage"), month)
+    extra = None
+    if kind == "paid":
+        rows = [u for u in users if u["plan"] != "free"]
+        lines = [f"- {_user_label(u)} | "
+                 f"{core.PLANS[u['plan']]['name']} | تنتهي "
+                 f"{_fmt_date(u['expires_at'])} | آخر دفع "
+                 f"{paid.get(u['id'], {}).get('last', 0)} نجمة "
+                 f"(إجمالي {paid.get(u['id'], {}).get('total', 0)})"
+                 for u in rows]
+        title = "المشتركون المدفوعون"
+    elif kind == "free":
+        rows = [u for u in users if u["plan"] == "free"]
+        rows.sort(key=lambda u: -ai.get(u["id"], (0, 0))[0])
+        lines = [f"- {_user_label(u)} | قنوات {u['channels_count']}"
+                 f"/1 | مجدول {u['posts_pending']}/10 | طلبات ذكية "
+                 f"{ai.get(u['id'], (0, 0))[0]}/10 هذا الشهر | "
+                 f"آخر نشاط {_fmt_date(u['last_seen'])}"
+                 for u in rows]
+        title = "غير المشتركين (الأقرب لحد الطلبات أولًا)"
+    elif kind == "expiring":
+        rows = [u for u in users if u["plan"] != "free"
+                and core.parse_iso(u["expires_at"])
+                and now < core.parse_iso(u["expires_at"])
+                <= now + timedelta(days=3)]
+        rows.sort(key=lambda u: u["expires_at"])
+        lines = [f"- {_user_label(u)} | "
+                 f"{core.PLANS[u['plan']]['name']} | تنتهي "
+                 f"{_fmt_date(u['expires_at'])}" for u in rows]
+        title = "قريب انتهاء اشتراكهم خلال 3 أيام"
+    elif kind == "topai":
+        rows = sorted(users, key=lambda u: -ai.get(u["id"], (0, 0))[0])
+        lines = [f"- {_user_label(u)} | {ai.get(u['id'], (0, 0))[0]}"
+                 f" رصيد ({ai.get(u['id'], (0, 0))[1]} طلب) | "
+                 f"{core.PLANS[u['plan']]['name']}"
+                 for u in rows if ai.get(u["id"], (0, 0))[0]]
+        title = "أعلى المستخدمين استخدامًا للطلبات الذكية هذا الشهر"
+    elif kind == "new":
+        def age(u):
+            seen = core.parse_iso(u["first_seen"])
+            return (now - seen).days if seen else 9999
+        today_n = [u for u in users if age(u) < 1]
+        week_n = [u for u in users if age(u) < 7]
+        lines = [f"اليوم: {len(today_n)} | هذا الأسبوع: "
+                 f"{len(week_n)}", ""] + [
+            f"- {_user_label(u)} | سجل {_fmt_date(u['first_seen'])}"
+            f" | {core.PLANS[u['plan']]['name']}" for u in week_n]
+        title = "أحدث المستخدمين"
+    elif kind == "banned":
+        raw = {str(u.get("id")): u for u in cols["users"]}
+        rows = [u for u in users if u.get("banned")]
+        lines = [f"- {_user_label(u)} | المعرف {u['id']} | السبب: "
+                 f"{raw.get(str(u['id']), {}).get('ban_reason') or 'غير مسجل'}"
+                 for u in rows]
+        title = "المحظورون (فك الحظر من بطاقة المستخدم)"
+        extra = [[InlineKeyboardButton(
+            f"فك حظر {_user_label(u)}"[:40],
+            callback_data=f"owner_unban:{u['id']}")]
+            for u in rows[page * 10:(page + 1) * 10]]
+    elif kind == "revenue":
+        def rev(days):
+            cut = now - timedelta(days=days)
+            ps = [p for p in cols["payments"] if not p.get("manual")
+                  and not core.is_refund_payment(p)
+                  and (core.parse_iso(p.get("paid_at")) or cut) >= cut]
+            return sum(int(p.get("stars") or 0) for p in ps), len(ps)
+        d1, n1 = rev(1)
+        d30, n30 = rev(30)
+        lines = [f"اليوم (آخر 24 ساعة): {d1} نجمة ({n1} عملية) "
+                 f"≈ {d1 * _STAR_SAR:.1f} ريال تقديريًا",
+                 f"الشهر (آخر 30 يوم): {d30} نجمة ({n30} عملية) "
+                 f"≈ {d30 * _STAR_SAR:.1f} ريال تقديريًا", "",
+                 "التقدير على أساس 0.013 دولار للنجمة عند السحب، "
+                 "قبل رسوم التحويل."]
+        title = "إيرادات اليوم والشهر"
+    elif kind == "churn":
+        d = snap["dashboard"]
+        doc = store.get("settings", "churn_reasons") or {}
+        counts = {}
+        for r in doc.get("entries") or []:
+            counts[r.get("reason")] = counts.get(r.get("reason"), 0) + 1
+        lines = [f"معدل تحويل المجاني لمدفوع: "
+                 f"{d['conversion_rate']}% "
+                 f"({d['active_paid']} مدفوع من {d['total_users']})",
+                 "", "أسباب عدم التجديد (سؤال اختياري عند قرب "
+                 "الانتهاء):"] + [
+            f"- {label}: {counts.get(key, 0)}"
+            for key, label in CHURN_REASONS]
+        title = "التحويل وأسباب عدم التجديد"
+    elif kind == "inactive":
+        rows = [u for u in users
+                if core.parse_iso(u["last_seen"])
+                and core.parse_iso(u["last_seen"])
+                < now - timedelta(days=30)
+                and not u.get("banned") and u["id"] not in OWNER_IDS]
+        lines = [f"- {_user_label(u)} | آخر نشاط "
+                 f"{_fmt_date(u['last_seen'])} | "
+                 f"{core.PLANS[u['plan']]['name']}" for u in rows]
+        title = "خاملون من شهر"
+        extra = [[InlineKeyboardButton(
+            "رسالة استرجاع (بتأكيدك قبل الإرسال)",
+            callback_data="ownl:winback_confirm")]] if rows else None
+    elif kind == "features":
+        heads = _TAP_STATS.get("heads") or {}
+        lines = [f"- {k}: {v} ضغطة" for k, v in
+                 sorted(heads.items(), key=lambda x: -x[1])[:30]]
+        lines += ["", "من سجل ضغطات الأزرار منذ آخر تشغيل للبوت."]
+        title = "أكثر المزايا استخدامًا"
+    elif kind in ("channels", "topchannels", "removed"):
+        owners = {u["id"]: u for u in users}
+        chans = list(cols["channels"])
+        def subs(c):
+            hist = [h.get("subscribers")
+                    for h in c.get("stats_history") or []
+                    if isinstance(h.get("subscribers"), int)]
+            return hist[-1] if hist else None
+        if kind == "topchannels":
+            chans = [c for c in chans if subs(c) is not None]
+            chans.sort(key=lambda c: -subs(c))
+        if kind == "removed":
+            chans = [c for c in chans
+                     if c.get("bot_access_ok") is False]
+        lines = []
+        for c in chans:
+            own = owners.get(c.get("added_by"))
+            prot = sum(1 for k in _PROTECTION_KEYS if c.get(k))
+            lines.append(
+                f"- {core.strip_emojis(c.get('title') or 'قناة')} "
+                f"{c.get('username') or ''} | صاحبها "
+                f"{_user_label(own) if own else c.get('added_by')} | "
+                f"مشتركون {subs(c) if subs(c) is not None else 'غير مرصود'}"
+                f" | حماية مفعلة {prot} | "
+                f"{'البوت مزال' if c.get('bot_access_ok') is False else 'البوت مشرف'}")
+        title = {"channels": "قنوات البوت كلها",
+                 "topchannels": "أعلى قنوات البوت مشتركين (المرصود)",
+                 "removed": "قنوات أزيل البوت منها"}[kind]
+    elif kind == "deals":
+        deals = sorted(cols.get("ad_deals") or [],
+                       key=lambda x: x.get("created_at") or "",
+                       reverse=True)
+        done = [x for x in deals if x.get("status") in
+                ("completed", "settled", "paid_out")]
+        fee = sum(int(x.get("stars") or x.get("amount") or 0)
+                  for x in done) // 10
+        lines = [f"جارية: {len(deals) - len(done)} | مكتملة: "
+                 f"{len(done)} | نسبة المالك 10% من المكتملة: "
+                 f"{fee} نجمة", ""] + [
+            f"- {x.get('status')} | {x.get('stars') or x.get('amount') or 0}"
+            f" نجمة | معلن {x.get('advertiser')} | صاحب قناة "
+            f"{x.get('channel_owner')}" for x in deals]
+        title = "صفقات سوق الإعلانات"
+    elif kind == "adreports":
+        tickets = [t for t in cols.get("support_tickets") or []
+                   if t.get("status") == "open"]
+        lines = [f"- {t.get('kind') or 'بلاغ'} | من {t.get('user_id')}"
+                 f" | {str(t.get('text') or '')[:120]}"
+                 for t in tickets]
+        title = "بلاغات مفتوحة للمراجعة (الحظر من بطاقة المستخدم)"
+    elif kind == "setup":
+        reqs = sorted(cols.get("setup_requests") or [],
+                      key=lambda x: x.get("at") or "", reverse=True)
+        lines = [f"- {r.get('status')} | مستخدم {r.get('user_id')} | "
+                 f"{r.get('amount')} نجمة | {_fmt_date(r.get('at'))}"
+                 for r in reqs]
+        title = "طلبات إعداد القناة وحالتها"
+    elif kind == "codes":
+        lines = []
+        for c in cols["discount_codes"]:
+            used = int(c.get("used_count") or len(c.get("uses") or []))
+            total = c.get("total_limit")
+            lines.append(
+                f"- {c.get('code') or c.get('id')} | استخدم {used}"
+                f"{' من ' + str(total) if total else ''} | "
+                f"{'فعال' if c.get('active', True) else 'موقف'}")
+        title = "أكواد الخصم المستخدمة وباقيها"
+    elif kind == "partners":
+        rows = []
+        for c in cols["discount_codes"]:
+            if c.get("referral_sales"):
+                s = core.referral_stats(c)
+                rows.append((s["commission_total"], c, s))
+        rows.sort(key=lambda x: -x[0])
+        lines = [f"- {c.get('affiliate_name') or c.get('code')} | "
+                 f"مبيعات {s['sales_count']} | عمولة {s['commission_total']}"
+                 f" نجمة | باقي {s['commission_remaining']}"
+                 for _t, c, s in rows]
+        title = "أعلى الشركاء وعمولاتهم"
+    elif kind == "errors":
+        counts = {}
+        for l in cols["logs"]:
+            if l.get("status") == "failed":
+                key = str(l.get("error") or "-")[:120]
+                counts[key] = counts.get(key, 0) + 1
+        lines = [f"- {v} مرة: {k}" for k, v in
+                 sorted(counts.items(), key=lambda x: -x[1])]
+        title = "أكثر أخطاء النشر تكرارًا"
+    elif kind == "gemini":
+        today = core.now_tz(TZ_NAME).strftime("%Y-%m-%d")
+        usage = cols.get("ai_usage") or []
+        day = [x for x in usage if x.get("day") == today]
+        count = sum(int(x.get("count") or 0) for x in day)
+        credits = sum(int(x.get("credits") or 0) for x in day)
+        lines = [f"طلبات اليوم: {count} | أرصدة: {credits}",
+                 "الحصة المجانية التقديرية: 500 طلب يوميًا لكل "
+                 "نموذج Lite، وبنموذجين يصل المجموع نحو 1000.",
+                 f"المتبقي تقديريًا اليوم: نحو {max(0, 1000 - count)}"
+                 " طلب.", "",
+                 "تقدير من سجل البوت، والحد الفعلي عند Google "
+                 "ويتجدد منتصف الليل بتوقيت المحيط الهادئ."]
+        title = "استهلاك Gemini اليوم"
+    elif kind == "source":
+        raw = cols["users"]
+        invited = [u for u in raw if u.get("invited_by")]
+        lines = [f"دخلوا بدعوة مستخدم: {len(invited)} من "
+                 f"{len(raw)}", f"دخلوا مباشرة أو مصدر غير مبين: "
+                 f"{len(raw) - len(invited)}", "",
+                 "تلجرام لا يبين مصدر الدخول المباشر للبوت، "
+                 "فالمبين هو الدعوات فقط."]
+        title = "مصدر المستخدمين الجدد"
+    elif kind == "goal":
+        goal = int((store.get("settings", "monthly_goal") or {})
+                   .get("stars") or 5000)
+        cut = now.replace(day=1, hour=0, minute=0, second=0)
+        rev = sum(int(x.get("stars") or 0) for x in cols["payments"]
+                  if not x.get("manual")
+                  and (core.parse_iso(x.get("paid_at")) or cut) >= cut)
+        pct = round(rev * 100 / goal) if goal else 0
+        lines = [f"هدف الشهر: {goal} نجمة",
+                 f"تحقق: {rev} نجمة ({pct}%)",
+                 f"الباقي: {max(0, goal - rev)} نجمة"]
+        title = "الهدف الشهري وتقدمه"
+        extra = [[InlineKeyboardButton(
+            f"اجعل الهدف {g}", callback_data=f"ownl:goalset:{g}")]
+            for g in (1000, 5000, 10000)]
+    elif kind == "goalset":
+        store.put("settings", "monthly_goal",
+                  {"id": "monthly_goal", "stars": page})
+        _owner_log("هدف شهري", str(page))
+        return await show_owner_list(update, context, "goal", 0)
+    elif kind == "compare":
+        def month_rev(offset):
+            y, m = now.year, now.month - offset
+            while m < 1:
+                m += 12; y -= 1
+            key = f"{y:04d}-{m:02d}"
+            ps = [x for x in cols["payments"] if not x.get("manual")
+                  and str(x.get("paid_at") or "")[:7] == key]
+            new = [u for u in cols["users"]
+                   if str(u.get("first_seen") or "")[:7] == key]
+            return key, sum(int(x.get("stars") or 0) for x in ps), len(new)
+        cur, prev = month_rev(0), month_rev(1)
+        lines = [f"هذا الشهر {cur[0]}: {cur[1]} نجمة، جدد {cur[2]}",
+                 f"الشهر الماضي {prev[0]}: {prev[1]} نجمة، جدد {prev[2]}",
+                 f"فرق الإيرادات: {cur[1] - prev[1]:+} نجمة"]
+        title = "مقارنة شهر بشهر"
+    elif kind == "besttime":
+        days, hours = {}, {}
+        for x in cols["payments"]:
+            dt = core.parse_iso(x.get("paid_at"))
+            if dt and not x.get("manual"):
+                local = dt.astimezone(core.tz(TZ_NAME))
+                days[local.strftime("%A")] = days.get(
+                    local.strftime("%A"), 0) + int(x.get("stars") or 0)
+                hours[local.hour] = hours.get(local.hour, 0) + int(
+                    x.get("stars") or 0)
+        lines = ["أفضل الأيام مبيعات:"] + [
+            f"- {k}: {v} نجمة" for k, v in
+            sorted(days.items(), key=lambda x: -x[1])] + [
+            "", "أفضل الساعات:"] + [
+            f"- {k}:00 : {v} نجمة" for k, v in
+            sorted(hours.items(), key=lambda x: -x[1])[:5]]
+        title = "أفضل يوم وساعة مبيعات"
+    elif kind == "silent":
+        last = {}
+        for post in cols["posts"]:
+            if post.get("status") == "published":
+                key = post.get("channel_doc") or post.get("channel_id")
+                at = post.get("published_at") or post.get("scheduled_at") or ""
+                if at > last.get(key, ""):
+                    last[key] = at
+        rows = []
+        for c in cols["channels"]:
+            at = core.parse_iso(last.get(c["id"]) or
+                                last.get(c.get("chat_id")) or "")
+            if not at or at < now - timedelta(days=7):
+                rows.append(c)
+        lines = [f"- {core.strip_emojis(c.get('title') or 'قناة')} "
+                 f"{c.get('username') or ''} | آخر نشر مرصود "
+                 f"{_fmt_date(last.get(c['id']) or '') or 'لا يوجد'}"
+                 for c in rows]
+        title = "قنوات بلا نشر من أسبوع"
+    elif kind == "atlimit":
+        today = core.now_tz(TZ_NAME).strftime("%Y-%m-%d")
+        day_ai = {int(x["user_id"]): int(x.get("credits") or 0)
+                  for x in cols.get("ai_usage") or []
+                  if x.get("day") == today
+                  and str(x.get("user_id") or "").isdigit()}
+        limits = {"free": 10, "basic": 300, "pro": 1500,
+                  "teams": 5000, "agency": 15000}
+        rows = [u for u in users
+                if ai.get(u["id"], (0, 0))[0] >= limits.get(u["plan"], 10)
+                or u["posts_pending"] >= core.PLANS[u["plan"]]["posts"]]
+        lines = [f"- {_user_label(u)} | {core.PLANS[u['plan']]['name']}"
+                 f" | طلبات شهر {ai.get(u['id'], (0, 0))[0]}"
+                 f"/{limits.get(u['plan'], 10)} | مجدول "
+                 f"{u['posts_pending']}/{core.PLANS[u['plan']]['posts']}"
+                 for u in rows]
+        title = "مستخدمون وصلوا حدهم"
+    elif kind == "ratings":
+        rates = [t for t in cols.get("support_tickets") or []
+                 if t.get("type") == "rating"]
+        scores = [int(t["score"]) for t in rates
+                  if str(t.get("score") or "").isdigit()]
+        lines = [f"تقييمات الدعم: {len(scores)}",
+                 f"المتوسط: {round(sum(scores)/len(scores),1) if scores else '-'}"]
+        title = "تقييمات الدعم"
+    elif kind == "surveys":
+        chans = [c for c in cols["channels"]
+                 if c.get("satisfaction_monthly")]
+        lines = [f"قنوات مفعلة استبيان رضا شهري: {len(chans)}"] + [
+            f"- {core.strip_emojis(c.get('title') or 'قناة')}"
+            for c in chans] + [
+            "", "نتائج التصويت نفسها تظهر في منشور الاستطلاع "
+            "في كل قناة، ولا يخزنها البوت مركزيًا."]
+        title = "استبيانات الرضا مجمعة"
+    elif kind == "broadcasts":
+        doc = store.get("settings", "broadcast_archive") or {}
+        entries = list(reversed(doc.get("entries") or []))
+        lines = [f"- {_fmt_date(e.get('at'))} | جمهور "
+                 f"{e.get('audience')} | وصل {e.get('sent')} وفشل "
+                 f"{e.get('failed')} | {str(e.get('text') or '')[:100]}"
+                 for e in entries]
+        title = "أرشيف البثوث ومن وصلته"
+    elif kind == "actionlog":
+        doc = store.get("settings", "owner_action_log") or {}
+        entries = list(reversed(doc.get("entries") or []))
+        lines = [f"- {_fmt_date(e.get('at'))} | {e.get('action')} "
+                 f"{e.get('detail') or ''}" for e in entries]
+        title = "سجل إجراءات المالك"
+    else:
+        return await show_owner_dashboard(update, context)
+    await _owner_page(update, context, title, lines, page,
+                      f"ownl:{kind}", extra_rows=extra)
+
+
+async def owner_weekly_report(update, context):
+    if not _is_owner(update):
+        return await deny(update, context)
+    snap = await owner_snapshot()
+    cols, d = snap["collections"], snap["dashboard"]
+    now = datetime.now(timezone.utc)
+    cut = now - timedelta(days=7)
+    rev = sum(int(p.get("stars") or 0) for p in cols["payments"]
+              if not p.get("manual")
+              and (core.parse_iso(p.get("paid_at")) or cut) >= cut)
+    lines = ["تقرير أسبوعي", f"حتى {_fmt_date(core.iso(now))}", "",
+             f"المستخدمون: {d['total_users']} (جدد 7 أيام: "
+             f"{d['new_users_7d']})",
+             f"مدفوع فعال: {d['active_paid']} "
+             f"(التحويل {d['conversion_rate']}%)",
+             f"إيرادات 7 أيام: {rev} نجمة ≈ {rev * _STAR_SAR:.1f} "
+             "ريال تقديريًا",
+             f"القنوات: {d['channels']} | منشورات مجدولة: "
+             f"{d['posts']['pending']} | منشورة: "
+             f"{d['posts']['published']}", "", "المستخدمون:"]
+    for u in snap["users"]:
+        lines.append(f"{u['id']},{u.get('username') or ''},"
+                     f"{u['plan']},{u['channels_count']},"
+                     f"{u['first_seen']},{u['last_seen']}")
+    await context.bot.send_document(
+        update.effective_chat.id,
+        document=io.BytesIO("\n".join(lines).encode("utf-8-sig")),
+        filename=f"weekly-report-{now:%Y%m%d}.txt",
+        caption="التقرير الأسبوعي: مستخدمون وإيرادات ونمو.")
+    _owner_log("تقرير أسبوعي")
+    await render(update, context, "أرسلت التقرير الأسبوعي فوق.",
+                 reply_markup=back_markup("owner_group:money"),
+                 fresh=True)
+
+
+async def owner_backup(update, context):
+    if not _is_owner(update):
+        return await deny(update, context)
+    import json as _json
+    snap = await owner_snapshot()
+    data = {k: v for k, v in snap["collections"].items()}
+    payload = _json.dumps(data, ensure_ascii=False, default=str)
+    await context.bot.send_document(
+        update.effective_chat.id,
+        document=io.BytesIO(payload.encode("utf-8")),
+        filename=f"bot-backup-{datetime.now():%Y%m%d-%H%M}.json",
+        caption="نسخة احتياطية عند الطلب. فيها بيانات مستخدمين، "
+                "احفظها في مكان آمن ولا تشاركها.")
+    _owner_log("نسخة احتياطية")
+    await render(update, context, "أرسلت النسخة الاحتياطية فوق.",
+                 reply_markup=back_markup("owner_group:money"),
+                 fresh=True)
+
+
+async def owner_winback(update, context, confirm=False):
+    if not _is_owner(update):
+        return await deny(update, context)
+    snap = await owner_snapshot()
+    now = datetime.now(timezone.utc)
+    rows = [u for u in snap["users"]
+            if core.parse_iso(u["last_seen"])
+            and core.parse_iso(u["last_seen"]) < now - timedelta(days=30)
+            and not u.get("banned") and u["id"] not in OWNER_IDS]
+    if not confirm:
+        await render(update, context,
+                     f"رسالة استرجاع إلى {len(rows)} مستخدم خامل "
+                     "من شهر. لن ترسل إلا بتأكيدك الآن.",
+                     reply_markup=InlineKeyboardMarkup([
+                         [InlineKeyboardButton(
+                             "تأكيد الإرسال",
+                             callback_data="ownl:winback_do")],
+                         [InlineKeyboardButton(
+                             "إلغاء", callback_data="ownl:inactive:0")]]))
+        return
+    sent = failed = 0
+    for u in rows:
+        await send_pace(u["id"])
+        try:
+            await context.bot.send_message(
+                u["id"], "اشتقنا لك. بوت النشر التلقائي صار فيه "
+                "حماية وإدارة وإعلانات أكثر، وقنواتك ومنشوراتك "
+                "محفوظة كما هي. افتح البوت وجرّب الجديد.")
+            sent += 1
+        except TelegramError:
+            failed += 1
+    _owner_log("رسالة استرجاع", f"نجح {sent} فشل {failed}")
+    await render(update, context,
+                 f"أرسلت الاسترجاع: نجح {sent} | فشل {failed}.",
+                 reply_markup=back_markup("ownl:inactive:0"))
+
+
+async def churn_reason_chosen(update, context, key):
+    if key not in dict(CHURN_REASONS):
+        return
+    uid = update.effective_user.id
+    doc = store.get("settings", "churn_reasons") or {
+        "id": "churn_reasons", "entries": []}
+    entries = [e for e in doc.get("entries") or []
+               if e.get("user_id") != uid][-499:]
+    entries.append({"user_id": uid, "reason": key,
+                    "at": core.iso(datetime.now(timezone.utc))})
+    doc["entries"] = entries
+    store.put("settings", "churn_reasons", doc)
+    await render(update, context, "شكرًا، وصلنا سببك.",
+                 reply_markup=BACK)
+
+
+
+
+_CONTROLS_CACHE = {"at": 0.0, "data": None}
+
+
+def owner_controls() -> dict:
+    import time as _t
+    if _CONTROLS_CACHE["data"] is not None and \
+            _t.monotonic() - _CONTROLS_CACHE["at"] < 30:
+        return _CONTROLS_CACHE["data"]
+    doc = store.get("settings", "owner_controls") or {}
+    result = {"registrations_open": doc.get("registrations_open", True),
+            "maintenance": bool(doc.get("maintenance")),
+            "maintenance_msg": str(doc.get("maintenance_msg") or
+                                   "البوت في صيانة مؤقتة، نرجع قريبًا."),
+            "pause_publishing": bool(doc.get("pause_publishing")),
+            "fair_multiplier": float(doc.get("fair_multiplier") or 1),
+            "growth_threshold": int(doc.get("growth_threshold") or 20)}
+    _CONTROLS_CACHE["at"] = _t.monotonic()
+    _CONTROLS_CACHE["data"] = result
+    return result
+
+
+def _save_controls(**kw):
+    doc = store.get("settings", "owner_controls") or {
+        "id": "owner_controls"}
+    doc.update(kw)
+    store.put("settings", "owner_controls", doc)
+    _CONTROLS_CACHE["data"] = None
+    _owner_log("ضبط تحكم المالك", str(kw)[:150])
+    return owner_controls()
+
+
+def gate_message(uid, is_new=False):
+    """Maintenance / closed registration / temporary suspension.
+    Owner is never gated."""
+    if uid in OWNER_IDS:
+        return None
+    doc = store.get("users", str(uid)) or {}
+    until = core.parse_iso(doc.get("suspended_until") or "")
+    if until and until > datetime.now(timezone.utc):
+        return ("حسابك معلق مؤقتًا حتى "
+                f"{_fmt_date(doc.get('suspended_until'))}.")
+    c = owner_controls()
+    if c["maintenance"]:
+        return c["maintenance_msg"]
+    if is_new and not c["registrations_open"]:
+        return ("التسجيلات الجديدة موقوفة مؤقتًا. "
+                "جرّب لاحقًا، وشكرًا لاهتمامك.")
+    return None
+
+
+async def show_owner_controls(update, context, notice=""):
+    if not _is_owner(update):
+        return await deny(update, context)
+    c = owner_controls()
+    def st(v):
+        return "مفعّل" if v else "معطّل"
+    lines = ["تحكم المالك", ""]
+    if notice:
+        lines += [notice, ""]
+    lines += [
+        f"التسجيلات الجديدة: {'مفتوحة' if c['registrations_open'] else 'موقوفة مؤقتًا'}",
+        f"وضع الصيانة: {st(c['maintenance'])}",
+        f"رسالة الصيانة: {c['maintenance_msg']}",
+        f"إيقاف النشر المجدول: {st(c['pause_publishing'])}",
+        f"مضاعف حدود الاستخدام العامة: {c['fair_multiplier']}x",
+        f"تنبيه نمو غير معتاد عند: {c['growth_threshold']} "
+        "مستخدم جديد في ساعة",
+        "", "كل إجراء واسع يطلب تأكيدك قبل تنفيذه."]
+    rows = [
+        [InlineKeyboardButton(
+            "إيقاف التسجيلات" if c["registrations_open"]
+            else "فتح التسجيلات",
+            callback_data="ownc:confirm:registrations")],
+        [InlineKeyboardButton(
+            "إيقاف وضع الصيانة" if c["maintenance"]
+            else "تفعيل وضع الصيانة",
+            callback_data="ownc:confirm:maintenance")],
+        [InlineKeyboardButton(
+            "استئناف النشر" if c["pause_publishing"]
+            else "إيقاف النشر مؤقتًا",
+            callback_data="ownc:confirm:publishing")],
+        [InlineKeyboardButton("حدود الاستخدام: نصف",
+                              callback_data="ownc:fair:0.5"),
+         InlineKeyboardButton("حدود الاستخدام: طبيعي",
+                              callback_data="ownc:fair:1")],
+        [InlineKeyboardButton("حدود الاستخدام: ضعف",
+                              callback_data="ownc:fair:2"),
+         InlineKeyboardButton("أرشيف البثوث",
+                              callback_data="ownl:broadcasts:0")],
+        [InlineKeyboardButton("الرجوع",
+                              callback_data="owner_group:system")]]
+    await render(update, context, "\n".join(lines),
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def owner_control_action(update, context, action, arg=""):
+    if not _is_owner(update):
+        return await deny(update, context)
+    c = owner_controls()
+    if action == "confirm":
+        labels = {"registrations": "تغيير حالة التسجيلات الجديدة",
+                  "maintenance": "تغيير وضع الصيانة",
+                  "publishing": "تغيير إيقاف النشر المجدول"}
+        await render(update, context,
+                     f"تأكيد: {labels.get(arg, arg)}؟ "
+                     "ذا إجراء واسع على كل المستخدمين.",
+                     reply_markup=InlineKeyboardMarkup([
+                         [InlineKeyboardButton(
+                             "تأكيد التنفيذ",
+                             callback_data=f"ownc:do:{arg}")],
+                         [InlineKeyboardButton(
+                             "إلغاء", callback_data="ownc:menu")]]))
+        return
+    if action == "do":
+        if arg == "registrations":
+            _save_controls(
+                registrations_open=not c["registrations_open"])
+        elif arg == "maintenance":
+            _save_controls(maintenance=not c["maintenance"])
+        elif arg == "publishing":
+            _save_controls(pause_publishing=not c["pause_publishing"])
+        return await show_owner_controls(update, context, "تم التنفيذ.")
+    if action == "fair":
+        try:
+            value = float(arg)
+        except ValueError:
+            value = 1
+        if value not in (0.5, 1.0, 2.0):
+            value = 1.0
+        _save_controls(fair_multiplier=value)
+        return await show_owner_controls(update, context, "تم الضبط.")
+    return await show_owner_controls(update, context)
+
+
+async def owner_suspend(update, context, uid, days=None):
+    if not _is_owner(update):
+        return await deny(update, context)
+    if uid in OWNER_IDS:
+        return await show_owner_user_card(update, context, uid)
+    if days is None:
+        rows = [[InlineKeyboardButton(
+            f"تعليق {d} يوم" if d == 1 else f"تعليق {d} أيام",
+            callback_data=f"ownc:suspend_do:{uid}:{d}")]
+            for d in (1, 7, 30)]
+        rows.append([InlineKeyboardButton(
+            "رفع التعليق", callback_data=f"ownc:suspend_do:{uid}:0")])
+        rows.append([InlineKeyboardButton(
+            "الرجوع", callback_data=f"owner_user:{uid}")])
+        await render(update, context, "تعليق مؤقت للمستخدم، اختر المدة:",
+                     reply_markup=InlineKeyboardMarkup(rows))
+        return
+    doc = store.get("users", str(uid)) or {"id": str(uid),
+                                           "user_id": uid}
+    doc["suspended_until"] = (
+        core.iso(datetime.now(timezone.utc) + timedelta(days=days))
+        if days else "")
+    store.put("users", str(uid), doc)
+    _owner_log("تعليق مؤقت", f"{uid} {days} يوم")
+    await show_owner_user_card(
+        update, context, uid,
+        notice="تم التعليق المؤقت." if days else "رُفع التعليق.")
+
+
+async def growth_alert_check(app):
+    _bal = sum(int(x.get("stars") or 0)
+               for x in store.list("payments")
+               if not x.get("manual"))
+    if _bal >= 1000:
+        _wm = store.get("settings", "withdraw_alert") or {
+            "id": "withdraw_alert", "level": 0}
+        _level = _bal // 1000
+        if _level > int(_wm.get("level") or 0):
+            _wm["level"] = _level
+            store.put("settings", "withdraw_alert", _wm)
+            await notify_owners(
+                app.bot,
+                f"رصيد النجوم المسجل {_bal} نجمة، بلغ حد السحب "
+                "الأدنى 1000 نجمة.",
+                "owner_alerts")
+    c = owner_controls()
+    cut = datetime.now(timezone.utc) - timedelta(hours=1)
+    new = [u for u in store.list("users")
+           if (core.parse_iso(u.get("first_seen")) or cut) >= cut]
+    if len(new) < c["growth_threshold"]:
+        return
+    marker = store.get("settings", "growth_alert") or {
+        "id": "growth_alert", "day": ""}
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if marker.get("day") == today:
+        return
+    marker["day"] = today
+    store.put("settings", "growth_alert", marker)
+    await notify_owners(
+        app.bot,
+        f"تنبيه نمو غير معتاد: {len(new)} مستخدم جديد في ساعة "
+        f"واحدة (الحد {c['growth_threshold']}).",
+        "owner_alerts")
+
+
 # ---------------------------------------------------------- devtools
 # Hidden owner-only command: /devtools is NOT in the /start menu and
 # NOT in the Telegram "/" command menu (setMyCommands). Only the
@@ -6047,6 +6909,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         store.put("users", str(update.effective_user.id), doc)
     if is_banned(update.effective_user.id):
         await show_banned(update, context)
+        return
+    _gate = gate_message(update.effective_user.id,
+                         is_new=not doc.get("welcomed"))
+    if _gate:
+        await render(update, context, _gate, fresh=True)
         return
     # First entry: the simple intro comes before the forced-join
     # gate. It is shown once; tapping Start now (or a later /start)
@@ -15392,6 +16259,8 @@ async def _publish_post_inner(app: Application, post: dict) -> bool:
 
 
 async def publish_due(app: Application):
+    if owner_controls()["pause_publishing"]:
+        return
     posts = await store.alist("posts")
     frozen = frozen_posts(posts)
     now = datetime.now(timezone.utc)
@@ -15572,6 +16441,9 @@ async def plan_expiry_alerts(app: Application):
                         tr(lang, "القنوات الفعالة والمجمدة",
                            "Active and frozen channels"),
                         callback_data="freeze")],
+                    [InlineKeyboardButton(
+                        tr(lang, "لن أجدد، والسبب", "I will not renew"),
+                        callback_data="churn:menu")],
                     [InlineKeyboardButton(
                         tr(lang, "الرجوع", "Back"),
                         callback_data="home")]])
@@ -16778,6 +17650,43 @@ async def _on_callback_inner(update: Update,
         await on_devtools_action(update, context, data.split(":", 1)[1])
     elif data == "owner_dash":
         await show_owner_dashboard(update, context)
+    elif data.startswith("owner_group:"):
+        await show_owner_group(update, context, data.split(":", 1)[1])
+    elif data == "ownl:weekly":
+        await owner_weekly_report(update, context)
+    elif data == "ownl:backup":
+        await owner_backup(update, context)
+    elif data == "ownl:winback_confirm":
+        await owner_winback(update, context)
+    elif data == "ownl:winback_do":
+        await owner_winback(update, context, confirm=True)
+    elif data.startswith("ownl:"):
+        _p = data.split(":")
+        await show_owner_list(update, context, _p[1],
+                              int(_p[2]) if len(_p) > 2 and
+                              _p[2].isdigit() else 0)
+    elif data == "churn:menu":
+        await render(update, context,
+                     "اختياري: ما سبب عدم التجديد؟",
+                     reply_markup=InlineKeyboardMarkup(
+                         [[InlineKeyboardButton(
+                             t, callback_data=f"churn:{k}")]
+                          for k, t in CHURN_REASONS] +
+                         [[InlineKeyboardButton(
+                             "الرجوع", callback_data="home")]]))
+    elif data == "ownc:menu":
+        await show_owner_controls(update, context)
+    elif data.startswith("ownc:suspend_do:"):
+        _p = data.split(":")
+        await owner_suspend(update, context, int(_p[2]), int(_p[3]))
+    elif data.startswith("ownc:suspend:"):
+        await owner_suspend(update, context, int(data.split(":")[2]))
+    elif data.startswith("ownc:"):
+        _p = data.split(":")
+        await owner_control_action(update, context, _p[1],
+                                   _p[2] if len(_p) > 2 else "")
+    elif data.startswith("churn:"):
+        await churn_reason_chosen(update, context, data.split(":", 1)[1])
     elif data == "owner_export":
         await export_owner_stats(update, context)
     elif data.startswith("owner_users:"):
@@ -18166,6 +19075,10 @@ async def _on_message_inner(update: Update,
     if is_banned(uid):
         await show_banned(update, context)
         return
+    _gate = gate_message(uid)
+    if _gate:
+        await render(update, context, _gate, fresh=True)
+        return
     if (msg.text or "").strip().split("@")[0].lower() == "/ai":
         # /ai was removed: guide to direct chat instead of silence.
         lang = user_language(uid)
@@ -18924,6 +19837,7 @@ async def scheduler_loop(app: Application):
             tick += 1
             if tick % 120 == 0:  # hourly checks
                 await plan_expiry_alerts(app)
+                await growth_alert_check(app)
                 await low_stock_check(app)
                 await pack5_actions.silence_check(
                     bot_module(), app)
@@ -18936,6 +19850,21 @@ async def scheduler_loop(app: Application):
                 await post_lifecycle_check(app)
         except Exception as exc:
             print(f"[scheduler] {exc}")
+            try:
+                _m = store.get("settings", "outage_alert") or {
+                    "id": "outage_alert", "at": ""}
+                _last = core.parse_iso(_m.get("at") or "")
+                if not _last or datetime.now(timezone.utc) - _last \
+                        > timedelta(hours=1):
+                    _m["at"] = core.iso(datetime.now(timezone.utc))
+                    store.put("settings", "outage_alert", _m)
+                    await notify_owners(
+                        app.bot,
+                        "تنبيه عطل: المجدول أو التخزين واجه خطأ: "
+                        f"{str(exc)[:200]}",
+                        "owner_alerts")
+            except Exception:
+                pass
         await asyncio.sleep(30)
 
 
