@@ -38,6 +38,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 from telegram.request import HTTPXRequest
 
 import ai_assistant
+import pack5_actions
 import word_actions
 import stats_chart
 import core
@@ -54,7 +55,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-word-actions-ten"
+BUILD_ID = "2027-01-01-features-categories"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -4631,140 +4632,234 @@ async def show_help(update: Update, context):
                  fresh=update.callback_query is None)
 
 
-FEATURES_TEXT = (
-    "خصائص البوت، مرتبة من الأقوى للأضعف\n"
-    "كل خاصية تحتها مثال تكتبه للبوت مباشرة في الشات.\n\n"
-    "1. اطلب بالكلام مباشرة\n"
-    "اكتب طلبك بلهجتك أو بالإنجليزية، بدون أوامر، والبوت يفهم "
-    "وينفذ بعد معاينة وتأكيد منك.\n"
-    "مثال: «جدول ذي الصورة بكرة 8 بالليل واكتب وصف مناسب»\n\n"
-    "2. نشر واحد لعدة قنوات بأوصاف مختلفة\n"
-    "صورة وحدة تنشر في قناتين أو أكثر أو كل قنواتك، ولكل قناة "
-    "وصفها بلغتها أو المناسب لها، بتأكيد واحد.\n"
-    "مثال: «انشرها في كل قنواتي، وصف عربي ووصف إنجليزي»\n\n"
-    "3. إدارة المنشورات بالكلام\n"
-    "حذف آخر منشور من قناة أو أكثر، تعديل الوصف، التقديم "
-    "والتأخير، وإعادة النشر بهاشتاقات.\n"
-    "مثال: «احذفها من القناتين وارجع انشرها بهاشتاقات»\n\n"
-    "4. جدولة مرنة ودفعات صور\n"
-    "ارفع صورًا كثيرة مرة وحدة والبوت يوزعها يوميًا أو كل كم "
-    "يوم، بتكرار يومي أو أسبوعي أو أيام مختارة.\n"
-    "مثال: «جدول ذي الصور كل يوم الساعة 8 وحدة ورا الثانية»\n\n"
-    "5. كتابة المحتوى لك\n"
-    "وصف من الصورة نفسها، هاشتاقات، إعادة صياغة، ترجمة، "
-    "وخطة محتوى أسبوع كامل.\n"
-    "مثال: «بدي خطة محتوى لأسبوع عن الطبخ، كل يوم 7 المسا»\n\n"
-    "6. إحصائيات جداول ورسوم بيانية\n"
-    "المشتركون ونموهم، المنشورة والمجدولة والفاشلة، التفاعلات "
-    "والتعليقات المرصودة، وأفضل وقت للنشر.\n"
-    "مثال: «هات إحصائيات قناتي»\n\n"
-    "7. بحث وتعديل مرن في المجدولة\n"
-    "اكتب كلمة ويطلع المنشور المطابق بأزرار تعديل وحذف وتقديم "
-    "وتأخير ونشر الآن.\n"
-    "مثال: «احذف منشور المحرك»\n\n"
-    "8. قوالب بالأزرار بدون أكواد\n"
-    "ابنِ قالب وصفك بأزرار: العنوان والقناة والتاريخ والرقم، "
-    "ويترقم كل منشور تلقائيًا.\n"
-    "مثال: من «القوالب» اضغط «أبني قالبي بالأزرار»\n\n"
-    "9. أزرار روابط تحت المنشور\n"
-    "أزرار جاهزة أو يدوية، مع تحذير فقط إذا بدا الرابط مريبًا، "
-    "بدون منع.\n"
-    "مثال: عند الجدولة اختر «أزرار روابط»\n\n"
-    "10. مكتبة وسائط\n"
-    "كل ما ترفعه محفوظ بوصفه، تبحث فيه وتعيد جدولته بضغطة.\n"
-    "مثال: من «مكتبة الوسائط» ابحث بكلمة من الوصف\n\n"
-    "11. إعادة نشر من رابط أو منشور سابق\n"
-    "الصق رابط منشور تلجرام أو انسخ منشورًا لقناة ثانية من "
-    "السجل، بمعاينة وتأكيد.\n"
-    "مثال: «انشر ذا الرابط في قناتي بوصف جديد»\n\n"
-    "12. أفكار مواضيع وردود على التعليقات\n"
-    "أفكار عناوين لمجال قناتك، ورد مقترح على تعليق مزعج "
-    "بأسلوبك، لا يُرسل إلا بموافقتك.\n"
-    "مثال: «علّق عندي: المحتوى صار ممل، شو أرد؟»\n\n"
-    "13. ترجمة قناة ونسخ جدولها\n"
-    "ترجم منشوراتك المجدولة لقناة ثانية بنفس الأوقات، أو "
-    "انسخ الجدول كاملًا.\n"
-    "مثال: «ترجم منشوراتي للإنجليزي وحطها بقناتي الثانية»\n\n"
-    "14. تقرير أسبوعي ورابط دعوة\n"
-    "ملخص كل جمعة: نُشر والمجدول ونمو المشتركين، ورابط دعوة "
-    "شخصي تكسب به طلبات مجانية.\n"
-    "مثال: من «الاشتراك» انسخ رابط دعوتك\n\n"
-    "15. خطط وباقات وأكواد\n"
-    "مجاني وأساسي واحترافي وفرق بالنجوم، وباقات إضافية لقناة "
-    "أو منشورات أو طلبات، وأكواد خصم وإحالة.\n"
-    "مثال: /plans ثم «عندي كود خصم»\n\n"
-    "16. أمان وتأكيد قبل كل تنفيذ\n"
-    "معاينة قبل النشر والحذف، لا وصول لبيانات غيرك، سلة "
-    "محذوفات 7 أيام، وتنبيه قبل المنشور المهم وعند الفشل.\n"
-    "مثال: «ذكّرني قبل منشور بكرة بساعة» عند تعليمه مهمًا")
-FEATURES_TEXT_EN = (
-    "Bot features, ranked strongest first\n"
-    "Under each feature is an example you can type in chat.\n\n"
-    "1. Just describe what you want\n"
-    "Write in your dialect or English, no commands; the bot "
-    "understands and acts after your preview and confirmation.\n"
-    "Example: \"Schedule this photo tomorrow 8 pm, write a caption\"\n\n"
-    "2. One post to many channels, different captions\n"
-    "One photo to two or more channels, or all of them, each "
-    "with its own language or fitting caption, one confirmation.\n"
-    "Example: \"Post it to all my channels, Arabic and English\"\n\n"
-    "3. Manage posts by words\n"
-    "Delete the last post from one or more channels, edit its "
-    "caption, move it earlier or later, repost with hashtags.\n"
-    "Example: \"Delete it from both and repost with hashtags\"\n\n"
-    "4. Flexible scheduling and photo batches\n"
-    "Upload many photos once; the bot spreads them daily or "
-    "every few days, with daily, weekly, or chosen-day repeats.\n"
-    "Example: \"Schedule these daily at 8 pm, one after another\"\n\n"
-    "5. Content written for you\n"
-    "Captions from the image itself, hashtags, rewrites, "
-    "translation, and a full week content plan.\n"
-    "Example: \"A week of cooking posts, daily at 7 pm\"\n\n"
-    "6. Statistics as tables and charts\n"
-    "Subscribers and growth, published, scheduled and failed, "
-    "tracked reactions and comments, best posting time.\n"
-    "Example: \"Show my channel statistics\"\n\n"
-    "7. Search and flexible editing\n"
-    "Type a word and get the matching scheduled post with edit, "
-    "delete, move, and publish-now buttons.\n"
-    "Example: \"Delete the engine post\"\n\n"
-    "8. Templates by buttons, no codes\n"
-    "Build your caption template with buttons: title, channel, "
-    "date, number; posts are numbered automatically.\n"
-    "Example: in Templates tap \"Build my template\"\n\n"
-    "9. Link buttons under posts\n"
-    "Ready-made or manual buttons, with a warning only if a "
-    "link looks suspicious, never a block.\n"
-    "Example: while scheduling choose \"Link buttons\"\n\n"
-    "10. Media library\n"
-    "Everything you upload is kept with its caption; search it "
-    "and reschedule in one tap.\n"
-    "Example: in Media library search a caption word\n\n"
-    "11. Repost from a link or past post\n"
-    "Paste a Telegram post link, or copy a post to another "
-    "channel from the log, with preview and confirmation.\n"
-    "Example: \"Post this link to my channel, new caption\"\n\n"
-    "12. Topic ideas and comment replies\n"
-    "Title ideas for your field, and a suggested reply to a "
-    "hard comment in your style, sent only if you approve.\n"
-    "Example: \"Someone said my content is boring, reply?\"\n\n"
-    "13. Translate a channel, copy its schedule\n"
-    "Translate scheduled posts to another channel at the same "
-    "times, or copy the whole schedule.\n"
-    "Example: \"Translate my posts to English, second channel\"\n\n"
-    "14. Weekly report and invite link\n"
-    "A Friday summary: published, scheduled, subscriber growth, "
-    "plus a personal invite link earning free requests.\n"
-    "Example: copy your invite link from Subscription\n\n"
-    "15. Plans, packs, and codes\n"
-    "Free, Basic, Professional, and Teams in Stars, add-on packs "
-    "for channels, posts, or requests, discount and referral codes.\n"
-    "Example: /plans then \"I have a discount code\"\n\n"
-    "16. Safety and confirmation first\n"
-    "Preview before publishing or deleting, no access to other "
-    "users' data, 7-day trash, alerts before important posts "
-    "and on failure.\n"
-    "Example: mark a post important to be alerted an hour before")
+FEATURE_CATEGORIES = [
+    ("word", "النشر بالكلام", "Publishing by words",
+     "1. اطلب بالكلام مباشرة\n"
+     "اكتب بلهجتك أو بالإنجليزية بدون أوامر، والبوت يفهم وينفذ "
+     "بعد معاينة وتأكيد منك.\n"
+     "مثال: «جدول ذي الصورة بكرة 8 بالليل واكتب وصف مناسب»\n\n"
+     "2. إدارة المنشورات بالكلام\n"
+     "حذف وتعديل وصف وتقديم وتأخير وإعادة نشر بهاشتاقات.\n"
+     "مثال: «احذفها وارجع انشرها بهاشتاقات»\n\n"
+     "3. تثبيت واستطلاع وتذكير\n"
+     "ثبّت آخر منشور، سوّ استطلاع رأي، أو ذكّر نفسك بوقت.\n"
+     "مثال: «سوّ استطلاع عن أفضل وقت للنشر وانشره»\n\n"
+     "4. إيقاف واستئناف بالكلام\n"
+     "أوقف النشر مدة تحددها، المجدول يتأجل ما ينحذف.\n"
+     "مثال: «أوقف النشر أسبوع»",
+     "1. Just describe what you want\n"
+     "Write in your dialect or English, no commands; the bot acts "
+     "after your preview and confirmation.\n"
+     "Example: \"Schedule this tomorrow 8 pm, write a caption\"\n\n"
+     "2. Manage posts by words\n"
+     "Delete, edit captions, move earlier or later, repost with "
+     "hashtags.\n"
+     "Example: \"Delete it and repost with hashtags\"\n\n"
+     "3. Pin, poll, and reminder\n"
+     "Pin the last post, create a poll, or set yourself a reminder.\n"
+     "Example: \"Make a poll about best posting time and post it\"\n\n"
+     "4. Pause and resume by words\n"
+     "Pause publishing for a period you choose; scheduled posts "
+     "wait, they are not deleted.\n"
+     "Example: \"Pause publishing for a week\""),
+    ("multi", "القنوات المتعددة", "Multiple channels",
+     "1. نشر واحد لعدة قنوات بأوصاف مختلفة\n"
+     "صورة وحدة لقناتين أو أكثر أو كل قنواتك، لكل قناة وصفها "
+     "بلغتها أو المناسب لها، بتأكيد واحد.\n"
+     "مثال: «انشرها في كل قنواتي، وصف عربي ووصف إنجليزي»\n\n"
+     "2. حذف وتعديل من عدة قنوات\n"
+     "احذف آخر منشور أو عدّل وصفه في قناتين أو كل القنوات.\n"
+     "مثال: «احذفها من القناتين»\n\n"
+     "3. ترجمة قناة ونسخ جدولها\n"
+     "ترجم المجدولة لقناة ثانية بنفس الأوقات أو انسخ الجدول.\n"
+     "مثال: «ترجم منشوراتي للإنجليزي وحطها بقناتي الثانية»\n\n"
+     "4. نسخ منشور لقناة ثانية\n"
+     "من السجل بضغطة، بدون إعادة رفع أو كتابة.\n"
+     "مثال: من «سجل النشر» اضغط «انشره في قناة ثانية»",
+     "1. One post to many channels, different captions\n"
+     "One photo to two or more channels, or all of them, each with "
+     "its own language or fitting caption, one confirmation.\n"
+     "Example: \"Post it to all my channels, Arabic and English\"\n\n"
+     "2. Delete and edit across channels\n"
+     "Delete the last post or edit its caption in two channels or "
+     "all of them.\n"
+     "Example: \"Delete it from both channels\"\n\n"
+     "3. Translate a channel, copy its schedule\n"
+     "Translate scheduled posts to another channel at the same "
+     "times, or copy the whole schedule.\n"
+     "Example: \"Translate my posts to English, second channel\"\n\n"
+     "4. Copy a post to another channel\n"
+     "From the log in one tap, no re-upload or rewriting.\n"
+     "Example: in Publishing log tap \"Post to another channel\""),
+    ("schedule", "الجدولة والتنظيم", "Scheduling and organising",
+     "1. دفعات صور مرة وحدة\n"
+     "ارفع صورًا كثيرة والبوت يوزعها يوميًا أو كل كم يوم، وكل "
+     "صورة بوصفها.\n"
+     "مثال: «جدول ذي الصور كل يوم 8 وحدة ورا الثانية»\n\n"
+     "2. تكرار مرن\n"
+     "يومي أو أسبوعي أو أيام مختارة أو عدة أوقات باليوم.\n"
+     "مثال: «انشره كل اثنين وخميس 8 بالليل»\n\n"
+     "3. بحث وتعديل مرن\n"
+     "اكتب كلمة ويطلع المنشور المطابق بأزرار تعديل وحذف وتقديم "
+     "وتأخير ونشر الآن.\n"
+     "مثال: «احذف منشور المحرك»\n\n"
+     "4. قوالب بالأزرار بدون أكواد\n"
+     "العنوان والقناة والتاريخ والرقم بأزرار، والترقيم تلقائي.\n"
+     "مثال: من «القوالب» اضغط «أبني قالبي بالأزرار»\n\n"
+     "5. مكتبة وسائط وأزرار روابط\n"
+     "كل ما ترفعه محفوظ بوصفه للبحث وإعادة الجدولة، وأزرار "
+     "روابط تحت المنشور مع تحذير فقط من الرابط المريب.\n"
+     "مثال: من «مكتبة الوسائط» ابحث بكلمة من الوصف",
+     "1. Photo batches in one go\n"
+     "Upload many photos; the bot spreads them daily or every few "
+     "days, each with its caption.\n"
+     "Example: \"Schedule these daily at 8 pm, one after another\"\n\n"
+     "2. Flexible repeats\n"
+     "Daily, weekly, chosen weekdays, or several times a day.\n"
+     "Example: \"Post it every Monday and Thursday 8 pm\"\n\n"
+     "3. Search and flexible editing\n"
+     "Type a word and get the matching post with edit, delete, "
+     "move, and publish-now buttons.\n"
+     "Example: \"Delete the engine post\"\n\n"
+     "4. Templates by buttons, no codes\n"
+     "Title, channel, date, and number as buttons; numbering is "
+     "automatic.\n"
+     "Example: in Templates tap \"Build my template\"\n\n"
+     "5. Media library and link buttons\n"
+     "Uploads kept with captions for search and rescheduling, and "
+     "link buttons under posts with a warning only for suspicious "
+     "links.\n"
+     "Example: in Media library search a caption word"),
+    ("content", "الكتابة والمحتوى", "Writing and content",
+     "1. وصف من الصورة نفسها\n"
+     "البوت يشوف الصورة ويكتب وصفًا مناسبًا وهاشتاقات.\n"
+     "مثال: «انشر ذي الصورة واكتب الوصف اللي تشوفه مناسب»\n\n"
+     "2. خطة محتوى كاملة\n"
+     "أسبوع أو شهر منشورات مجدولة بطلب واحد.\n"
+     "مثال: «بدي خطة محتوى لأسبوع عن الطبخ، كل يوم 7 المسا»\n\n"
+     "3. إعادة صياغة وترجمة وتلخيص رابط\n"
+     "صياغة جديدة، ترجمة، أو ملخص رابط ينشر في قناتك.\n"
+     "مثال: «انشر ذا الرابط بملخص»\n\n"
+     "4. أفكار مواضيع وردود تعليقات\n"
+     "عناوين لمجال قناتك ورد مقترح بأسلوبك، لا يُرسل إلا "
+     "بموافقتك.\n"
+     "مثال: «علّق عندي: المحتوى صار ممل، شو أرد؟»\n\n"
+     "5. إعادة نشر وتدوير محتوى\n"
+     "كرر منشورًا سابقًا أو جدّد صياغته من السجل.\n"
+     "مثال: «كرر منشور أمس اليوم»",
+     "1. Captions from the image itself\n"
+     "The bot sees the photo and writes a fitting caption and "
+     "hashtags.\n"
+     "Example: \"Post this photo with a caption you see fit\"\n\n"
+     "2. A full content plan\n"
+     "A week or month of scheduled posts in one request.\n"
+     "Example: \"A week of cooking posts, daily at 7 pm\"\n\n"
+     "3. Rewrite, translate, summarise a link\n"
+     "Fresh wording, translation, or a link summary for your "
+     "channel.\n"
+     "Example: \"Post this link with a summary\"\n\n"
+     "4. Topic ideas and comment replies\n"
+     "Titles for your field and a suggested reply in your style, "
+     "sent only if you approve.\n"
+     "Example: \"Someone said my content is boring, reply?\"\n\n"
+     "5. Repost and recycle content\n"
+     "Repeat a past post or refresh its wording from the log.\n"
+     "Example: \"Repeat yesterday's post today\""),
+    ("stats", "الإحصائيات والتقارير", "Statistics and reports",
+     "1. جداول ورسوم بيانية\n"
+     "المشتركون ونموهم، المنشورة والمجدولة والفاشلة، التفاعلات "
+     "والتعليقات المرصودة.\n"
+     "مثال: «هات إحصائيات قناتي»\n\n"
+     "2. أفضل وقت للنشر\n"
+     "اقتراح من نشاط قناتك، ويُعلن عامًا إن قلّت البيانات.\n"
+     "مثال: «متى أفضل وقت أنشر؟»\n\n"
+     "3. تقرير أسبوعي\n"
+     "ملخص كل جمعة: نُشر والمجدول ونمو المشتركين.\n"
+     "مثال: يصلك تلقائيًا، ويُوقف من الإعدادات\n\n"
+     "4. سجل نشر منظم\n"
+     "كل منشور بحالته ووقته وقناته، مع بحث وتصفية.\n"
+     "مثال: /log",
+     "1. Tables and charts\n"
+     "Subscribers and growth, published, scheduled and failed, "
+     "tracked reactions and comments.\n"
+     "Example: \"Show my channel statistics\"\n\n"
+     "2. Best posting time\n"
+     "Suggested from your channel activity, declared general when "
+     "data is thin.\n"
+     "Example: \"When is the best time to post?\"\n\n"
+     "3. Weekly report\n"
+     "A Friday summary: published, scheduled, subscriber growth.\n"
+     "Example: arrives automatically, switchable in Settings\n\n"
+     "4. Organised publishing log\n"
+     "Every post with its status, time, and channel, searchable.\n"
+     "Example: /log"),
+    ("plans", "الخطط والمكافآت", "Plans and rewards",
+     "1. خطط بالنجوم\n"
+     "مجاني وأساسي واحترافي وفرق، والإحصائيات للاحترافي وفوق.\n"
+     "مثال: /plans\n\n"
+     "2. باقات إضافية ما تنتهي\n"
+     "قناة إضافية أو منشورات أو طلبات فوق أي خطة.\n"
+     "مثال: من «الاشتراك» اختر «الباقات الإضافية»\n\n"
+     "3. رابط دعوة شخصي\n"
+     "ادعُ أصحابك واكسب طلبات مجانية عند استخدامهم البوت.\n"
+     "مثال: من «الاشتراك» انسخ رابط دعوتك\n\n"
+     "4. أكواد خصم وإحالة\n"
+     "خصم عند الاشتراك وعمولة للمسوّقين على المبيعات.\n"
+     "مثال: عند الدفع اضغط «عندي كود خصم»",
+     "1. Plans in Stars\n"
+     "Free, Basic, Professional, and Teams; statistics for "
+     "Professional and above.\n"
+     "Example: /plans\n\n"
+     "2. Add-on packs that never expire\n"
+     "An extra channel, posts, or requests above any plan.\n"
+     "Example: in Subscription choose \"Add-on packs\"\n\n"
+     "3. Personal invite link\n"
+     "Invite friends and earn free requests when they use the bot.\n"
+     "Example: copy your invite link from Subscription\n\n"
+     "4. Discount and referral codes\n"
+     "A discount at checkout and marketer commission on sales.\n"
+     "Example: at payment tap \"I have a discount code\""),
+    ("safety", "الأمان والتحكم", "Safety and control",
+     "1. معاينة وتأكيد قبل كل تنفيذ\n"
+     "لا نشر ولا حذف إلا بعد ما تشوف وتؤكد.\n"
+     "مثال: راجع المعاينة واضغط «تأكيد»\n\n"
+     "2. بياناتك لك وحدك\n"
+     "البوت يشتغل على قنواتك ومنشوراتك فقط، ويرفض طلبات "
+     "بيانات غيرك أو مفاتيحه.\n"
+     "مثال: جرّب «احذف بيانات المستخدمين» وشوف الرفض\n\n"
+     "3. سلة محذوفات وتنبيهات\n"
+     "المحذوف يرجع خلال 7 أيام، وتنبيه قبل المنشور المهم "
+     "وعند فشل النشر.\n"
+     "مثال: علّم منشورًا مهمًا عند جدولته\n\n"
+     "4. تحذير الروابط المريبة\n"
+     "تنبيه قبل النشر مع خيار المتابعة، بدون منع.\n"
+     "مثال: رابط يشبه موقع بنك يطلع له تحذير",
+     "1. Preview and confirmation first\n"
+     "Nothing publishes or deletes until you see it and confirm.\n"
+     "Example: review the preview and tap \"Confirm\"\n\n"
+     "2. Your data is yours alone\n"
+     "The bot works only on your channels and posts, and refuses "
+     "requests for other users' data or its keys.\n"
+     "Example: try \"delete all users' data\" and see the refusal\n\n"
+     "3. Trash and alerts\n"
+     "Deleted posts return within 7 days, with alerts before "
+     "important posts and on publish failure.\n"
+     "Example: mark a post important while scheduling\n\n"
+     "4. Suspicious-link warning\n"
+     "A warning before publishing with a continue option, never "
+     "a block.\n"
+     "Example: a bank lookalike link triggers the warning"),
+]
+
+
+def features_menu(lang: str = "ar") -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(
+        en if lang == "en" else ar,
+        callback_data=f"features:{key}")]
+        for key, ar, en, _ar_body, _en_body in FEATURE_CATEGORIES]
+    rows.append([InlineKeyboardButton(
+        tr(lang, "الرجوع", "Back"), callback_data="home")])
+    return InlineKeyboardMarkup(rows)
 
 
 async def show_features(update: Update, context):
@@ -4772,11 +4867,40 @@ async def show_features(update: Update, context):
     uid = update.effective_user.id
     settings = get_user_settings(uid)
     lang = settings["language"]
+    body = tr(lang,
+              "مزايا البوت مقسمة فئات. اختر فئة، وداخلها المزايا "
+              "مرتبة من الأقوى للأضعف مع مثال لكل ميزة.",
+              "Bot features grouped into categories. Pick one; inside, "
+              "features are ranked strongest first with an example each.")
     await render(update, context,
-                 FEATURES_TEXT_EN if lang == "en" else FEATURES_TEXT,
-                 reply_markup=back_markup(
-                     "home", tr(lang, "الرجوع", "Back")),
+                 styled_text(tr(lang, "خصائص البوت", "Bot features"),
+                             body, settings),
+                 reply_markup=features_menu(lang),
                  fresh=update.callback_query is None)
+
+
+async def show_feature_category(update: Update, context, key: str):
+    uid = update.effective_user.id
+    settings = get_user_settings(uid)
+    lang = settings["language"]
+    for cat_key, ar, en, ar_body, en_body in FEATURE_CATEGORIES:
+        if cat_key == key:
+            title = en if lang == "en" else ar
+            body = en_body if lang == "en" else ar_body
+            break
+    else:
+        await show_features(update, context)
+        return
+    markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            tr(lang, "الرجوع للفئات", "Back to categories"),
+            callback_data="features")],
+        [InlineKeyboardButton(
+            tr(lang, "الرجوع", "Back"), callback_data="home")],
+    ])
+    await render(update, context,
+                 styled_text(title, body, settings),
+                 reply_markup=markup)
 
 
 HELP_GUIDE_TEXT = (
@@ -6349,6 +6473,7 @@ def filter_media(items: list[dict], type_filter: str = "all",
             str(content.get("file_name") or ""),
             MEDIA_TYPE_LABELS.get(content.get("type"), ""),
             str(content.get("type") or ""),
+            str(item.get("topic") or ""),
         ]).lower()
         return all(word in haystack for word in query.split())
     order = {key: i for i, key in enumerate(MEDIA_TYPE_LABELS)}
@@ -6449,6 +6574,8 @@ async def media_detail(update: Update, context, media_id: str):
     lines = [f"عنصر من المكتبة", "", f"النوع: {kind}"]
     if m.get("caption"):
         lines.append(f"الوصف: {m['caption']}")
+    if m.get("topic"):
+        lines.append(f"الموضوع: {m['topic']}")
     if content.get("file_name"):
         lines.append(f"اسم الملف: {content['file_name']}")
     lines += [
@@ -7599,6 +7726,9 @@ async def ai_request_received(update, context, text: str):
                 if not word_actions.resolve_targets(
                         bot_module(), uid, plan):
                     raise ValueError("bad_channel")
+        if plan and plan["action"] in pack5_actions.ACTIONS:
+            if not pack5_actions.enrich(bot_module(), uid, plan):
+                raise ValueError("bad_channel")
         if plan is None:
             plan = ai_assistant.validate_action(
                 action, posts, user_timezone(uid))
@@ -7660,7 +7790,9 @@ async def ai_request_received(update, context, text: str):
             unlimited=is_unlimited(uid)):
         await ai_gate(update, context, plan["action"])
         return
-    cost = (ai_assistant.growth_plan_cost(plan)
+    cost = (pack5_actions.plan_cost(plan)
+            if plan["action"] in pack5_actions.ACTIONS
+            else ai_assistant.growth_plan_cost(plan)
             if plan["action"] in ai_assistant.GROWTH_ACTIONS
             else ai_assistant.bulk_plan_cost(plan))
     if remaining is not None and cost > remaining:
@@ -8343,6 +8475,10 @@ async def ai_execute(update, context):
     if plan["action"] in word_actions.ACTIONS:
         await word_actions.execute(bot_module(), update, context,
                                    plan)
+        return
+    if plan["action"] in pack5_actions.ACTIONS:
+        await pack5_actions.execute(bot_module(), update, context,
+                                    plan)
         return
     if plan["action"] in ai_assistant.GROWTH_ACTIONS:
         await ai_growth_execute(update, context, plan)
@@ -11244,7 +11380,7 @@ async def _on_callback_inner(update: Update,
                                      "owner_user:", "owner_code:")):
         invalidate_owner_snapshot()
     exempt = ("plans", "plan_detail", "plan_buy", "addon_detail",
-              "addon_buy", "help", "help_guide",
+              "addon_buy", "help", "help_guide", "features",
               "help_terms", "help_privacy", "legal", "legal_terms",
               "legal_privacy", "language", "lang", "settings", "set",
               "toggle", "appearance", "updates",
@@ -11739,6 +11875,11 @@ async def _on_callback_inner(update: Update,
         await show_addon_detail(update, context, data.split(":", 1)[1])
     elif data.startswith("addon_buy:"):
         await buy_addon(update, context, data.split(":", 1)[1])
+    elif data == "features":
+        await show_features(update, context)
+    elif data.startswith("features:"):
+        await show_feature_category(
+            update, context, data.split(":", 1)[1])
     elif data == "help":
         await show_help(update, context)
     elif data == "help_guide":
@@ -11780,6 +11921,12 @@ async def _on_callback_inner(update: Update,
             await show_ai(update, context)
     elif data == "ai_confirm":
         await ai_execute(update, context)
+    elif data.startswith("pack5_cond:"):
+        _parts = data.split(":")
+        await pack5_actions.conditional_choice(
+            bot_module(), update, context, _parts[1],
+            int(_parts[2]) if len(_parts) > 2
+            and _parts[2].isdigit() else -1)
     elif data.startswith("ai_idea:"):
         ideas = context.user_data.get("ai_ideas") or []
         index = int(data.split(":", 1)[1])
@@ -13009,6 +13156,8 @@ async def scheduler_loop(app: Application):
             tick += 1
             if tick % 120 == 0:  # hourly checks
                 await low_stock_check(app)
+                await pack5_actions.silence_check(
+                    bot_module(), app)
                 await weekly_reports_check(app)
                 await auto_backup_check(app)
                 purge_expired_trash()

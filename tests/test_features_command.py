@@ -7,6 +7,15 @@ import bot
 import core
 
 
+def labels(markup):
+    return [b.text for row in markup.inline_keyboard for b in row]
+
+
+def callbacks(markup):
+    return [b.callback_data for row in markup.inline_keyboard
+            for b in row if b.callback_data]
+
+
 def test_features_in_command_menu_ar_en():
     ar = {c.command: c.description for c in bot.bot_commands("ar")}
     en = {c.command: c.description for c in bot.bot_commands("en")}
@@ -15,25 +24,32 @@ def test_features_in_command_menu_ar_en():
     assert core.strip_emojis(ar["features"]) == ar["features"]
 
 
-def test_features_ranked_numbered_with_examples():
-    for text, example_word in ((bot.FEATURES_TEXT, "مثال:"),
-                               (bot.FEATURES_TEXT_EN, "Example:")):
-        numbers = [int(n) for n in
-                   re.findall(r"(?m)^(\d+)\. ", text)]
-        assert numbers == list(range(1, len(numbers) + 1))
-        assert len(numbers) >= 12
-        assert text.count(example_word) == len(numbers)
-        # Telegram single-message limit.
-        assert len(text) < 4096
-        assert not any(ord(c) > 0x2500 for c in text)
+def test_features_categories_menu_ar_en():
+    keys = [c[0] for c in bot.FEATURE_CATEGORIES]
+    assert keys == ["word", "multi", "schedule", "content",
+                    "stats", "plans", "safety"]
+    ar_menu = bot.features_menu("ar")
+    assert labels(ar_menu) == [
+        "النشر بالكلام", "القنوات المتعددة", "الجدولة والتنظيم",
+        "الكتابة والمحتوى", "الإحصائيات والتقارير",
+        "الخطط والمكافآت", "الأمان والتحكم", "الرجوع"]
+    assert callbacks(ar_menu) == \
+        [f"features:{k}" for k in keys] + ["home"]
+    en_menu = bot.features_menu("en")
+    assert labels(en_menu)[0] == "Publishing by words"
+    assert labels(en_menu)[-1] == "Back"
+    assert all(core.strip_emojis(x) == x
+               for x in labels(ar_menu) + labels(en_menu))
 
 
-def test_features_strongest_first_and_no_unbuilt_promises():
-    ar = bot.FEATURES_TEXT
-    assert ar.index("اطلب بالكلام") < ar.index("نشر واحد لعدة قنوات")
-    assert ar.index("نشر واحد لعدة قنوات") < ar.index("إحصائيات")
-    assert ar.index("إحصائيات") < ar.index("خطط وباقات")
-    # Features still being built in parallel batches are not promised.
-    for unbuilt in ("استطلاع رأي", "ثبّت آخر منشور",
-                    "أوقف النشر أسبوع", "ملخص الرابط"):
-        assert unbuilt not in ar
+def test_each_category_ranked_numbered_with_examples():
+    for _key, _ar, _en, ar_body, en_body in bot.FEATURE_CATEGORIES:
+        for body, example_word in ((ar_body, "مثال:"),
+                                   (en_body, "Example:")):
+            numbers = [int(n) for n in
+                       re.findall(r"(?m)^(\d+)\. ", body)]
+            assert numbers == list(range(1, len(numbers) + 1))
+            assert len(numbers) >= 3
+            assert body.count(example_word) == len(numbers)
+            assert len(body) < 4096
+            assert not any(ord(c) > 0x2500 for c in body)

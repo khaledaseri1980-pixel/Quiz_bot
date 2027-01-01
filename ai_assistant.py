@@ -18,6 +18,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 import core
+import pack5_actions
 import word_actions
 
 # gemini-2.5-flash-lite is closed to new API keys (HTTP 404 "no
@@ -373,6 +374,7 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         "one-month content plan scheduled at once («سوّ خطة "
         "شهر وجدولها»), about 30 posts.\n"
         + word_actions.PROMPT_LINES
+        + pack5_actions.PROMPT_LINES
         + '- {"action":"clarify","message":"..."} when the request is '
         "unclear, refers to a post that does not exist, or asks for "
         "anything outside the actions above. Write the message in "
@@ -618,7 +620,7 @@ def plan_cost(plan: dict) -> int:
 CONTENT_ACTIONS = ("create_post", "create_posts", "rewrite_post",
                    "analyze", "channel_stats", "recycle_post",
                    "republish_last", "delete_last_channels") \
-    + word_actions.ACTIONS
+    + word_actions.ACTIONS + pack5_actions.ACTIONS
 ALLOWED_ACTIONS = ALLOWED_ACTIONS + CONTENT_ACTIONS
 
 
@@ -638,6 +640,10 @@ def validate_content_action(action: dict, posts: list[dict],
                                       tz_name)
     if word_plan is not None:
         return word_plan
+    pack5_plan = pack5_actions.validate(action, posts, published,
+                                        tz_name)
+    if pack5_plan is not None:
+        return pack5_plan
     if kind == "analyze":
         return {"action": "analyze",
                 "message": _clean_text(action.get("message"), 3000)}
@@ -738,6 +744,8 @@ def summarize_content(plan: dict, lang: str = "ar",
     kind = plan["action"]
     if kind in word_actions.ACTIONS:
         return word_actions.summarize(plan, lang, tz_name)
+    if kind in pack5_actions.ACTIONS:
+        return pack5_actions.summarize(plan, lang, tz_name)
     if kind == "create_post":
         when = plan.get("new_time")
         head = "Create and schedule this post:" if en \
@@ -1143,7 +1151,8 @@ PLAN_FEATURES = {
              "low_content_alert", "compare_channels",
              "delete_matching", "shift_week", "story_post",
              "pin_last", "reminder", "pause_publishing",
-             "resume_publishing"},
+             "resume_publishing", "classify_library",
+             "silence_alert"},
     "basic": {"create_post", "rewrite_post", "analyze",
               "batch_captions", "photo_publish", "republish_last",
               "delete_last_channels", "recurring_post",
@@ -1151,12 +1160,16 @@ PLAN_FEATURES = {
               "translate_last", "welcome_post", "style_caption",
               "daily_rephrase", "publish_channels",
               "edit_published_caption", "create_poll",
-              "repeat_post", "set_signature", "link_summary"},
+              "repeat_post", "set_signature", "link_summary",
+              "weekly_digest_post", "conditional_posts",
+              "event_schedule", "article_two_versions"},
     "pro": {"create_posts", "translate_channel", "trend_ideas",
             "comment_reply", "recycle_post", "best_time",
             "copy_schedule", "link_repost", "seasonal",
             "channel_stats", "create_series", "hashtags_all",
-            "seasonal_pack", "month_plan"},
+            "seasonal_pack", "month_plan",
+            "translate_all_scheduled",
+            "comment_reply_publish"},
 }
 PLAN_ORDER = ("free", "basic", "pro", "teams")
 
