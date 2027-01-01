@@ -227,3 +227,28 @@ def test_growth_prompt_and_gates():
     assert ai_assistant.feature_allowed("basic", "welcome_post")
     assert not ai_assistant.feature_allowed("basic", "month_plan")
     assert ai_assistant.feature_allowed("pro", "month_plan")
+
+
+def test_seasonal_pack_any_season_not_only_ramadan(tmp_path,
+                                                    monkeypatch):
+    fresh, seen = setup_bot(tmp_path, monkeypatch)
+    update, context = ask(monkeypatch, {
+        "action": "seasonal_pack", "season": "الموسم الرياضي",
+        "channel_name": "كهربيديا", "time": "20:00",
+        "posts": [{"text": f"محتوى رياضي {i}", "day_offset": i}
+                  for i in range(5)]},
+        "جدول محتوى موسمي كامل للموسم الرياضي")
+    assert "الموسم الرياضي" in seen[-1][0]
+    assert pending(fresh) == []  # preview only, nothing yet
+    confirm(update, context)
+    assert len(pending(fresh)) == 5
+    # prompt and features must not tie seasonal content to Ramadan
+    prompt = ai_assistant.build_prompt(
+        "جدول محتوى موسمي", [], "Asia/Riyadh",
+        datetime.now(timezone.utc))
+    assert "ANY season the user" in prompt
+    assert "Never" in prompt and "assume Ramadan" in prompt
+    bodies = " ".join(ar + en for _k, _a, _e, ar, en
+                      in bot.FEATURE_CATEGORIES)
+    assert "لأي موسم تسميه" in bodies
+    assert "any season you name" in bodies

@@ -290,8 +290,10 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         '- {"action":"comment_reply","message":"suggested reply"} '
         "the user pasted a channel comment; suggest a reply in "
         "their style. Never claim it was sent.\n"
-        "Seasonal series templates available (customize topics "
-        "to the channel and return create_posts): "
+        "Seasonal topic examples (examples only, NOT a fixed "
+        "list: for ANY other season the user names, invent "
+        "fitting topics customized to the channel and return "
+        "seasonal_pack or create_posts): "
         + "; ".join(f"{k}: {', '.join(v)}"
                     for k, v in SEASONAL_TEMPLATES.items()) + "\n"
         '- {"action":"best_time","hour":20,"message":"why"} best '
@@ -341,11 +343,15 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         "day in a DIFFERENT wording («انشر ذا كل يوم بصياغة "
         "مختلفة»): write one distinct wording per day, never "
         "repeat a text; days count = posts length (default 7).\n"
-        '- {"action":"seasonal_pack","season":"ramadan",'
-        '"posts":[{"text":"...","day_offset":0},...],'
-        '"time":"20:00","channel_name":"optional"} a complete '
-        "seasonal content pack customized to this channel, "
-        "scheduled in one batch («جدول محتوى رمضان كامل»).\n"
+        '- {"action":"seasonal_pack","season":"the exact season '
+        'the user named","posts":[{"text":"...","day_offset":0}'
+        ',...],"time":"20:00","channel_name":"optional"} a '
+        "complete seasonal content pack for ANY season the user "
+        "names (Ramadan, Eid, National Day, back to school, "
+        "year end, a sports season, summer, exams, or any "
+        "other), customized to this channel and scheduled in "
+        "one batch («جدول محتوى موسمي كامل لموسم كذا»). Never "
+        "assume Ramadan unless the user named it.\n"
         '- {"action":"low_content_alert","threshold":5,'
         '"enabled":true} alert when scheduled posts drop below '
         "the threshold («إذا نقص المجدول عن 5 نبهني»); "
@@ -1087,6 +1093,12 @@ SEASONAL_TEMPLATES = {
                "وجبة مدرسية صحية", "تحفيز الطلاب"],
     "year_end": ["حصاد السنة", "أهداف السنة الجديدة",
                  "أفضل منشوراتنا هذا العام", "رسالة شكر للمتابعين"],
+    "sports": ["موعد المباراة القادمة", "تحليل قبل المباراة",
+               "أبرز لاعب هذا الأسبوع", "توقعات المتابعين"],
+    "summer": ["نصيحة صيفية", "نشاط صيفي للمتابعين",
+               "وصفة منعشة", "تحدي الصيف"],
+    "exams": ["خطة مذاكرة قبل الاختبار", "نصيحة تركيز",
+              "مراجعة سريعة", "رسالة تحفيز للطلاب"],
 }
 MORE_ACTIONS = ("best_time", "copy_schedule")
 ALLOWED_ACTIONS = ALLOWED_ACTIONS + MORE_ACTIONS

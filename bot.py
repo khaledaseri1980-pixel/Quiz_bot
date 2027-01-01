@@ -57,7 +57,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-plan-benefits-detail"
+BUILD_ID = "2027-01-01-seasonal-any-season"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -1110,7 +1110,7 @@ PLAN_COPY = {
                                              "مراجعة أسعار إعلانات قناتك وملف تعريف جاهز للمعلنين",
                                              "أفضل وقت للنشر من بيانات قناتك"]),
             ("المحتوى الكامل", ["خطة محتوى أسبوع أو شهر كامل تتجدول دفعة وحدة",
-                                  "سلسلة منشورات مرقمة ومحتوى موسمي جاهز يتخصص لقناتك",
+                                  "سلسلة منشورات مرقمة ومحتوى موسمي لأي موسم تسميه يتخصص لقناتك",
                                   "أفكار مواضيع جديدة لقناتك",
                                   "إعادة تدوير منشوراتك القديمة بصياغة جديدة",
                                   "رد مقترح على تعليق ونشره بعد تأكيدك"]),
@@ -1206,7 +1206,7 @@ PLAN_COPY_EN = {
               "Best publishing time from your channel data"]),
             ("Full content",
              ["A week or full month content plan scheduled in one go",
-              "Numbered post series and seasonal content customised to your channel",
+              "Numbered post series and seasonal content for any season you name, customised to your channel",
               "New topic ideas for your channel",
               "Recycle old posts with fresh wording",
               "Suggested comment reply, published after your confirmation"]),
@@ -4876,9 +4876,12 @@ FEATURE_CATEGORIES = [
      "1. وصف من الصورة نفسها\n"
      "البوت يشوف الصورة ويكتب وصفًا مناسبًا وهاشتاقات.\n"
      "مثال: «انشر ذي الصورة واكتب الوصف اللي تشوفه مناسب»\n\n"
-     "2. خطة محتوى كاملة\n"
-     "أسبوع أو شهر منشورات مجدولة بطلب واحد.\n"
-     "مثال: «بدي خطة محتوى لأسبوع عن الطبخ، كل يوم 7 المسا»\n\n"
+     "2. خطة محتوى ومحتوى موسمي\n"
+     "أسبوع أو شهر منشورات مجدولة بطلب واحد، أو حزمة محتوى "
+     "لأي موسم تسميه: رمضان، العيد، اليوم الوطني، العودة "
+     "للمدارس، نهاية السنة، موسم رياضي أو غيره، تتخصص "
+     "لقناتك وتتجدول دفعة واحدة بعد معاينتك.\n"
+     "مثال: «جدول محتوى موسمي كامل للموسم الرياضي»\n\n"
      "3. إعادة صياغة وترجمة وتلخيص رابط\n"
      "صياغة جديدة، ترجمة، أو ملخص رابط ينشر في قناتك.\n"
      "مثال: «انشر ذا الرابط بملخص»\n\n"
@@ -4901,9 +4904,14 @@ FEATURE_CATEGORIES = [
      "The bot sees the photo and writes a fitting caption and "
      "hashtags.\n"
      "Example: \"Post this photo with a caption you see fit\"\n\n"
-     "2. A full content plan\n"
-     "A week or month of scheduled posts in one request.\n"
-     "Example: \"A week of cooking posts, daily at 7 pm\"\n\n"
+     "2. Content plan and seasonal content\n"
+     "A week or month of scheduled posts in one request, or a "
+     "content pack for any season you name: Ramadan, Eid, "
+     "National Day, back to school, year end, a sports season "
+     "or any other, customised to your channel and scheduled "
+     "in one batch after your preview.\n"
+     "Example: \"Schedule a full seasonal pack for the sports "
+     "season\"\n\n"
      "3. Rewrite, translate, summarise a link\n"
      "Fresh wording, translation, or a link summary for your "
      "channel.\n"
