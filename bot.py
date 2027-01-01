@@ -100,7 +100,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-groups-smart-words"
+BUILD_ID = "2027-01-01-group-commands"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -20766,6 +20766,14 @@ def register_handlers(app):
         "report", _current_command(
             lambda u, c: jabal_actions.cmd_report(
                 bot_module(), u, c))))
+    # In-group staff moderation commands by reply (group_commands).
+    app.add_handler(CommandHandler(
+        ["ban", "kick", "restrict", "mute", "warn", "delete",
+         "del", "unban", "unmute", "unrestrict", "pin", "unpin",
+         "lock", "unlock", "slow", "slowmode", "info", "rules",
+         "welcome", "clean", "purge"],
+        lambda u, c: jabal_actions.on_group_message(
+            bot_module(), u, c)))
     app.add_handler(CommandHandler(
         "features", _current_command(show_features)))
     app.add_handler(CommandHandler("help", _current_command(show_help)))

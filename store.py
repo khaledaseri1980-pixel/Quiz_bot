@@ -48,7 +48,11 @@ COLLECTIONS = ("channels", "templates", "posts", "media", "roles", "logs",
                "weekly_checks", "owner_log", "limit_queue", "invite_claims",
                "ad_deals", "ad_balances", "ad_exchanges", "giveaways",
                "setup_requests", "gift_codes", "loyalty",
-               "shared_drafts")
+               "shared_drafts", "protection_log",
+               "protection_members", "deleted_hashes",
+               "image_decisions", "impersonation_alerts",
+               "smart_alert_marks", "group_cmd_pending",
+               "group_warnings")
 
 
 class JsonStore:

@@ -31,6 +31,7 @@ from telegram import (ChatPermissions, InlineKeyboardButton,
 from telegram.error import TelegramError
 
 import core
+import group_commands
 import plan_freeze
 
 RANKS = ("manager", "supervisor", "editor", "vip", "viewer")
@@ -1778,7 +1779,9 @@ async def show_protect(B, update, context, ch_id=None, notice=""):
               + state("daily_summary"),
               f"jb:protect_toggle:{ch['id']}:daily_summary")],
         [_btn(_t(B, lang, "حماية متقدمة", "Advanced protection"),
-              f"jb:protect_adv:{ch['id']}")],
+              f"jb:protect_adv:{ch['id']}"),
+         _btn(_t(B, lang, "أوامر المجموعة", "Group commands"),
+              f"jb:gcmd:{ch['id']}")],
         [_btn(_t(B, lang, "أعضاء موثوقون", "Trusted members"),
               f"jb:trusted:{ch['id']}"),
          _btn(_t(B, lang, "سجل قرارات الصور",
@@ -2753,6 +2756,8 @@ async def on_callback(B, update, context, data):
             await show_hub(B, update, context, notice=_t(
                 B, lang, "انحظر صاحب الرسالة.",
                 "The reported user was banned."))
+    elif head.startswith("gcmd"):
+        await group_commands.on_callback(B, update, context, data)
     elif await on_callback_extra(B, update, context, data):
         return
     else:
@@ -3439,6 +3444,11 @@ async def on_group_message(B, update, context):
                   if c.get("protection_on")]
     _first = not _protected or _protected[0].get("id") == ch.get("id")
     ch = plan_freeze.effective_protection(ch, _rank, _first)
+    # Staff moderation commands by reply (/حظر، احظر ذا، /قفل…).
+    # Runs before auto-moderation so a staff command is never
+    # itself deleted as a violation; rank checks live inside.
+    if text and await group_commands.handle(B, update, context, ch):
+        return True
     # Welcome new discussion members.
     new_members = getattr(msg, "new_chat_members", None) or []
     if new_members and (ch.get("profile_watch")
