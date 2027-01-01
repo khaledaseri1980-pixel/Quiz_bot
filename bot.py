@@ -98,7 +98,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-sim-fixes-2"
+BUILD_ID = "2027-01-01-sim-fixes-3"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -7981,9 +7981,17 @@ def _batch_posts(uid, ch, items, start, interval,
 
 
 def own_batch_cycles(uid):
-    return [d for d in store.list("batch_cycles")
-            if d.get("user_id") == uid
-            and d.get("status") == "active"]
+    out = []
+    for d in store.list("batch_cycles"):
+        if d.get("status") != "active":
+            continue
+        if str(d.get("user_id")) == str(uid):
+            out.append(d)
+            continue
+        ch = store.get("channels", d.get("channel_id") or "") or {}
+        if str(ch.get("added_by")) == str(uid):
+            out.append(d)
+    return out
 
 
 def _save_batch_cycle(uid, ch, items, start, interval, order,
@@ -7996,10 +8004,12 @@ def _save_batch_cycle(uid, ch, items, start, interval, order,
     doc = {
         "id": core.new_id("bcycle_"), "user_id": uid,
         "channel_id": ch.get("id"), "items": [dict(i) for i in items],
-        "interval": int(interval), "order": order,
+        "interval": max(1, min(365, core.safe_int(interval, 1)
+                               or 1)), "order": order,
         "cycles_total": cycles, "cycles_done": 1,
         "next_start": core.iso(start + timedelta(
-            days=int(interval) * len(items))),
+            days=max(1, min(365, core.safe_int(interval, 1)
+                            or 1)) * len(items))),
         "template": template, "template_id": template_id,
         "last_key": last_key, "status": "active",
         "notified_for": 0,
@@ -8043,8 +8053,11 @@ async def stop_batch_cycle(update, context, cycle_id):
     uid = update.effective_user.id
     lang = user_language(uid)
     doc = store.get("batch_cycles", cycle_id)
-    # Isolation: only the cycle's creator can stop it.
-    if not doc or doc.get("user_id") != uid:
+    # Isolation: creator, or the channel's owner (staff cycles).
+    ch = store.get("channels",
+                   (doc or {}).get("channel_id") or "") or {}
+    if not doc or (str(doc.get("user_id")) != str(uid)
+                   and str(ch.get("added_by")) != str(uid)):
         await render(update, context, tr(
             lang, "ما لقيت دورة بهذا الاسم عندك.",
             "No such cycle on your account."),
@@ -8069,16 +8082,22 @@ async def advance_batch_cycles(app) -> int:
         due = core.parse_iso(doc.get("next_start") or "")
         if not due or due > now:
             continue
-        uid = int(doc.get("user_id") or 0)
+        uid = core.safe_int(doc.get("user_id"))
         items = doc.get("items") or []
-        total = int(doc.get("cycles_total") or 0)
-        done = int(doc.get("cycles_done") or 1)
+        if not isinstance(items, list) or not all(
+                isinstance(i, dict) for i in items):
+            store.delete("batch_cycles", doc["id"])
+            continue
+        total = core.safe_int(doc.get("cycles_total"))
+        done = core.safe_int(doc.get("cycles_done"), 1) or 1
+        interval = max(1, min(365,
+                               core.safe_int(doc.get("interval"), 1)))
         if not items or (total and done >= total):
             store.delete("batch_cycles", doc["id"])
             continue
         ch = store.get("channels", doc.get("channel_id") or "")
         if ch and channel_frozen(ch):
-            if int(doc.get("frozen_notified_for") or 0) != done:
+            if core.safe_int(doc.get("frozen_notified_for")) != done:
                 doc["frozen_notified_for"] = done
                 store.put("batch_cycles", doc["id"], doc)
                 try:
@@ -8109,7 +8128,7 @@ async def advance_batch_cycles(app) -> int:
             continue
         capacity = posts_capacity_left(uid)
         if capacity is not None and len(items) > capacity:
-            if int(doc.get("notified_for") or 0) != done:
+            if core.safe_int(doc.get("notified_for")) != done:
                 doc["notified_for"] = done
                 store.put("batch_cycles", doc["id"], doc)
                 try:
@@ -8134,8 +8153,7 @@ async def advance_batch_cycles(app) -> int:
             avoid_first_key=doc.get("last_key") or None)
         try:
             posts, _times = _batch_posts(
-                uid, ch, ordered, start,
-                int(doc.get("interval") or 1),
+                uid, ch, ordered, start, interval,
                 doc.get("template", ""), doc.get("template_id", ""))
             await store.aput_many("posts", posts)
         finally:
@@ -8143,7 +8161,7 @@ async def advance_batch_cycles(app) -> int:
         doc["cycles_done"] = done + 1
         doc["last_key"] = batch_cycles.item_key(ordered[-1])
         doc["next_start"] = core.iso(start + timedelta(
-            days=int(doc.get("interval") or 1) * len(items)))
+            days=interval * len(items)))
         if total and doc["cycles_done"] >= total:
             store.delete("batch_cycles", doc["id"])
         else:
@@ -8155,14 +8173,15 @@ async def advance_batch_cycles(app) -> int:
 async def batch_create(update: Update, context, text: str = ""):
     data = context.user_data
     items, ch = data["batch_items"], data["channel"]
-    interval = int(data.get("batch_interval") or 1)
+    interval = max(1, min(365, core.safe_int(
+        data.get("batch_interval"), 1) or 1))
     start = data.get("batch_start")
     uid = update.effective_user.id
     if text:
         import re
         m = re.search(r"كل\s*(\d+)\s*(يوم|أيام|ايام)", text)
         if m:
-            interval = int(m.group(1))
+            interval = max(1, min(365, int(m.group(1))))
             text = text[:m.start()].strip()
         start = core.parse_when(text or "بكرة 20:00", user_timezone(uid))
     if start is None:
@@ -9966,6 +9985,15 @@ async def ai_request_received(update, context, text: str):
             await show_exhausted(update, context, lang)
             return
         cycles = own_batch_cycles(uid)
+        named = [d for d in cycles
+                 if (store.get("channels",
+                               d.get("channel_id") or "")
+                     or {}).get("title")
+                 and (store.get("channels",
+                                d.get("channel_id") or "")
+                      or {})["title"] in request_text]
+        if named:
+            cycles = named
         for d in cycles:
             store.delete("batch_cycles", d["id"])
         if cycles:
@@ -15005,6 +15033,7 @@ async def low_stock_check(app: Application):
         threshold = max(3, int(settings.get("low_threshold") or 0))
         pending = [x for x in posts
                    if x.get("status") == "pending"
+                   and not x.get("frozen")
                    and x.get("channel_id") == channel.get("chat_id")]
         if not pending:
             continue
@@ -17095,7 +17124,8 @@ async def _on_callback_inner(update: Update,
             return
         context.user_data["batch_interval"] = (
             default_batch_interval(uid) if raw_interval == "default"
-            else int(raw_interval))
+            else max(1, min(365, core.safe_int(raw_interval, 1)
+                            or 1)))
         await batch_confirm_screen(update, context)
     elif data.startswith("batch_order:"):
         context.user_data["batch_order"] = (

@@ -46,12 +46,18 @@ def parse_options(text):
     """
     low = (text or "").lower()
     out = {}
+    negated = any(w in low for w in (
+        "بدون تكرار", "بلا تكرار", "لا تكرر", "ما تكرر",
+        "don't repeat", "do not repeat", "no repeat",
+        "without repeating", "never repeat"))
     if any(w in low for w in ("عشوائي", "عشوائيا", "خلط", "اخلط",
                               "random", "shuffle")):
         out["order"] = "random"
     elif any(w in low for w in ("بالترتيب", "in order", "ordered")):
         out["order"] = "ordered"
-    if any(w in low for w in ("مرة واحدة", "مره واحده", "once only",
+    if negated:
+        out["cycles"] = 1
+    elif any(w in low for w in ("مرة واحدة", "مره واحده", "once only",
                               "one time")):
         out["cycles"] = 1
     elif any(w in low for w in ("بلا نهاية", "بدون نهاية", "لانهائي",
@@ -76,6 +82,9 @@ def parse_options(text):
 
 def is_stop_request(text):
     low = (text or "").lower()
+    if any(w in low for w in ("لا توقف", "لا أوقف", "لا اوقف",
+                               "don't stop", "do not stop")):
+        return False
     stop = any(w in low for w in ("أوقف", "اوقف", "وقف", "احذف",
                                   "إلغاء", "الغاء", "stop", "cancel",
                                   "delete"))
