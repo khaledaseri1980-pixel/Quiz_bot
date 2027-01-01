@@ -17,7 +17,7 @@ WITHDRAW_HOLD_DAYS = 21
 STAR_WITHDRAW_USD = 0.013
 BANNED_PATTERNS = [
     r"ربح\s*مضمون|guaranteed\s*(profit|returns?)|double\s*your\s*(money|crypto|stars?)",
-    r"استثمار\s*مضمون|عائد\s*(يومي\s*)?مضمون|عائد\s*ثابت",
+    r"استثمار\s*مضمون|عايد\s*(يومي\s*)?مضمون|عايد\s*ثابت",
     r"بدون\s*(اي\s*)?(مخاطره|خساره|مخاطر)|no[\s-]?risk|risk[\s-]?free\s*(profit|returns?|investment)",
     r"كلمه\s*(المرور|السر)|password|seed\s*phrase|عباره\s*(الاسترداد|البذره)",
     r"تحقق\s*من\s*حسابك|verify\s*your\s*account",
@@ -42,11 +42,36 @@ def _safe_int(value, default=0):
 
 
 def _safe_amount(value, default=1000):
+    if isinstance(value, bool) or isinstance(value, float):
+        return default
     try:
         amount = int(value)
     except (TypeError, ValueError, OverflowError):
         return default
     return amount if 10 <= amount <= 100000 else default
+
+
+def _strict_int(value, label):
+    """int or digit-string only. bool is not 1 and 100.9 is not
+    100: a malformed amount/days/id is rejected, never truncated
+    into a different deal."""
+    if isinstance(value, bool):
+        raise ValueError(label)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[+-]?\d+",
+                                                value.strip()):
+        return int(value.strip())
+    raise ValueError(label)
+
+
+def _clean_title(title):
+    """Channel title as one line: a newline in a title must never
+    fake a price/terms line in a deal or profile rendering."""
+    value = title if isinstance(title, str) else ""
+    value = re.sub(r"[\x00-\x1f\x7f\u200b-\u200f\ufeff]+", " ",
+                   value)
+    return " ".join(value.split())[:120]
 
 
 def payout_notice(amount=None, share=None, lang="ar"):
@@ -59,6 +84,8 @@ def payout_notice(amount=None, share=None, lang="ar"):
         amount = _safe_amount(amount)
         share = split_amount(amount)["owner_share"]
     else:
+        if isinstance(share, bool) or isinstance(share, float):
+            share = 900
         try:
             share = int(share)
         except (TypeError, ValueError, OverflowError):
@@ -92,16 +119,50 @@ def payout_notice(amount=None, share=None, lang="ar"):
         "دولار قبل رسوم الشبكة.")
 
 
+_HOMOGLYPHS = {"а": "a", "е": "e", "о": "o", "р": "p", "с": "c",
+               "у": "y", "х": "x", "і": "i", "ј": "j", "ѕ": "s",
+               "һ": "h", "ԁ": "d", "ɡ": "g", "ⅼ": "l", "ο": "o",
+               "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M",
+               "Н": "H", "О": "O", "Р": "P", "С": "C", "Т": "T",
+               "Х": "X"}
+
+
 def _normalize(text):
     """Strip tatweel/diacritics/zero-width and unify Arabic letters so
-    'مضمـــون' and 'مُضْمُون' cannot slip past the scam patterns."""
-    value = unicodedata.normalize("NFKC", str(text or ""))
+    'مضمـــون' and 'مُضْمُون' cannot slip past the scam patterns.
+    Cyrillic/Greek look-alikes fold to Latin, so 'guаranteed' with
+    a Cyrillic а is still guaranteed."""
+    value = unicodedata.normalize(
+        "NFKC", text if isinstance(text, str) else "")
+    value = "".join(_HOMOGLYPHS.get(c, c) for c in value)
     value = re.sub(r"[\u064b-\u0652\u0670\u0640\u200b-\u200f\ufeff]", "",
                    value)
     value = value.translate(str.maketrans(
         {"أ": "ا", "إ": "ا", "آ": "ا", "ى": "ي", "ة": "ه", "ؤ": "و",
          "ئ": "ي"}))
     return value
+
+
+def _squash_spaced(text):
+    """Join runs of spaced single letters: «ر ب ح مضمون» and
+    "g u a r a n t e e d profit" become checkable phrases."""
+    tokens = text.split()
+    out, run = [], ""
+    for token in tokens:
+        # Dotted/dashed single letters: «ر.ب.ح» / "g.u.a.r..." join
+        # the same way spaced letters do.
+        if re.fullmatch(r"(?:[^\W\d_][.\-_])+[^\W\d_]", token):
+            token = re.sub(r"[.\-_]", "", token)
+        if len(token) == 1 and token.isalpha():
+            run += token
+        else:
+            if run:
+                out.append(run)
+                run = ""
+            out.append(token)
+    if run:
+        out.append(run)
+    return " ".join(out)
 
 
 def now_iso():
@@ -115,8 +176,10 @@ def ad_text_safe(text):
         return False, "نص الإعلان قصير جدًا"
     if len(value) > 2000:
         return False, "نص الإعلان طويل جدًا"
+    squashed = _squash_spaced(value)
     for pattern in BANNED_PATTERNS:
-        if re.search(pattern, value, re.I):
+        if re.search(pattern, value, re.I) or \
+                re.search(pattern, squashed, re.I):
             return False, "النص يحتوي نمطًا محظورًا للاحتيال"
     links = re.findall(
         r"https?://[^\s]+|t\s*\.\s*me/[^\s]+|"
@@ -138,20 +201,25 @@ def new_deal(channel_doc, channel_title, channel_owner, advertiser,
     ok, reason = ad_text_safe(ad_text)
     if not ok:
         raise ValueError(reason)
-    if int(amount) < 10 or int(amount) > 100000:
+    amount = _strict_int(amount, "المبلغ خارج النطاق المسموح")
+    days = _strict_int(days, "المدة خارج النطاق المسموح")
+    advertiser = _strict_int(advertiser, "معرّف مستخدم غير صالح")
+    channel_owner = _strict_int(channel_owner,
+                                "معرّف مستخدم غير صالح")
+    if amount < 10 or amount > 100000:
         raise ValueError("المبلغ خارج النطاق المسموح")
-    if int(days) < 1 or int(days) > 30:
+    if days < 1 or days > 30:
         raise ValueError("المدة خارج النطاق المسموح")
-    if int(advertiser) <= 0 or int(channel_owner) <= 0:
+    if advertiser <= 0 or channel_owner <= 0:
         raise ValueError("معرّف مستخدم غير صالح")
-    if int(advertiser) == int(channel_owner):
+    if advertiser == channel_owner:
         raise ValueError("لا تشتري إعلانًا في قناتك")
     deal = {
         "id": uuid.uuid4().hex, "channel_doc": channel_doc,
-        "channel_title": channel_title,
-        "channel_owner": int(channel_owner),
-        "advertiser": int(advertiser), "ad_text": str(ad_text)[:2000],
-        **split_amount(amount), "days": int(days),
+        "channel_title": _clean_title(channel_title),
+        "channel_owner": channel_owner,
+        "advertiser": advertiser, "ad_text": str(ad_text)[:2000],
+        **split_amount(amount), "days": days,
         "status": "pending_owner", "history": [],
         "created_at": now_iso()}
     return transition(deal, "pending_owner", "created")
@@ -170,11 +238,18 @@ def transition(deal, status, note=""):
 def owner_decide(deal, owner_id, approve):
     if deal["status"] != "pending_owner":
         raise ValueError("الصفقة ليست بانتظار موافقة صاحب القناة")
-    if _safe_int(owner_id, -1) != _safe_int(deal.get("channel_owner"), -2):
+    try:
+        owner_id = _strict_int(owner_id, "ليس صاحب القناة")
+    except ValueError:
+        raise ValueError("ليس صاحب القناة") from None
+    if owner_id != _safe_int(deal.get("channel_owner"), -2):
         raise ValueError("ليس صاحب القناة")
-    return transition(deal, "awaiting_payment" if approve
+    # Only a real True approves: "false"/1/"yes" from a malformed
+    # or forged payload must never approve a deal.
+    approved = approve is True
+    return transition(deal, "awaiting_payment" if approved
                       else "rejected_by_owner",
-                      "approved" if approve else "rejected")
+                      "approved" if approved else "rejected")
 
 
 def mark_paid(deal, advertiser, amount, charge_id):
@@ -185,9 +260,14 @@ def mark_paid(deal, advertiser, amount, charge_id):
         return deal, False
     if deal["status"] != "awaiting_payment":
         raise ValueError("الصفقة ليست بانتظار الدفع")
-    if _safe_int(advertiser, -1) != _safe_int(deal.get("advertiser"), -2):
+    try:
+        advertiser = _strict_int(advertiser, "الدافع ليس المعلن")
+        amount = _strict_int(amount, "المبلغ لا يطابق الاتفاق")
+    except ValueError as exc:
+        raise ValueError(str(exc)) from None
+    if advertiser != _safe_int(deal.get("advertiser"), -2):
         raise ValueError("الدافع ليس المعلن")
-    if _safe_int(amount, -1) != _safe_int(deal.get("amount"), -2):
+    if amount != _safe_int(deal.get("amount"), -2):
         raise ValueError("المبلغ لا يطابق الاتفاق")
     deal["charge_id"] = charge_id
     deal["paid_at"] = now_iso()
@@ -197,7 +277,10 @@ def mark_paid(deal, advertiser, amount, charge_id):
 def mark_published(deal, message_id):
     if deal["status"] != "paid_escrow":
         raise ValueError("لا نشر قبل حجز الدفع")
-    deal["message_id"] = _safe_int(message_id)
+    message_id = _strict_int(message_id, "معرّف رسالة غير صالح")
+    if message_id <= 0:
+        raise ValueError("معرّف رسالة غير صالح")
+    deal["message_id"] = message_id
     deal["published_at"] = now_iso()
     days = min(30, max(1, _safe_int(deal.get("days"), 1)))
     deal["ends_at"] = (datetime.now(timezone.utc)
@@ -208,6 +291,11 @@ def mark_published(deal, message_id):
 def verify_outcome(deal, still_visible, at=None):
     """Decide completion or proportional refund. Pure and testable."""
     if deal["status"] != "live":
+        return deal, "noop"
+    # Only a real True means visible: "false" must refund, never
+    # credit the owner for an ad that is gone.
+    still_visible = still_visible is True
+    if at is not None and not isinstance(at, datetime):
         return deal, "noop"
     at = at or datetime.now(timezone.utc)
     try:

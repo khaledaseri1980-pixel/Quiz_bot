@@ -76,7 +76,10 @@ _NATURAL = [
     (("بعد المغرب", "المغرب"), (19, 0), None),
     (("بعد العشاء", "العشاء"), (21, 0), None),
     (("الليلة", "الليله", "بليل", "بالليل"), (21, 0), None),
-    (("tomorrow morning",), (9, 0), None),
+    (("tomorrow morning", "morning"), (9, 0), None),
+    (("tomorrow evening", "evening"), (19, 0), None),
+    (("midnight",), (0, 0), None),
+    (("tomorrow night", "tonight", "night"), (21, 0), None),
     (("آخر الليل", "اخر الليل"), (23, 0), None),
     # weekday: Mon=0 .. Sun=6; Thursday=3, Sunday=6
     (("آخر الأسبوع", "اخر الاسبوع", "نهاية الأسبوع",
@@ -95,6 +98,12 @@ def natural_time(text: str, now: datetime | None = None,
     go to the next such weekday (today counts if still ahead).
     """
     low = " " + (text or "").strip().lower() + " "
+    # A stated clock («8 بليل», «الساعة 8 الصبح») wins over the
+    # period's default hour; never append a conflicting hint.
+    if re.search(r"\d{1,2}\s*[:.]\d{2}|\d{1,2}\s*(?:و(?:نص|نصف|ربع)\s*)?"
+                 r"(?:مساء|صباح|بليل|بالليل|am|pm)\b"
+                 r"|(?:الساعة|الساعه)\s*\d", low):
+        return None
     tz = _safe_tz(tz_name)
     now = (now or datetime.now(tz)).astimezone(tz)
 
@@ -128,20 +137,33 @@ def natural_time(text: str, now: datetime | None = None,
                                "tomorrow")) else now
         when = day.replace(hour=hour, minute=minute, second=0,
                            microsecond=0)
-        # Explicit weekday («يوم الجمعة الصبح») names that day:
-        # today if still ahead, else next week -- never tomorrow.
-        _wd = {"الاثنين": 0, "الثلاثاء": 1, "الأربعاء": 2,
-               "الاربعاء": 2, "الخميس": 3, "الجمعة": 4,
-               "السبت": 5, "الأحد": 6, "الاحد": 6}
-        for _name, _num in _wd.items():
-            if f"يوم {_name}" in low:
-                delta = (_num - now.weekday()) % 7
-                when = (now + timedelta(days=delta)).replace(
-                    hour=hour, minute=minute, second=0,
-                    microsecond=0)
-                if when <= now:
-                    when += timedelta(days=7)
-                return when
+        # A named weekday («الخميس الصبح», «السبت بعد المغرب»,
+        # «يوم الجمعة الصبح») names that day, with or without
+        # «يوم»: today if still ahead, else next week -- never
+        # silently tomorrow (sim1000). «كل جمعة» is a recurrence
+        # or a filter, not one date, so it gets no hint.
+        _wd = {"الاثنين": 0, "الثلاثاء": 1, "ثلاثاء": 1,
+               "الأربعاء": 2, "الاربعاء": 2, "أربعاء": 2,
+               "الخميس": 3, "خميس": 3, "الجمعة": 4, "جمعة": 4,
+               "السبت": 5, "سبت": 5, "الأحد": 6, "الاحد": 6,
+               "monday": 0, "tuesday": 1, "wednesday": 2,
+               "thursday": 3, "friday": 4, "saturday": 5,
+               "sunday": 6}
+        for _name, _num in sorted(_wd.items(), key=lambda kv: -len(kv[0])):
+            hit = re.search(r"(?<!\w)(?:[وفل]\s*)?(قبل|بعد|كل)?\s*"
+                            r"(?:يوم\s+)?" + re.escape(_name)
+                            + r"(?!\w)", low)
+            if not hit:
+                continue
+            if hit.group(1) == "كل":
+                return None
+            shift = {"قبل": -1, "بعد": 1}.get(hit.group(1), 0)
+            delta = (_num + shift - now.weekday()) % 7
+            when = (now + timedelta(days=delta)).replace(
+                hour=hour, minute=minute, second=0, microsecond=0)
+            if when <= now:
+                when += timedelta(days=7)
+            return when
         if when <= now:
             when += timedelta(days=1)
         return when
@@ -321,20 +343,26 @@ def numbers_in_words(text: str) -> str:
 
 
 _COMMAND_START = re.compile(
-    r"^(?:و|بس |لكن |بل )?(احذف|امسح|انشر|جدول|قدم|قدّم|أخر|اخر|أجل|اجل|"
-    r"ارسل|أرسل|عدل|عدّل|غير|غيّر|ثبت|ثبّت|خل|اعرض)")
+    r"^(?:و|بس |لكن |بل )?(احذف|امسح|اشيل|شيل|انشر|نزّل|نزل|جدول|قدم|"
+    r"قدّم|أخر|اخر|أجل|اجل|ارسل|أرسل|عدل|عدّل|غير|غيّر|ثبت|ثبّت|"
+    r"خل|اعرض)")
 
 
 def corrected_command(text: str) -> str | None:
     """«لا تحذف الأول، احذف الثاني» -> «احذف الثاني»: what remains
     when a negated clause is followed by a real command."""
     parts = [p.strip() for p in re.split(
-        r"[،,.؛;\n]|\s(?=(?:بس|لكن|بل)\s)", str(text or "")) if p.strip()]
+        r"[،,.؛;\n]|\s(?=(?:بس|لكن|بل)\s)"
+        r"|\s(?=(?:انشر|احذف|جدول|امسح|شيل|نزّل|نزل|post|delete|schedule)\s)",
+        str(text or "")) if p.strip()]
     if len(parts) < 2 or not _is_negation(parts[0]):
         return None
     for index, part in enumerate(parts[1:], 1):
         if _COMMAND_START.match(part):
-            return "، ".join(parts[index:])
+            kept = "، ".join(parts[index:])
+            # «بس/لكن احذف الثاني» -> «احذف الثاني»: the correction
+            # marker itself is not part of the kept command.
+            return re.sub(r"^(?:بس|لكن|بل)\s+", "", kept)
     return None
 
 
@@ -342,11 +370,18 @@ def is_negated_publish(text: str) -> bool:
     return corrected_command(text) is None and _is_negation(text)
 
 
+_NEG_VERBS = (r"تنشر|تجدول|تحذف|ترسل|تمسح|تشيل|تنزل|تكتب|تثبت|"
+              r"تعدل|تكرر")
+
+
 def _is_negation(text: str) -> bool:
     value = (text or "").strip()
     value = re.sub(r"^(أبدًا|ابدا|أبدا)\s+", "", value)
-    if re.match(r"(لا|ما|مو|مش)\s+(تنشر|تجدول|تحذف|ترسل|تمسح|"
-                r"تكتب|تثبت|تعدل)(ون|ين|ه|ها|هم|ي)?"
+    # Egyptian «لا تنشرش» / «ما تنشرهاش» carry the trailing ش
+    # (sim1000); «لا تنسى تنشر» still does not match, as تنسى is
+    # not a negated action verb here.
+    if re.match(r"(لا|ما|مو|مش)\s+(?:" + _NEG_VERBS + r")"
+                r"(?:هاش|هش|ون|ين|ها|هم|ه|ي|ني)?ش?"
                 r"(?=\s|$|[.!؟?،,])", value):
         return True
     # Egyptian negation: «ما تنشرش», «متحذفش», «اوعى تنشر».
@@ -355,7 +390,7 @@ def _is_negation(text: str) -> bool:
     if re.match(r"ما\s+\S+ش(\s|$)", value):
         return True
     return bool(re.match(
-        r"م(تنشر|تجدول|تحذف|ترسل|تمسح|تكتب)ش(\s|$)", value))
+        r"م(?:" + _NEG_VERBS + r")(?:هاش|هش|ش)(\s|$)", value))
 
 
 def descriptive_match(name: str, titles: list[str]):
@@ -392,7 +427,7 @@ def relative_time(text: str, now=None, tz_name="Asia/Riyadh"):
     resolve locally; «ساعة إلا ربع» is 45 minutes, not 60.
     """
     low = (text or "").translate(
-        str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+        str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")).lower()
     seconds = None
     _words = {"واحد": 1, "واحدة": 1, "اثنين": 2, "اثنتين": 2,
               "ثلاث": 3, "ثلاثة": 3, "أربع": 4, "اربعة": 4,
@@ -405,10 +440,17 @@ def relative_time(text: str, now=None, tz_name="Asia/Riyadh"):
               "دقائق": 60, "دقايق": 60, "ساعة": 3600,
               "ساعات": 3600, "يوم": 86400, "أيام": 86400,
               "ايام": 86400, "أسبوع": 604800, "اسبوع": 604800,
-              "أسابيع": 604800}
+              "أسابيع": 604800, "شهر": 2592000, "شهور": 2592000,
+              "أشهر": 2592000, "اشهر": 2592000, "سنة": 31536000,
+              "سنوات": 31536000, "second": 1, "seconds": 1,
+              "minute": 60, "minutes": 60, "hour": 3600,
+              "hours": 3600, "day": 86400, "days": 86400,
+              "week": 604800, "weeks": 604800, "month": 2592000,
+              "months": 2592000, "year": 31536000, "years": 31536000}
     _duals = {"ثانيتين": 2, "دقيقتين": 120, "ساعتين": 7200,
               "يومين": 172800, "أسبوعين": 1209600,
-              "اسبوعين": 1209600}
+              "اسبوعين": 1209600, "شهرين": 5184000,
+              "سنتين": 63072000}
     if re.search(r"بعد\s+ساعتين\s+ونص", low):
         seconds = 150 * 60
     elif re.search(r"بعد\s+ساعة\s+ونص", low):
@@ -423,7 +465,7 @@ def relative_time(text: str, now=None, tz_name="Asia/Riyadh"):
         seconds = 30 * 60
     else:
         m = re.search(
-            r"بعد\s+(\d+|" + "|".join(
+            r"(?<!\w)(?:بعد|after|in)\s+(\d+|an?|" + "|".join(
                 sorted(_words, key=len, reverse=True)) + r")?\s*("
             + "|".join(sorted(_units, key=len, reverse=True))
             + r")(?![\w])", low)
@@ -431,15 +473,29 @@ def relative_time(text: str, now=None, tz_name="Asia/Riyadh"):
             raw = m.group(1)
             if raw is not None and raw.isdigit() and len(raw) > 6:
                 return None  # absurd count: never int() a huge string
-            count = 1 if raw is None else (
+            count = 1 if raw is None or raw in ("a", "an") else (
                 int(raw) if raw.isdigit() else _words[raw])
             seconds = count * _units[m.group(2)]
+            tail = low[m.end():]
+            frac = re.match(r"\s*(?:و\s*(نص|نصف|ربع)|"
+                            r"إلا\s*(نص|نصف|ربع))(?!\w)", tail)
+            if frac:
+                part = _units[m.group(2)] // (
+                    4 if (frac.group(1) or frac.group(2)) == "ربع"
+                    else 2)
+                seconds += -part if frac.group(2) else part
         else:
             for dual, secs in _duals.items():
                 if f"بعد {dual}" in low:
                     seconds = secs
+                    tail = low.split(f"بعد {dual}", 1)[1]
+                    frac = re.match(r"\s*و\s*(نص|نصف|ربع)(?!\w)",
+                                    tail)
+                    if frac:
+                        seconds += (secs // 2) // (
+                            4 if frac.group(1) == "ربع" else 2)
                     break
-    if not seconds or seconds > 60 * 60 * 24 * 30:
+    if not seconds or seconds > 60 * 60 * 24 * 366:
         return None
     tz = _safe_tz(tz_name)
     now = (now or datetime.now(tz)).astimezone(tz)

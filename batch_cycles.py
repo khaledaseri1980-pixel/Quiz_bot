@@ -63,41 +63,48 @@ def parse_options(text):
         out["order"] = "random"
     elif any(w in low for w in ("بالترتيب", "in order", "ordered")):
         out["order"] = "ordered"
+    # An explicit count («كرر 3 مرة», «999 مرة», «repeat once»)
+    # always wins over a bare «كرر/repeat» and is capped: it must
+    # never fall through to endless (sim1000).
+    m = re.search(r"(\d+)\s*(دورات|دورة|مرات|مرة|مره|times?|cycles?)",
+                  low)
+    words = {"دورتين": 2, "مرتين": 2, "twice": 2}
+    for stem, n in (("ثلاث", 3), ("أربع", 4), ("اربع", 4),
+                    ("خمس", 5), ("ست", 6), ("سبع", 7),
+                    ("ثمان", 8), ("تسع", 9), ("عشر", 10)):
+        for unit in ("دورات", "دورة", "مرات", "مرة", "مره"):
+            words[f"{stem} {unit}"] = n
+            words[f"{stem}ة {unit}"] = n
+    for stem, n in (("three", 3), ("four", 4), ("five", 5),
+                    ("six", 6), ("seven", 7), ("eight", 8),
+                    ("nine", 9), ("ten", 10)):
+        for unit in ("times", "time", "cycles", "cycle"):
+            words[f"{stem} {unit}"] = n
+    counted = next((n for w, n in words.items() if w in low), None)
+    if m:
+        digits = m.group(1).translate(
+            str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")).lstrip("0") or "0"
+        # Never int() an attacker-sized digit string.
+        counted = (MAX_CYCLES if len(digits) > 3 else
+                   max(1, min(MAX_CYCLES, int(digits))))
     if negated:
         out["cycles"] = 1
-    elif any(w in low for w in ("مرة واحدة", "مره واحده", "once only",
-                              "one time")):
+    elif counted is not None:
+        out["cycles"] = counted
+    elif any(w in low for w in ("مرة واحدة", "مره واحده", "مرة وحدة",
+                              "مره وحده", "دورة واحدة", "once only",
+                              "one time", "one cycle")) \
+            or re.search(r"\bonce\b(?!\s+(?:a|per|every)\b)", low) \
+            or re.search(r"(?:كرر\w*|repeat)\s+(?:مرة|مره)\b"
+                         r"(?!\s+كل\b)", low):
         out["cycles"] = 1
     elif any(w in low for w in ("بلا نهاية", "بدون نهاية", "لانهائي",
                                 "endless", "forever", "keep repeating")):
         out["cycles"] = 0
-    else:
-        m = re.search(r"(\d+)\s*(دورات|دورة|مرات|times|cycles)", low)
-        words = {"دورتين": 2, "مرتين": 2, "twice": 2}
-        for stem, n in (("ثلاث", 3), ("أربع", 4), ("اربع", 4),
-                        ("خمس", 5), ("ست", 6), ("سبع", 7),
-                        ("ثمان", 8), ("تسع", 9), ("عشر", 10)):
-            for unit in ("دورات", "مرات"):
-                words[f"{stem} {unit}"] = n
-                words[f"{stem}ة {unit}"] = n
-        for stem, n in (("three", 3), ("four", 4), ("five", 5),
-                        ("six", 6), ("seven", 7), ("eight", 8),
-                        ("nine", 9), ("ten", 10)):
-            for unit in ("times", "cycles"):
-                words[f"{stem} {unit}"] = n
-        for w, n in words.items():
-            if w in low:
-                out["cycles"] = n
-                break
-        else:
-            if m:
-                digits = m.group(1).lstrip("0") or "0"
-                # Never int() an attacker-sized digit string.
-                out["cycles"] = (MAX_CYCLES if len(digits) > 3 else
-                                 max(1, min(MAX_CYCLES, int(digits))))
-            elif any(w in low for w in ("كرر", "تكرار", "إذا خلصت",
-                                        "اذا خلصت", "repeat", "again")):
-                out["cycles"] = 0
+    elif any(w in low for w in ("كرر", "تكرار", "إذا خلصت",
+                                "اذا خلصت", "repeat", "again")) \
+            and not re.search(r"\bonce\s+(?:a|per|every)\b", low):
+        out["cycles"] = 0
     return out or None
 
 

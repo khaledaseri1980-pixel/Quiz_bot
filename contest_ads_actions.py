@@ -162,8 +162,11 @@ def _safe_amount(value):
 
 def convert_range(low_sar, high_sar, code):
     rate = CURRENCIES.get(code, CURRENCIES["SAR"])[2]
-    low = _nice(_safe_amount(low_sar) * rate)
-    high = _nice(_safe_amount(high_sar) * rate)
+    a, b = _safe_amount(low_sar), _safe_amount(high_sar)
+    if b < a:
+        a, b = b, a
+    low = _nice(a * rate)
+    high = _nice(b * rate)
     if high <= low:
         high = _nice(low * 1.2 + 0.1)
     return low, high
@@ -202,6 +205,8 @@ def _when(action, tz_name):
 
 def validate(action, posts, published, tz_name):
     """Normalized plan or None when not one of these actions."""
+    if not isinstance(action, dict):
+        return None
     kind = action.get("action")
     if kind not in ACTIONS:
         return None
@@ -311,7 +316,7 @@ def ad_price(stats):
     subs = stats.get("subscribers")
     if isinstance(subs, bool) \
             or not isinstance(subs, (int, float)) \
-            or subs != subs or subs < 50:
+            or subs != subs or subs in (float("inf"), float("-inf")) or subs < 50:
         return None, None, [], False
     published = int(_safe_amount(stats.get("published")))
     reactions = int(_safe_amount(stats.get("reactions_total")))
@@ -349,8 +354,8 @@ def ad_price(stats):
 
 def profile_text(channel, stats, lang="ar", currency="SAR"):
     en = lang == "en"
-    title = channel.get("title") or "-"
-    username = channel.get("username") or ""
+    title = " ".join(str(channel.get("title") or "-").split()).replace(":", "-").replace("：", "-")[:120]
+    username = " ".join(str(channel.get("username") or "").split())[:64]
     lines = [(f"Channel profile: {title}" if en
               else f"ملف تعريف قناة: {title}")]
     if username:

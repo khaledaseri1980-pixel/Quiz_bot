@@ -159,7 +159,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-02-sim50-questions"
+BUILD_ID = "2027-01-02-sim1000-fixes"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -1389,17 +1389,23 @@ def user_addons(user_id: int) -> dict:
 
 def grant_addon(user_id: int, addon_key: str, charge_id: str) -> bool:
     """Apply a purchased pack once per charge id. False if duplicate."""
-    info = core.ADDONS[addon_key]
+    info = core.ADDONS.get(addon_key)
+    if info is None or not charge_id:
+        return False
     doc = store.get("addons", str(user_id)) or {
         "id": str(user_id), "user_id": user_id, "extra_channels": 0,
         "posts_balance": 0, "ai_balance": 0, "purchases": []}
-    if any(p.get("charge_id") == charge_id
-           for p in doc.get("purchases") or []):
+    purchases = [p for p in (doc.get("purchases") or [])
+                 if isinstance(p, dict)]
+    if any(p.get("charge_id") == charge_id for p in purchases):
         return False
     field = {"channels": "extra_channels", "posts": "posts_balance",
              "ai": "ai_balance"}[info["kind"]]
-    doc[field] = int(doc.get(field) or 0) + info["amount"]
-    doc["purchases"] = list(doc.get("purchases") or []) + [{
+    # A junk stored balance («garbage») must not crash a paid grant
+    # (sim1000); it counts as zero, never negative.
+    doc[field] = max(0, core.safe_int(doc.get(field))) \
+        + info["amount"]
+    doc["purchases"] = purchases + [{
         "addon": addon_key, "charge_id": charge_id,
         "at": core.iso(datetime.now(timezone.utc))}]
     store.put("addons", str(user_id), doc)
@@ -1464,7 +1470,8 @@ def frozen_channel_id_set(all_channels=None) -> set:
 def frozen_posts(posts=None) -> set:
     docs = posts if posts is not None else _tap_list("posts")
     creators = {p.get("created_by") for p in docs
-                if p.get("status") == "pending"}
+                if isinstance(p, dict)
+                and p.get("status") == "pending"}
     capacity = {}
     for creator in creators:
         _cid = core.safe_int(creator, 0)
@@ -1477,9 +1484,11 @@ def frozen_posts(posts=None) -> set:
 def freeze_summary(uid: int, frozen_ids=None) -> dict:
     own = own_channel_docs(uid)
     active = set(active_channel_ids(uid))
-    frozen_ch = [c for c in own if c["id"] not in active]
+    frozen_ch = [c for c in own
+                 if c.get("id") and c["id"] not in active]
     posts = [p for p in _tap_list("posts")
-             if str(p.get("created_by")) == str(uid)
+             if isinstance(p, dict)
+             and str(p.get("created_by")) == str(uid)
              and p.get("status") == "pending"]
     if frozen_ids is None:
         frozen_ids = frozen_posts()
@@ -1487,7 +1496,7 @@ def freeze_summary(uid: int, frozen_ids=None) -> dict:
             "frozen_channels": frozen_ch,
             "pending": len(posts),
             "frozen_posts": sum(1 for p in posts
-                                 if p["id"] in frozen_ids)}
+                                 if p.get("id") in frozen_ids)}
 
 
 async def show_freeze(update, context, notice: str = ""):
@@ -1644,6 +1653,8 @@ async def limit_hit(update, context, kind: str, adding: int = 1) -> bool:
     uid = update.effective_user.id
     limit = plan_limit(uid, kind)
     current = channel_count(uid) if kind == "channels" else pending_count(uid)
+    # A negative/zero adding must never manufacture room (sim1000).
+    adding = max(1, core.safe_int(adding, 1))
     if core.within_limit(current, limit, adding):
         return False
     lang = user_language(uid)
@@ -2638,6 +2649,32 @@ def _process_payment(uid, username, charge, amount, code_name,
     twice, and a discount code at its limit is consumed by
     exactly one payer. Banned/code-invalid payments are recorded
     as refund_pending with no grant."""
+    # Defence in depth (sim1000): the granting function itself
+    # refuses a malformed charge/amount/grant, not only its
+    # callers.  An empty charge id can never be the once-only key
+    # a discount redemption or duplicate check relies on.
+    if not isinstance(charge, str) or not charge.strip() \
+            or isinstance(amount, bool) \
+            or not isinstance(amount, (int, float)) \
+            or amount < 0 or amount != amount \
+            or amount in (float("inf"), float("-inf")) \
+            or amount != int(amount) \
+            or isinstance(base_price, bool) \
+            or not isinstance(base_price, (int, float)) \
+            or base_price <= 0 or base_price != base_price \
+            or base_price in (float("inf"), float("-inf")) \
+            or grant_kind not in ("plan", "addon") \
+            or (grant_kind == "plan" and (
+                grant_key not in core.PLANS
+                or grant_key == "free")) \
+            or (grant_kind == "addon"
+                and grant_key not in core.ADDONS):
+        return {"status": "refund_pending", "reason": "bad_payment"}
+    amount = int(amount)
+    base_price = int(base_price)
+    # Absurd durations are bounded here too (sim1000 apply_payment).
+    days = max(1, min(4000, core.safe_int(
+        days, core.SUBSCRIPTION_DAYS)))
     ctx = discount_context(uid, username)
     keys = [("payments", charge), ("users", str(uid)),
             ("subscriptions" if grant_kind == "plan" else "addons",
@@ -2664,6 +2701,15 @@ def _process_payment(uid, username, charge, amount, code_name,
             payment_doc["reason"] = "banned"
             return {("payments", charge): payment_doc}, \
                 {"status": "refund_pending", "reason": "banned"}
+        if not code_name and amount != base_price:
+            # No discount code: the paid amount must equal the
+            # price exactly, checked inside the grant itself
+            # (sim1000: 1 star must not grant pro on direct call).
+            payment_doc["status"] = "refund_pending"
+            payment_doc["reason"] = "amount_mismatch"
+            return {("payments", charge): payment_doc}, \
+                {"status": "refund_pending",
+                 "reason": "amount_mismatch"}
         updates = {}
         referral_sale = None
         code_doc = None
@@ -2714,14 +2760,17 @@ def _process_payment(uid, username, charge, amount, code_name,
                 "id": str(uid), "user_id": uid,
                 "extra_channels": 0, "posts_balance": 0,
                 "ai_balance": 0, "purchases": []}
+            purchases = [x for x in (doc.get("purchases") or [])
+                         if isinstance(x, dict)]
             if any(x.get("charge_id") == charge
-                   for x in doc.get("purchases") or []):
+                   for x in purchases):
                 return {}, {"status": "duplicate"}
             field = {"channels": "extra_channels",
                      "posts": "posts_balance",
                      "ai": "ai_balance"}[info["kind"]]
-            doc[field] = int(doc.get(field) or 0) + info["amount"]
-            doc["purchases"] = list(doc.get("purchases") or []) + [{
+            doc[field] = max(0, core.safe_int(doc.get(field))) \
+                + info["amount"]
+            doc["purchases"] = purchases + [{
                 "addon": grant_key, "charge_id": charge,
                 "at": core.iso(datetime.now(timezone.utc))}]
             updates[("addons", str(uid))] = doc
@@ -4022,9 +4071,14 @@ async def export_owner_stats(update, context):
     if user_role(update.effective_user.id) != "owner":
         return await deny(update, context)
     snap = await owner_snapshot()
+    # Junk stored rows must not crash the export (sim1000).
+    _dicts = lambda rows: [r for r in (rows or [])
+                           if isinstance(r, dict)]
     csv_text = core.stats_export_csv(
-        snap["dashboard"], snap["collections"]["payments"],
-        snap["users"], snap["collections"]["discount_codes"])
+        snap["dashboard"],
+        _dicts(snap["collections"]["payments"]),
+        _dicts(snap["users"]),
+        _dicts(snap["collections"]["discount_codes"]))
     await context.bot.send_document(
         update.effective_chat.id,
         document=io.BytesIO(csv_text.encode("utf-8-sig")),
@@ -12570,6 +12624,32 @@ _REFERS_BACK = ("نفس", "زيه", "زيها", "مثله", "كمان", "برض�
                 "و ", "ونفس", "same", "also", "too")
 
 
+def _negated_stop_request(text: str) -> bool:
+    """Local stop for negations smart_words misses (sim1000):
+    «don't delete this post», «never publish this», «خلاص لا
+    تنشر», «ما أبغى تنشر ذا المنشور».  A correction («don't
+    delete the first, delete the second») is not a stop."""
+    raw = re.sub(r"[\u0640\u064b-\u0652]", "", str(text or ""))
+    low = raw.lower()
+    if smart_words.corrected_command(raw):
+        return False
+    if re.search(r"[,،;]\s*(please\s+)?"
+                 r"(delete|publish|post|send|schedule|remove|edit"
+                 r"|انشر|احذف|ارسل|جدول|امسح)\b", low):
+        return False
+    if re.search(r"\b(don'?t|do not|never)\s+"
+                 r"(delete|publish|post|send|schedule|remove|edit"
+                 r"|pin)\b", low):
+        return True
+    if re.search(r"(خلاص|خلص)\s+لا\s+"
+                 r"(تنشر|تحذف|ترسل|تجدول|تمسح|تشيل)", raw):
+        return True
+    if re.search(r"ما\s+(أبغى|ابغى|أبغي|ابغي|أريد|اريد|بدي|عايز)"
+                 r"\s+(تنشر|تحذف|ترسل|تجدول|تمسح|تشيل)", raw):
+        return True
+    return False
+
+
 def ai_record_miss(uid: int, sentence: str):
     now = datetime.now(timezone.utc)
     doc_id = f"{uid}-{now.strftime('%Y%m%d%H%M%S%f')}"
@@ -12744,7 +12824,8 @@ async def ai_request_received(update, context, text: str):
                 "Nothing to undo right now."))
         return
     if request_text.lower().startswith(_CORRECTION_STARTS) \
-            or smart_words.is_negated_publish(request_text):
+            or smart_words.is_negated_publish(request_text) \
+            or _negated_stop_request(request_text):
         ai_drop_waiting_plan(uid, context)
     # «لا تحذف الأول، احذف الثاني»: local rules see only the part to
     # do; Gemini gets the whole sentence.
@@ -12753,7 +12834,8 @@ async def ai_request_received(update, context, text: str):
     if _kept:
         ai_drop_waiting_plan(uid, context)
         _full_text, request_text = request_text, _kept
-    if smart_words.is_negated_publish(request_text):
+    if smart_words.is_negated_publish(request_text) \
+            or _negated_stop_request(request_text):
         await show_ai(update, context, notice=tr(
             lang, "فهمت إنك ما تبغى أنفذ. ما نفذت شيئًا؛ "
             "إذا قصدك شيء ثانٍ وضحه.",
@@ -16780,6 +16862,18 @@ async def show_stats_sections(update, context, ch_id: str):
         reply_markup=InlineKeyboardMarkup(rows))
 
 
+def _csv_safe_cell(value):
+    """core.csv_safe_cell plus space-prefixed/pipe formulas
+    (sim1000): « =cmd» and «|cmd» are neutralised too."""
+    cell = core.csv_safe_cell(value)
+    if isinstance(cell, str):
+        stripped = cell.lstrip(" \t\r\n")
+        if stripped[:1] in ("=", "+", "-", "@", "|") \
+                and not stripped.startswith("'"):
+            return "'" + stripped
+    return cell
+
+
 async def export_channel_stats(update, context, ch_id: str):
     """Export statistics as a CSV file plus the chart image, ready
     to share. Manual numbers are labelled as the user's records."""
@@ -16828,7 +16922,7 @@ async def export_channel_stats(update, context, ch_id: str):
     import csv as _csv
     buffer = io.StringIO()
     _csv.writer(buffer).writerows(
-        [[core.csv_safe_cell(v) for v in row] for row in rows])
+        [[_csv_safe_cell(v) for v in row] for row in rows])
     data = ("﻿" + buffer.getvalue()).encode("utf-8")
     await context.bot.send_document(
         update.effective_chat.id, document=io.BytesIO(data),
@@ -18379,9 +18473,37 @@ async def show_roles(update: Update, context, notice: str = ""):
         "اضغط اسم لحذفه.", reply_markup=InlineKeyboardMarkup(rows))
 
 
+_BACKUP_SECRET_KEY_RE = re.compile(
+    r"token|secret|password|passwd|pwd|api_?key|gemini_?key"
+    r"|credential|authorization|(^|_)auth($|_)|private_?key"
+    r"|session|cookie|bearer",
+    re.IGNORECASE)
+
+
+def _strip_backup_secrets(value, depth=0):
+    """Drop secret fields/values from a backup at any depth.
+
+    Defence in depth on export AND restore (sim1000): fields like
+    gemini_key/key/pwd and secret-shaped values hiding under an
+    innocuous key («note») never leave in a backup file and are
+    never written back by a restore."""
+    if depth > 30:
+        return None
+    if isinstance(value, dict):
+        return {k: _strip_backup_secrets(v, depth + 1)
+                for k, v in value.items()
+                if str(k).lower() not in ("key", "pwd")
+                and not _BACKUP_SECRET_KEY_RE.search(str(k))}
+    if isinstance(value, list):
+        return [_strip_backup_secrets(v, depth + 1) for v in value]
+    if isinstance(value, str):
+        return ai_assistant.scrub_secrets(value)
+    return value
+
+
 def backup_bytes() -> bytes:
     data = {name: store.list(name) for name in core.BACKUP_COLLECTIONS}
-    payload = core.make_backup(data)
+    payload = _strip_backup_secrets(core.make_backup(data))
     return json.dumps(payload, ensure_ascii=False, indent=2).encode()
 
 
@@ -18422,7 +18544,8 @@ async def restore_backup(update: Update, context):
                      reply_markup=BACK)
         return
     try:
-        clean = core.validate_backup(json.loads(raw.decode("utf-8")))
+        clean = _strip_backup_secrets(
+            core.validate_backup(json.loads(raw.decode("utf-8"))))
     except (ValueError, UnicodeDecodeError) as exc:
         await render(update, context, f"{exc}", reply_markup=BACK)
         return

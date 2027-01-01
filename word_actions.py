@@ -120,6 +120,8 @@ def _when(action, tz_name, required=False):
 
 def validate(action, posts, published, tz_name):
     """Normalized plan or None when not one of these actions."""
+    if not isinstance(action, dict):
+        return None
     kind = action.get("action")
     if kind not in ACTIONS:
         return None

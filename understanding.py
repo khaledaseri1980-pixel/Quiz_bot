@@ -60,6 +60,84 @@ def _loose(text) -> str:
                     for w in _norm(text).split())
 
 
+def _matches(needle, haystack) -> bool:
+    """Substring match, except a 1-2 letter filter («ا») must be a
+    whole word: as a substring it would match almost every channel
+    title and silently widen a delete (sim1000)."""
+    want = _loose(needle)
+    if not want:
+        return False
+    have = _loose(haystack)
+    if len(want) <= 2:
+        return want in [w.strip("«»\"'()[]|،,.:؛-")
+                        for w in have.split()]
+    return want in have
+
+
+MAX_SHIFT_HOURS = 720  # same bound ai_assistant validation uses
+
+
+def _shift_value(value):
+    """Coerced shift_hours, or None when missing/textual junk/
+    zero/absurd: «2» from the model is fine, -999999/None/'x'
+    must become a question, never a move (sim1000)."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip().translate(
+            str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+        if len(text) > 12 or not re.fullmatch(
+                r"[+-]?\d+(?:\.\d+)?", text):
+            return None
+        value = float(text)
+    if not isinstance(value, (int, float)):
+        return None
+    if value != value or value in (float("inf"), float("-inf")) \
+            or not value or not -MAX_SHIFT_HOURS <= value \
+            <= MAX_SHIFT_HOURS:
+        return None
+    return int(value) if float(value).is_integer() else value
+
+
+_ORDINALS = {"الأول": 1, "الاول": 1, "الثاني": 2, "الثالث": 3,
+             "الرابع": 4, "الخامس": 5, "السادس": 6, "السابع": 7,
+             "الثامن": 8, "التاسع": 9, "العاشر": 10}
+
+
+def _except_positions(raw, total: int):
+    """Set of excluded positions, or None when any entry is junk.
+
+    Model output may carry them as strings («1») or ordinal words
+    («الأول»): ignoring those deleted the very post the user
+    excepted (sim1000). A bool stays ignored (older behaviour);
+    anything else unreadable/out of range is a question."""
+    if raw is None:
+        return set()
+    if isinstance(raw, (int, str)) and not isinstance(raw, bool):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)) or len(raw) > 1000:
+        return None
+    skip = set()
+    for item in raw:
+        if isinstance(item, bool):
+            continue
+        if isinstance(item, float) and item.is_integer():
+            item = int(item)
+        if isinstance(item, str):
+            text = item.strip().translate(
+                str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+            if text in _ORDINALS:
+                item = _ORDINALS[text]
+            elif re.fullmatch(r"\d{1,6}", text):
+                item = int(text)
+            else:
+                return None
+        if not isinstance(item, int) or not 1 <= item <= total:
+            return None
+        skip.add(item)
+    return skip
+
+
 def expand_selection(action: dict, posts: list[dict],
                      tz_name: str) -> dict:
     """Turn select_posts into an ordinary action on exact positions.
@@ -83,16 +161,25 @@ def expand_selection(action: dict, posts: list[dict],
             "channel", "weekday", "type", "keyword"} \
             or any(v in (None, "") for v in rule.values()):
         return ask
-    skip = {p for p in action.get("except_positions") or []
-            if isinstance(p, int) and not isinstance(p, bool)}
+    if any(k in rule and not isinstance(rule[k], str)
+           for k in ("channel", "keyword", "type")) \
+            or rule.get("type") not in (
+                None, "text", "photo", "video", "audio", "document") \
+            or ("weekday" in rule and str(rule["weekday"])
+                not in {str(d) for d in range(7)}):
+        return ask
+    skip = _except_positions(action.get("except_positions"),
+                             len(posts or []))
+    if skip is None:
+        return ask
     chosen = []
     for position, post in enumerate(posts or [], start=1):
         if not isinstance(post, dict):
             continue
         if position in skip:
             continue
-        if "channel" in rule and _loose(rule["channel"]) not in _loose(
-                post.get("channel_title")):
+        if "channel" in rule and not _matches(
+                rule["channel"], post.get("channel_title")):
             continue
         if "weekday" in rule:
             when = core.parse_iso(post.get("scheduled_at"))
@@ -104,8 +191,8 @@ def expand_selection(action: dict, posts: list[dict],
                                if isinstance(content, dict)
                                else "text") != rule["type"]:
             continue
-        if "keyword" in rule and _loose(rule["keyword"]) not in _loose(
-                post_text(post)):
+        if "keyword" in rule and not _matches(
+                rule["keyword"], post_text(post)):
             continue
         chosen.append(position)
     if not chosen:
@@ -113,8 +200,14 @@ def expand_selection(action: dict, posts: list[dict],
     if action.get("operation") == "delete":
         return {"action": "delete_posts", "positions": chosen}
     if action.get("operation") == "shift":
+        shift = _shift_value(action.get("shift_hours"))
+        if shift is None:
+            return {"action": "clarify",
+                    "message": "كم ساعة أزحزحها؟ اكتب عددًا مثل "
+                               "«ساعة» أو «-2» (بين -720 و720، "
+                               "غير الصفر). / By how many hours?"}
         return {"action": "reschedule_batch", "positions": chosen,
-                "shift_hours": action.get("shift_hours")}
+                "shift_hours": shift}
     return ask
 
 
@@ -148,6 +241,28 @@ def problem_with(action: dict, posts: list[dict], now: datetime,
         if kind == "reschedule_post" and not step.get("new_time") \
                 and step.get("shift_hours") is None:
             return "reschedule_post needs shift_hours or new_time"
+        # A shift that is missing, textual junk, zero or absurd
+        # (-999999) is a mistake to re-ask about, for a selected
+        # batch exactly as for one post (sim1000).
+        if kind == "select_posts" and step.get("operation") == "shift" \
+                and _shift_value(step.get("shift_hours")) is None:
+            return ("select_posts shift needs shift_hours as a "
+                    "non-zero number between -720 and 720")
+        if kind in ("reschedule_batch", "shift_week") \
+                and "shift_hours" in step \
+                and _shift_value(step.get("shift_hours")) is None:
+            return (f"{kind} shift_hours must be a non-zero number "
+                    "between -720 and 720")
+        if kind == "reschedule_post" and not step.get("new_time") \
+                and (isinstance(step.get("shift_hours"), str)
+                     or _shift_value(step.get("shift_hours")) is None):
+            return ("reschedule_post shift_hours must be a non-zero "
+                    "number between -720 and 720")
+        if kind == "select_posts" and _except_positions(
+                step.get("except_positions"),
+                len(posts or [])) is None:
+            return ("except_positions must be post numbers from "
+                    "the list")
     return ""
 
 

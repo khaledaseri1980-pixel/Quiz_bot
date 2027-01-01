@@ -1739,7 +1739,9 @@ _RECENT_LONG = {}  # (chat_id, hash) -> timestamp, bounded below
 def _norm_word_text(text):
     """Banned-word matching across disguises: diacritics, tatweel,
     stretched letters, spaced letters, common leet swaps."""
-    out = unicodedata.normalize("NFKC", text or "").lower()
+    if not isinstance(text, str):
+        text = ""
+    out = unicodedata.normalize("NFKC", text).lower()
     out = re.sub(r"[\u064b-\u0652\u0640\u200b-\u200f]", "", out)
     out = out.translate(str.maketrans(
         {"أ": "ا", "إ": "ا", "آ": "ا", "ة": "ه", "ى": "ي",
@@ -1765,6 +1767,22 @@ def banned_word_hit(words, text):
             run = ""
     if run:
         joined.append(run)
+    # Spaced Latin letters ("s t u p i d") join across single-letter
+    # tokens only, so innocent neighbours ("is a stupid...") never
+    # fuse; the joined run must equal the banned word exactly.
+    single_joined, single_run = [], ""
+    for token in tokens:
+        if len(token) == 1 and token.isalpha():
+            single_run += token
+        else:
+            if single_run:
+                single_joined.append(single_run)
+                single_joined.append(
+                    re.sub(r"(.)\1+", r"\1", single_run))
+            single_run = ""
+    if single_run:
+        single_joined.append(single_run)
+        single_joined.append(re.sub(r"(.)\1+", r"\1", single_run))
     # Separator disguises: ك_ل_ب / ك1ل1ب collapse to كلب.
     stripped = [re.sub(r"[^\u0600-\u06ff]", "", t)
                 if re.search(r"[\u0600-\u06ff]", t)
@@ -1782,9 +1800,11 @@ def banned_word_hit(words, text):
             if w in norm:
                 return True
         elif w.isascii():
-            # Latin single word: exact token only, so "stupidity"
-            # does not trip a "stupid" ban.
-            if w_squashed in squashed_tokens + stripped:
+            # Latin single word: exact token (or exact spaced-letter
+            # run) only, so "stupidity" does not trip a "stupid" ban
+            # but "s t u p i d" does.
+            if w_squashed in squashed_tokens + stripped + \
+                    single_joined:
                 return True
             continue
         if any(w_squashed in t

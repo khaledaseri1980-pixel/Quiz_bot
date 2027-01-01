@@ -121,7 +121,9 @@ _PUNCT = re.compile(r"[؟?!.,،؛:«»\"'()\[\]{}|/\\_-]+")
 def normalize(text: str) -> str:
     """Fold Arabic spelling variants so «الإحصائيات»/«الاحصائيات»
     and «المساعدة»/«المساعده» match the same alias."""
-    text = unicodedata.normalize("NFKC", text or "")
+    if not isinstance(text, str):
+        return ""
+    text = unicodedata.normalize("NFKC", text)
     text = "".join(ch for ch in text
                    if unicodedata.category(ch)[0] not in ("C", "S"))
     text = _DIACRITICS.sub("", text)
@@ -162,16 +164,27 @@ def match(text: str):
     candidates: screen keys to offer as buttons when the name is
     ambiguous or close to known names; empty when not navigation.
     """
-    raw = (text or "").strip()
+    if not isinstance(text, str):
+        return None, []
+    raw = text.strip()
     if not raw or len(raw) > 60:
         return None, []
     full = normalize(raw)
+    norm = _strip_verb(full)
+    # An exact screen name wins before the negation guard: the ai
+    # screen is literally «اوصف للبوت ما تريد», whose «ما» is part
+    # of the name, not a negation.
+    if norm in _ALIAS_INDEX and norm not in _AMBIG_INDEX:
+        keys = _ALIAS_INDEX[norm]
+        if len(keys) == 1:
+            return next(iter(keys)), []
+    if norm in _AMBIG_INDEX:
+        return None, list(_AMBIG_INDEX[norm])
     # Negated navigation («الجدولة لا», «لا تفتح المساعدة») is not
     # navigation at all; never let the close-name fallback guess.
     if set(full.split()) & {"لا", "ما", "مو", "مش", "ابدا", "never",
                             "not", "no", "dont", "don"}:
         return None, []
-    norm = _strip_verb(full)
     if norm in _ALIAS_INDEX and norm not in _AMBIG_INDEX:
         keys = _ALIAS_INDEX[norm]
         if len(keys) == 1:

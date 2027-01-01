@@ -110,24 +110,68 @@ def now_tz(name: str = DEFAULT_TZ) -> datetime:
 
 
 def parse_time_of_day(text: str) -> tuple[int, int]:
-    """'20:00' / '8 مساء' / '8pm' / '٩:٤٠ صباحا' -> (hour, minute)."""
+    """'20:00' / '8 مساء' / '8 بليل' / '8pm' / '٩:٤٠ صباحا'.
+
+    «بكره 8 بليل» is 20:00, never 08:00 (sim1000): بليل/الليل/
+    العشاء/المغرب/العصر/الظهر/evening/night are evening markers,
+    الصبح/الفجر/morning are morning markers."""
     s = (text or "").strip()
     s = s.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
     low = s.lower()
-    pm = any(w in low for w in ("مساء", "pm", "م."))
-    am = any(w in low for w in ("صباح", "am", "ص."))
-    m = re.search(r"(\d{1,2})(?:[:.](\d{1,2}))?", s)
+    pm = any(w in low for w in (
+        "مساء", "بليل", "بالليل", "ليلا", "ليلًا", "الليل", "العشاء",
+        "العشا", "المغرب", "العصر", "الظهر", "ظهرا", "evening",
+        "night", "pm", "م."))
+    am = any(w in low for w in (
+        "صباح", "الصبح", "صبحا", "الفجر", "فجرا", "morning", "am",
+        "ص."))
+    m = re.search(r"(?<!\d)(\d{1,2})(?!\d)(?:[:.](\d{1,2}))?", s)
     if not m:
         raise ValueError("وقت غير مفهوم، مثال: 20:00 أو 8 مساء")
     hour = int(m.group(1))
     minute = int(m.group(2) or 0)
+    if not m.group(2):
+        frac = re.match(r"\s*(?:و\s*(نص|نصف|ربع)|إلا\s*(نص|نصف|ربع))"
+                        r"(?!\w)", s[m.end():])
+        if frac:
+            part = 15 if (frac.group(1) or frac.group(2)) == "ربع" \
+                else 30
+            if frac.group(2):
+                hour, minute = hour - 1, 60 - part
+            else:
+                minute = part
     if pm and hour < 12:
         hour += 12
-    if am and hour == 12:
+    if am and not pm and hour == 12:
         hour = 0
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         raise ValueError("وقت خارج النطاق")
     return hour, minute
+
+
+# A named period with no clock («بكرة المغرب», «tomorrow evening»)
+# gets this fixed local time; a stated clock always wins above.
+_PERIOD_TIMES = (
+    (("بعد الفجر", "الفجر", "dawn"), (5, 30)),
+    (("الصبح", "الصباح", "صباحا", "صباحًا", "morning"), (9, 0)),
+    (("الظهر", "ظهرا", "noon"), (13, 0)),
+    (("العصر", "عصرا", "afternoon"), (16, 0)),
+    (("بعد المغرب", "المغرب"), (19, 0)),
+    (("بعد العشاء", "العشاء", "العشا"), (21, 0)),
+    (("آخر الليل", "اخر الليل"), (23, 0)),
+    (("نص الليل", "منتصف الليل", "midnight"), (0, 0)),
+    (("الليلة", "الليله", "بليل", "بالليل", "الليل", "tonight",
+      "night"), (21, 0)),
+    (("مساء", "evening"), (19, 0)),
+)
+
+
+def _period_time(text: str) -> tuple[int, int] | None:
+    low = (text or "").strip().lower()
+    for words, when in _PERIOD_TIMES:
+        if any(w in low for w in words):
+            return when
+    return None
 
 
 # ------------------------------------------------- durations by words
@@ -157,17 +201,24 @@ _UNIT_SECONDS = {
     "days": 86400,
     "أسبوع": 604800, "اسبوع": 604800, "أسابيع": 604800,
     "week": 604800, "weeks": 604800,
+    # «بعد شهر» / «after a month» (sim1000): a month is 30 days
+    # for scheduling/recurrence, a year 365.
+    "شهر": 2592000, "شهور": 2592000, "أشهر": 2592000,
+    "اشهر": 2592000, "month": 2592000, "months": 2592000,
+    "سنة": 31536000, "سنوات": 31536000, "year": 31536000,
+    "years": 31536000,
 }
 _DUAL_SECONDS = {
     "ثانيتين": 2, "دقيقتين": 120, "ساعتين": 7200,
     "يومين": 172800, "أسبوعين": 1209600, "اسبوعين": 1209600,
+    "شهرين": 5184000, "سنتين": 63072000,
 }
 _DURATION_RE = re.compile(
-    r"(?P<num>\d+|" + "|".join(sorted(_AR_NUMBERS, key=len, reverse=True))
+    r"(?P<num>\d+|an?|" + "|".join(sorted(_AR_NUMBERS, key=len, reverse=True))
     + r")?\s*(?P<unit>" + "|".join(
         sorted(_UNIT_SECONDS, key=len, reverse=True)) + r")\b"
     r"|(?P<dual>" + "|".join(_DUAL_SECONDS) + r")\b"
-    r"|(?P<half>نصف|ربع)\s+(?P<halfunit>ساعة|دقيقة)\b")
+    r"|(?P<half>نصف|نص|ربع)\s+(?P<halfunit>ساعة|دقيقة)\b")
 
 
 def _norm_digits(text: str) -> str:
@@ -184,21 +235,35 @@ def parse_duration_seconds(text: str) -> int | None:
     m = _DURATION_RE.search(s)
     if not m:
         return None
-    if m.group("dual"):
-        return _DUAL_SECONDS[m.group("dual")]
     if m.group("half"):
         base = _UNIT_SECONDS[m.group("halfunit")]
-        return base // 2 if m.group("half") == "نصف" else base // 4
-    raw = m.group("num")
-    if raw is None:
-        count = 1
-    elif raw.isdigit():
-        count = int(raw)
+        return base // 4 if m.group("half") == "ربع" else base // 2
+    if m.group("dual"):
+        total = _DUAL_SECONDS[m.group("dual")]
+        unit = total // 2
     else:
-        count = _AR_NUMBERS.get(raw, 1)
-    if count <= 0 or count > 100000:
-        return None
-    return count * _UNIT_SECONDS[m.group("unit")]
+        raw = m.group("num")
+        if raw is None or raw in ("a", "an"):
+            count = 1
+        elif raw.isdigit():
+            if len(raw) > 6:
+                return None  # never int() an attacker-sized string
+            count = int(raw)
+        else:
+            count = _AR_NUMBERS.get(raw, 1)
+        if count <= 0 or count > 100000:
+            return None
+        unit = _UNIT_SECONDS[m.group("unit")]
+        total = count * unit
+    # «ساعة ونص» / «كل ساعة ونص» / «3 ساعات وربع» / «ساعة إلا ربع»:
+    # the fraction is part of the duration, never dropped.
+    frac = re.match(r"\s*(?:و\s*(نص|نصف|ربع)|إلا\s*(نص|نصف|ربع))"
+                    r"(?!\w)", s[m.end():])
+    if frac:
+        part = unit // (4 if (frac.group(1) or frac.group(2)) == "ربع"
+                        else 2)
+        total += -part if frac.group(2) else part
+    return total if total > 0 else None
 
 
 def duration_text(seconds: int) -> str:
@@ -237,6 +302,8 @@ def parse_when(text: str, tz_name: str = DEFAULT_TZ,
         return base
     m = re.fullmatch(r"\+(\d+)\s*([smhd])", low)
     if m:
+        if len(m.group(1)) > 6:
+            raise ValueError("وقت بعيد جدًا، أقصى إزاحة سنة")
         n, unit = int(m.group(1)), m.group(2)
         delta = {"s": timedelta(seconds=n),
                  "m": timedelta(minutes=n), "h": timedelta(hours=n),
@@ -245,10 +312,18 @@ def parse_when(text: str, tz_name: str = DEFAULT_TZ,
             raise ValueError("وقت بعيد جدًا، أقصى إزاحة سنة")
         return base + max(delta, timedelta(
             seconds=MIN_INTERVAL_SECONDS))
-    # «بعد 30 ثانية» / «بعد دقيقتين» / «بعد ساعتين» anywhere in the
-    # typed time («انشر بعد دقيقتين»): relative, floored at the
-    # scheduler tick so a 5-second ask lands on the next tick.
-    if "بعد" in s_norm or low.startswith("in "):
+    # «بعد 30 ثانية» / «بعد ساعة ونص» / «بعد شهر» / «after a month»
+    # anywhere in the typed time («انشر بعد دقيقتين»), and a bare
+    # duration («ساعة ونص») in a time field: relative, floored at
+    # the scheduler tick so a 5-second ask lands on the next tick.
+    # «السبت بعد المغرب» has no duration unit, so it falls through
+    # to the weekday handling below.
+    bare_duration = re.fullmatch(
+        r"(?:" + _DURATION_RE.pattern + r")"
+        + r"(?:\s*(?:و\s*(?:نص|نصف|ربع)|إلا\s*(?:نص|نصف|ربع)))?",
+        low)
+    if "بعد" in s_norm or low.startswith(("in ", "after ")) \
+            or bare_duration:
         secs = parse_duration_seconds(s_norm)
         if secs is not None:
             if secs > 366 * 86400:
@@ -267,14 +342,49 @@ def parse_when(text: str, tz_name: str = DEFAULT_TZ,
             raise ValueError("وقت بعيد جدًا، أقصى جدولة سنة من اليوم")
         return d
 
-    for word, days in (("اليوم", 0), ("today", 0), ("بكرة", 1), ("بكره", 1),
-                       ("غدا", 1), ("غدًا", 1), ("tomorrow", 1)):
-        if low.startswith(word):
-            rest = s_norm[len(word):].strip(" :") or "20:00"
-            h, mi = parse_time_of_day(rest)
+    def _rest_time(rest: str, default=(20, 0)) -> tuple[int, int]:
+        rest = rest.strip(" :،,")
+        if not rest:
+            return default
+        if not any(c.isdigit() for c in rest):
+            period = _period_time(rest)
+            if period is not None:
+                return period
+        return parse_time_of_day(rest)
+
+    for word, days in (("اليوم", 0), ("today", 0), ("الليلة", 0),
+                       ("الليله", 0), ("tonight", 0), ("بكرة", 1),
+                       ("بكره", 1), ("بكرا", 1), ("باكر", 1),
+                       ("غدا", 1), ("غدًا", 1), ("غدوة", 1),
+                       ("tomorrow", 1)):
+        if low == word or low.startswith(word + " ") \
+                or low.startswith(word + ":"):
+            rest = s_norm[len(word):]
+            h, mi = _rest_time(rest, _period_time(word) or (20, 0))
             d = (base + timedelta(days=days)).replace(
                 hour=h, minute=mi, second=0, microsecond=0)
             return _checked(d)
+    # A named weekday («الخميس الصبح», «السبت بعد المغرب»,
+    # «يوم الجمعة 8 مساءً», «Friday evening»): that weekday, today
+    # if still ahead, else next week -- never ignored/tomorrow.
+    _weekdays = {"الاثنين": 0, "الثلاثاء": 1, "ثلاثاء": 1,
+                 "الأربعاء": 2, "الاربعاء": 2, "أربعاء": 2,
+                 "الخميس": 3, "خميس": 3, "الجمعة": 4, "جمعة": 4,
+                 "السبت": 5, "سبت": 5, "الأحد": 6, "الاحد": 6,
+                 "monday": 0, "tuesday": 1, "wednesday": 2,
+                 "thursday": 3, "friday": 4, "saturday": 5,
+                 "sunday": 6}
+    wm = re.match(r"(?:يوم\s+|next\s+)?(" + "|".join(
+        sorted(_weekdays, key=len, reverse=True))
+        + r")(?=\s|:|$)\s*:?\s*(.*)$", low)
+    if wm:
+        h, mi = _rest_time(wm.group(2))
+        delta = (_weekdays[wm.group(1)] - base.weekday()) % 7
+        d = (base + timedelta(days=delta)).replace(
+            hour=h, minute=mi, second=0, microsecond=0)
+        if d <= base:
+            d += timedelta(days=7)
+        return _checked(d)
     for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%d/%m/%Y %H:%M",
                 "%d-%m-%Y %H:%M", "%Y/%m/%d %H:%M"):
         try:
@@ -282,8 +392,30 @@ def parse_when(text: str, tz_name: str = DEFAULT_TZ,
         except ValueError:
             continue
         return _checked(parsed)
-    # bare time of day
-    h, mi = parse_time_of_day(s_norm)
+    # A date with no clock («2027-01-05») is that date at 20:00,
+    # never today at 20:00 (sim1000); a period/clock may follow.
+    dm = re.fullmatch(
+        r"(\d{4}-\d{1,2}-\d{1,2}|\d{4}/\d{1,2}/\d{1,2}|"
+        r"\d{1,2}/\d{1,2}/\d{4}|\d{1,2}-\d{1,2}-\d{4})"
+        r"(?:[ T]+(.+))?", s_norm)
+    if dm:
+        for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%d/%m/%Y", "%d-%m-%Y"):
+            try:
+                day = datetime.strptime(dm.group(1), fmt)
+                break
+            except ValueError:
+                continue
+        else:
+            raise ValueError("تاريخ غير صالح، مثال: 2027-01-05")
+        h, mi = _rest_time(dm.group(2) or "")
+        return _checked(day.replace(hour=h, minute=mi, tzinfo=zone))
+    # bare time of day, or a bare period («المغرب» = today 19:00,
+    # tomorrow if already past, like a bare clock)
+    if not any(c.isdigit() for c in s_norm) \
+            and _period_time(s_norm) is not None:
+        h, mi = _period_time(s_norm)
+    else:
+        h, mi = parse_time_of_day(s_norm)
     d = base.replace(hour=h, minute=mi, second=0, microsecond=0)
     if d <= base:
         d += timedelta(days=1)
@@ -385,26 +517,80 @@ def parse_recurrence(text: str) -> dict | None:
         s, hits = re.subn(pattern, " ", s)
         negated = negated or bool(hits)
     s = s.strip(" ،,")
+    # English forms share the Arabic paths below («every 3 days»,
+    # «every Friday», «every hour and a half», sim1000).
+    for en, ar in (("every", "كل"), ("daily", "يوميا"),
+                   ("weekly", "أسبوعيا"), ("monday", "الاثنين"),
+                   ("tuesday", "الثلاثاء"), ("wednesday", "الأربعاء"),
+                   ("thursday", "الخميس"), ("friday", "الجمعة"),
+                   ("saturday", "السبت"), ("sunday", "الأحد"),
+                   ("seconds", "ثانية"), ("second", "ثانية"),
+                   ("minutes", "دقيقة"), ("minute", "دقيقة"),
+                   ("hours", "ساعة"), ("hour", "ساعة"),
+                   ("days", "أيام"), ("day", "يوم"),
+                   ("weeks", "أسابيع"), ("week", "أسبوع"),
+                   ("months", "شهور"), ("month", "شهر"),
+                   ("years", "سنوات"), ("year", "سنة")):
+        s = re.sub(r"\b" + en + r"\b", ar, s)
+    s = s.replace("and a half", "ونص").replace("and a quarter", "وربع")
     # Counted / sub-daily repeats: «كرره ٣ مرات كل دقيقتين»,
     # «كل 45 ثانية», «كل ساعتين», «كل يومين 5 مرات». Anti-spam:
     # interval floored at 30s (adjusted flag so the confirmation
     # explains), repeats capped, and a sub-daily repeat with no
     # count is capped too instead of running forever.
-    count = 2 if re.search(r"مرتين\b", s) else None
+    count = 2 if re.search(r"مرتين\b|\btwice\b", s) else None
+    if count is None and re.search(r"\bonce\b", s):
+        count = 1
     cm = re.search(
         r"(?:كرر\w*\s+)?(\d+|" + "|".join(
             sorted(_AR_NUMBERS, key=len, reverse=True))
-        + r")\s*(?:مرات|مرة)\b", s)
+        + r")\s*(?:مرات|مرة|times?)\b", s)
     if cm:
         raw = cm.group(1)
+        if raw.isdigit() and len(raw) > 6:
+            raise ValueError(
+                f"عدد التكرارات بين 1 و{MAX_REPEATS} مرة، "
+                "مثال: كرره 3 مرات كل دقيقتين")
         count = int(raw) if raw.isdigit() else _AR_NUMBERS[raw]
         if not 1 <= count <= MAX_REPEATS:
             raise ValueError(
                 f"عدد التكرارات بين 1 و{MAX_REPEATS} مرة، "
                 "مثال: كرره 3 مرات كل دقيقتين")
+    names = {"الاثنين": 0, "الثلاثاء": 1, "ثلاثاء": 1,
+             "الأربعاء": 2, "الاربعاء": 2, "أربعاء": 2,
+             "الخميس": 3, "خميس": 3, "الجمعة": 4, "جمعة": 4,
+             "السبت": 5, "سبت": 5, "الأحد": 6, "الاحد": 6}
+    found = sorted({v for k, v in names.items()
+                    if re.search(r"(?<!\w)[وف]?" + re.escape(k)
+                                 + r"(?!\w)", s)})
+    time_hits = re.findall(r"(\d{1,2})\s*[:：]\s*(\d{2})", s)
+    # «كل جمعة» / «كل يوم جمعة» is weekly on Friday, never daily
+    # and never an error (sim1000).
+    if re.search(r"كل\s+(?:يوم\s+)?(?:" + "|".join(
+            sorted(names, key=len, reverse=True)) + r")(?!\w)", s):
+        if time_hits:
+            times = set()
+            for h, mi in time_hits:
+                if int(h) > 23 or int(mi) > 59:
+                    raise ValueError("وقت التكرار خارج النطاق، "
+                                     "مثال: كل جمعة 20:00")
+                times.add(f"{int(h):02d}:{int(mi):02d}")
+            rule = {"kind": "times", "weekdays": found,
+                    "times": sorted(times)}
+        else:
+            rule = {"kind": "weekdays", "weekdays": found}
+        if count is not None:
+            rule["remaining"] = count
+        return rule
     every = re.search(r"كل\s+(.+)$", s)
     if every:
         secs = parse_duration_seconds(every.group(1))
+        if secs is not None and found:
+            # «كل 3 أيام الجمعة» names both an interval and a
+            # weekday; never silently drop the weekday.
+            raise ValueError(
+                "التكرار فيه فاصل ويوم أسبوع معًا، اختر واحدًا: "
+                "«كل 3 أيام» أو «كل جمعة»")
         if secs is not None:
             adjusted = secs < MIN_INTERVAL_SECONDS
             secs = max(secs, MIN_INTERVAL_SECONDS)
@@ -434,15 +620,16 @@ def parse_recurrence(text: str) -> dict | None:
         return {"kind": "weekly"}
     m = re.search(r"كل\s*(\d+)\s*(يوم|أيام|ايام)", s)
     if m:
+        if len(m.group(1)) > 6:
+            raise ValueError("فاصل التكرار بين 1 و365 يومًا، "
+                             "مثال: كل 3 أيام")
         days = int(m.group(1))
         if not 1 <= days <= 365:
             raise ValueError("فاصل التكرار بين 1 و365 يومًا، "
                              "مثال: كل 3 أيام")
         return {"kind": "interval", "days": days}
-    time_hits = re.findall(r"(\d{1,2})\s*[:：]\s*(\d{2})", s)
-    names = {"الاثنين": 0, "الثلاثاء": 1, "الأربعاء": 2, "الاربعاء": 2,
-             "الخميس": 3, "الجمعة": 4, "السبت": 5, "الأحد": 6, "الاحد": 6}
-    found = [v for k, v in names.items() if k in s]
+    if count == 1 and not found and not time_hits:
+        return None  # «repeat once» / «مرة واحدة»: no recurrence
     if time_hits:
         times = set()
         for h, m in time_hits:
@@ -521,12 +708,14 @@ def split_schedule_instruction(text: str) -> dict | None:
     # ثم ضحك وكمل كلامه» is ordinary speech, not an instruction.
     delay_text = _norm_digits(m.group("delay")).strip().lower()
     if not re.fullmatch(
-            r"(?:\d+|" + "|".join(
+            r"(?:(?:\d+|" + "|".join(
                 sorted(_AR_NUMBERS, key=len, reverse=True))
             + r")?\s*(?:" + "|".join(
                 sorted(_UNIT_SECONDS, key=len, reverse=True)) + r")"
             r"|" + "|".join(_DUAL_SECONDS)
-            + r"|(?:نصف|ربع)\s+(?:ساعة|دقيقة)", delay_text):
+            + r"|(?:نصف|نص|ربع)\s+(?:ساعة|دقيقة))"
+            r"(?:\s*(?:و\s*(?:نص|نصف|ربع)|إلا\s*(?:نص|نصف|ربع)))?",
+            delay_text):
         return None
     delay = parse_duration_seconds(delay_text)
     if delay is None:
@@ -545,6 +734,8 @@ def split_schedule_instruction(text: str) -> dict | None:
                 + r")\s*(?:مرات|مرة)", rest):
             return None
         recurrence = parse_recurrence("كرر " + rest)
+    if not (m.group("content") or "").strip():
+        return None
     adjusted = delay < MIN_INTERVAL_SECONDS
     return {"content": (m.group("content") or "").strip(),
             "delay_seconds": max(delay, MIN_INTERVAL_SECONDS),
@@ -573,8 +764,9 @@ def render_template(body: str, variables: dict | None = None) -> str:
 
 def content_hash(content_type: str, file_unique_id: str = "",
                  text: str = "", caption: str = "") -> str:
-    raw = "|".join([content_type or "", file_unique_id or "",
-                    (text or "").strip(), (caption or "").strip()])
+    parts = [content_type or "", file_unique_id or "",
+             (text or "").strip(), (caption or "").strip()]
+    raw = "".join(f"{len(x)}:{x}" for x in parts)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -771,7 +963,9 @@ def make_backup(data: dict, exported_at: datetime | None = None) -> dict:
         "app": "telegram-automation-bot",
         "version": 1,
         "exported_at": iso(exported_at or datetime.now(timezone.utc)),
-        "data": {name: list(data.get(name, [])) for name in BACKUP_COLLECTIONS},
+        "data": validate_backup({"app": "telegram-automation-bot",
+                                 "data": {name: list(data.get(name, []))
+                                          for name in BACKUP_COLLECTIONS}}),
     }
 
 
@@ -802,7 +996,11 @@ def validate_backup(payload) -> dict:
                         if not re.search(
                             r"token|secret|password|passwd|api_?key"
                             r"|credential|auth|private_?key|session"
-                            r"|cookie|bearer", str(k), re.I)}
+                            r"|cookie|bearer|gemini_?key|^key$|^pwd$",
+                            str(k), re.I)
+                        and not (isinstance(v, str) and re.search(
+                            r"AIza[0-9A-Za-z_-]{20,}|\bsk-[0-9A-Za-z_-]{16,}"
+                            r"|\b\d{6,}:[A-Za-z0-9_-]{30,}\b", v))}
             if isinstance(value, list):
                 if len(value) > 5000:
                     raise ValueError("قائمة في النسخة كبيرة جدًا")
@@ -1016,8 +1214,12 @@ ADDONS = {
 
 
 def _invoice_secret() -> str:
+    # Fail closed: never accept an unsigned payload. In production the
+    # bot token is the secret and the bot cannot run without it; the
+    # local fallback only keeps offline tests signing/verifying.
     return (os.environ.get("AUTOMATION_INVOICE_SECRET")
-            or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+            or os.environ.get("TELEGRAM_BOT_TOKEN")
+            or "local-dev-invoice-secret").strip()
 
 
 def sign_invoice_payload(payload: str) -> str:
@@ -1049,6 +1251,8 @@ def parse_addon_payload(payload: str) -> dict | None:
         r"(?::([A-Z0-9_-]{2,32}):(\d{1,9}))?", payload)
     if not m:
         return None
+    if int(m.group(2)) <= 0:
+        return None
     return {"addon": m.group(1), "user_id": int(m.group(2)),
             "code": m.group(3) or "",
             "amount": int(m.group(4)) if m.group(4) else None}
@@ -1079,6 +1283,8 @@ def plan_limits(plan_key: str) -> dict:
 
 
 def within_limit(current: int, limit: int | None, adding: int = 1) -> bool:
+    if isinstance(adding, bool) or not isinstance(adding, (int, float)) or adding < 0:
+        return False
     return limit is None or current + adding <= limit
 
 
@@ -1097,6 +1303,11 @@ def apply_payment(sub: dict | None, plan_key: str, charge_id: str,
                   days: int = SUBSCRIPTION_DAYS) -> dict:
     if plan_key not in PLANS or plan_key == "free":
         raise ValueError("خطة مدفوعة غير معروفة")
+    if isinstance(days, bool) or not isinstance(days, (int, float)) or days != days or days in (float("inf"), float("-inf")):
+        raise ValueError("مدة غير صالحة")
+    if days <= 0:
+        raise ValueError("المدة لازم تكون موجبة")
+    days = min(int(days), 4000)
     base = base or datetime.now(timezone.utc)
     current = effective_plan(sub, base)
     if PLAN_RANK.get(current, 0) > PLAN_RANK[plan_key]:
@@ -1125,6 +1336,8 @@ def parse_invoice_payload_full(payload: str) -> dict | None:
         r"sub:(basic|pro|teams|agency):(\d{1,19})(?::(year))?(?::([A-Z0-9_-]{2,32}):(\d{1,9}))?",
         _unsigned_invoice_payload(payload) or "")
     if not m:
+        return None
+    if int(m.group(2)) <= 0:
         return None
     return {"plan": m.group(1), "user_id": int(m.group(2)),
             "period": m.group(3) or "month",
@@ -1467,7 +1680,7 @@ def plan_category_stats(user_rows, payments, ai_usage, month: str,
 
 
 def csv_safe_cell(value):
-    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+    if isinstance(value, str) and (value[:1] in ("\t", "\r") or value.lstrip(" \t\r")[:1] in ("=", "+", "-", "@", "|", "%")):
         return "'" + value
     return value
 
@@ -1503,6 +1716,8 @@ def stats_export_csv(dashboard: dict, payments, users=None,
                      "expires_at", "first_seen", "last_seen",
                      "channels_count"])
     for u in users or []:
+        if not isinstance(u, dict):
+            continue
         writer.writerow([u.get(k, "") for k in (
             "id", "username", "first_name", "plan", "expires_at",
             "first_seen", "last_seen", "channels_count")])
@@ -1510,6 +1725,8 @@ def stats_export_csv(dashboard: dict, payments, users=None,
                      "discount_code", "referral_code",
                      "affiliate_name", "commission_stars"])
     for p in payments or []:
+        if not isinstance(p, dict):
+            continue
         writer.writerow([p.get(k, "") for k in
                          ("id", "user_id", "plan", "stars", "paid_at",
                           "discount_code", "referral_code",
@@ -1542,6 +1759,8 @@ def stats_export_csv(dashboard: dict, payments, users=None,
         if not is_referral_code(code):
             continue
         for sale in code.get("referral_sales") or []:
+            if not isinstance(sale, dict):
+                continue
             writer.writerow([
                 sale.get("charge_id", ""), code.get("code", ""),
                 code.get("affiliate_name", ""), sale.get("user_id", ""),
@@ -1554,6 +1773,8 @@ def stats_export_csv(dashboard: dict, payments, users=None,
         if not is_referral_code(code):
             continue
         for payout in code.get("commission_payouts") or []:
+            if not isinstance(payout, dict):
+                continue
             writer.writerow([
                 payout.get("id", ""), code.get("code", ""),
                 code.get("affiliate_name", ""),
@@ -1605,6 +1826,11 @@ def grant_subscription(sub: dict | None, plan_key: str, days: int,
     """Manual grant/extend: same active plan stacks, else replaces."""
     if plan_key not in PLANS or plan_key == "free":
         raise ValueError("خطة مدفوعة غير معروفة")
+    if isinstance(days, bool) or not isinstance(days, (int, float)) or days != days or days in (float("inf"), float("-inf")):
+        raise ValueError("مدة غير صالحة")
+    if days <= 0:
+        raise ValueError("المدة لازم تكون موجبة")
+    days = min(int(days), 4000)
     if days <= 0:
         raise ValueError("المدة لازم تكون موجبة")
     base = base or datetime.now(timezone.utc)
@@ -1832,8 +2058,10 @@ def redeem_discount(code: dict, user_id: int, plan_key: str,
     """Consume once per charge_id. Returns (updated_code, consumed)."""
     redemptions = [r for r in code.get("redemptions") or []
                    if isinstance(r, dict)]
-    if charge_id and any(r.get("charge_id") == charge_id
-                         for r in redemptions):
+    if any(r.get("charge_id") == charge_id
+           and (charge_id or (r.get("user_id") == safe_int(user_id)
+                              and r.get("plan") == plan_key))
+           for r in redemptions):
         return code, False
     base = base or datetime.now(timezone.utc)
     redemptions.append({

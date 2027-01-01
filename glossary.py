@@ -10,8 +10,9 @@ import re
 # meaning -> words and phrases (Gulf, Egyptian, Levantine, Iraqi,
 # Maghrebi, Yemeni, Sudanese, English)
 WORDS = {
-    "delete": "احذف امسح شيل الغ الغي كنسل فكنا طير شطب امحي احذفها "
-              "شيلو|delete|remove|cancel|drop|get rid of|scrap",
+    "delete": "احذف امسح شيل اشيل نمسح نشيل الغ الغي كنسل فكنا طير "
+              "شطب امحي احذفها شيلو|delete|remove|cancel|drop|"
+              "get rid of|scrap|emsa7",
     "publish now": "انشر نزل نزّل ارسل دز طرش ابعث ابعت حط ودي صيفط "
                    "رسل|publish|post it|send|share|drop it now",
     "schedule": "جدول برمج وقت حدد موعد|schedule|queue|plan it|set up",

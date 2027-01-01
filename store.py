@@ -123,8 +123,11 @@ class JsonStore:
             current = {k: deepcopy(self._data.get(k[0], {}).get(k[1]))
                        for k in keys}
             updates, result = fn(current)
-            for (collection, doc_id), doc in (updates or {}).items():
-                collection, doc_id = safe_collection(collection), safe_doc_id(doc_id)
+            # Validate every target before writing any: a junk key
+            # mid-map must not leave a half-applied transaction.
+            checked = [(safe_collection(c), safe_doc_id(i), doc)
+                       for (c, i), doc in (updates or {}).items()]
+            for collection, doc_id, doc in checked:
                 if doc is None:
                     self._data.get(collection, {}).pop(doc_id, None)
                 else:
@@ -136,12 +139,20 @@ class JsonStore:
 
     def put_many(self, collection: str, docs: list[dict]) -> int:
         collection = safe_collection(collection)
+        # Validate all ids first: a junk id mid-list writes nothing
+        # (sim1000), instead of leaving the earlier docs behind.
+        prepared = []
+        for doc in docs:
+            if not isinstance(doc, dict):
+                raise ValueError("put_many doc is not a dict")
+            doc_id = doc.get("id") or doc.get("user_id")
+            if doc_id is not None:
+                prepared.append((safe_doc_id(doc_id), doc))
         with self._lock:
             self.versions[collection] = self.versions.get(collection, 0) + 1
-            for doc in docs:
-                doc_id = doc.get("id") or doc.get("user_id")
-                if doc_id is not None:
-                    self._data.setdefault(collection, {})[safe_doc_id(doc_id)] = deepcopy(doc)
+            for doc_id, doc in prepared:
+                self._data.setdefault(collection, {})[doc_id] = \
+                    deepcopy(doc)
             self._save()
         return len(docs)
 
@@ -156,15 +167,20 @@ class JsonStore:
             self.delete_many, collection, doc_ids)
 
     def delete_many(self, collection: str, doc_ids: list) -> int:
+        collection = safe_collection(collection)
+        deleted = 0
         with self._lock:
             self.versions[collection] = self.versions.get(collection, 0) + 1
             for doc_id in doc_ids:
                 try:
-                    self._data.get(collection, {}).pop(safe_doc_id(doc_id), None)
+                    key = safe_doc_id(doc_id)
                 except ValueError:
-                    pass
+                    continue
+                if self._data.get(collection, {}).pop(
+                        key, None) is not None:
+                    deleted += 1
             self._save()
-        return len(doc_ids)
+        return deleted
 
 
 class FirestoreStore:
@@ -212,8 +228,10 @@ class FirestoreStore:
                 snap = ref.get(transaction=transaction)
                 current[key] = snap.to_dict() if snap.exists else None
             updates, result = fn(current)
-            for (collection, doc_id), doc in (updates or {}).items():
-                ref = self.db.collection(safe_collection(collection)).document(safe_doc_id(doc_id))
+            checked = [(safe_collection(c), safe_doc_id(i), doc)
+                       for (c, i), doc in (updates or {}).items()]
+            for collection, doc_id, doc in checked:
+                ref = self.db.collection(collection).document(doc_id)
                 if doc is None:
                     transaction.delete(ref)
                 else:
@@ -223,13 +241,21 @@ class FirestoreStore:
         return _run(self.db.transaction())
 
     def put_many(self, collection: str, docs: list[dict]) -> int:
+        collection = safe_collection(collection)
+        # Validate every id before the first batch commits, so a
+        # junk id mid-list cannot leave earlier batches written.
+        prepared = []
+        for doc in docs:
+            if not isinstance(doc, dict):
+                raise ValueError("put_many doc is not a dict")
+            doc_id = doc.get("id") or doc.get("user_id")
+            if doc_id is not None:
+                prepared.append((safe_doc_id(doc_id), doc))
         col = self.db.collection(collection)
-        for start in range(0, len(docs), 500):
+        for start in range(0, len(prepared), 500):
             batch = self.db.batch()
-            for doc in docs[start:start + 500]:
-                doc_id = doc.get("id") or doc.get("user_id")
-                if doc_id is not None:
-                    batch.set(col.document(safe_doc_id(doc_id)), doc)
+            for doc_id, doc in prepared[start:start + 500]:
+                batch.set(col.document(doc_id), doc)
             batch.commit()
         return len(docs)
 
@@ -241,13 +267,32 @@ class FirestoreStore:
             self.delete_many, collection, doc_ids)
 
     def delete_many(self, collection: str, doc_ids: list) -> int:
+        collection = safe_collection(collection)
+        keys = []
+        for doc_id in doc_ids:
+            try:
+                keys.append(safe_doc_id(doc_id))
+            except ValueError:
+                continue
         col = self.db.collection(collection)
-        for start in range(0, len(doc_ids), 500):
+        deleted = 0
+        for start in range(0, len(keys), 500):
+            refs = [col.document(k) for k in keys[start:start + 500]]
+            # Count only docs that actually exist (sim1000); a
+            # batch delete of a missing doc is a silent no-op.
+            try:
+                existing = [ref for ref, snap in zip(
+                    refs, self.db.get_all(refs)) if snap.exists]
+            except Exception:
+                existing = refs
+            if not existing:
+                continue
             batch = self.db.batch()
-            for doc_id in doc_ids[start:start + 500]:
-                batch.delete(col.document(safe_doc_id(doc_id)))
+            for ref in existing:
+                batch.delete(ref)
             batch.commit()
-        return len(doc_ids)
+            deleted += len(existing)
+        return deleted
 
 
 # Short TTLs: this bot is the only writer, and every write goes through
@@ -427,6 +472,14 @@ class CachedStore:
         return result
 
     def put_many(self, collection: str, docs: list[dict]) -> int:
+        collection = safe_collection(collection)
+        # Validate before any write/cache update (sim1000 atomicity).
+        for doc in docs:
+            if not isinstance(doc, dict):
+                raise ValueError("put_many doc is not a dict")
+            doc_id = doc.get("id") or doc.get("user_id")
+            if doc_id is not None:
+                safe_doc_id(doc_id)
         self._bump(collection)
         if hasattr(self.inner, "put_many"):
             count = self.inner.put_many(collection, docs)
@@ -450,13 +503,13 @@ class CachedStore:
         return result
 
     def delete_many(self, collection: str, doc_ids: list) -> int:
+        collection = safe_collection(collection)
         self._bump(collection)
         if hasattr(self.inner, "delete_many"):
             count = self.inner.delete_many(collection, doc_ids)
         else:
-            for doc_id in doc_ids:
-                self.inner.delete(collection, doc_id)
-            count = len(doc_ids)
+            count = sum(1 for doc_id in doc_ids
+                        if self.inner.delete(collection, doc_id))
         self._cache_delete(collection, doc_ids)
         return count
 
