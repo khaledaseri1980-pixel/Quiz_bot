@@ -305,7 +305,7 @@ def test_entry_points_direct_button_on_start(tmp_path, monkeypatch):
     # Eight core buttons unchanged, plus one full-width direct
     # request row underneath; no /ai typing needed.
     assert labels(menu)[:8] == [
-        "القنوات", "جدولة منشور", "دفعة صور/وسائط", "مكتبة الوسائط",
+        "القنوات والمجموعات", "جدولة منشور", "دفعة صور/وسائط", "مكتبة الوسائط",
         "القوالب", "المجدولة", "الاشتراك", "للإعلانات"]
     assert labels(menu)[-1] == "اوصف للبوت ما تريد"
     assert menu.inline_keyboard[-1][0].callback_data == "ai"
@@ -318,7 +318,7 @@ def test_entry_points_direct_button_on_start(tmp_path, monkeypatch):
     assert "ai" not in [c for c, _ in bot.BOT_COMMANDS["ar"]]
     # Back from the assistant screen returns home.
     assert bot.ai_menu("ar").inline_keyboard[-1][0].callback_data == "home"
-    assert bot.BUILD_ID == "2027-01-01-owner-lists-audit"
+    assert bot.BUILD_ID == "2027-01-01-smart-words"
     assert bot.BUILD_ID in bot.dev_status_text()
 
 

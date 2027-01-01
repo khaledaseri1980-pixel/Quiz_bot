@@ -21,6 +21,7 @@ import contest_ads_actions
 import core
 import milestone_actions
 import pack5_actions
+import smart_words
 import word_actions
 
 # gemini-2.5-flash-lite is closed to new API keys (HTTP 404 "no
@@ -401,6 +402,7 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         '"time":"20:00","channel_name":"optional"} a full '
         "one-month content plan scheduled at once («سوّ خطة "
         "شهر وجدولها»), about 30 posts.\n"
+        + smart_words.DIALECT_GLOSSARY + "\n"
         + word_actions.PROMPT_LINES
         + milestone_actions.PROMPT_LINES
         + pack5_actions.PROMPT_LINES
@@ -486,7 +488,9 @@ def validate_action(action: dict, posts: list[dict],
     if kind == "clarify":
         message = str(action.get("message") or "").strip()[:1000]
         return {"action": "clarify",
-                "message": message or "ما فهمت الطلب، وضحه أكثر."}
+                "message": message or "ما فهمت الطلب، وضحه أكثر.",
+                "options": smart_words.clean_options(
+                    action.get("options"), [])}
     if kind == "list_pending":
         return {"action": "list_pending",
                 "post_ids": [p["id"] for p in posts]}
@@ -1988,3 +1992,18 @@ def summarize_growth(plan: dict, lang: str = "ar",
     if kind == "story_post":
         return STORY_LIMIT_EN if en else STORY_LIMIT_AR
     return plan.get("message", "")
+
+
+def transcribe_voice(media, opener=None) -> str:
+    """Transcribe a voice note into a request text (Gemini audio)."""
+    mime, data = media
+    result = _gemini_json(
+        [{"text": "Transcribe this voice note faithfully in its "
+                  "original language/dialect. It is a request to a "
+                  "channel automation bot. Reply JSON only: "
+                  '{"text":"..."}. Do not add anything.'},
+         _image_part(mime or "audio/ogg", data)], opener=opener)
+    out = result.get("text")
+    if not isinstance(out, str) or not out.strip():
+        raise ValueError("gemini_unavailable")
+    return scrub_secrets(out.strip()[:2000])

@@ -52,6 +52,7 @@ import batch_cycles
 import plan_freeze
 import media_caption
 import word_nav
+import smart_words
 import core
 from store import make_store
 
@@ -99,7 +100,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-word-navigation"
+BUILD_ID = "2027-01-01-smart-words"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -6815,8 +6816,10 @@ def main_menu(role: str | None, lang: str = "ar",
         return tr(lang, clear_ar if clear else short_ar,
                   clear_en if clear else short_en)
     rows = [
-        [InlineKeyboardButton(label("القنوات", "Channels",
-                                    "إدارة القنوات", "Manage channels"),
+        [InlineKeyboardButton(label("القنوات والمجموعات",
+                                    "Channels & groups",
+                                    "إدارة القنوات والمجموعات",
+                                    "Manage channels & groups"),
                               callback_data="channels"),
          InlineKeyboardButton(label("جدولة منشور", "Schedule a post",
                                     "جدولة منشور جديد",
@@ -8462,29 +8465,36 @@ def channels() -> list[dict]:
                   key=lambda c: c.get("created_at") or "")
 
 
+def is_group_doc(ch) -> bool:
+    return (ch or {}).get("chat_type") in ("group", "supergroup")
+
+
 async def show_channels(update: Update, context):
     rows = []
     for ch in channels_for(update.effective_user.id):
-        state = "" if ch.get("paused") else ""
+        kind = "مجموعة" if is_group_doc(ch) else "قناة"
         rows.append([InlineKeyboardButton(
             core.strip_emojis(
-                f"{state} {ch.get('title')} "
-                f"({ch.get('username') or ch['chat_id']})") or "قناة",
+                f"{ch.get('title')} [{kind}] "
+                f"({ch.get('username') or ch['chat_id']})") or kind,
             callback_data=f"ch:{ch['id']}")])
     rows.append([InlineKeyboardButton("إضافة قناة",
-                                      callback_data="ch_add")])
+                                      callback_data="ch_add"),
+                 InlineKeyboardButton("إضافة مجموعة",
+                                      callback_data="grp_add")])
     rows.append([InlineKeyboardButton("الرجوع", callback_data="home")])
     await render(update, context,
-        "قنواتك:", reply_markup=InlineKeyboardMarkup(rows))
+        "قنواتك ومجموعاتك:", reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def channel_detail(update: Update, context, ch_id: str):
     ch = jabal_actions.canonical_channel(bot_module(), ch_id)
     if not ch or jabal_actions.channel_rank(
             bot_module(), ch, update.effective_user.id) is None:
-        await render(update, context, "القناة غير موجودة.",
+        await render(update, context, "القناة أو المجموعة غير موجودة.",
                      reply_markup=back_markup("channels"))
         return
+    noun = "المجموعة" if is_group_doc(ch) else "القناة"
     stats = core.compute_stats(store.list("posts"), store.list("logs"),
                                [ch])["channels"][str(ch["chat_id"])]
     text = (f"{ch.get('title')}\n"
@@ -8507,7 +8517,7 @@ async def channel_detail(update: Update, context, ch_id: str):
                 "دفعة وسائط لها",
                 callback_data=f"batch_ch:{ch_id}")])
     rows.append([InlineKeyboardButton(
-        "إحصائيات القناة", callback_data=f"ch_stats:{ch_id}")])
+        f"إحصائيات {noun}", callback_data=f"ch_stats:{ch_id}")])
     if can("manage_roles"):
         rows.append([InlineKeyboardButton(
             "رتب الطاقم", callback_data=f"jb:ranks:{ch_id}")])
@@ -8515,7 +8525,7 @@ async def channel_detail(update: Update, context, ch_id: str):
         rows.append([InlineKeyboardButton(
             "حماية النقاش", callback_data=f"jb:protect:{ch_id}"),
             InlineKeyboardButton(
-                "قوانين القناة", callback_data=f"jb:rules:{ch_id}")])
+                f"قوانين {noun}", callback_data=f"jb:rules:{ch_id}")])
         rows.append([InlineKeyboardButton(
             "سجل الطاقم", callback_data=f"jb:stafflog:{ch_id}")])
     rows.append([InlineKeyboardButton(
@@ -8523,7 +8533,7 @@ async def channel_detail(update: Update, context, ch_id: str):
         callback_data=f"jb:recheck:{ch_id}")])
     if can("manage_channels"):
         rows.append([InlineKeyboardButton(
-            "حذف القناة", callback_data=f"ch_del:{ch_id}")])
+            f"حذف {noun}", callback_data=f"ch_del:{ch_id}")])
     rows.append([InlineKeyboardButton("الرجوع",
                                       callback_data="channels")])
     await render(update, context,
@@ -8531,26 +8541,38 @@ async def channel_detail(update: Update, context, ch_id: str):
 
 
 async def add_channel(update: Update, context, ref: str):
-    """Verify the bot can post to the channel, then save it."""
+    """Verify the bot can post to the channel/group, then save it.
+
+    Groups are included only where group nature fits (Khaled
+    2027-01-01 «بس بما يناسب المجموعة»): adding, scheduling,
+    publishing, discussion protection and activity statistics.
+    Channel-only surfaces (ad marketplace, audience/ads door,
+    public page) stay hidden for groups in the dashboard.
+    """
     bot = context.bot
     try:
         chat = await bot.get_chat(ref)
     except TelegramError as exc:
         await render(update, context,
-            f"ما قدرت أوصل للقناة {ref}: {exc}\n"
+            f"ما قدرت أوصل للقناة أو المجموعة {ref}: {exc}\n"
             "تأكد أن البوت أدمن فيها وأن المعرف صحيح.",
             reply_markup=back_markup("channels"))
         return
+    chat_type = getattr(chat, "type", "channel")
+    is_group = chat_type in ("group", "supergroup")
+    noun = "المجموعة" if is_group else "القناة"
     try:
         bot_id = getattr(bot, "id", None)
         if not bot_id:
             bot_id = (await bot.get_me()).id
         member = await bot.get_chat_member(chat.id, bot_id)
         can_post = getattr(member, "can_post_messages", None)
-        if member.status not in ("administrator", "creator") or can_post is False:
+        if member.status not in ("administrator", "creator") or \
+                (not is_group and can_post is False):
             await render(update, context,
-                "البوت مو أدمن بصلاحية نشر في هذي القناة. "
-                "ضيفه أدمن وفعّل «نشر الرسائل» ثم حاول مرة ثانية.",
+                f"البوت مو أدمن في هذي {noun}. ضيفه أدمن"
+                + ("" if is_group else " وفعّل «نشر الرسائل»")
+                + " ثم حاول مرة ثانية.",
                 reply_markup=back_markup("channels"))
             return
     except TelegramError as exc:
@@ -8558,10 +8580,10 @@ async def add_channel(update: Update, context, ref: str):
                      f"تعذر التحقق من صلاحية البوت: {exc}",
                      reply_markup=back_markup("channels"))
         return
-    if getattr(chat, "type", "channel") != "channel":
+    if chat_type not in ("channel", "group", "supergroup"):
         await render(update, context,
-                     "هذا مو قناة (مجموعة أو محادثة). أضف قناة "
-                     "تلجرام فقط.",
+                     "هذي محادثة خاصة، مو قناة ولا مجموعة. "
+                     "أضف قناة أو مجموعة تلجرام فقط.",
                      reply_markup=back_markup("channels"))
         return
     uid = update.effective_user.id
@@ -8569,7 +8591,7 @@ async def add_channel(update: Update, context, ref: str):
     # not theirs; verify with Telegram that the adder is a real
     # channel admin with posting permission.
     user_ok, user_reason = await jabal_actions.verify_member(
-        bot, chat.id, uid)
+        bot, chat.id, uid, chat_type=chat_type)
     if not user_ok:
         await render(update, context, user_reason,
                      reply_markup=back_markup("channels"))
@@ -8579,7 +8601,7 @@ async def add_channel(update: Update, context, ref: str):
     except Exception as exc:
         print(f"[bot] add_channel list failed: {exc!r}")
         await render(update, context,
-            "تعذر قراءة قنواتك الحالية.\n\nجرّب مرة ثانية، وإذا تكرر "
+            "تعذر قراءة قنواتك ومجموعاتك الحالية.\n\nجرّب مرة ثانية، وإذا تكرر "
             "الخطأ ارجع للقائمة الرئيسية وحاول بعد شوي.",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("حاول مرة ثانية",
@@ -8610,7 +8632,7 @@ async def add_channel(update: Update, context, ref: str):
                 datetime.now(timezone.utc))
             store.put("channels", record["id"], record)
             await render(update, context,
-                         f"استعدت قناتك: {record.get('title')}. "
+                         f"استعدت: {record.get('title')}. "
                          "صرت مالكها في البوت من جديد.",
                          reply_markup=main_menu_for(uid))
             return
@@ -8619,18 +8641,23 @@ async def add_channel(update: Update, context, ref: str):
         return
     if any(c.get("chat_id") == chat.id and c.get("added_by") == uid
            for c in existing):
-        await render(update, context, "هذي القناة مضافة عندك من قبل.",
+        await render(update, context, f"هذي {noun} مضافة عندك من قبل.",
                      reply_markup=back_markup("channels"))
         return
     if await limit_hit(update, context, "channels"):
         return
     doc = {
         "id": f"ch_{chat.id}", "chat_id": chat.id,
+        "chat_type": chat_type,
         "title": chat.title or str(chat.id),
         "username": f"@{chat.username}" if chat.username else "",
         "paused": False, "created_at": core.iso(datetime.now(timezone.utc)),
         "added_by": update.effective_user.id,
     }
+    if is_group:
+        # A standalone group is its own discussion: protection
+        # enforcement finds it by discussion_group_id == chat_id.
+        doc["discussion_group_id"] = chat.id
     try:
         def _claim(cur):
             if cur[("channels", doc["id"])]:
@@ -8640,13 +8667,13 @@ async def add_channel(update: Update, context, ref: str):
             [("channels", doc["id"])], _claim)
         if not claimed:
             await render(update, context,
-                         "هذي القناة مضافة من قبل.",
+                         f"هذي {noun} مضافة من قبل.",
                          reply_markup=back_markup("channels"))
             return
     except Exception as exc:
         print(f"[bot] add_channel save failed: {exc!r}")
         await render(update, context,
-            "وصلت للقناة وتأكدت من صلاحية النشر، لكن تعذر حفظها.\n\n"
+            f"وصلت ل{noun} وتأكدت من الصلاحية، لكن تعذر حفظها.\n\n"
             "جرّب مرة ثانية. إذا تكرر الخطأ فالمشكلة غالبًا في "
             "الاتصال بقاعدة البيانات.",
             reply_markup=InlineKeyboardMarkup([
@@ -8659,7 +8686,7 @@ async def add_channel(update: Update, context, ref: str):
     clear_state(context)
     await maybe_reward_invite(context, uid)
     await render(update, context,
-        f"أضفت القناة: {doc['title']} ({doc['username'] or doc['chat_id']})",
+        f"أضفت {noun}: {doc['title']} ({doc['username'] or doc['chat_id']})",
         reply_markup=main_menu_for(update.effective_user.id))
 
 
@@ -10908,7 +10935,8 @@ async def ai_link_summary_received(update, context, request_text):
     context.user_data["ai_plan"] = plan
     summary = word_actions.summarize(plan, lang, user_timezone(uid))
     body = tr(lang,
-              "فهمت طلبك كذا:\n\n" + summary +
+              "فهمت: " + summary.split("\n")[0][:160] +
+              "\n\n" + summary +
               "\n\nما نفذت شيئًا بعد. اضغط تأكيد للتنفيذ، أو "
               "إلغاء للتراجع.",
               "Here is what I understood:\n\n" + summary +
@@ -11556,6 +11584,164 @@ async def ai_request_received(update, context, text: str):
     if not request_text:
         await ai_ask(update, context)
         return
+    _user_doc = store.get("users", str(uid)) or {}
+    _learn = smart_words.shortcut_learn(request_text)
+    if _learn:
+        _shortcuts = dict(_user_doc.get("ai_shortcuts") or {})
+        _shortcuts[_learn[0]] = _learn[1]
+        _user_doc["ai_shortcuts"] = dict(
+            list(_shortcuts.items())[-20:])
+        _user_doc.setdefault("id", str(uid))
+        store.put("users", str(uid), _user_doc)
+        await render(update, context, tr(
+            lang, f"حفظت الاختصار: «{_learn[0]}» يعني "
+            f"«{_learn[1]}». يخصك أنت فقط.",
+            f"Saved shortcut: {_learn[0]} = {_learn[1]}."),
+            reply_markup=back_markup("ai"))
+        return
+    if smart_words.is_undo_request(request_text):
+        _trash = [t for t in store.list("trash")
+                  if t.get("created_by") == uid]
+        _trash.sort(key=lambda t: t.get("trashed_at") or "",
+                    reverse=True)
+        if _trash:
+            await restore_trash(update, context, _trash[0]["id"])
+        else:
+            await show_ai(update, context, notice=tr(
+                lang, "ما فيه إجراء قابل للتراجع الحين.",
+                "Nothing to undo right now."))
+        return
+    if smart_words.is_negated_publish(request_text):
+        await show_ai(update, context, notice=tr(
+            lang, "فهمت إنك ما تبغى أنفذ. ما نفذت شيئًا؛ "
+            "إذا قصدك شيء ثانٍ وضحه.",
+            "Understood: do not execute. Nothing ran."))
+        return
+    if request_text.strip() in ("كرر آخر طلب", "كرر اخر طلب",
+                                "repeat last request"):
+        _last = (_user_doc.get("ai_memory") or {}).get(
+            "last_request")
+        if _last:
+            await ai_request_received(update, context, _last)
+        else:
+            await show_ai(update, context, notice=tr(
+                lang, "ما فيه طلب سابق أكرره.",
+                "No previous request to repeat."))
+        return
+    if any(w in request_text for w in (
+            "اقترح محتوى اليوم", "محتوى اليوم من الأرشيف",
+            "suggest today's content")):
+        _old = ai_own_published(uid, limit=100)
+        _pick = _old[-1] if _old else None
+        _txt = ((_pick.get("content") or {}).get("text")
+                or _pick.get("caption") or "") if _pick else ""
+        if _txt.strip():
+            context.user_data["smart_suggestions"] = [
+                "أعد نشر آخر منشور بصياغة جديدة"]
+            await render(update, context, tr(
+                lang, "اقتراح اليوم من أرشيفك، أقدم منشور "
+                "عندك:\n\n", "Today's archive suggestion:\n\n")
+                + _txt.strip()[:500],
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton(
+                        tr(lang, "أعد نشره بصياغة جديدة",
+                           "Republish reworded"),
+                        callback_data="smart_suggest:0")],
+                    [InlineKeyboardButton(
+                        "الرجوع", callback_data="ai")]]))
+        else:
+            await show_ai(update, context, notice=tr(
+                lang, "أرشيفك فاضي بعد، ما عندي اقتراح منه.",
+                "Your archive is empty yet."))
+        return
+    if any(w in request_text for w in (
+            "تقرير اليوم", "وش صار اليوم", "today's report")):
+        _today = core.now_tz(user_timezone(uid)).date()
+        _pub = [x for x in ai_own_published(uid, limit=100)
+                if (core.parse_iso(x.get("published_at"))
+                    and core.parse_iso(
+                        x["published_at"]).astimezone(
+                        core.tz(user_timezone(uid))).date()
+                    == _today)]
+        await render(update, context, tr(
+            lang, f"تقرير اليوم:\nنشرت {len(_pub)} منشورًا، "
+            f"وعندك {len(ai_own_pending(uid))} مجدولًا قادمًا، "
+            f"وقنواتك {len(ai_own_channels(uid))}.",
+            f"Today: {len(_pub)} published, "
+            f"{len(ai_own_pending(uid))} scheduled."),
+            reply_markup=back_markup("ai"))
+        return
+    if any(w in request_text for w in (
+            "ألغ كل المجدول", "الغ كل المجدول",
+            "احذف كل المجدول", "cancel all scheduled")) \
+            and "اللي فيه" not in request_text \
+            and "فيه كلمة" not in request_text:
+        _pending = ai_own_pending(uid)
+        if not _pending:
+            await show_ai(update, context, notice=tr(
+                lang, "ما عندك مجدول تلغيه.",
+                "Nothing scheduled to cancel."))
+            return
+        context.user_data["smart_bulk_cancel"] = [
+            x["id"] for x in _pending]
+        _lines = "\n".join(
+            "- " + ((x.get("content") or {}).get("text")
+                    or x.get("caption") or "وسائط")[:80]
+            for x in _pending[:10])
+        await render(update, context, tr(
+            lang, f"بتلغي {len(_pending)} منشور مجدول:\n\n"
+            + _lines + "\n\nما حذفت شيئًا بعد.",
+            f"Cancel {len(_pending)} scheduled posts?\n\n"
+            + _lines),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(
+                    tr(lang, "تأكيد الإلغاء الكلي",
+                       "Confirm cancel all"),
+                    callback_data="smart_bulk_cancel"),
+                 InlineKeyboardButton(
+                     tr(lang, "إلغاء", "Cancel"),
+                     callback_data="ai")]]))
+        return
+    _archive_q = smart_words.archive_query(request_text)
+    if _archive_q:
+        _hits = []
+        for _post in ai_own_published(uid, limit=100) + \
+                ai_own_pending(uid):
+            _txt = ((_post.get("content") or {}).get("text")
+                    or _post.get("caption") or "")
+            if _archive_q.lower() in _txt.lower():
+                _hits.append(_txt.strip()[:160])
+        await render(update, context, tr(
+            lang,
+            ("نتائج الأرشيف عن «" + _archive_q + "»:\n\n" +
+             "\n\n".join("- " + h for h in _hits[:10]))
+            if _hits else f"ما لقيت في أرشيفك شيئًا عن "
+            f"«{_archive_q}».",
+            "Archive results:\n\n" + "\n\n".join(
+                "- " + h for h in _hits[:10])
+            if _hits else "Nothing in your archive matches."),
+            reply_markup=back_markup("ai"))
+        return
+    # Short memory + own shortcuts + natural time, resolved
+    # locally against the requester's own data only.
+    _titles = [c.get("title") or "" for c in ai_own_channels(uid)]
+    request_text = smart_words.numbers_in_words(request_text)
+    request_text = smart_words.apply_shortcuts(
+        request_text, _user_doc.get("ai_shortcuts"))
+    request_text = smart_words.resolve_references(
+        request_text, _user_doc.get("ai_memory"), _titles)
+    _relative = smart_words.relative_time(
+        request_text, tz_name=user_timezone(uid))
+    if _relative is not None:
+        request_text += (" (الوقت المقصود: "
+                         + _relative.strftime("%Y-%m-%d %H:%M")
+                         + " بتوقيتك)")
+    _natural = smart_words.natural_time(
+        request_text, tz_name=user_timezone(uid))
+    if _natural is not None:
+        request_text += (" (الوقت المقصود: "
+                         + _natural.strftime("%Y-%m-%d %H:%M")
+                         + " بتوقيتك)")
     if batch_cycles.is_stop_request(request_text):
         # Direct request: one smart request total, stops only
         # the requester's own cycles.
@@ -11727,8 +11913,57 @@ async def ai_request_received(update, context, text: str):
             ai_record_attempt(uid, _kind, "paid_gate")
             await ai_gate(update, context, _kind)
             return
-        plan = ai_assistant.validate_content_action(
-            action, posts, published, user_timezone(uid))
+        if isinstance(action, dict) and \
+                action.get("action") == "compound":
+            _steps_raw = action.get("steps")
+            if not isinstance(_steps_raw, list) or not \
+                    2 <= len(_steps_raw) <= 4:
+                raise ValueError("gemini_unavailable")
+            _steps = []
+            for _step in _steps_raw:
+                if not isinstance(_step, dict) or _step.get(
+                        "action") in ("compound", "clarify") or (
+                        _step.get("action") == "delete_posts"
+                        and _step.get("all")):
+                    raise ValueError("gemini_unavailable")
+                if not ai_assistant.feature_allowed(
+                        user_plan(uid), _step.get("action"),
+                        unlimited=is_unlimited(uid)):
+                    _release("ai", uid, 1)
+                    await ai_gate(update, context,
+                                  _step.get("action"))
+                    return
+                _sp = ai_assistant.validate_content_action(
+                    _step, posts, published, user_timezone(uid))
+                if _sp is None:
+                    _sp = ai_assistant.validate_extra_action(
+                        _step, posts)
+                if _sp is None:
+                    _sp = ai_assistant.validate_more_action(_step)
+                if _sp is None:
+                    _sp = ai_assistant.validate_bulk_action(
+                        _step, posts, published,
+                        user_timezone(uid))
+                if _sp is None:
+                    _sp = ai_assistant.validate_growth_action(
+                        _step, posts, published,
+                        user_timezone(uid))
+                if _sp is None:
+                    _sp = ai_assistant.validate_action(
+                        _step, posts, user_timezone(uid))
+                if _sp.get("channel_name") and not _sp.get(
+                        "channel_id"):
+                    _m = _ai_match_channel(
+                        uid, _sp["channel_name"])
+                    if len(_m) != 1:
+                        raise ValueError("bad_channel")
+                    _sp["channel_id"] = _m[0]["id"]
+                    _sp["channel_title"] = _m[0].get("title")
+                _steps.append(_sp)
+            plan = {"action": "compound", "steps": _steps}
+        else:
+            plan = ai_assistant.validate_content_action(
+                action, posts, published, user_timezone(uid))
         if plan is None:
             plan = ai_assistant.validate_extra_action(action, posts)
         if plan is None:
@@ -11876,7 +12111,10 @@ async def ai_request_received(update, context, text: str):
         ai_record_attempt(uid, plan["action"], "paid_gate")
         await ai_gate(update, context, plan["action"])
         return
-    cost = (milestone_actions.plan_cost(plan)
+    cost = (sum(ai_assistant.bulk_plan_cost(_s)
+                for _s in plan["steps"])
+            if plan["action"] == "compound"
+            else milestone_actions.plan_cost(plan)
             if plan["action"] in milestone_actions.ACTIONS
             else pack5_actions.plan_cost(plan)
             if plan["action"] in pack5_actions.ACTIONS
@@ -11913,13 +12151,34 @@ async def ai_request_received(update, context, text: str):
         # (attack simulation 2027-01-01).
         _release("ai", uid, cost)
         ai_record_request(uid, credits=0, feature="clarify")
-        await show_ai(update, context, notice=plan["message"])
+        _options = plan.get("options") or []
+        if _options:
+            context.user_data["smart_clarify"] = {
+                "request": request_text, "options": _options}
+            _rows = [[InlineKeyboardButton(
+                _opt, callback_data=f"smart_clarify:{_i}")]
+                for _i, _opt in enumerate(_options)]
+            _rows.append([InlineKeyboardButton(
+                "الرجوع", callback_data="ai")])
+            await render(update, context, tr(
+                lang, "عشان ما أغلط، اختر بزر:\n\n",
+                "To avoid a mistake, tap one:\n\n")
+                + plan["message"],
+                reply_markup=InlineKeyboardMarkup(_rows))
+        else:
+            await show_ai(update, context, notice=plan["message"])
         return
     if plan["action"] == "channel_stats":
         _release("ai", uid, cost)
         await show_stats_by_words(update, context, request_text,
                                   plan.get("channel_name") or "")
         return
+    _doc = store.get("users", str(uid)) or {"id": str(uid)}
+    _doc["ai_memory"] = smart_words.remember(
+        _doc.get("ai_memory"), plan,
+        [c.get("title") or "" for c in ai_own_channels(uid)])
+    _doc["ai_memory"]["last_request"] = request_text[:500]
+    store.put("users", str(uid), _doc)
     ai_record_request(uid, credits=cost, feature=plan["action"])
     _release("ai", uid, cost)
     if plan["action"] in ("analyze", "support", "comment_reply"):
@@ -12167,7 +12426,23 @@ async def ai_plan_preview(update, context, plan, lang):
     if plan["action"] == "delete_last_channels":
         await ai_delete_channels_preview(update, context, plan)
         return
-    if plan["action"] == "copy_schedule":
+    if plan["action"] == "compound":
+        _lines = [tr(lang, f"طلب مركب من {len(plan['steps'])} "
+                     "خطوات، تأكيد واحد:",
+                     f"Compound request, {len(plan['steps'])} "
+                     "steps, one confirmation:"), ""]
+        for _i, _s in enumerate(plan["steps"], 1):
+            _lines.append(f"{_i}. " + (
+                ai_assistant.summarize_content(
+                    _s, lang, user_timezone(uid))
+                if _s["action"] in
+                ai_assistant.CONTENT_ACTIONS else
+                ai_assistant.summarize(
+                    _s, posts, user_timezone(uid), lang)
+                if _s["action"] in ai_assistant.ALLOWED_ACTIONS
+                else _s["action"]))
+        summary = "\n".join(_lines)
+    elif plan["action"] == "copy_schedule":
         summary = tr(
             lang,
             f"نسخ {plan['count']} منشور مجدول من "
@@ -12246,9 +12521,15 @@ def match_channels(channels: list[dict], name: str) -> list[dict]:
              if (c.get("title") or "").strip().lower() == wanted]
     if exact:
         return exact
+    contains = [c for c in channels
+                if wanted in (c.get("title") or "").lower()
+                or (c.get("title") or "").lower() in wanted]
+    if contains:
+        return contains
+    title = smart_words.descriptive_match(
+        name, [c.get("title") or "" for c in channels])
     return [c for c in channels
-            if wanted in (c.get("title") or "").lower()
-            or (c.get("title") or "").lower() in wanted]
+            if (c.get("title") or "") == title] if title else []
 
 
 def resolve_delete_targets(uid: int, plan: dict):
@@ -12747,6 +13028,11 @@ async def ai_execute(update, context):
         await show_ai(update, context, notice=tr(
             lang, "ما فيه طلب بانتظار التأكيد.",
             "There is no request waiting for confirmation."))
+        return
+    if plan["action"] == "compound":
+        for _step in plan["steps"]:
+            context.user_data["ai_plan"] = _step
+            await ai_execute(update, context)
         return
     if plan["action"] == "delete_last_channels":
         await ai_delete_channels_execute(update, context, plan)
@@ -14943,9 +15229,11 @@ async def show_channel_stats(update, context, ch_id: str,
                 "views record."))
         return out
 
+    _grp = is_group_doc(ch)
     subscribers_lines = [
-        L("المشتركون", "Subscribers"),
-        L("المشتركون الآن: "
+        L("الأعضاء" if _grp else "المشتركون",
+          "Members" if _grp else "Subscribers"),
+        L(("الأعضاء الآن: " if _grp else "المشتركون الآن: ")
           + (str(subscribers) if subscribers is not None
              else "غير متاح"),
           "Subscribers now: "
@@ -16093,7 +16381,7 @@ async def show_log_channels(update: Update, context):
     for log in _visible_logs(update.effective_user.id):
         seen.setdefault(str(log.get("channel_id")),
                         log.get("channel_title") or str(log.get("channel_id")))
-    rows = [[InlineKeyboardButton("كل القنوات",
+    rows = [[InlineKeyboardButton("الكل",
                                   callback_data="log_channel:all")]]
     for cid, title in sorted(seen.items(), key=lambda kv: str(kv[1])):
         rows.append([InlineKeyboardButton(
@@ -16101,8 +16389,8 @@ async def show_log_channels(update: Update, context):
             callback_data=f"log_channel:{cid}")])
     rows.append([InlineKeyboardButton("الرجوع", callback_data="log")])
     await render(update, context,
-                 "سجل النشر حسب القناة\nاختر قناة لعرض سجلها فقط، "
-                 "أو كل القنوات.",
+                 "سجل النشر حسب القناة أو المجموعة\nاختر واحدة لعرض "
+                 "سجلها فقط، أو الكل.",
                  reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -16904,20 +17192,27 @@ async def auto_backup_check(app: Application):
 # Ready-made choices cover templates, media search/captions, library
 # content and post-button links. Typing remains only as an explicit
 # "(اختياري)" option in each flow.
-async def show_add_channel(update, context):
+async def show_add_channel(update, context, kind="channel"):
     context.user_data["state"] = "add_channel"
+    group = kind == "group"
+    noun = "مجموعة" if group else "قناة"
     rows = [
-        [InlineKeyboardButton("اختر قناتي من تلجرام",
-                              callback_data="ch_pick")],
+        [InlineKeyboardButton("اختر مجموعتي من تلجرام" if group
+                              else "اختر قناتي من تلجرام",
+                              callback_data="grp_pick" if group
+                              else "ch_pick")],
         [InlineKeyboardButton("أدخل المعرف بنفسي (اختياري)",
                               callback_data="ch_type")],
         [InlineKeyboardButton("الرجوع", callback_data="channels")],
     ]
+    extra = (" للمجموعة: جدولة ونشر وحماية نقاش وإحصائيات نشاط، "
+             "وما يناسب القنوات فقط كسوق الإعلانات ما يظهر لها."
+             if group else "")
     await render(update, context,
-        "إضافة قناة\n\n"
-        "اضغط «اختر قناتي من تلجرام» واختر قناتك من القائمة، "
-        "وتلجرام بيطلب إضافة البوت أدمن بصلاحية نشر إذا ما كان "
-        "مضافًا. ما يحتاج تكتب المعرف.",
+        f"إضافة {noun}\n\n"
+        "اضغط زر الاختيار واختر من القائمة، "
+        "وتلجرام بيطلب إضافة البوت أدمن إذا ما كان "
+        f"مضافًا. ما يحتاج تكتب المعرف.{extra}",
         reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -16990,6 +17285,56 @@ async def send_channel_picker(update, context):
                if registered else
                "تقدر تدخل معرف القناة بنفسك، مثل @YourChannel، "
                "بعد ما تضيف البوت أدمن فيها بصلاحية نشر."),
+            reply_markup=InlineKeyboardMarkup(rows))
+
+
+def _group_admin_rights(*, promote: bool) -> ChatAdministratorRights:
+    """Group rights: delete/restrict/pin/invite for protection.
+
+    can_post_messages/can_edit_messages are channel-only in
+    Telegram, so they stay off here; a group admin posts by
+    nature.  User rights are a superset plus promote, because
+    picking the group is what adds the bot as administrator.
+    """
+    return ChatAdministratorRights(
+        is_anonymous=False, can_manage_chat=True,
+        can_delete_messages=True, can_manage_video_chats=False,
+        can_restrict_members=True, can_promote_members=promote,
+        can_change_info=False, can_invite_users=True,
+        can_post_stories=False, can_edit_stories=False,
+        can_delete_stories=False, can_post_messages=False,
+        can_edit_messages=False, can_pin_messages=True)
+
+
+async def send_group_picker(update, context):
+    context.user_data["state"] = "add_channel"
+    markup = ReplyKeyboardMarkup(
+        [[KeyboardButton(
+            "اختر المجموعة",
+            request_chat=KeyboardButtonRequestChat(
+                request_id=9, chat_is_channel=False,
+                user_administrator_rights=_group_admin_rights(
+                    promote=True),
+                bot_administrator_rights=_group_admin_rights(
+                    promote=False),
+                request_title=True, request_username=True))],
+         [KeyboardButton("إلغاء")]],
+        resize_keyboard=True, one_time_keyboard=True)
+    try:
+        await context.bot.send_message(
+            update.effective_chat.id,
+            "اضغط زر «اختر المجموعة» تحت واختر مجموعتك.",
+            reply_markup=markup)
+    except TelegramError as exc:
+        print(f"[bot] group picker failed: {exc!r}")
+        rows = [[InlineKeyboardButton("أدخل المعرف بنفسي",
+                                      callback_data="ch_type")],
+                [InlineKeyboardButton("الرجوع",
+                                      callback_data="channels")]]
+        await render(update, context,
+            "تعذر فتح منتقي المجموعات من تلجرام.\n\n"
+            "تقدر تدخل معرف المجموعة بنفسك، مثل @YourGroup، "
+            "بعد ما تضيف البوت أدمن فيها.",
             reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -17635,11 +17980,14 @@ async def _on_callback_inner(update: Update,
             await ask_buttons(update, context)
     elif data == "ch_pick":
         await send_channel_picker(update, context)
+    elif data == "grp_pick":
+        await send_group_picker(update, context)
     elif data == "ch_type":
         context.user_data["state"] = "add_channel"
         await render(update, context,
-            "أرسل معرف القناة مثل @Kahrabidia أو حوّل رسالة منها.\n"
-            "لازم البوت يكون أدمن فيها بصلاحية نشر.",
+            "أرسل معرف القناة أو المجموعة مثل @Kahrabidia "
+            "أو حوّل رسالة منها.\n"
+            "لازم البوت يكون أدمن فيها.",
             reply_markup=back_markup("ch_add"))
     elif data.startswith("role_pick:"):
         role = data.split(":", 1)[1]
@@ -18384,8 +18732,129 @@ async def _on_callback_inner(update: Update,
                 reply_markup=back_markup("ai"))
         else:
             await show_ai(update, context)
+    elif data.startswith("smart_forward:"):
+        _content = context.user_data.pop("smart_forward", None)
+        _channels = ai_own_channels(uid)
+        if _content and _channels:
+            _day = int(data.split(":", 1)[1])
+            _when = core.now_tz(user_timezone(uid)).replace(
+                hour=20, minute=0, second=0, microsecond=0) \
+                + timedelta(days=_day)
+            if _when <= core.now_tz(user_timezone(uid)):
+                _when += timedelta(days=1)
+            _post = {"id": core.new_id(), "channel_doc":
+                     _channels[0]["id"], "created_by": uid,
+                     "content": _content,
+                     "caption": _content.get("caption") or "",
+                     "scheduled_at": core.iso(_when),
+                     "status": "pending"}
+            store.put("posts", _post["id"], _post)
+            await show_pending(update, context, notice=tr(
+                user_language(uid),
+                "جدولت الرسالة المحولة في «"
+                + (_channels[0].get("title") or "") + "».",
+                "Forwarded message scheduled."))
+        else:
+            await show_ai(update, context, notice=tr(
+                user_language(uid),
+                "ما عندك قناة مضافة أجدول فيها.",
+                "No channel added yet."))
+    elif data == "smart_bulk_cancel":
+        _ids = context.user_data.pop("smart_bulk_cancel", [])
+        _own = [x for x in ai_own_pending(uid)
+                if x["id"] in _ids]
+        if _own:
+            trash_posts(_own, uid)
+        await show_pending(update, context, notice=tr(
+            user_language(uid),
+            f"ألغيت {len(_own)} منشور مجدول، وهي في سلة "
+            "المحذوفات 7 أيام.",
+            f"Cancelled {len(_own)} scheduled posts."))
+    elif data.startswith("smart_reply_act:"):
+        _act = context.user_data.pop("smart_reply_act", None)
+        if _act and data.split(":", 1)[1] == _act["kind"]:
+            _ch = store.get("channels", _act["channel_doc"])
+            if _ch and _ch.get("added_by") == uid:
+                try:
+                    if _act["kind"] == "delete":
+                        await context.bot.delete_message(
+                            _ch["chat_id"], _act["message_id"])
+                    else:
+                        await context.bot.pin_chat_message(
+                            _ch["chat_id"], _act["message_id"])
+                    await show_ai(update, context, notice=tr(
+                        user_language(uid), "تم.",
+                        "Done."))
+                    return
+                except Exception:
+                    pass
+        await show_ai(update, context, notice=tr(
+            user_language(uid),
+            "ما قدرت أنفذ على ذي الرسالة؛ تأكد إنها في قناتك "
+            "والبوت أدمن فيها.",
+            "Could not act on that message."))
+    elif data.startswith("smart_clarify:"):
+        _pending = context.user_data.pop("smart_clarify", None)
+        _idx = data.split(":", 1)[1]
+        if _pending and _idx.isdigit() and int(_idx) < len(
+                _pending["options"]):
+            await ai_request_received(
+                update, context, _pending["request"] + " — "
+                + _pending["options"][int(_idx)])
+        else:
+            await show_ai(update, context)
+    elif data.startswith("smart_suggest:"):
+        _reqs = context.user_data.pop("smart_suggestions", [])
+        _idx = data.split(":", 1)[1]
+        if _idx.isdigit() and int(_idx) < len(_reqs):
+            await ai_request_received(update, context,
+                                      _reqs[int(_idx)])
+        else:
+            await show_ai(update, context)
+    elif data == "smart_voice_confirm":
+        _content = context.user_data.pop("smart_voice", None)
+        if not _content:
+            await show_ai(update, context)
+            return
+        _remaining = ai_credits_remaining(uid)
+        if _remaining is not None and _remaining < 2:
+            await show_exhausted(
+                update, context, user_language(uid))
+            return
+        try:
+            _media = await _download_photo(
+                context, _content["file_id"],
+                _content.get("type", "voice"))
+            _text = await asyncio.to_thread(
+                ai_assistant.transcribe_voice, _media)
+        except Exception:
+            await show_ai(update, context, notice=tr(
+                user_language(uid),
+                "ما قدرت أفرّغ الصوت. ما خصمت شيئًا.",
+                "Could not transcribe. Nothing charged."))
+            return
+        ai_record_request(uid, credits=2, feature="voice_request")
+        await render(update, context, tr(
+            user_language(uid), "سمعت طلبك كذا:\n\n",
+            "I heard:\n\n") + _text,
+            reply_markup=back_markup("ai"))
+        await ai_request_received(update, context, _text)
     elif data == "ai_confirm":
+        _plan = context.user_data.get("ai_plan") or {}
         await ai_execute(update, context)
+        _sugs = smart_words.suggestions(
+            _plan, user_language(uid))
+        if _sugs:
+            context.user_data["smart_suggestions"] = [
+                _r for _l, _r in _sugs]
+            await context.bot.send_message(
+                update.effective_chat.id, tr(
+                    user_language(uid), "تبغى أكمل؟",
+                    "Want me to continue?"),
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton(
+                        _l, callback_data=f"smart_suggest:{_i}")]
+                     for _i, (_l, _r) in enumerate(_sugs)]))
     elif data.startswith("pack5_cond:"):
         _parts = data.split(":")
         await pack5_actions.conditional_choice(
@@ -18703,6 +19172,8 @@ async def _on_callback_inner(update: Update,
         await show_channels(update, context)
     elif data == "ch_add":
         await show_add_channel(update, context)
+    elif data == "grp_add":
+        await show_add_channel(update, context, kind="group")
     elif data.startswith("ch_pause:"):
         if not allowed(uid, "manage_channels"):
             return await deny(update, context)
@@ -19248,6 +19719,19 @@ async def _on_message_inner(update: Update,
     uid = update.effective_user.id
     chat_type = getattr(getattr(msg, "chat", None), "type", "private")
     if chat_type in ("group", "supergroup"):
+        _text = (msg.text or "").strip()
+        if _text.startswith(("يا بوت", "يابوت")):
+            _owned = [c for c in store.list("channels")
+                      if c.get("discussion_group_id")
+                      == msg.chat.id
+                      and c.get("added_by") == uid]
+            if _owned:
+                await ai_request_received(
+                    update, context,
+                    _text.split(None, 2)[-1] if len(
+                        _text.split(None, 2)) > 2 else _text)
+                return
+            return  # not the owner: never act from a group
         record_discussion_comment(msg)
         await jabal_actions.on_group_message(bot_module(), update,
                                              context)
@@ -19366,15 +19850,15 @@ async def _on_message_inner(update: Update,
         # channel; a stale button from another picker must not.
         # add_channel itself re-verifies with Telegram that the user
         # administers the channel and the bot can post there.
-        if getattr(chat_shared, "request_id", 1) != 1:
+        if getattr(chat_shared, "request_id", 1) not in (1, 9):
             clear_state(context)
             await context.bot.send_message(
                 update.effective_chat.id,
-                "انتهت خطوة اختيار القناة. ابدأ من شاشة القنوات.",
+                "انتهت خطوة الاختيار. ابدأ من شاشة القنوات والمجموعات.",
                 reply_markup=ReplyKeyboardRemove())
             return
         await context.bot.send_message(
-            update.effective_chat.id, "تم اختيار القناة.",
+            update.effective_chat.id, "تم الاختيار.",
             reply_markup=ReplyKeyboardRemove())
         await add_channel(update, context, chat_shared.chat_id)
         return
@@ -19433,6 +19917,64 @@ async def _on_message_inner(update: Update,
             return
         await add_channel(update, context, ref)
         return
+    if getattr(msg, "forward_origin", None) is not None \
+            and state is None:
+        _content = extract_content(msg)
+        if _content:
+            context.user_data["smart_forward"] = _content
+            await render(update, context, tr(
+                user_language(uid),
+                "استلمت الرسالة المحولة. أجدولها في قناتك؟",
+                "Forwarded message received. Schedule it?"),
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton(
+                        tr(user_language(uid),
+                           "بكرة 8 مساءً", "Tomorrow 8pm"),
+                        callback_data="smart_forward:1"),
+                     InlineKeyboardButton(
+                         tr(user_language(uid),
+                            "اليوم 8 مساءً", "Today 8pm"),
+                         callback_data="smart_forward:0")],
+                    [InlineKeyboardButton(
+                        tr(user_language(uid), "لا، تجاهلها",
+                           "Ignore"), callback_data="ai")]]))
+            return
+    _reply = getattr(msg, "reply_to_message", None)
+    if _reply is not None and (msg.text or "").strip() in (
+            "احذف ذا", "احذف هذا", "ثبت ذا", "ثبّت ذا",
+            "delete this", "pin this"):
+        _origin = getattr(_reply, "forward_origin", None)
+        _chat = getattr(_origin, "chat", None)
+        _mid = getattr(_origin, "message_id", None)
+        _ch = next((c for c in ai_own_channels(uid)
+                    if _chat is not None
+                    and c.get("chat_id") == _chat.id), None)
+        if _ch and _mid:
+            _kind = ("delete" if "احذف" in msg.text
+                     or "delete" in msg.text else "pin")
+            context.user_data["smart_reply_act"] = {
+                "kind": _kind, "channel_doc": _ch["id"],
+                "message_id": _mid}
+            await render(update, context, tr(
+                user_language(uid),
+                ("أحذف ذي الرسالة من قناتك «" if _kind == "delete"
+                 else "أثبت ذي الرسالة في قناتك «")
+                + (_ch.get("title") or "") + "»؟",
+                "Confirm this action on your channel?"),
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton(
+                        tr(user_language(uid), "تأكيد", "Confirm"),
+                        callback_data=f"smart_reply_act:{_kind}"),
+                     InlineKeyboardButton(
+                         tr(user_language(uid), "إلغاء", "Cancel"),
+                         callback_data="ai")]]))
+        else:
+            await show_ai(update, context, notice=tr(
+                user_language(uid),
+                "ذي الرسالة مو من قناة مضافة عندك، فما أقدر "
+                "أتصرف فيها.",
+                "That message is not from your added channel."))
+        return
     try:
         if str(state or "").startswith("jb_"):
             await jabal_actions.on_state(bot_module(), update,
@@ -19445,6 +19987,26 @@ async def _on_message_inner(update: Update,
                 context.user_data.pop("state", None)
                 await ai_photo_received(update, context, content,
                                         msg.caption)
+            elif content and content["type"] in (
+                    "voice", "audio"):
+                context.user_data.pop("state", None)
+                context.user_data["smart_voice"] = content
+                await render(update, context, tr(
+                    user_language(uid),
+                    "استلمت رسالتك الصوتية. أفرّغها وأعتبرها "
+                    "طلبك مقابل طلبين ذكيين، وبعدها أعرض فهمي "
+                    "للتأكيد قبل أي تنفيذ. ما خصمت شيئًا بعد.",
+                    "Voice note received. Transcribing it as "
+                    "your request costs 2 smart requests; "
+                    "nothing charged yet."),
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton(
+                            tr(user_language(uid), "فرّغ ونفّذ طلبي",
+                               "Transcribe my request"),
+                            callback_data="smart_voice_confirm"),
+                         InlineKeyboardButton(
+                             tr(user_language(uid), "إلغاء",
+                                "Cancel"), callback_data="ai")]]))
             elif content and content["type"] != "text":
                 context.user_data.update({
                     "state": "ai_photo_text",

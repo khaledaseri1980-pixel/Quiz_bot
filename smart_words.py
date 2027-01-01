@@ -1,0 +1,307 @@
+"""Smarter free-text understanding helpers (2027-01-01).
+
+Pure, testable pieces around the Gemini assistant:
+- dialect glossary injected into the prompt (Saudi/Egyptian/Levantine/
+  Moroccan) so dialect words map to the same actions;
+- deterministic natural times («بعد المغرب», «آخر الأسبوع»,
+  «قبل الجمعة») in the user's own time zone;
+- short conversation memory references («القناة الثانية»,
+  «نفس الوقت حق أمس») resolved against the user's OWN channels and
+  last request only;
+- clarify options as buttons instead of a dead-end refusal;
+- post-execution suggestions tied to the plan;
+- compound requests: several steps, one confirmation.
+
+Nothing here executes anything: validation, ownership checks, cost
+display and confirmation stay in bot.py / ai_assistant.py exactly as
+for a single request.
+"""
+from __future__ import annotations
+
+import re
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+# Dialect words -> meaning, given to Gemini verbatim.  The prompt
+# already said "any dialect"; naming the words measurably helps the
+# small model (dialect simulation 2027-01-01).
+DIALECT_GLOSSARY = (
+    "Dialect glossary (understand all of these as the same intents): "
+    "Saudi: ابغى/أبي=want, وش=what, الحين=now, بكرة=tomorrow, "
+    "ذي/ذا=this, ودي/ودني=take me, خلاص=done/stop, مرة=very, "
+    "زين=good, عشان=because; "
+    "Egyptian: عايز=want, دلوقتي=now, بكره=tomorrow, كده=like this, "
+    "علشان=because, أوي=very, خلاص=done, امسح=delete, نزّل=publish; "
+    "Levantine: بدي=want, هلق=now, بكرا=tomorrow, هيك=like this, "
+    "شو=what, كتير=very, نزّل=publish, احذف/شيل=delete; "
+    "Moroccan: بغيت=want, دابا=now, غدا=tomorrow, شنو=what, "
+    "بزاف=very/much, صافي=done, حط=put/publish, مسح=delete. "
+    "Correct obvious spelling mistakes and mistyped times from "
+    "context (e.g. «بكره 8 بليل» = tomorrow 20:00, «الساعه ثمنيه» "
+    "= 08:00 or 20:00 by context) and state the understood time "
+    "in the plan summary so the user confirms it. "
+    "Natural times in the user's time zone: بعد الفجر=05:30, "
+    "الصبح=09:00, الظهر=13:00, العصر=16:00, بعد المغرب=19:00, "
+    "بعد العشاء=21:00, آخر الليل=23:00, آخر الأسبوع/نهاية "
+    "الأسبوع=Thursday 20:00, قبل الجمعة=Thursday 20:00, "
+    "أول الأسبوع=Sunday 20:00. "
+    "Compound request: if the user asks for several distinct "
+    "steps in one message (e.g. schedule + publish to two "
+    "channels + translate), return "
+    '{"action":"compound","steps":[<one allowed action object '
+    'per step, max 4>]} using only the allowed actions above, '
+    "never compound inside compound, never delete_posts with "
+    "all=true inside compound. "
+    "Clarify with options: when exactly one piece is missing "
+    "(which channel, or what time), return "
+    '{"action":"clarify","message":"one short question",'
+    '"options":["choice 1","choice 2"]} with 2-4 concrete '
+    "choices the user can tap (own channel names, or times like "
+    "«اليوم 8 مساءً»); the bot renders them as buttons. "
+)
+
+_NATURAL = [
+    (("بعد الفجر",), (5, 30), None),
+    (("الصبح", "صباحا", "صباحًا"), (9, 0), None),
+    (("الظهر", "ظهرا"), (13, 0), None),
+    (("العصر", "عصرا"), (16, 0), None),
+    (("بعد المغرب", "المغرب"), (19, 0), None),
+    (("بعد العشاء", "العشاء"), (21, 0), None),
+    (("آخر الليل", "اخر الليل"), (23, 0), None),
+    # weekday: Mon=0 .. Sun=6; Thursday=3, Sunday=6
+    (("آخر الأسبوع", "اخر الاسبوع", "نهاية الأسبوع",
+      "نهاية الاسبوع", "قبل الجمعة"), (20, 0), 3),
+    (("أول الأسبوع", "اول الاسبوع", "بداية الأسبوع",
+      "بداية الاسبوع"), (20, 0), 6),
+]
+
+
+def natural_time(text: str, now: datetime | None = None,
+                 tz_name: str = "Asia/Riyadh"):
+    """Resolve a natural-time phrase to a local datetime, or None.
+
+    «بكرة بعد المغرب» = tomorrow 19:00 local; a bare phrase whose
+    time already passed today rolls to tomorrow; weekday phrases
+    go to the next such weekday (today counts if still ahead).
+    """
+    low = " " + (text or "").strip().lower() + " "
+    tz = ZoneInfo(tz_name)
+    now = (now or datetime.now(tz)).astimezone(tz)
+    for phrases, (hour, minute), weekday in _NATURAL:
+        if not any(p in low for p in phrases):
+            continue
+        if weekday is not None:
+            delta = (weekday - now.weekday()) % 7
+            when = (now + timedelta(days=delta)).replace(
+                hour=hour, minute=minute, second=0, microsecond=0)
+            if when <= now:
+                when += timedelta(days=7)
+            return when
+        day = now + timedelta(days=1) if any(
+            w in low for w in ("بكرة", "بكره", "بكرا", "غدا",
+                               "tomorrow")) else now
+        when = day.replace(hour=hour, minute=minute, second=0,
+                           microsecond=0)
+        if when <= now:
+            when += timedelta(days=1)
+        return when
+    return None
+
+
+_ORDINALS = {"الأولى": 0, "الاولى": 0, "الأول": 0, "الثانية": 1,
+             "الثانيه": 1, "الثاني": 1, "الثالثة": 2, "الثالث": 2,
+             "الرابعة": 3, "الرابع": 3, "الأخيرة": -1,
+             "الاخيرة": -1, "الأخير": -1}
+
+
+def resolve_references(text: str, memory: dict | None,
+                       channel_titles: list[str]) -> str:
+    """Expand short-memory references in the user's own request.
+
+    «القناة الثانية» -> that own channel's title; «نفس الوقت حق
+    أمس»/«نفس الوقت» -> the last understood time kept in memory.
+    Only the requester's own channels/memory are ever used, and an
+    unresolvable reference is left untouched for clarify.
+    """
+    out = text or ""
+    memory = memory or {}
+    for word, index in _ORDINALS.items():
+        if f"القناة {word}" in out or f"قناتي {word}" in out:
+            titles = [t for t in channel_titles if t]
+            if titles and -len(titles) <= index < len(titles):
+                out = out.replace(f"القناة {word}",
+                                  f"قناة «{titles[index]}»")
+                out = out.replace(f"قناتي {word}",
+                                  f"قناة «{titles[index]}»")
+    last_time = str(memory.get("last_time") or "").strip()
+    if last_time and re.search(
+            r"نفس الوقت|نفس توقيت|زي أمس|زي امس|مثل أمس", out):
+        out = re.sub(r"نفس الوقت( حق أمس| حق امس)?|نفس توقيت|"
+                     r"زي أمس|زي امس|مثل أمس",
+                     f"الساعة {last_time}", out)
+    last_channel = str(memory.get("last_channel") or "").strip()
+    if last_channel and "نفس القناة" in out:
+        out = out.replace("نفس القناة", f"قناة «{last_channel}»")
+    return out
+
+
+def remember(memory: dict | None, plan: dict,
+             channel_titles: list[str]) -> dict:
+    """Short memory kept per user: last time/channel understood."""
+    memory = dict(memory or {})
+    when = str(plan.get("new_time") or plan.get("time") or "")
+    match = re.search(r"(\d{1,2}:\d{2})", when)
+    if match:
+        memory["last_time"] = match.group(1)
+    title = str(plan.get("channel_title") or "").strip()
+    if title and title in channel_titles:
+        memory["last_channel"] = title
+    return {k: v for k, v in memory.items()
+            if k in ("last_time", "last_channel") and v}
+
+
+def clean_options(raw, channel_titles: list[str]) -> list[str]:
+    """Validate Gemini clarify options: 2-4 short tap choices.
+
+    Options are only ever appended to the user's own request and
+    re-run through the full pipeline, so a hostile option cannot
+    execute anything by itself; length/count are still capped.
+    """
+    if not isinstance(raw, list):
+        return []
+    options = []
+    for item in raw[:4]:
+        text = str(item or "").strip()[:60]
+        if text and text not in options:
+            options.append(text)
+    return options if len(options) >= 2 else []
+
+
+def suggestions(plan: dict, lang: str = "ar") -> list[tuple[str, str]]:
+    """Post-execution follow-ups tied to what just ran.
+
+    Each is (button label, request text re-run through the normal
+    pipeline with its own confirmation and cost display).
+    """
+    action = plan.get("action")
+    ar = lang != "en"
+    if action in ("create_post", "create_posts", "month_plan",
+                  "seasonal_pack", "create_series"):
+        return [
+            ("ثبّت آخر منشور" if ar else "Pin the last post",
+             "ثبّت آخر منشور"),
+            ("أضف هاشتاقات للمجدول" if ar else "Hashtags for scheduled",
+             "أضف هاشتاقات لكل المجدول"),
+        ]
+    if action in ("reschedule_post", "bulk_reschedule_day",
+                  "shift_week"):
+        return [("اعرض المجدولة" if ar else "Show scheduled",
+                 "اعرض منشوراتي المجدولة")]
+    if action in ("set_caption", "rewrite_post"):
+        return [("راجع منشوراتي" if ar else "Review my posts",
+                 "راجع منشوراتي المجدولة")]
+    return []
+
+
+def is_undo_request(text: str) -> bool:
+    return bool(re.fullmatch(
+        r"\s*(تراجع|ارجع|رجّع|رجع|undo|الغ آخر إجراء|ألغ آخر إجراء)\s*",
+        (text or "").strip(), re.IGNORECASE))
+
+
+def archive_query(text: str):
+    m = re.search(r"(?:ابحث|دور|دوّر|فتش)\s+(?:في\s+)?الأرشيف\s+"
+                  r"(?:عن\s+)?(.+)", text or "")
+    return m.group(1).strip()[:100] if m else None
+
+
+def shortcut_learn(text: str):
+    """«احفظ اختصار كهرب = كهربيديا» -> (alias, target) or None.
+    Only an explicit save command teaches anything (consent)."""
+    m = re.fullmatch(
+        r"\s*(?:احفظ|علّم|علم)\s+اختصار\s+(.{1,30}?)\s*=\s*(.{1,60})\s*",
+        text or "")
+    if not m:
+        return None
+    alias, target = m.group(1).strip(), m.group(2).strip()
+    if alias == target or any(c in alias for c in "<>/\\"):
+        return None
+    return alias, target
+
+
+def apply_shortcuts(text: str, shortcuts: dict | None) -> str:
+    out = text or ""
+    for alias, target in list((shortcuts or {}).items())[:20]:
+        if alias and target:
+            out = re.sub(r"(?<![\w])" + re.escape(str(alias)) +
+                         r"(?![\w])", str(target), out)
+    return out
+
+
+_NUMBER_WORDS = {"واحدة": 1, "واحد": 1, "اثنتين": 2, "ثنتين": 2,
+                 "ثلاثة": 3, "ثلاث": 3, "أربعة": 4, "اربعة": 4,
+                 "خمسة": 5, "خمس": 5, "ستة": 6, "ست": 6,
+                 "سبعة": 7, "سبع": 7, "ثمانية": 8, "ثمان": 8,
+                 "تسعة": 9, "تسع": 9, "عشرة": 10, "عشر": 10,
+                 "أحد عشر": 11, "اثنا عشر": 12}
+
+
+def numbers_in_words(text: str) -> str:
+    """«الساعة ثمانية» -> «الساعة 8» (only after ساعة/الساعة)."""
+    out = text or ""
+    for word, num in sorted(_NUMBER_WORDS.items(),
+                            key=lambda kv: -len(kv[0])):
+        out = re.sub(r"(الساعة|ساعة)\s+" + re.escape(word) +
+                     r"(?![\w])", rf"\1 {num}", out)
+    return out
+
+
+def is_negated_publish(text: str) -> bool:
+    return bool(re.match(
+        r"\s*(لا|ما|مو)\s+(تنشر|تجدول|تحذف|ترسل)\b", text or ""))
+
+
+def descriptive_match(name: str, titles: list[str]):
+    """Unique best token-overlap own channel for a descriptive
+    name («قناة الكهرباء» -> «كهربيديا | موسوعة الكهرباء»)."""
+    wanted = {w for w in re.split(r"[^\w]+", (name or "").lower())
+              if len(w) > 2 and w not in ("قناة", "قناتي", "channel")}
+    if not wanted:
+        return None
+    scored = []
+    for title in titles:
+        words = {w for w in re.split(r"[^\w]+", title.lower())
+                 if len(w) > 2}
+        score = len(wanted & words)
+        if score:
+            scored.append((score, title))
+    if not scored:
+        return None
+    scored.sort(reverse=True)
+    if len(scored) > 1 and scored[0][0] == scored[1][0]:
+        return None  # ambiguous: clarify, never guess
+    return scored[0][1]
+
+
+def relative_time(text: str, now=None, tz_name="Asia/Riyadh"):
+    """«بعد ساعتين/نص ساعة/ربع ساعة/3 ساعات» exact local time."""
+    low = text or ""
+    minutes = None
+    if "ربع ساعة" in low:
+        minutes = 15
+    elif "نص ساعة" in low or "نصف ساعة" in low:
+        minutes = 30
+    else:
+        m = re.search(r"بعد\s+(\d+)\s*(ساعة|ساعات|دقيقة|دقائق)", low)
+        if m:
+            minutes = int(m.group(1)) * (60 if "ساع" in m.group(2)
+                                          else 1)
+        elif "بعد ساعتين" in low:
+            minutes = 120
+        elif "بعد ساعة" in low:
+            minutes = 60
+    if not minutes or minutes > 60 * 24 * 30:
+        return None
+    tz = ZoneInfo(tz_name)
+    now = (now or datetime.now(tz)).astimezone(tz)
+    return now + timedelta(minutes=minutes)
