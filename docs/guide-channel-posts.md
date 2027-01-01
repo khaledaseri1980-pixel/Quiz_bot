@@ -635,13 +635,13 @@ Example: "My channel views 5000" or "My goal 1000 subscribers"
 ## منشور 38 | Post 38 — الخطط والمكافآت | Plans and rewards
 
 1. خطط بالنجوم
-مجاني وأساسي واحترافي وفرق، والإحصائيات للاحترافي وفوق.
+مجاني وأساسي واحترافي وفرق ووكالات، والإحصائيات للاحترافي وفوق. الطلبات الذكية شهريًا: مجاني 10، أساسي 200، احترافي 800، فرق 2000، وكالات 5000.
 مثال: /plans
 
 --- English ---
 
 1. Plans in Stars
-Free, Basic, Professional, and Teams; statistics for Professional and above.
+Free, Basic, Professional, Teams, and Agency; statistics for Professional and above. Smart requests monthly: Free 10, Basic 200, Professional 800, Teams 2000, Agency 5000.
 Example: /plans
 
 ---
@@ -853,6 +853,7 @@ Example: "feature index"
 - الكتابة والمحتوى
 - الإحصائيات والتقارير
 - الحماية والإدارة
+- الإعلانات
 - الخطط والمكافآت
 - الأمان والتحكم
 - أسئلة شائعة وحلول مشاكل
@@ -985,3 +986,55 @@ Instant prorated upgrades charging only the difference for remaining days, and a
 وفي الدعم: بحث في الشرح، تشخيص تلقائي بزر عندي مشكلة، جولة تعريفية حتى أول منشور، حالة الخدمة وساعات الدعم داخل البوت، وتقييم الدعم بعد الحل.
 
 Scheduling: event-keyword publishing with confirmation, approval before publishing, staggered copy, pause/resume, scheduled welcome and custom reminders. Support: guide search, automatic diagnosis, onboarding tour, service status and support hours, and support rating.
+
+## قسم الإعلانات | Ads section
+
+يُضاف اسم «الإعلانات» في الرسالة المثبتة كلمةً رابطًا إلى أول منشور في هذا القسم، بالتنسيق نفسه لبقية الأقسام.
+
+---
+
+## منشور 53 — الإعلانات
+
+1. سوق الإعلانات المضمون
+اعرض مساحة إعلانية في قناتك بالسعر والمدة ونوع الإعلانات التي تقبلها، أو اشترِ مساحة في قناة أخرى. موافقة صاحب القناة على الإعلان قبل الدفع إلزامية، ورفضه لا يخصم من المعلن شيئًا. الدفع بالنجوم فقط ويبقى محجوزًا عند البوت، ولا يصل صاحب القناة إلا بعد إتمام المدة كاملة والتحقق من بقاء الإعلان ظاهرًا، فإن حُذف مبكرًا رُدّ للمعلن حقه بنسبة المدة الباقية تلقائيًا. نسبة البوت 10% وحصة صاحب القناة 90%، وتُعرضان بشفافية قبل الدفع.
+
+مثال: من لوحة القناة اختر «سوق الإعلانات المضمون» واعرض قناتك أو تصفح العروض.
+
+English:
+1. Guaranteed ad marketplace. Offer ad space in your channel at your price, duration and accepted ad types, or buy space in another channel. The channel owner's approval before payment is mandatory and rejection costs the advertiser nothing. Payment is in Stars only and stays held by the bot until the full period ends and the ad is verified still visible; early deletion refunds the remaining share automatically. Bot fee 10%, owner share 90%, both shown before payment. Example: in the channel dashboard choose "Guaranteed ad marketplace".
+
+---
+
+## منشور 54 — الإعلانات
+
+2. التبادل الإعلاني بين القنوات
+اتفق مع صاحب قناة أخرى على نشر إعلان كل منكما في قناة الآخر، بموافقة الطرفين على النص والوقت والمدة، فيجدول البوت النشرين ويحذفهما بعد المدة المتفق عليها.
+
+مثال: من لوحة القناة اختر «جمهور وإعلانات» ثم «تبادل إعلاني».
+
+English:
+2. Ad exchange between channels. Agree with another channel owner to publish each other's ad, with both sides approving text, time and duration; the bot schedules both posts and deletes them after the agreed period. Example: in the channel dashboard choose "Audience and ads", then "Ad exchange".
+
+---
+
+## منشور 55 — الإعلانات
+
+3. تسعير الإعلانات وملف المعلنين
+يقترح البوت نطاقًا سعريًا لإعلان قناتك من المشتركين والتفاعل المرصود فقط، مع سبب الاقتراح وتصريح عند قلة البيانات، وبالعملة التي تختارها. ويجهز نص ملف تعريف جاهزًا للإرسال إلى المعلنين بأرقام حقيقية مرصودة، من دون مشاهدات مدعاة.
+
+مثال: «راجع أسعار إعلاناتي بالدولار» أو «جهز ملف تعريف قناتي للمعلنين»
+
+English:
+3. Ad pricing and advertiser profile. The bot suggests a price range from tracked subscribers and engagement only, with reasons and a thin-data note, in your chosen currency, and prepares a ready-to-send advertiser profile with real tracked numbers and no claimed views. Example: "Review my ad prices in dollars".
+
+---
+
+## منشور 56 — الإعلانات
+
+4. مسابقات وهدايا الجمهور
+مسابقة لمتابعيك بشروط ومدة تحددها، وسحب عشوائي موثق من المعلقين أو المشاركين بزر المشاركة، مع بصمة لقائمة المشاركين وعددها وطريقة السحب، وإعلان الفائز بعد تأكيدك. الجائزة يسلّمها صاحب القناة بنفسه، والبوت لا يدفع تلقائيًا.
+
+مثال: «سوّ مسابقة لمتابعيني» ثم «اختر فائز المسابقة»
+
+English:
+4. Audience contests and giveaways. A contest with your terms and duration and a documented random draw from commenters or share-button participants, with a fingerprint of the participant list, its count and the draw method, and the winner announced after your confirmation. The channel owner delivers the prize; the bot does not pay automatically. Example: "Run a contest for my followers", then "Pick the contest winner".

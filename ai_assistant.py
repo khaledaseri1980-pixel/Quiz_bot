@@ -701,8 +701,8 @@ def summarize(plan: dict, posts: list[dict], tz_name: str,
 # batch photo captions = 1 per photo, bulk/content-plan writing =
 # 1 per resulting post. Caps keep worst-case Gemini cost far below
 # each plan's Stars price (see report): free is a small trial.
-MONTHLY_CREDIT_LIMITS = {"free": 10, "basic": 300, "pro": 1500,
-                         "teams": 5000, "agency": 15000}
+MONTHLY_CREDIT_LIMITS = {"free": 10, "basic": 200, "pro": 800,
+                         "teams": 2000, "agency": 5000}
 
 
 def monthly_limit(plan: str, unlimited: bool = False):

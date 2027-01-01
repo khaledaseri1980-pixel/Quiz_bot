@@ -395,7 +395,7 @@ def test_monthly_credits_weighted_and_no_charge_on_failure(
     setup_bot(tmp_path, monkeypatch, make_posts())
     grant_plan(bot.store)
     assert ai_assistant.monthly_limit("free") == 10
-    assert ai_assistant.monthly_limit("basic") == 300
+    assert ai_assistant.monthly_limit("basic") == 200
     assert ai_assistant.plan_cost(
         {"action": "create_posts", "posts": [1, 2, 3]}) == 3
     # Failure: no deduction.
@@ -948,8 +948,24 @@ def test_pre_publish_alert_and_channel_stats(tmp_path, monkeypatch):
 
 def test_plan_tiers_gates_and_limits(tmp_path, monkeypatch):
     assert ai_assistant.MONTHLY_CREDIT_LIMITS == {
-        "free": 10, "basic": 300, "pro": 1500, "teams": 5000,
-        "agency": 15000}
+        "free": 10, "basic": 200, "pro": 800, "teams": 2000,
+        "agency": 5000}
+    # Every user-facing copy of the allowance must match the cap
+    # actually enforced, in both languages.
+    for key, limit in ai_assistant.MONTHLY_CREDIT_LIMITS.items():
+        assert f"{limit} طلب بالكلام بالشهر" in str(bot.PLAN_COPY[key])
+        assert f"{limit} word requests/month" in str(
+            bot.PLAN_COPY_EN[key])
+    plans_feature = next(c for c in bot.FEATURE_CATEGORIES
+                         if c[0] == "plans")
+    for text in ("مجاني 10", "أساسي 200", "احترافي 800",
+                 "فرق 2000", "وكالات 5000"):
+        assert text in plans_feature[3]
+        assert text in bot.TERMS_TEXT
+    for text in ("Free 10", "Basic 200", "Professional 800",
+                 "Teams 2000", "Agency 5000"):
+        assert text in plans_feature[4]
+        assert text in bot.TERMS_TEXT_EN
     assert ai_assistant.feature_allowed("free", "delete_posts")
     assert not ai_assistant.feature_allowed("free", "create_post")
     assert ai_assistant.feature_allowed("basic", "photo_publish")
