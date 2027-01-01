@@ -18,6 +18,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 import core
+import milestone_actions
 import pack5_actions
 import word_actions
 
@@ -374,6 +375,7 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         "one-month content plan scheduled at once («سوّ خطة "
         "شهر وجدولها»), about 30 posts.\n"
         + word_actions.PROMPT_LINES
+        + milestone_actions.PROMPT_LINES
         + pack5_actions.PROMPT_LINES
         + '- {"action":"clarify","message":"..."} when the request is '
         "unclear, refers to a post that does not exist, or asks for "
@@ -620,7 +622,8 @@ def plan_cost(plan: dict) -> int:
 CONTENT_ACTIONS = ("create_post", "create_posts", "rewrite_post",
                    "analyze", "channel_stats", "recycle_post",
                    "republish_last", "delete_last_channels") \
-    + word_actions.ACTIONS + pack5_actions.ACTIONS
+    + word_actions.ACTIONS + milestone_actions.ACTIONS \
+    + pack5_actions.ACTIONS
 ALLOWED_ACTIONS = ALLOWED_ACTIONS + CONTENT_ACTIONS
 
 
@@ -640,6 +643,10 @@ def validate_content_action(action: dict, posts: list[dict],
                                       tz_name)
     if word_plan is not None:
         return word_plan
+    milestone_plan = milestone_actions.validate(
+        action, posts, published, tz_name)
+    if milestone_plan is not None:
+        return milestone_plan
     pack5_plan = pack5_actions.validate(action, posts, published,
                                         tz_name)
     if pack5_plan is not None:
@@ -744,6 +751,8 @@ def summarize_content(plan: dict, lang: str = "ar",
     kind = plan["action"]
     if kind in word_actions.ACTIONS:
         return word_actions.summarize(plan, lang, tz_name)
+    if kind in milestone_actions.ACTIONS:
+        return milestone_actions.summarize(plan, lang, tz_name)
     if kind in pack5_actions.ACTIONS:
         return pack5_actions.summarize(plan, lang, tz_name)
     if kind == "create_post":
@@ -1152,7 +1161,8 @@ PLAN_FEATURES = {
              "delete_matching", "shift_week", "story_post",
              "pin_last", "reminder", "pause_publishing",
              "resume_publishing", "classify_library",
-             "silence_alert"},
+             "silence_alert", "reorder_pending",
+             "copy_channel_settings"},
     "basic": {"create_post", "rewrite_post", "analyze",
               "batch_captions", "photo_publish", "republish_last",
               "delete_last_channels", "recurring_post",
@@ -1162,7 +1172,11 @@ PLAN_FEATURES = {
               "edit_published_caption", "create_poll",
               "repeat_post", "set_signature", "link_summary",
               "weekly_digest_post", "conditional_posts",
-              "event_schedule", "article_two_versions"},
+              "event_schedule", "article_two_versions",
+              "conditional_post", "milestone_celebration",
+              "merge_posts", "quote_image", "stronger_title",
+              "vacation_mode", "announce_all",
+              "daily_suggestion"},
     "pro": {"create_posts", "translate_channel", "trend_ideas",
             "comment_reply", "recycle_post", "best_time",
             "copy_schedule", "link_repost", "seasonal",

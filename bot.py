@@ -38,6 +38,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 from telegram.request import HTTPXRequest
 
 import ai_assistant
+import milestone_actions
 import pack5_actions
 import word_actions
 import stats_chart
@@ -55,7 +56,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-features-categories"
+BUILD_ID = "2027-01-01-milestone-actions"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -4646,7 +4647,15 @@ FEATURE_CATEGORIES = [
      "مثال: «سوّ استطلاع عن أفضل وقت للنشر وانشره»\n\n"
      "4. إيقاف واستئناف بالكلام\n"
      "أوقف النشر مدة تحددها، المجدول يتأجل ما ينحذف.\n"
-     "مثال: «أوقف النشر أسبوع»",
+     "مثال: «أوقف النشر أسبوع»\n\n"
+     "5. نشر مشروط واحتفال بالمشتركين\n"
+     "منشور ينزل إذا وصل المشتركون رقمًا تحدده، واحتفال "
+     "تلقائي عند كل عتبة.\n"
+     "مثال: «انشرها إذا وصل المشتركون 1000»\n\n"
+     "6. وضع إجازة وإعلان موحد\n"
+     "محتوى خفيف أقل تكرارًا والعادي يتأجل، أو إعلان واحد "
+     "لكل قنواتك.\n"
+     "مثال: «جدول إجازتي أسبوعين محتوى خفيف»",
      "1. Just describe what you want\n"
      "Write in your dialect or English, no commands; the bot acts "
      "after your preview and confirmation.\n"
@@ -4661,7 +4670,15 @@ FEATURE_CATEGORIES = [
      "4. Pause and resume by words\n"
      "Pause publishing for a period you choose; scheduled posts "
      "wait, they are not deleted.\n"
-     "Example: \"Pause publishing for a week\""),
+     "Example: \"Pause publishing for a week\"\n\n"
+     "5. Conditional and milestone posts\n"
+     "A post that goes out at a subscriber count you set, and an "
+     "automatic celebration at every milestone.\n"
+     "Example: \"Publish it when subscribers reach 1000\"\n\n"
+     "6. Vacation mode and one announcement\n"
+     "Light, less frequent content with regular posts postponed, "
+     "or one announcement to every channel.\n"
+     "Example: \"Schedule my two-week vacation, light content\""),
     ("multi", "القنوات المتعددة", "Multiple channels",
      "1. نشر واحد لعدة قنوات بأوصاف مختلفة\n"
      "صورة وحدة لقناتين أو أكثر أو كل قنواتك، لكل قناة وصفها "
@@ -4706,7 +4723,11 @@ FEATURE_CATEGORIES = [
      "4. قوالب بالأزرار بدون أكواد\n"
      "العنوان والقناة والتاريخ والرقم بأزرار، والترقيم تلقائي.\n"
      "مثال: من «القوالب» اضغط «أبني قالبي بالأزرار»\n\n"
-     "5. مكتبة وسائط وأزرار روابط\n"
+     "5. ترتيب حسب الأهمية ونسخ إعدادات قناة\n"
+     "رتّب المجدولة بالأهمية بنفس المواعيد، وانسخ توقيع قناة "
+     "ووقتها وقالبها لقناة ثانية.\n"
+     "مثال: «رتب منشوراتي المجدولة حسب الأهمية»\n\n"
+     "6. مكتبة وسائط وأزرار روابط\n"
      "كل ما ترفعه محفوظ بوصفه للبحث وإعادة الجدولة، وأزرار "
      "روابط تحت المنشور مع تحذير فقط من الرابط المريب.\n"
      "مثال: من «مكتبة الوسائط» ابحث بكلمة من الوصف",
@@ -4725,7 +4746,11 @@ FEATURE_CATEGORIES = [
      "Title, channel, date, and number as buttons; numbering is "
      "automatic.\n"
      "Example: in Templates tap \"Build my template\"\n\n"
-     "5. Media library and link buttons\n"
+     "5. Order by importance, copy channel settings\n"
+     "Reorder scheduled posts by importance in the same slots, and "
+     "copy a channel signature, time, and template to another.\n"
+     "Example: \"Order my scheduled posts by importance\"\n\n"
+     "6. Media library and link buttons\n"
      "Uploads kept with captions for search and rescheduling, and "
      "link buttons under posts with a warning only for suspicious "
      "links.\n"
@@ -4746,7 +4771,15 @@ FEATURE_CATEGORIES = [
      "مثال: «علّق عندي: المحتوى صار ممل، شو أرد؟»\n\n"
      "5. إعادة نشر وتدوير محتوى\n"
      "كرر منشورًا سابقًا أو جدّد صياغته من السجل.\n"
-     "مثال: «كرر منشور أمس اليوم»",
+     "مثال: «كرر منشور أمس اليوم»\n\n"
+     "6. اقتباس كصورة مصممة ودمج منشورين\n"
+     "نصك يصير صورة بألوان قناتك بمعاينة حقيقية، ومنشوران "
+     "يندمجان في واحد.\n"
+     "مثال: «انشر ذا النص كصورة»\n\n"
+     "7. عنوان أقوى واقتراح اليوم\n"
+     "عنوان أقوى لآخر منشور يعدّله بعد تأكيدك، واقتراح وش "
+     "تنشر اليوم من قناتك وجدولك.\n"
+     "مثال: «قول لي وش أنشر اليوم»",
      "1. Captions from the image itself\n"
      "The bot sees the photo and writes a fitting caption and "
      "hashtags.\n"
@@ -4764,7 +4797,16 @@ FEATURE_CATEGORIES = [
      "Example: \"Someone said my content is boring, reply?\"\n\n"
      "5. Repost and recycle content\n"
      "Repeat a past post or refresh its wording from the log.\n"
-     "Example: \"Repeat yesterday's post today\""),
+     "Example: \"Repeat yesterday's post today\"\n\n"
+     "6. Quote image and merging posts\n"
+     "Your text becomes a designed image in your channel colours "
+     "with a real preview; two posts merge into one.\n"
+     "Example: \"Post this text as an image\"\n\n"
+     "7. Stronger title and today's suggestion\n"
+     "A stronger title for the last post, edited after your "
+     "confirmation, and what to post today from your channel and "
+     "schedule.\n"
+     "Example: \"Tell me what to post today\""),
     ("stats", "الإحصائيات والتقارير", "Statistics and reports",
      "1. جداول ورسوم بيانية\n"
      "المشتركون ونموهم، المنشورة والمجدولة والفاشلة، التفاعلات "
@@ -7726,6 +7768,10 @@ async def ai_request_received(update, context, text: str):
                 if not word_actions.resolve_targets(
                         bot_module(), uid, plan):
                     raise ValueError("bad_channel")
+        if plan and plan["action"] in milestone_actions.ACTIONS:
+            if not milestone_actions.resolve_targets(
+                    bot_module(), uid, plan):
+                raise ValueError("bad_channel")
         if plan and plan["action"] in pack5_actions.ACTIONS:
             if not pack5_actions.enrich(bot_module(), uid, plan):
                 raise ValueError("bad_channel")
@@ -7790,7 +7836,9 @@ async def ai_request_received(update, context, text: str):
             unlimited=is_unlimited(uid)):
         await ai_gate(update, context, plan["action"])
         return
-    cost = (pack5_actions.plan_cost(plan)
+    cost = (milestone_actions.plan_cost(plan)
+            if plan["action"] in milestone_actions.ACTIONS
+            else pack5_actions.plan_cost(plan)
             if plan["action"] in pack5_actions.ACTIONS
             else ai_assistant.growth_plan_cost(plan)
             if plan["action"] in ai_assistant.GROWTH_ACTIONS
@@ -7889,7 +7937,62 @@ async def ai_request_received(update, context, text: str):
         await render(update, context, "\n".join(lines)[:3500],
                      reply_markup=InlineKeyboardMarkup(rows))
         return
+    if plan["action"] == "daily_suggestion":
+        context.user_data["ai_ideas"] = plan.get("ideas") or []
+        lines = [tr(lang, "وش تنشر اليوم", "What to post today"),
+                 "", plan["message"]]
+        if plan.get("ideas"):
+            lines += ["", tr(lang,
+                             "عناوين جاهزة، اضغط رقم أكتبها لك:",
+                             "Ready titles; tap a number:")]
+            lines += [f"{i}. {idea}" for i, idea in
+                      enumerate(plan["ideas"], start=1)]
+        rows, row = [], []
+        for i in range(1, len(plan.get("ideas") or []) + 1):
+            row.append(InlineKeyboardButton(
+                str(i), callback_data=f"ai_idea:{i}"))
+            if len(row) == 5:
+                rows.append(row); row = []
+        if row:
+            rows.append(row)
+        rows.append([InlineKeyboardButton(
+            "الرجوع", callback_data="ai")])
+        await render(update, context, "\n".join(lines)[:3500],
+                     reply_markup=InlineKeyboardMarkup(rows))
+        return
     context.user_data["ai_plan"] = plan
+    if plan["action"] == "quote_image":
+        # Real preview: the designed image itself, with confirm.
+        channel = next(
+            (c for c in own_channels_all(uid)
+             if plan.get("targets")
+             and c["id"] == plan["targets"][0]["channel_id"]), None)
+        try:
+            png = milestone_actions.quote_image_bytes(
+                plan["text"], channel)
+        except Exception:
+            png = None
+        if png:
+            summary = milestone_actions.summarize(
+                plan, lang, user_timezone(uid))
+            await context.bot.send_photo(
+                update.effective_chat.id, photo=io.BytesIO(png),
+                caption=(summary + tr(
+                    lang,
+                    "\n\nذي معاينة الصورة نفسها. ما نشرت "
+                    "شيئًا بعد.",
+                    "\n\nThis is the actual image preview. "
+                    "Nothing published yet."))[:1024],
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton(
+                        tr(lang, "تأكيد", "Confirm"),
+                        callback_data="ai_confirm"),
+                     InlineKeyboardButton(
+                         tr(lang, "إلغاء", "Cancel"),
+                         callback_data="ai_cancel")],
+                    [InlineKeyboardButton(
+                        "الرجوع", callback_data="ai")]]))
+            return
     if plan["action"] == "republish_last":
         await ai_republish_preview(update, context, plan)
         return
@@ -8475,6 +8578,10 @@ async def ai_execute(update, context):
     if plan["action"] in word_actions.ACTIONS:
         await word_actions.execute(bot_module(), update, context,
                                    plan)
+        return
+    if plan["action"] in milestone_actions.ACTIONS:
+        await milestone_actions.execute(bot_module(), update,
+                                        context, plan)
         return
     if plan["action"] in pack5_actions.ACTIONS:
         await pack5_actions.execute(bot_module(), update, context,
@@ -13152,6 +13259,10 @@ async def scheduler_loop(app: Application):
                 bot_module(), app)
             await publish_due(app)
             await word_actions.reminders_check(bot_module(), app)
+            await milestone_actions.conditional_check(
+                bot_module(), app)
+            await milestone_actions.milestones_check(
+                bot_module(), app)
             await pre_publish_alerts(app)
             tick += 1
             if tick % 120 == 0:  # hourly checks
