@@ -4446,10 +4446,11 @@ async def cmd_report(B, update, context):
 # one group, ad detection with graduated penalties, staff log,
 # global ban. Pro = several groups, per-group settings, main
 # management. Teams = everything with bigger limits.
-PLAN_RANK = {"free": 0, "basic": 1, "pro": 2, "teams": 3}
+PLAN_RANK = {"free": 0, "basic": 1, "pro": 2, "teams": 3, "agency": 4}
 FREE_PROTECTION = ("lock_links", "moderation_links", "banned_words",
                    "welcome_enabled", "rules", "reports")
-PROTECTION_GROUPS = {"free": 1, "basic": 1, "pro": 10, "teams": 25}
+PROTECTION_GROUPS = {"free": 1, "basic": 1, "pro": 10, "teams": 25,
+                     "agency": 60}
 PRO_ONLY = ("profile_watch", "new_account_watch", "shared_ban_log",
             "staff_board", "temp_permissions", "protection_backup",
             "weekly_meeting", "best_repost", "engagement_alert",
@@ -4458,7 +4459,7 @@ PRO_ONLY = ("profile_watch", "new_account_watch", "shared_ban_log",
 
 def plan_rank(B, uid):
     if B.user_role(uid) in ("owner", "admin"):
-        return 3
+        return 4
     return PLAN_RANK.get(B.user_plan(uid), 0)
 
 
@@ -4474,9 +4475,10 @@ def protection_gate(B, uid, feature, ch=None):
                        "والبلاغات. باقي الحماية من الأساسية وفوق.")
     if ch is not None:
         limit = PROTECTION_GROUPS[
-            "teams" if rank == 3 else
-            ("pro" if rank == 2 else
-             "basic" if rank == 1 else "free")]
+            "agency" if rank >= 4 else
+            ("teams" if rank == 3 else
+             ("pro" if rank == 2 else
+              "basic" if rank == 1 else "free"))]
         protected = [c for c in own_channels(B, uid)
                      if c.get("protection_on")]
         if ch.get("id") not in [c["id"] for c in protected] \
