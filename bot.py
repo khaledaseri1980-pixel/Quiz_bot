@@ -32,7 +32,8 @@ from telegram import (BotCommand, ChatAdministratorRights,
                       KeyboardButtonRequestUsers, LabeledPrice,
                       ReplyKeyboardMarkup, ReplyKeyboardRemove, Update)
 from telegram.constants import ParseMode
-from telegram.error import RetryAfter, TelegramError
+from telegram.error import (BadRequest, NetworkError, RetryAfter,
+                            TelegramError)
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler,
                           MessageReactionHandler,
@@ -17630,6 +17631,146 @@ def buttons_markup(post: dict) -> InlineKeyboardMarkup | None:
 
 _PUBLISHING = set()
 
+# A post is "publishing" from just before it is sent until the result is
+# saved. Anything still in that state later has an unknown outcome and is
+# never resent without a person deciding.
+STALE_PUBLISHING_SECONDS = 300
+_UNCONFIRMED_ALERTED: set = set()
+_CLAIM_ALERT_AT = 0.0
+
+
+def _transition_post(post_id: str, allowed_from: tuple, **changes):
+    """Atomically move a post between states; returns the saved document
+    or None when it is no longer in an allowed state."""
+    def fn(current):
+        doc = current.get(("posts", post_id))
+        if not doc or doc.get("status") not in allowed_from:
+            return {}, None
+        doc = {**doc, **changes}
+        return {("posts", post_id): doc}, doc
+    return store.transact_docs([("posts", post_id)], fn)
+
+
+def _unconfirmed_markup(post_id: str, lang: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            tr(lang, "وصل، لا تعيد نشره", "It arrived, do not resend"),
+            callback_data=f"pubfix_sent:{post_id}")],
+        [InlineKeyboardButton(
+            tr(lang, "ما وصل، انشره الآن", "It is missing, publish now"),
+            callback_data=f"pubfix_retry:{post_id}")]])
+
+
+async def alert_unconfirmed(app: Application, post: dict):
+    """Tell the creator, channel owner and bot owners; remembered in
+    memory too, so a database outage cannot turn this into spam."""
+    pid = post["id"]
+    if pid in _UNCONFIRMED_ALERTED or post.get("unconfirmed_notified"):
+        return
+    try:
+        ch = store.get("channels", post.get("channel_doc", "")) or {}
+    except Exception:
+        ch = {}
+    targets = {core.safe_int(x, 0) for x in
+               (post.get("created_by"), ch.get("added_by"), *OWNER_IDS)}
+    preview = str((post.get("content") or {}).get("text")
+                  or post.get("caption") or "وسائط")[:120]
+    delivered = False
+    for uid in targets - {0}:
+        try:
+            lang = user_language(uid)
+        except Exception:
+            lang = "ar"
+        text = tr(
+            lang,
+            f"ما تأكدت هل وصل المنشور إلى «{post.get('channel_title')}»."
+            f"\n\n{preview}\n\nما راح أعيد نشره من نفسي. افتح القناة "
+            "وتأكد، ثم اختر:",
+            f"I could not confirm the post reached "
+            f"{post.get('channel_title')}.\n\n{preview}\n\nI will not "
+            "resend it on my own. Check the channel, then choose:")
+        try:
+            await app.bot.send_message(
+                uid, text, reply_markup=_unconfirmed_markup(pid, lang))
+            delivered = True
+        except TelegramError:
+            pass
+    if delivered:
+        _UNCONFIRMED_ALERTED.add(pid)
+        try:
+            _transition_post(pid, ("publishing", "unconfirmed"),
+                             unconfirmed_notified=True)
+        except Exception as exc:
+            print(f"[publish] could not record alert for {pid}: "
+                  f"{type(exc).__name__}")
+
+
+async def mark_unconfirmed(app: Application, post: dict, reason: str):
+    post = {**post, "status": "unconfirmed", "unconfirmed_reason": reason}
+    try:
+        _transition_post(post["id"], ("publishing",), status="unconfirmed",
+                         unconfirmed_reason=reason)
+    except Exception as exc:
+        # Stays "publishing" in storage, which is never resent either.
+        print(f"[publish] could not record unknown result for "
+              f"{post['id']}: {type(exc).__name__}")
+    await alert_unconfirmed(app, post)
+
+
+async def recover_publishing(app: Application):
+    """After a crash or a failed save: ask, never resend."""
+    limit = datetime.now(timezone.utc) \
+        - timedelta(seconds=STALE_PUBLISHING_SECONDS)
+    for post in await store.alist("posts"):
+        status = post.get("status")
+        if status == "publishing" and post["id"] not in _PUBLISHING:
+            since = core.parse_iso(post.get("publishing_at") or "")
+            if not since or since <= limit:
+                await mark_unconfirmed(app, post, "interrupted")
+        elif status == "unconfirmed":
+            await alert_unconfirmed(app, post)
+
+
+async def resolve_unconfirmed(update: Update, context, data: str):
+    """The person's answer to "did it arrive?". Only one tap can win."""
+    action, post_id = data.split(":", 1)
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    post = store.get("posts", post_id)
+    ch = store.get("channels", (post or {}).get("channel_doc", "")) or {}
+    if not post or not (uid in (post.get("created_by"), ch.get("added_by"))
+                        or user_role(uid) == "owner"):
+        await deny(update, context)
+        return
+    done = tr(lang, "هذا المنشور انتهى أمره من قبل.",
+              "This post was already resolved.")
+    states = () if post_id in _PUBLISHING else ("publishing", "unconfirmed")
+    now = core.iso(datetime.now(timezone.utc))
+    if action == "pubfix_sent":
+        saved = _transition_post(post_id, states, status="published",
+                                 published_at=now)
+        if saved:
+            content, _caption = word_actions.apply_signature(
+                ch or None, saved["content"], saved.get("caption") or None)
+            await _finish_published(context.application, saved,
+                                    ch or None, content, None)
+            done = tr(lang, "سجلته منشورًا، وما أعدت نشره.",
+                      "Recorded as published; nothing was resent.")
+    else:
+        saved = _transition_post(
+            post_id, states, status="pending", attempts=0,
+            next_retry_at=None, scheduled_at=now,
+            unconfirmed_notified=False, allow_duplicate=True)
+        if saved:
+            _UNCONFIRMED_ALERTED.discard(post_id)
+            sent = await publish_post(context.application, saved)
+            done = tr(lang, "نشرته الآن." if sent else
+                      "ما انتشر الحين؛ راجع المنشورات المجدولة.",
+                      "Published now." if sent else
+                      "Not published yet; check scheduled posts.")
+    await render(update, context, done,
+                 reply_markup=main_menu_for(uid))
+
 
 async def publish_post(app: Application, post: dict) -> bool:
     pid = post.get("id")
@@ -17689,6 +17830,28 @@ async def _publish_post_inner(app: Application, post: dict) -> bool:
             kind="notify_failure")
         return False
     await send_pace(post["channel_id"])
+    # Save "publishing" first. If that cannot be saved, send nothing.
+    try:
+        claimed = _transition_post(
+            post["id"], ("pending",), status="publishing",
+            publishing_at=core.iso(datetime.now(timezone.utc)))
+    except Exception as exc:
+        global _CLAIM_ALERT_AT
+        if time.monotonic() - _CLAIM_ALERT_AT > 3600 or not _CLAIM_ALERT_AT:
+            _CLAIM_ALERT_AT = time.monotonic()
+            for owner in OWNER_IDS:
+                try:
+                    await app.bot.send_message(
+                        owner, "أوقفت النشر: قاعدة البيانات ما تقبل "
+                               "الحفظ الآن. المنشورات باقية.")
+                except TelegramError:
+                    pass
+        print(f"[publish] not sent, cannot save {post['id']}: "
+              f"{type(exc).__name__}")
+        return False
+    if not claimed:
+        return False
+    post = claimed
     try:
         kind = content["type"]
         if kind == "poll":
@@ -17736,12 +17899,20 @@ async def _publish_post_inner(app: Application, post: dict) -> bool:
                 post["channel_id"], content["file_id"], caption=caption,
                 reply_markup=markup)
     except RetryAfter as exc:
+        post["status"] = "pending"  # Telegram refused: nothing was sent
         post["next_retry_at"] = core.iso(
             datetime.now(timezone.utc)
             + timedelta(seconds=float(exc.retry_after) + 1))
         store.put("posts", post["id"], post)
         return False
     except TelegramError as exc:
+        # Timeouts and network errors: the message may have arrived.
+        # BadRequest is a definite refusal although PTB derives it
+        # from NetworkError.
+        if isinstance(exc, NetworkError) and not isinstance(exc, BadRequest):
+            await mark_unconfirmed(app, post, type(exc).__name__)
+            return False
+        post["status"] = "pending"
         post["attempts"] = int(post.get("attempts", 0)) + 1
         if post["attempts"] >= MAX_ATTEMPTS:
             post["status"] = "failed"
@@ -17769,6 +17940,9 @@ async def _publish_post_inner(app: Application, post: dict) -> bool:
                 datetime.now(timezone.utc) + timedelta(seconds=delay))
         store.put("posts", post["id"], post)
         return False
+    except Exception as exc:
+        await mark_unconfirmed(app, post, type(exc).__name__)
+        return False
     post["status"] = "published"
     post["published_at"] = core.iso(datetime.now(timezone.utc))
     post["message_id"] = msg.message_id
@@ -17793,7 +17967,14 @@ async def _publish_post_inner(app: Application, post: dict) -> bool:
                         hours=max(1, min(24 * 365, int(hours)))))
             except (TypeError, ValueError):
                 pass
-    store.put("posts", post["id"], post)
+    try:
+        store.put("posts", post["id"], post)
+    except Exception as exc:
+        # Sent, but the record still says "publishing": never resent.
+        print(f"[publish] sent but not saved {post['id']}: "
+              f"{type(exc).__name__}")
+        await alert_unconfirmed(app, {**post, "status": "publishing"})
+        return True
     # Series links: append previous/next links by editing captions
     # is not possible for every kind; link via a follow-up reply
     # only when the owner enabled series linking on the post.
@@ -17830,13 +18011,20 @@ async def _publish_post_inner(app: Application, post: dict) -> bool:
             except Exception:
                 if _owner:
                     ai_record_attempt(_owner, "auto_translate")
+    await _finish_published(app, post, ch, content, msg.message_id)
+    return True
+
+
+async def _finish_published(app: Application, post: dict, ch: dict | None,
+                            content: dict, message_id):
+    """Log, notify and queue the next repeat of a published post."""
     _log_id = core.new_id("log_")
     store.put("logs", _log_id, {
         "id": _log_id, "post_id": post.get("id"),
         "channel_id": post["channel_id"],
         "channel_title": post.get("channel_title"),
         "type": content["type"], "status": "published",
-        "content_hash": post["content_hash"], "message_id": msg.message_id,
+        "content_hash": post["content_hash"], "message_id": message_id,
         "published_at": post["published_at"],
         "created_by": post.get("created_by")})
     await notify_creator(
@@ -17881,7 +18069,6 @@ async def _publish_post_inner(app: Application, post: dict) -> bool:
                                post.get("template_id", ""),
                                created_by=creator)
             store.put("posts", follow["id"], follow)
-    return True
 
 
 async def publish_due(app: Application):
@@ -20815,10 +21002,13 @@ async def _on_callback_inner(update: Update,
         await post_detail(update, context, data.split(":", 1)[1])
     elif data.startswith("post_copy:"):
         await copy_post(update, context, data.split(":", 1)[1])
+    elif data.startswith(("pubfix_sent:", "pubfix_retry:")):
+        await resolve_unconfirmed(update, context, data)
     elif data.startswith("post_retry:"):
         post_id = data.split(":", 1)[1]
         p = store.get("posts", post_id)
-        if p and visible(p, update.effective_user.id, "created_by"):
+        if p and p.get("status") not in ("publishing", "unconfirmed") \
+                and visible(p, update.effective_user.id, "created_by"):
             p["status"] = "pending"
             p["attempts"] = 0
             p["next_retry_at"] = None
@@ -22316,6 +22506,7 @@ async def scheduler_loop(app: Application):
             ("resume_pauses", lambda: word_actions.resume_expired_pauses(
                 bot_module(), app)),
             ("approval", lambda: approval_reminder_check(app)),
+            ("recover_publishing", lambda: recover_publishing(app)),
             ("publish_due", lambda: publish_due(app)),
             ("ad_deals", lambda: verify_ad_deals(app.bot)),
             ("welcomes", lambda: jabal_actions.process_pending_welcomes(
