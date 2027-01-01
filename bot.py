@@ -38,6 +38,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 from telegram.request import HTTPXRequest
 
 import ai_assistant
+import word_actions
 import stats_chart
 import core
 from store import make_store
@@ -53,7 +54,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-multi-channel-publish-delete"
+BUILD_ID = "2027-01-01-word-actions-ten"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -310,6 +311,7 @@ DEFAULT_USER_SETTINGS = {
     "notify_low": True,
     "notify_before_publish": False,
     "weekly_report": True,
+    "custom_alerts": [],
     "low_threshold": 3,
     "dedup_days": 30,
     "appearance_layout": "balanced",   # balanced | compact | list
@@ -4629,6 +4631,154 @@ async def show_help(update: Update, context):
                  fresh=update.callback_query is None)
 
 
+FEATURES_TEXT = (
+    "خصائص البوت، مرتبة من الأقوى للأضعف\n"
+    "كل خاصية تحتها مثال تكتبه للبوت مباشرة في الشات.\n\n"
+    "1. اطلب بالكلام مباشرة\n"
+    "اكتب طلبك بلهجتك أو بالإنجليزية، بدون أوامر، والبوت يفهم "
+    "وينفذ بعد معاينة وتأكيد منك.\n"
+    "مثال: «جدول ذي الصورة بكرة 8 بالليل واكتب وصف مناسب»\n\n"
+    "2. نشر واحد لعدة قنوات بأوصاف مختلفة\n"
+    "صورة وحدة تنشر في قناتين أو أكثر أو كل قنواتك، ولكل قناة "
+    "وصفها بلغتها أو المناسب لها، بتأكيد واحد.\n"
+    "مثال: «انشرها في كل قنواتي، وصف عربي ووصف إنجليزي»\n\n"
+    "3. إدارة المنشورات بالكلام\n"
+    "حذف آخر منشور من قناة أو أكثر، تعديل الوصف، التقديم "
+    "والتأخير، وإعادة النشر بهاشتاقات.\n"
+    "مثال: «احذفها من القناتين وارجع انشرها بهاشتاقات»\n\n"
+    "4. جدولة مرنة ودفعات صور\n"
+    "ارفع صورًا كثيرة مرة وحدة والبوت يوزعها يوميًا أو كل كم "
+    "يوم، بتكرار يومي أو أسبوعي أو أيام مختارة.\n"
+    "مثال: «جدول ذي الصور كل يوم الساعة 8 وحدة ورا الثانية»\n\n"
+    "5. كتابة المحتوى لك\n"
+    "وصف من الصورة نفسها، هاشتاقات، إعادة صياغة، ترجمة، "
+    "وخطة محتوى أسبوع كامل.\n"
+    "مثال: «بدي خطة محتوى لأسبوع عن الطبخ، كل يوم 7 المسا»\n\n"
+    "6. إحصائيات جداول ورسوم بيانية\n"
+    "المشتركون ونموهم، المنشورة والمجدولة والفاشلة، التفاعلات "
+    "والتعليقات المرصودة، وأفضل وقت للنشر.\n"
+    "مثال: «هات إحصائيات قناتي»\n\n"
+    "7. بحث وتعديل مرن في المجدولة\n"
+    "اكتب كلمة ويطلع المنشور المطابق بأزرار تعديل وحذف وتقديم "
+    "وتأخير ونشر الآن.\n"
+    "مثال: «احذف منشور المحرك»\n\n"
+    "8. قوالب بالأزرار بدون أكواد\n"
+    "ابنِ قالب وصفك بأزرار: العنوان والقناة والتاريخ والرقم، "
+    "ويترقم كل منشور تلقائيًا.\n"
+    "مثال: من «القوالب» اضغط «أبني قالبي بالأزرار»\n\n"
+    "9. أزرار روابط تحت المنشور\n"
+    "أزرار جاهزة أو يدوية، مع تحذير فقط إذا بدا الرابط مريبًا، "
+    "بدون منع.\n"
+    "مثال: عند الجدولة اختر «أزرار روابط»\n\n"
+    "10. مكتبة وسائط\n"
+    "كل ما ترفعه محفوظ بوصفه، تبحث فيه وتعيد جدولته بضغطة.\n"
+    "مثال: من «مكتبة الوسائط» ابحث بكلمة من الوصف\n\n"
+    "11. إعادة نشر من رابط أو منشور سابق\n"
+    "الصق رابط منشور تلجرام أو انسخ منشورًا لقناة ثانية من "
+    "السجل، بمعاينة وتأكيد.\n"
+    "مثال: «انشر ذا الرابط في قناتي بوصف جديد»\n\n"
+    "12. أفكار مواضيع وردود على التعليقات\n"
+    "أفكار عناوين لمجال قناتك، ورد مقترح على تعليق مزعج "
+    "بأسلوبك، لا يُرسل إلا بموافقتك.\n"
+    "مثال: «علّق عندي: المحتوى صار ممل، شو أرد؟»\n\n"
+    "13. ترجمة قناة ونسخ جدولها\n"
+    "ترجم منشوراتك المجدولة لقناة ثانية بنفس الأوقات، أو "
+    "انسخ الجدول كاملًا.\n"
+    "مثال: «ترجم منشوراتي للإنجليزي وحطها بقناتي الثانية»\n\n"
+    "14. تقرير أسبوعي ورابط دعوة\n"
+    "ملخص كل جمعة: نُشر والمجدول ونمو المشتركين، ورابط دعوة "
+    "شخصي تكسب به طلبات مجانية.\n"
+    "مثال: من «الاشتراك» انسخ رابط دعوتك\n\n"
+    "15. خطط وباقات وأكواد\n"
+    "مجاني وأساسي واحترافي وفرق بالنجوم، وباقات إضافية لقناة "
+    "أو منشورات أو طلبات، وأكواد خصم وإحالة.\n"
+    "مثال: /plans ثم «عندي كود خصم»\n\n"
+    "16. أمان وتأكيد قبل كل تنفيذ\n"
+    "معاينة قبل النشر والحذف، لا وصول لبيانات غيرك، سلة "
+    "محذوفات 7 أيام، وتنبيه قبل المنشور المهم وعند الفشل.\n"
+    "مثال: «ذكّرني قبل منشور بكرة بساعة» عند تعليمه مهمًا")
+FEATURES_TEXT_EN = (
+    "Bot features, ranked strongest first\n"
+    "Under each feature is an example you can type in chat.\n\n"
+    "1. Just describe what you want\n"
+    "Write in your dialect or English, no commands; the bot "
+    "understands and acts after your preview and confirmation.\n"
+    "Example: \"Schedule this photo tomorrow 8 pm, write a caption\"\n\n"
+    "2. One post to many channels, different captions\n"
+    "One photo to two or more channels, or all of them, each "
+    "with its own language or fitting caption, one confirmation.\n"
+    "Example: \"Post it to all my channels, Arabic and English\"\n\n"
+    "3. Manage posts by words\n"
+    "Delete the last post from one or more channels, edit its "
+    "caption, move it earlier or later, repost with hashtags.\n"
+    "Example: \"Delete it from both and repost with hashtags\"\n\n"
+    "4. Flexible scheduling and photo batches\n"
+    "Upload many photos once; the bot spreads them daily or "
+    "every few days, with daily, weekly, or chosen-day repeats.\n"
+    "Example: \"Schedule these daily at 8 pm, one after another\"\n\n"
+    "5. Content written for you\n"
+    "Captions from the image itself, hashtags, rewrites, "
+    "translation, and a full week content plan.\n"
+    "Example: \"A week of cooking posts, daily at 7 pm\"\n\n"
+    "6. Statistics as tables and charts\n"
+    "Subscribers and growth, published, scheduled and failed, "
+    "tracked reactions and comments, best posting time.\n"
+    "Example: \"Show my channel statistics\"\n\n"
+    "7. Search and flexible editing\n"
+    "Type a word and get the matching scheduled post with edit, "
+    "delete, move, and publish-now buttons.\n"
+    "Example: \"Delete the engine post\"\n\n"
+    "8. Templates by buttons, no codes\n"
+    "Build your caption template with buttons: title, channel, "
+    "date, number; posts are numbered automatically.\n"
+    "Example: in Templates tap \"Build my template\"\n\n"
+    "9. Link buttons under posts\n"
+    "Ready-made or manual buttons, with a warning only if a "
+    "link looks suspicious, never a block.\n"
+    "Example: while scheduling choose \"Link buttons\"\n\n"
+    "10. Media library\n"
+    "Everything you upload is kept with its caption; search it "
+    "and reschedule in one tap.\n"
+    "Example: in Media library search a caption word\n\n"
+    "11. Repost from a link or past post\n"
+    "Paste a Telegram post link, or copy a post to another "
+    "channel from the log, with preview and confirmation.\n"
+    "Example: \"Post this link to my channel, new caption\"\n\n"
+    "12. Topic ideas and comment replies\n"
+    "Title ideas for your field, and a suggested reply to a "
+    "hard comment in your style, sent only if you approve.\n"
+    "Example: \"Someone said my content is boring, reply?\"\n\n"
+    "13. Translate a channel, copy its schedule\n"
+    "Translate scheduled posts to another channel at the same "
+    "times, or copy the whole schedule.\n"
+    "Example: \"Translate my posts to English, second channel\"\n\n"
+    "14. Weekly report and invite link\n"
+    "A Friday summary: published, scheduled, subscriber growth, "
+    "plus a personal invite link earning free requests.\n"
+    "Example: copy your invite link from Subscription\n\n"
+    "15. Plans, packs, and codes\n"
+    "Free, Basic, Professional, and Teams in Stars, add-on packs "
+    "for channels, posts, or requests, discount and referral codes.\n"
+    "Example: /plans then \"I have a discount code\"\n\n"
+    "16. Safety and confirmation first\n"
+    "Preview before publishing or deleting, no access to other "
+    "users' data, 7-day trash, alerts before important posts "
+    "and on failure.\n"
+    "Example: mark a post important to be alerted an hour before")
+
+
+async def show_features(update: Update, context):
+    clear_if_command(update, context)
+    uid = update.effective_user.id
+    settings = get_user_settings(uid)
+    lang = settings["language"]
+    await render(update, context,
+                 FEATURES_TEXT_EN if lang == "en" else FEATURES_TEXT,
+                 reply_markup=back_markup(
+                     "home", tr(lang, "الرجوع", "Back")),
+                 fresh=update.callback_query is None)
+
+
 HELP_GUIDE_TEXT = (
     "شرح الاستخدام\n"
     "1. افتح البوت واضغط /start.\n"
@@ -6700,6 +6850,104 @@ def ai_own_channels(user_id: int) -> list[dict]:
             if c.get("added_by") == user_id and not c.get("paused")]
 
 
+def bot_module():
+    """This module, for word_actions helpers that need bot state."""
+    import sys
+    return sys.modules[__name__]
+
+
+async def ai_link_summary_received(update, context, request_text):
+    """«انشر ذا الرابط بملخص»: read the page, summarize it for the
+    channel, preview, publish only after confirm. Unreadable page:
+    say so plainly and ask for the text; nothing charged."""
+    uid = update.effective_user.id
+    lang = ai_reply_language(uid, context)
+    if not await ai_gate(update, context, "link_summary"):
+        return
+    if not ai_assistant.api_key():
+        await show_ai(update, context)
+        return
+    limit = ai_assistant.daily_limit(user_plan(uid),
+                                     unlimited=is_unlimited(uid))
+    if limit is not None and ai_usage_today(uid) >= limit:
+        await show_ai(update, context, notice=tr(
+            lang,
+            f"وصلت حد طلبات المساعد اليوم ({limit}). يرجع بكرة.",
+            f"You reached today's assistant limit ({limit})."))
+        return
+    remaining = ai_credits_remaining(uid)
+    if remaining is not None and remaining < 1:
+        await show_ai(update, context, notice=tr(
+            lang, "خلص رصيد طلباتك الذكية هذا الشهر.",
+            "Your smart-request balance this month is used up."))
+        return
+    url = word_actions.find_link(request_text)
+    try:
+        page = await asyncio.to_thread(
+            word_actions.fetch_link_text, url)
+    except ValueError:
+        await show_ai(update, context, notice=tr(
+            lang,
+            "ما قدرت أقرأ الرابط (يمكن الصفحة محمية أو تحتاج "
+            "تسجيل دخول). ابعث لي النص نفسه وألخصه لك وأنشره.",
+            "I could not read that link (protected or login-only?). "
+            "Send me the text itself and I will summarize and "
+            "publish it."))
+        return
+    channels = ai_own_channels(uid)
+    try:
+        result = await asyncio.to_thread(
+            word_actions.call_gemini_link_summary, page,
+            request_text,
+            [c.get("title") or "" for c in channels])
+    except Exception:
+        await show_ai(update, context, notice=tr(
+            lang,
+            "قرأت الرابط بس المساعد ما رد للتلخيص. ما خصمت "
+            "شيئًا، جرّب مرة ثانية.",
+            "I read the link but the assistant did not respond. "
+            "Nothing was charged; try again."))
+        return
+    plan = {"action": "publish_channels", "text": result["text"],
+            "channel_names": ([result["channel_name"]]
+                              if result.get("channel_name")
+                              else []),
+            "all_channels": bool(result.get("all_channels")),
+            "new_time": "", "immediate": True, "times": {}}
+    if not word_actions.resolve_targets(bot_module(), uid, plan):
+        await show_ai(update, context, notice=tr(
+            lang,
+            "لخصت الرابط، بس ما تعرفت على القناة المقصودة من "
+            "قنواتك. أعد الطلب وسمِّ القناة بالضبط.",
+            "Summarized, but I could not match the channel. "
+            "Repeat the request naming your channel exactly."))
+        return
+    ai_record_request(uid, credits=1, feature="link_summary")
+    context.user_data["ai_plan"] = plan
+    summary = word_actions.summarize(plan, lang, user_timezone(uid))
+    body = tr(lang,
+              "فهمت طلبك كذا:\n\n" + summary +
+              "\n\nما نفذت شيئًا بعد. اضغط تأكيد للتنفيذ، أو "
+              "إلغاء للتراجع.",
+              "Here is what I understood:\n\n" + summary +
+              "\n\nNothing has run yet. Tap confirm to execute, "
+              "or cancel to back out.")
+    await render(update, context,
+                 styled_text(tr(lang, "تأكيد طلب المساعد",
+                                "Confirm assistant request"),
+                             body[:3500], get_user_settings(uid)),
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(
+                         tr(lang, "تأكيد", "Confirm"),
+                         callback_data="ai_confirm"),
+                      InlineKeyboardButton(
+                          tr(lang, "إلغاء", "Cancel"),
+                          callback_data="ai_cancel")],
+                     [InlineKeyboardButton("الرجوع",
+                                           callback_data="ai")],
+                 ]))
+
+
 def ai_own_published(user_id: int, limit: int = 10) -> list[dict]:
     posts = [p for p in _tap_list("posts")
              if p.get("created_by") == user_id
@@ -7161,6 +7409,18 @@ async def ai_request_received(update, context, text: str):
     if not request_text:
         await ai_ask(update, context)
         return
+    if word_actions.is_balance_request(request_text):
+        await render(update, context,
+                     word_actions.balance_text(bot_module(), uid,
+                                               lang),
+                     reply_markup=back_markup(
+                         "ai", tr(lang, "الرجوع", "Back")))
+        return
+    if word_actions.wants_link_summary(request_text) \
+            and not ai_assistant.parse_telegram_link(request_text):
+        await ai_link_summary_received(update, context,
+                                       request_text)
+        return
     if ai_assistant.parse_telegram_link(request_text):
         link = next(w for w in request_text.split()
                     if "t.me/" in w)
@@ -7179,11 +7439,66 @@ async def ai_request_received(update, context, text: str):
         and (ai_assistant.wants_all_channels(request_text)
              or "قناتين" in _low or "آخر منشور" in _low
              or "اخر منشور" in _low or "last post" in _low))
-    word_request = None if _channel_delete else \
+    # Whole-week shifts and conditional bulk deletes are growth
+    # actions for Gemini, not single-post word search.
+    _growth_words = any(w in _low for w in (
+        "منشورات الأسبوع", "منشورات الاسبوع", "كل المجدول",
+        "فيه كلمة", "فيها كلمة", "whole week"))
+    # Word actions (edit/pin/poll/reminder/repeat/pause/signature/
+    # publish-to-all) go to Gemini, not scheduled-post search.
+    _word_action_words = any(w in _low for w in (
+        "عدّل وصف آخر", "عدل وصف اخر", "ثبّت آخر", "ثبت اخر",
+        "فك تثبيت", "استطلاع", "ذكّرني", "ذكرني", "كرر منشور",
+        "أوقف النشر", "اوقف النشر", "استأنف النشر", "استأنف",
+        "توقيع قنات", "كل قنواتي", "pin the last", "unpin",
+        "create a poll", "remind me", "repeat the post",
+        "pause publishing", "resume publishing",
+        "channel signature", "all my channels"))
+    word_request = None if (_channel_delete or _growth_words
+                            or _word_action_words) else \
         parse_pending_word_request(request_text)
     if word_request:
         await handle_pending_word_request(
             update, context, word_request[0], word_request[1])
+        return
+    _review_words = ("راجع منشوراتي", "راجع المجدول",
+                     "review my scheduled", "check my scheduled")
+    if any(w in _low for w in _review_words):
+        plan = ai_assistant.validate_bulk_action(
+            {"action": "review_all"}, ai_own_pending(uid),
+            ai_own_published(uid), user_timezone(uid))
+        if not plan["issues"]:
+            await show_ai(update, context, notice=tr(
+                lang, "راجعت منشوراتك المجدولة وما لقيت أخطاء.",
+                "Reviewed your scheduled posts; no errors."))
+            return
+        context.user_data["ai_plan"] = plan
+        await render(update, context,
+                     ai_assistant.summarize_bulk(
+                         plan, lang, user_timezone(uid))[:3500],
+                     reply_markup=InlineKeyboardMarkup([
+                         [InlineKeyboardButton(
+                             tr(lang, "تأكيد الإصلاح", "Confirm fixes"),
+                             callback_data="ai_confirm"),
+                          InlineKeyboardButton(
+                              tr(lang, "إلغاء", "Cancel"),
+                              callback_data="ai_cancel")],
+                         [InlineKeyboardButton(
+                             "الرجوع", callback_data="ai")]]))
+        return
+    if "ستوري" in _low or "story" in _low:
+        # Bots cannot post stories (no Bot API method): say the
+        # limit plainly and offer the pin alternative, no credit.
+        await render(update, context,
+                     ai_assistant.summarize_growth(
+                         {"action": "story_post"}, lang),
+                     reply_markup=back_markup(
+                         "ai", tr(lang, "الرجوع", "Back")))
+        return
+    if any(w in _low for w in ("قارن قن", "مقارنة قن",
+                                "أيهم أنشط", "ايهم انشط",
+                                "compare my channels")):
+        await show_channel_comparison(update, context)
         return
     if ai_assistant.is_forbidden_request(request_text):
         await show_ai(update, context, notice=tr(
@@ -7233,6 +7548,24 @@ async def ai_request_received(update, context, text: str):
             plan = ai_assistant.validate_extra_action(action, posts)
         if plan is None:
             plan = ai_assistant.validate_more_action(action)
+        if plan is None:
+            plan = ai_assistant.validate_bulk_action(
+                action, posts, published, user_timezone(uid))
+        if plan is None:
+            plan = ai_assistant.validate_growth_action(
+                action, posts, published, user_timezone(uid))
+        if plan and plan["action"] in ("recurring_post",
+                                       "translate_last",
+                                       "daily_rephrase",
+                                       "seasonal_pack", "month_plan",
+                                       "welcome_post",
+                                       "style_caption") \
+                and plan.get("channel_name"):
+            matches = _ai_match_channel(uid, plan["channel_name"])
+            if len(matches) != 1:
+                raise ValueError("bad_channel")
+            plan["channel_id"] = matches[0]["id"]
+            plan["channel_title"] = matches[0].get("title")
         if plan and plan["action"] == "copy_schedule":
             source = _ai_match_channel(uid, plan["source_name"])
             target = _ai_match_channel(uid, plan["target_name"])
@@ -7250,6 +7583,22 @@ async def ai_request_received(update, context, text: str):
             plan["targets"] = resolve_delete_targets(uid, plan)
             if plan["targets"] is None:
                 raise ValueError("bad_channel")
+        if plan and plan["action"] in word_actions.ACTIONS:
+            if plan["action"] == "repeat_post":
+                source = next(
+                    (x for x in published
+                     if x["id"] == plan["source_id"]), None)
+                if source is None:
+                    raise ValueError("bad_position")
+                plan["channel_title"] = source.get("channel_title")
+                plan["preview_text"] = (
+                    source.get("caption")
+                    or (source.get("content") or {}).get("text")
+                    or "")
+            elif plan["action"] != "reminder":
+                if not word_actions.resolve_targets(
+                        bot_module(), uid, plan):
+                    raise ValueError("bad_channel")
         if plan is None:
             plan = ai_assistant.validate_action(
                 action, posts, user_timezone(uid))
@@ -7311,7 +7660,9 @@ async def ai_request_received(update, context, text: str):
             unlimited=is_unlimited(uid)):
         await ai_gate(update, context, plan["action"])
         return
-    cost = ai_assistant.extra_plan_cost(plan)
+    cost = (ai_assistant.growth_plan_cost(plan)
+            if plan["action"] in ai_assistant.GROWTH_ACTIONS
+            else ai_assistant.bulk_plan_cost(plan))
     if remaining is not None and cost > remaining:
         await show_ai(update, context, notice=tr(
             lang,
@@ -7420,7 +7771,9 @@ async def ai_request_received(update, context, text: str):
             f"{plan['source_title']} إلى {plan['target_title']} "
             "بنفس الأوقات"
             + (f"، مع إضافة: {plan['caption_suffix']}"
-               if plan.get("caption_suffix") else "") + ".",
+               if plan.get("caption_suffix") else "")
+            + (f"، مزاحة {plan['offset_days']} يوم"
+               if plan.get("offset_days") else "") + ".",
             f"Copy {plan['count']} scheduled post(s) from "
             f"{plan['source_title']} to {plan['target_title']} "
             "at the same times.")
@@ -7433,6 +7786,12 @@ async def ai_request_received(update, context, text: str):
                  ""]
         lines += [f"- {it['text'][:140]}" for it in plan["items"]]
         summary = "\n".join(lines)
+    elif plan["action"] in ai_assistant.GROWTH_ACTIONS:
+        summary = ai_assistant.summarize_growth(
+            plan, lang, user_timezone(uid))
+    elif plan["action"] in ai_assistant.BULK_ACTIONS:
+        summary = ai_assistant.summarize_bulk(
+            plan, lang, user_timezone(uid))
     elif plan["action"] in ai_assistant.CONTENT_ACTIONS:
         summary = ai_assistant.summarize_content(
             plan, lang, user_timezone(uid))
@@ -7665,6 +8024,308 @@ async def ai_republish_preview(update, context, plan):
                      reply_markup=markup)
 
 
+_ALERT_SETTING = {"published": "notify_success",
+                  "failed": "notify_failure",
+                  "low": "notify_low",
+                  "before_publish": "notify_before_publish"}
+
+
+async def ai_bulk_execute(update, context, plan):
+    """Execute confirmed bulk plans; returns a notice or None
+    when it already rendered its own screen."""
+    uid = update.effective_user.id
+    lang = ai_reply_language(uid, context)
+    own = {p["id"]: p for p in ai_own_pending(uid)}
+    kind = plan["action"]
+    if kind == "set_alert":
+        update_user_setting(uid, _ALERT_SETTING[plan["event"]],
+                            bool(plan["enabled"]))
+        alerts = [a for a in get_user_settings(uid).get(
+            "custom_alerts") or []
+            if a.get("event") != plan["event"]]
+        alerts.append({"event": plan["event"],
+                       "enabled": bool(plan["enabled"]),
+                       "phrase": plan.get("phrase", "")})
+        update_user_setting(uid, "custom_alerts", alerts)
+        return ai_assistant.summarize_bulk(plan, lang) + tr(
+            lang, " تم.", " Done.")
+    if kind == "translate_last":
+        channel = next((c for c in ai_own_channels(uid)
+                        if c["id"] == plan.get("channel_id")), None)
+        if channel is None:
+            await show_ai(update, context, notice=tr(
+                lang, "ما تعرفت على القناة الثانية من قنواتك.",
+                "Could not match that channel of yours."))
+            return None
+        if await limit_hit(update, context, "posts", adding=1):
+            return None
+        post = make_post(channel,
+                         {"type": "text", "text": plan["text"]},
+                         datetime.now(timezone.utc), "",
+                         created_by=uid)
+        store.put("posts", post["id"], post)
+        await publish_due(context.application)
+        fresh = store.get("posts", post["id"]) or {}
+        return tr(lang,
+                  f"ترجمت آخر منشور ونشرته في "
+                  f"{channel.get('title')}."
+                  if fresh.get("status") == "published" else
+                  "ترجمت آخر منشور، والنشر ما اكتمل الحين "
+                  f"({fresh.get('status')}). شيّك سجل النشر.",
+                  f"Translated and published in "
+                  f"{channel.get('title')}."
+                  if fresh.get("status") == "published" else
+                  "Translated; publishing did not complete yet.")
+    targets = [own[pid] for pid in plan.get("post_ids", [])
+               if pid in own]
+    if kind in ("bulk_reschedule_day", "hashtags_all") and \
+            len(targets) != len(plan.get("post_ids", [])):
+        await show_ai(update, context, notice=tr(
+            lang, "تغيرت منشوراتك، فما نفذت شيئًا.",
+            "Your posts changed; nothing was changed."))
+        return None
+    if kind == "bulk_reschedule_day":
+        for post, when in zip(targets, plan["new_times"]):
+            post["scheduled_at"] = when
+            post["next_retry_at"] = None
+        await store.aput_many("posts", targets)
+        return ai_assistant.summarize_bulk(
+            plan, lang, user_timezone(uid)) + tr(
+            lang, " تم.", " Done.")
+    if kind == "hashtags_all":
+        changed = []
+        for item in plan["items"]:
+            post = own[item["post_id"]]
+            content = post.get("content") or {}
+            if content.get("type") == "text":
+                text = content.get("text") or ""
+                if item["hashtags"] not in text:
+                    post["content"] = {
+                        **content,
+                        "text": (text + "\n\n"
+                                 + item["hashtags"])[:3500]}
+            else:
+                caption = post.get("caption") or ""
+                if item["hashtags"] not in caption:
+                    post["caption"] = (caption + "\n\n"
+                                       + item["hashtags"]
+                                       ).strip()[:1024]
+            c = post.get("content") or {}
+            post["content_hash"] = core.content_hash(
+                c.get("type", ""), c.get("file_unique_id", ""),
+                c.get("text", ""), post.get("caption", ""))
+            changed.append(post)
+        await store.aput_many("posts", changed)
+        return tr(lang,
+                  f"أضفت هاشتاقات إلى {len(changed)} منشور مجدول.",
+                  f"Added hashtags to {len(changed)} post(s).")
+    if kind == "review_all":
+        applied = 0
+        touched, to_trash = {}, []
+        zone = core.tz(user_timezone(uid))
+        for issue in plan.get("issues") or []:
+            post = own.get(issue["post_id"])
+            if post is None:
+                continue
+            ikind = issue["kind"]
+            if ikind == "duplicate":
+                to_trash.append(post); applied += 1
+                continue
+            content = dict(post.get("content") or {})
+            if ikind in ("broken_link", "suspicious_link"):
+                url = issue.get("url", "")
+                if content.get("text"):
+                    content["text"] = content["text"].replace(
+                        url, "").strip()
+                    post["content"] = content
+                if post.get("caption"):
+                    post["caption"] = post["caption"].replace(
+                        url, "").strip()
+            elif ikind == "suspicious_button":
+                post["buttons"] = [
+                    row for row in (post.get("buttons") or [])
+                    if not any(b.get("url") == issue.get("url")
+                               for b in row)]
+            elif ikind == "past_time":
+                when = core.parse_iso(post["scheduled_at"])
+                post["scheduled_at"] = core.iso(
+                    when + timedelta(days=1))
+                post["next_retry_at"] = None
+            elif ikind == "time_conflict":
+                when = core.parse_iso(post["scheduled_at"])
+                post["scheduled_at"] = core.iso(
+                    when + timedelta(minutes=30))
+                post["next_retry_at"] = None
+            elif ikind == "missing_caption":
+                post["caption"] = post.get("channel_title") or ""
+            else:
+                continue
+            c = post.get("content") or {}
+            post["content_hash"] = core.content_hash(
+                c.get("type", ""), c.get("file_unique_id", ""),
+                c.get("text", ""), post.get("caption", ""))
+            touched[post["id"]] = post
+            applied += 1
+        if touched:
+            await store.aput_many("posts", list(touched.values()))
+        if to_trash:
+            trash_posts(to_trash, uid)
+        return tr(lang,
+                  f"طبقت {applied} إصلاح على منشوراتك المجدولة.",
+                  f"Applied {applied} fix(es).")
+    return tr(lang, "ما نفذت شيئًا.", "Nothing was changed.")
+
+
+def compare_channels_rows(uid: int) -> list[dict]:
+    """Own channels ranked by activity, real stored data only."""
+    rows = []
+    now = datetime.now(timezone.utc)
+    for channel in own_channels_all(uid):
+        mine = [x for x in _tap_list("posts")
+                if x.get("created_by") == uid
+                and (x.get("channel_doc") == channel["id"]
+                     or x.get("channel_id")
+                     == channel.get("chat_id"))]
+        published = [x for x in mine
+                     if x.get("status") == "published"]
+        def since(days):
+            return sum(
+                1 for x in published
+                if (core.parse_iso(x.get("published_at")
+                                   or x.get("scheduled_at"))
+                    or now) >= now - timedelta(days=days))
+        history = [h.get("subscribers") for h in
+                   (channel.get("stats_history") or [])
+                   if isinstance(h.get("subscribers"), int)]
+        reactions = sum(
+            int(r.get("total") or 0)
+            for r in store.list("reactions")
+            if r.get("chat_id") == channel.get("chat_id"))
+        rows.append({
+            "title": channel.get("title") or "قناة",
+            "subscribers": history[-1] if history else None,
+            "published_7": since(7), "published_30": since(30),
+            "published_total": len(published),
+            "pending": sum(1 for x in mine
+                           if x.get("status") == "pending"),
+            "failed": sum(1 for x in mine
+                          if x.get("status") == "failed"),
+            "reactions": reactions,
+        })
+    rows.sort(key=lambda r: (r["published_30"], r["pending"],
+                             r["reactions"]), reverse=True)
+    return rows
+
+
+async def show_channel_comparison(update, context):
+    uid = update.effective_user.id
+    lang = ai_reply_language(uid, context)
+    rows = compare_channels_rows(uid)
+    if not rows:
+        await render(update, context, tr(
+            lang, "ما عندك قنوات بعد للمقارنة.",
+            "You have no channels to compare yet."),
+            reply_markup=back_markup("ai"))
+        return
+    lines = [tr(lang, "مقارنة قنواتك حسب النشاط", 
+                "Your channels compared by activity"), ""]
+    for i, r in enumerate(rows, start=1):
+        subs = (str(r["subscribers"])
+                if r["subscribers"] is not None else tr(
+                    lang, "غير مقاس بعد", "not measured yet"))
+        if lang == "en":
+            lines += [f"{i}. {r['title']}",
+                      f"Subscribers | {subs}",
+                      f"Published 7d | {r['published_7']}",
+                      f"Published 30d | {r['published_30']}",
+                      f"Scheduled | {r['pending']}",
+                      f"Failed | {r['failed']}",
+                      f"Reactions tracked | {r['reactions']}", ""]
+        else:
+            lines += [f"{i}. {r['title']}",
+                      f"المشتركون | {subs}",
+                      f"نُشر آخر 7 أيام | {r['published_7']}",
+                      f"نُشر آخر 30 يوم | {r['published_30']}",
+                      f"المجدول | {r['pending']}",
+                      f"الفاشل | {r['failed']}",
+                      f"التفاعلات المرصودة | {r['reactions']}", ""]
+    lines.append(tr(
+        lang,
+        f"الأنشط: {rows[0]['title']} (حسب منشورات آخر 30 يوم، "
+        "ثم المجدول والتفاعلات). المشاهدات ما يعطيها تلجرام "
+        "للبوت، فما هي في المقارنة.",
+        f"Most active: {rows[0]['title']} (by last-30-day posts, "
+        "then scheduled and reactions). Telegram gives bots no "
+        "views, so views are not compared."))
+    await render(update, context, "\n".join(lines)[:3500],
+                 reply_markup=back_markup(
+                     "ai", tr(lang, "الرجوع", "Back")))
+
+
+async def ai_growth_execute(update, context, plan):
+    """Execute a confirmed growth plan, re-verifying ownership."""
+    uid = update.effective_user.id
+    lang = ai_reply_language(uid, context)
+    kind = plan["action"]
+    if kind in ("daily_rephrase", "seasonal_pack", "month_plan",
+                "welcome_post", "style_caption"):
+        if plan.get("channel_id"):
+            await ai_schedule_content(update, context,
+                                      plan["channel_id"],
+                                      plan=plan)
+        else:
+            await ai_pick_channel(update, context, plan)
+        return
+    if kind == "compare_channels":
+        await show_channel_comparison(update, context)
+        return
+    if kind == "story_post":
+        await render(update, context,
+                     ai_assistant.summarize_growth(plan, lang),
+                     reply_markup=back_markup(
+                         "ai", tr(lang, "الرجوع", "Back")))
+        return
+    if kind == "low_content_alert":
+        update_user_setting(uid, "notify_low",
+                            bool(plan["enabled"]))
+        if plan["enabled"]:
+            update_user_setting(uid, "low_threshold",
+                                int(plan["threshold"]))
+        await show_ai(update, context, notice=(
+            ai_assistant.summarize_growth(plan, lang)
+            + tr(lang, " تم.", " Done.")))
+        return
+    own = {x["id"]: x for x in ai_own_pending(uid)}
+    targets = [own[pid] for pid in plan.get("post_ids", [])
+               if pid in own]
+    if len(targets) != len(plan.get("post_ids", [])):
+        await show_ai(update, context, notice=tr(
+            lang, "تغيرت منشوراتك، فما نفذت شيئًا.",
+            "Your posts changed; nothing was changed."))
+        return
+    if kind == "delete_matching":
+        trash_posts(targets, uid)
+        await show_pending(update, context, notice=tr(
+            lang,
+            f"حذفت {len(targets)} منشور فيه كلمة "
+            f"«{plan['keyword']}» (في سلة المحذوفات 7 أيام).",
+            f"Deleted {len(targets)} post(s) containing "
+            f"«{plan['keyword']}» (7-day trash)."))
+        return
+    if kind == "shift_week":
+        for post, when in zip(targets, plan["new_times"]):
+            post["scheduled_at"] = when
+            post["next_retry_at"] = None
+        await store.aput_many("posts", targets)
+        await show_pending(update, context, notice=(
+            ai_assistant.summarize_growth(
+                plan, lang, user_timezone(uid))
+            + tr(lang, " تم.", " Done.")))
+        return
+    await show_ai(update, context, notice=tr(
+        lang, "ما نفذت شيئًا.", "Nothing was changed."))
+
+
 async def ai_execute(update, context):
     """Run the confirmed plan, re-verifying ownership and state."""
     uid = update.effective_user.id
@@ -7678,6 +8339,20 @@ async def ai_execute(update, context):
         return
     if plan["action"] == "delete_last_channels":
         await ai_delete_channels_execute(update, context, plan)
+        return
+    if plan["action"] in word_actions.ACTIONS:
+        await word_actions.execute(bot_module(), update, context,
+                                   plan)
+        return
+    if plan["action"] in ai_assistant.GROWTH_ACTIONS:
+        await ai_growth_execute(update, context, plan)
+        return
+    if plan["action"] in ("bulk_reschedule_day", "hashtags_all",
+                          "set_alert", "review_all",
+                          "translate_last"):
+        notice = await ai_bulk_execute(update, context, plan)
+        if notice is not None:
+            await show_pending(update, context, notice=notice)
         return
     if plan["action"] == "republish_last":
         source = next((x for x in ai_own_published(uid, limit=50)
@@ -7754,7 +8429,8 @@ async def ai_execute(update, context):
                            + plan["caption_suffix"]).strip()[:1024]
             new_posts.append(make_post(
                 target, dict(source.get("content") or {}),
-                core.parse_iso(source["scheduled_at"]), caption,
+                core.parse_iso(source["scheduled_at"]) + timedelta(
+                    days=plan.get("offset_days", 0)), caption,
                 created_by=uid))
         aput = getattr(store, "aput_many", None)
         if aput is not None:
@@ -7827,8 +8503,14 @@ async def ai_execute(update, context):
             lang, "أعدت صياغة المنشور.", "Post rewritten."))
         return
     if plan["action"] in ("create_post", "create_posts",
-                          "recycle_post"):
-        await ai_pick_channel(update, context, plan)
+                          "recycle_post", "create_series",
+                          "shorten_post", "recurring_post"):
+        if plan.get("channel_id"):
+            await ai_schedule_content(update, context,
+                                      plan["channel_id"],
+                                      plan=plan)
+        else:
+            await ai_pick_channel(update, context, plan)
         return
     own = {p["id"]: p for p in ai_own_pending(uid)}
     targets = [own[pid] for pid in plan.get("post_ids", [])
@@ -7919,16 +8601,19 @@ def _ai_when(day_offset: int, time_of_day: str, tz_name: str):
     return when
 
 
-async def ai_schedule_content(update, context, channel_id: str):
+async def ai_schedule_content(update, context, channel_id: str,
+                              plan=None):
     uid = update.effective_user.id
     lang = ai_reply_language(uid, context)
-    plan = context.user_data.pop("ai_plan", None)
+    plan = plan or context.user_data.pop("ai_plan", None)
     channel = next((c for c in ai_own_channels(uid)
                     if c["id"] == channel_id), None)
     if not plan or channel is None:
         await show_ai(update, context)
         return
-    if plan["action"] == "create_post" and not plan.get("new_time"):
+    if plan["action"] in ("create_post", "shorten_post",
+                          "welcome_post", "style_caption") \
+            and not plan.get("new_time"):
         context.user_data.update({
             "channel": channel,
             "content": {"type": "text", "text": plan["text"]},
@@ -7936,10 +8621,15 @@ async def ai_schedule_content(update, context, channel_id: str):
         context.user_data.pop("template_body", None)
         await show_when(update, context, back_target="ai")
         return
-    if plan["action"] == "create_post":
+    if plan["action"] in ("create_post", "shorten_post",
+                          "recurring_post", "welcome_post",
+                          "style_caption"):
         items = [{"text": plan["text"], "when": core.parse_iso(
-            plan["new_time"])}]
-    elif plan["action"] == "create_posts":
+            plan["new_time"]),
+            "recurrence": plan.get("recurrence")}]
+    elif plan["action"] in ("create_posts", "create_series",
+                            "daily_rephrase", "seasonal_pack",
+                            "month_plan"):
         items = [{"text": it["text"],
                   "when": _ai_when(it["day_offset"], it["time"],
                                    user_timezone(uid))}
@@ -7954,7 +8644,9 @@ async def ai_schedule_content(update, context, channel_id: str):
     if await limit_hit(update, context, "posts", adding=len(items)):
         return
     posts = [make_post(channel, {"type": "text", "text": it["text"]},
-                       it["when"], "", created_by=uid)
+                       it["when"], "",
+                       recurrence=it.get("recurrence"),
+                       created_by=uid)
              for it in items]
     aput = getattr(store, "aput_many", None)
     if aput is not None:
@@ -8085,7 +8777,8 @@ async def ai_photo_received(update, context, content: dict,
         "caption": result.get("caption") or ""}]
     plan = {"content": content, "caption": result["caption"],
             "new_time": result["new_time"],
-            "immediate": result["immediate"]}
+            "immediate": result["immediate"],
+            "recurrence": result.get("recurrence")}
     targets, unresolved, seen_ids = [], [], set()
     for item in raw_targets:
         matches = _ai_match_channel(
@@ -8098,7 +8791,9 @@ async def ai_photo_received(update, context, content: dict,
         seen_ids.add(matches[0]["id"])
         targets.append({"channel_id": matches[0]["id"],
                         "caption": (item.get("caption") or "")
-                        .strip()[:1024]})
+                        .strip()[:1024],
+                        "delay_hours": float(
+                            item.get("delay_hours") or 0)})
     if unresolved and len(raw_targets) == 1:
         # Single unnamed/unknown channel: picker buttons, as before.
         context.user_data["ai_photo_plan"] = plan
@@ -8155,7 +8850,8 @@ def _ai_photo_targets(uid: int, plan: dict):
         channel = own.get(item.get("channel_id"))
         if channel is None:
             return None
-        resolved.append((channel, item.get("caption") or ""))
+        resolved.append((channel, item.get("caption") or "",
+                         float(item.get("delay_hours") or 0)))
     return resolved or None
 
 
@@ -8171,7 +8867,7 @@ async def ai_photo_preview(update, context):
         if plan.get("immediate") else core.format_dt(
             plan.get("new_time"), user_timezone(uid))
     if len(targets) == 1:
-        channel, caption_text = targets[0]
+        channel, caption_text = targets[0][:2]
         body = (tr(lang, "معاينة قبل النشر\n\nالوصف:\n",
                    "Preview before publishing\n\nCaption:\n")
                 + f"{caption_text}\n\n"
@@ -8187,9 +8883,13 @@ async def ai_photo_preview(update, context):
                     f"معاينة قبل النشر في {len(targets)} قنوات",
                     f"Preview before publishing to "
                     f"{len(targets)} channels"), ""]
-        for channel, caption_text in targets:
+        for channel, caption_text, delay in targets:
             lines.append(f"{channel.get('title')}:")
             lines.append(caption_text)
+            if delay:
+                lines.append(tr(lang,
+                                f"(بعد {delay:g} ساعة من الأولى)",
+                                f"({delay:g}h after the first)"))
             lines.append("")
         lines.append(tr(lang, "الوقت: ", "Time: ") + when_text)
         lines.append(tr(lang,
@@ -8198,6 +8898,10 @@ async def ai_photo_preview(update, context):
                         "\nNothing published yet. One confirm "
                         "publishes to all."))
         body = "\n".join(lines)
+    if plan.get("recurrence"):
+        body += tr(lang, "\n\nوتتكرر أسبوعيًا في نفس اليوم "
+                         "والساعة.",
+                   "\n\nRepeats weekly on the same day/time.")
     rows = [[InlineKeyboardButton(
         tr(lang, "تأكيد النشر", "Confirm"),
         callback_data="ai_photo_confirm")]]
@@ -8206,7 +8910,7 @@ async def ai_photo_preview(update, context):
             tr(lang, "تعديل الوصف", "Edit caption"),
             callback_data="ai_photo_edit"))
     else:
-        for i, (channel, _c) in enumerate(targets):
+        for i, (channel, _c, _d) in enumerate(targets):
             rows.append([InlineKeyboardButton(
                 (tr(lang, "تعديل وصف ", "Edit caption for ")
                  + (core.strip_emojis(channel.get("title") or "")
@@ -8256,9 +8960,12 @@ async def ai_photo_confirm(update, context):
     when = datetime.now(timezone.utc) if plan.get("immediate") \
         else core.parse_iso(plan["new_time"])
     posts = []
-    for channel, caption_text in targets:
-        post = make_post(channel, plan["content"], when,
-                         caption_text, created_by=uid)
+    for channel, caption_text, delay in targets:
+        post = make_post(channel, plan["content"],
+                         when + timedelta(hours=delay),
+                         caption_text,
+                         recurrence=plan.get("recurrence"),
+                         created_by=uid)
         store.put("posts", post["id"], post)
         posts.append((channel, post))
     if plan.get("immediate"):
@@ -9766,12 +10473,14 @@ async def publish_post(app: Application, post: dict) -> bool:
     ch = store.get("channels", post.get("channel_doc", ""))
     if ch and ch.get("paused"):
         return False  # stays pending until resumed
-    content, caption = post["content"], post.get("caption") or None
+    content, caption = word_actions.apply_signature(
+        ch, post["content"], post.get("caption") or None)
     markup = buttons_markup(post)
     creator_settings = get_user_settings(post.get("created_by") or 0)
     dedup_days = creator_settings.get("dedup_days", 30)
     # dedup gate: never re-post identical content to same channel in window
-    if dedup_days and core.is_duplicate(
+    if dedup_days and not post.get("allow_duplicate") \
+            and core.is_duplicate(
             store.list("logs"), post["channel_id"],
             post["content_hash"], float(dedup_days) * 24):
         post["status"] = "skipped_duplicate"
@@ -9786,7 +10495,11 @@ async def publish_post(app: Application, post: dict) -> bool:
         return False
     try:
         kind = content["type"]
-        if kind == "text":
+        if kind == "poll":
+            msg = await app.bot.send_poll(
+                post["channel_id"], content.get("question") or "",
+                list(content.get("options") or []))
+        elif kind == "text":
             msg = await app.bot.send_message(
                 post["channel_id"], content.get("text") or caption or "",
                 reply_markup=markup)
@@ -12181,6 +12894,7 @@ async def cmd_log(update: Update, context):
 BOT_COMMANDS = {
     "ar": [
         ("start", "القائمة الرئيسية"),
+        ("features", "خصائص البوت مرتبة من الأقوى"),
         ("help", "المساعدة وشرح الاستخدام"),
         ("terms", "الشروط والأحكام"),
         ("privacy", "سياسة الخصوصية"),
@@ -12193,6 +12907,7 @@ BOT_COMMANDS = {
     ],
     "en": [
         ("start", "Main menu"),
+        ("features", "Bot features, strongest first"),
         ("help", "Help and how to use"),
         ("terms", "Terms and Conditions"),
         ("privacy", "Privacy Policy"),
@@ -12286,7 +13001,10 @@ async def scheduler_loop(app: Application):
     while True:
         _LAST_SCHEDULER_TICK = time.monotonic()
         try:
+            await word_actions.resume_expired_pauses(
+                bot_module(), app)
             await publish_due(app)
+            await word_actions.reminders_check(bot_module(), app)
             await pre_publish_alerts(app)
             tick += 1
             if tick % 120 == 0:  # hourly checks
@@ -12425,6 +13143,8 @@ def register_handlers(app):
     """All handlers; every BOT_COMMANDS entry has its own handler."""
     app.add_handler(CommandHandler("start", _current_command(cmd_start)))
     app.add_handler(CommandHandler("myid", _current_command(cmd_myid)))
+    app.add_handler(CommandHandler(
+        "features", _current_command(show_features)))
     app.add_handler(CommandHandler("help", _current_command(show_help)))
     app.add_handler(CommandHandler(
         "settings", _current_command(show_settings)))

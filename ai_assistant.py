@@ -18,6 +18,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 import core
+import word_actions
 
 # gemini-2.5-flash-lite is closed to new API keys (HTTP 404 "no
 # longer available to new users"), so the default is the cheapest
@@ -296,7 +297,83 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         '- {"action":"copy_schedule","source_name":"channel A",'
         '"target_name":"channel B","caption_suffix":"optional"} '
         "copy pending schedule from one own channel to another.\n"
-        '- {"action":"clarify","message":"..."} when the request is '
+        '- {"action":"recurring_post","text":"post text",'
+        '"weekday":4,"time":"20:00","channel_name":"optional"} '
+        "publish a text post every week on weekday (Mon=0..Sun=6, "
+        "Friday=4) at that local time («انشر ذا كل جمعة»).\n"
+        '- {"action":"bulk_reschedule_day","day_offset":1,'
+        '"time_of_day":"21:00","channel_name":"optional"} move ALL '
+        "pending posts of that day (0=today,1=tomorrow) to that "
+        "local time («غيّر وقت كل منشورات بكرة إلى 9» = 21:00 "
+        "when evening is meant).\n"
+        '- {"action":"create_series","topic":"...",'
+        '"posts":[{"text":"..."},...],"interval_days":1,'
+        '"time":"20:00","start_offset":0} a numbered series about '
+        "one topic, scheduled consecutively; do not number the "
+        "texts yourself, the bot numbers them.\n"
+        '- {"action":"shorten_post","text":"shortened/rewritten '
+        'text","new_time":"optional"} shorten or rewrite text the '
+        "user gave, ready to publish after preview.\n"
+        '- {"action":"translate_last","channel_name":"target own '
+        'channel","language":"en","text":"translated last '
+        'published post"} translate the LAST published post and '
+        "publish it in another own channel.\n"
+        '- {"action":"hashtags_all","items":[{"position":1,'
+        '"hashtags":"#a #b"},...]} fitting hashtags for EVERY '
+        "pending post, one item per position.\n"
+        '- {"action":"set_alert","event":"published|failed|low|'
+        'before_publish","enabled":true,"phrase":"user words"} '
+        "custom alerts by words («إذا نزل منشور جديد نبهني» = "
+        "published enabled; «أوقف تنبيه النشر» = published "
+        "disabled).\n"
+        '- {"action":"review_all"} review ALL pending posts for '
+        "errors (broken/suspicious links, duplicates, time "
+        "conflicts, missing captions, past times).\n"
+        "copy_schedule may also carry \"offset_days\":N to shift "
+        "the copied schedule N days later («انسخ جدول قناة لقناة "
+        "ثانية الأسبوع الجاي» = offset_days 7).\n"
+        '- {"action":"daily_rephrase","idea":"the idea",'
+        '"posts":[{"text":"wording 1"},...],"time":"20:00",'
+        '"channel_name":"optional"} publish the SAME idea every '
+        "day in a DIFFERENT wording («انشر ذا كل يوم بصياغة "
+        "مختلفة»): write one distinct wording per day, never "
+        "repeat a text; days count = posts length (default 7).\n"
+        '- {"action":"seasonal_pack","season":"ramadan",'
+        '"posts":[{"text":"...","day_offset":0},...],'
+        '"time":"20:00","channel_name":"optional"} a complete '
+        "seasonal content pack customized to this channel, "
+        "scheduled in one batch («جدول محتوى رمضان كامل»).\n"
+        '- {"action":"low_content_alert","threshold":5,'
+        '"enabled":true} alert when scheduled posts drop below '
+        "the threshold («إذا نقص المجدول عن 5 نبهني»); "
+        "enabled false to stop it.\n"
+        '- {"action":"welcome_post","text":"welcome post in the '
+        'channel style","channel_name":"optional"} a welcome '
+        "post for new subscribers («سوّ منشور ترحيب "
+        "للمشتركين الجدد»), based on the published posts above.\n"
+        '- {"action":"compare_channels"} compare the user own '
+        "channels by activity («قارن قناتيّ أيهم أنشط»).\n"
+        '- {"action":"delete_matching","keyword":"word"} delete '
+        "every scheduled post containing that word («احذف كل "
+        "المجدول اللي فيه كلمة كذا»).\n"
+        '- {"action":"shift_week","shift_hours":1,'
+        '"week_offset":0} shift ALL posts of a whole week by '
+        "that many hours («قدّم كل منشورات الأسبوع ساعة» = "
+        "shift_hours -1).\n"
+        '- {"action":"style_caption","text":"caption written in '
+        'the user own style from their published captions above",'
+        '"channel_name":"optional"} write a caption in their '
+        "style («اكتب وصفًا بصوتي»).\n"
+        '- {"action":"story_post"} the user asks to post a '
+        "Story («انشرها ستوري»): bots cannot post stories; the "
+        "bot explains the limit and the alternative.\n"
+        '- {"action":"month_plan","topic":"...",'
+        '"posts":[{"text":"...","day_offset":0},...],'
+        '"time":"20:00","channel_name":"optional"} a full '
+        "one-month content plan scheduled at once («سوّ خطة "
+        "شهر وجدولها»), about 30 posts.\n"
+        + word_actions.PROMPT_LINES
+        + '- {"action":"clarify","message":"..."} when the request is '
         "unclear, refers to a post that does not exist, or asks for "
         "anything outside the actions above. Write the message in "
         "the user's language.\n"
@@ -540,7 +617,8 @@ def plan_cost(plan: dict) -> int:
 
 CONTENT_ACTIONS = ("create_post", "create_posts", "rewrite_post",
                    "analyze", "channel_stats", "recycle_post",
-                   "republish_last", "delete_last_channels")
+                   "republish_last", "delete_last_channels") \
+    + word_actions.ACTIONS
 ALLOWED_ACTIONS = ALLOWED_ACTIONS + CONTENT_ACTIONS
 
 
@@ -556,6 +634,10 @@ def validate_content_action(action: dict, posts: list[dict],
                             tz_name: str) -> dict | None:
     """Validate content actions; None means not a content action."""
     kind = action.get("action")
+    word_plan = word_actions.validate(action, posts, published,
+                                      tz_name)
+    if word_plan is not None:
+        return word_plan
     if kind == "analyze":
         return {"action": "analyze",
                 "message": _clean_text(action.get("message"), 3000)}
@@ -654,6 +736,8 @@ def summarize_content(plan: dict, lang: str = "ar",
                       tz_name: str = "Asia/Riyadh") -> str:
     en = lang == "en"
     kind = plan["action"]
+    if kind in word_actions.ACTIONS:
+        return word_actions.summarize(plan, lang, tz_name)
     if kind == "create_post":
         when = plan.get("new_time")
         head = "Create and schedule this post:" if en \
@@ -812,6 +896,10 @@ def call_gemini_photo_publish(image, request_text: str,
         "القناة»), tailored to that channel's name/audience. "
         "Keep each caption concise (under 300 characters) when "
         "there are several channels.\n"
+        "Different times per channel: keep new_time as the "
+        "FIRST channel time and give each later target "
+        '"delay_hours": hours after the first (e.g. first at 8, '
+        "second at 9 -> delay_hours 1; next day -> 24).\n"
         '"انشرها الحين" / publish now means immediate:true and '
         "new_time empty; a publish request with no time at all "
         "also means immediate:true. اليوم/بكرة with a clock "
@@ -841,7 +929,13 @@ def call_gemini_photo_publish(image, request_text: str,
         if key in seen:
             continue
         seen.add(key)
-        targets.append({"channel_name": name, "caption": caption})
+        delay = item.get("delay_hours", 0)
+        if not isinstance(delay, (int, float)) \
+                or isinstance(delay, bool) \
+                or not 0 <= delay <= 24 * 30:
+            raise ValueError("gemini_unavailable")
+        targets.append({"channel_name": name, "caption": caption,
+                        "delay_hours": float(delay)})
     if wants_all_channels(request_text):
         wanted = {t.strip().lower() for t in channel_titles if t}
         got = {t["channel_name"].lower() for t in targets}
@@ -861,10 +955,20 @@ def call_gemini_photo_publish(image, request_text: str,
             return {"clarify": "الوقت اللي فهمته صار في الماضي. "
                                "اكتب وقتًا قادمًا بوضوح."}
         new_time = core.iso(when)
+    weekday = result.get("weekday")
+    recurrence = None
+    if isinstance(weekday, int) and not isinstance(weekday, bool) \
+            and 0 <= weekday <= 6:
+        recurrence = {"kind": "weekdays", "weekdays": [weekday]}
+        immediate = False
+        if not new_time:
+            first = _next_weekday(weekday, "20:00", tz_name)
+            new_time = core.iso(first)
     return {"targets": targets,
             "caption": targets[0]["caption"],
             "channel_name": targets[0]["channel_name"],
-            "new_time": new_time, "immediate": immediate}
+            "new_time": new_time, "immediate": immediate,
+            "recurrence": recurrence}
 
 
 # ------------------------------------------- support/review/translate
@@ -979,7 +1083,8 @@ def validate_more_action(action: dict):
                 "target_name": str(action.get("target_name")
                                    or "").strip(),
                 "caption_suffix": str(action.get("caption_suffix")
-                                      or "").strip()[:200]}
+                                      or "").strip()[:200],
+                "offset_days": _offset_days(action)}
     return None
 
 
@@ -1034,14 +1139,24 @@ def fetch_telegram_post(url: str, opener=None) -> dict:
 PLAN_FEATURES = {
     "free": {"list_pending", "set_caption", "reschedule_post",
              "reschedule_batch", "delete_posts", "clarify",
-             "support", "review_post"},
+             "support", "review_post", "set_alert", "review_all",
+             "low_content_alert", "compare_channels",
+             "delete_matching", "shift_week", "story_post",
+             "pin_last", "reminder", "pause_publishing",
+             "resume_publishing"},
     "basic": {"create_post", "rewrite_post", "analyze",
               "batch_captions", "photo_publish", "republish_last",
-              "delete_last_channels"},
+              "delete_last_channels", "recurring_post",
+              "bulk_reschedule_day", "shorten_post",
+              "translate_last", "welcome_post", "style_caption",
+              "daily_rephrase", "publish_channels",
+              "edit_published_caption", "create_poll",
+              "repeat_post", "set_signature", "link_summary"},
     "pro": {"create_posts", "translate_channel", "trend_ideas",
             "comment_reply", "recycle_post", "best_time",
             "copy_schedule", "link_repost", "seasonal",
-            "channel_stats"},
+            "channel_stats", "create_series", "hashtags_all",
+            "seasonal_pack", "month_plan"},
 }
 PLAN_ORDER = ("free", "basic", "pro", "teams")
 
@@ -1062,3 +1177,610 @@ def required_plan(feature: str) -> str:
     if feature in PLAN_FEATURES["basic"]:
         return "basic"
     return "pro"
+
+
+# ------------------------------------- bulk / flexible actions
+# Second ten flexible features (Khaled 2027-01-01 «سويها كلها»):
+# weekly recurrence, bulk day retime, numbered series, shorten,
+# translate last post, hashtags for all, custom alerts, schedule
+# copy with offset (in copy_schedule), full review with fixes.
+# Staggered per-channel photo times live in the photo flow below.
+BULK_ACTIONS = ("recurring_post", "bulk_reschedule_day",
+                "create_series", "shorten_post", "translate_last",
+                "hashtags_all", "set_alert", "review_all")
+ALLOWED_ACTIONS = ALLOWED_ACTIONS + BULK_ACTIONS
+
+ALERT_EVENTS = ("published", "failed", "low", "before_publish")
+
+
+def _offset_days(action: dict) -> int:
+    value = action.get("offset_days", 0)
+    if not isinstance(value, int) or isinstance(value, bool) \
+            or not -62 <= value <= 62:
+        raise ValueError("bad_time")
+    return value
+
+
+def _next_weekday(weekday: int, time_of_day: str, tz_name: str):
+    hour, minute = core.parse_time_of_day(time_of_day)
+    zone = core.tz(tz_name)
+    now = datetime.now(zone)
+    cand = now.replace(hour=hour, minute=minute, second=0,
+                       microsecond=0)
+    cand += timedelta(days=(weekday - now.weekday()) % 7)
+    if cand <= now:
+        cand += timedelta(days=7)
+    return cand
+
+
+def validate_bulk_action(action: dict, posts: list[dict],
+                         published: list[dict], tz_name: str):
+    kind = action.get("action")
+    if kind == "recurring_post":
+        weekday = action.get("weekday")
+        if not isinstance(weekday, int) \
+                or isinstance(weekday, bool) \
+                or not 0 <= weekday <= 6:
+            raise ValueError("bad_time")
+        hour, minute = core.parse_time_of_day(
+            str(action.get("time") or "20:00"))
+        first = _next_weekday(weekday, f"{hour:02d}:{minute:02d}",
+                              tz_name)
+        return {"action": kind,
+                "text": _clean_text(action.get("text")),
+                "weekday": weekday,
+                "time": f"{hour:02d}:{minute:02d}",
+                "new_time": core.iso(first),
+                "recurrence": {"kind": "weekdays",
+                               "weekdays": [weekday]},
+                "channel_name": str(
+                    action.get("channel_name") or "").strip()}
+    if kind == "bulk_reschedule_day":
+        offset = action.get("day_offset", 1)
+        if not isinstance(offset, int) or isinstance(offset, bool) \
+                or not 0 <= offset <= 62:
+            raise ValueError("bad_time")
+        hour, minute = core.parse_time_of_day(
+            str(action.get("time_of_day") or "20:00"))
+        zone = core.tz(tz_name)
+        day = (datetime.now(zone) + timedelta(days=offset)).date()
+        targets, times = [], []
+        for post in posts:
+            when = core.parse_iso(post.get("scheduled_at"))
+            if when is None or when.astimezone(zone).date() != day:
+                continue
+            new_when = when.astimezone(zone).replace(
+                hour=hour, minute=minute, second=0, microsecond=0)
+            if new_when <= datetime.now(zone):
+                raise ValueError("past_time")
+            targets.append(post["id"])
+            times.append(core.iso(new_when))
+        if not targets:
+            raise ValueError("bad_position")
+        return {"action": kind, "post_ids": targets,
+                "new_times": times, "day_offset": offset,
+                "time_of_day": f"{hour:02d}:{minute:02d}",
+                "channel_name": str(
+                    action.get("channel_name") or "").strip()}
+    if kind == "create_series":
+        raw = action.get("posts")
+        if not isinstance(raw, list) or not 2 <= len(raw) <= 31:
+            raise ValueError("bad_caption")
+        interval = action.get("interval_days", 1)
+        start = action.get("start_offset", 0)
+        for value, hi in ((interval, 30), (start, 62)):
+            if not isinstance(value, int) \
+                    or isinstance(value, bool) \
+                    or not 0 <= value <= hi:
+                raise ValueError("bad_time")
+        if interval < 1:
+            raise ValueError("bad_time")
+        hour, minute = core.parse_time_of_day(
+            str(action.get("time") or "20:00"))
+        total = len(raw)
+        items = []
+        for i, item in enumerate(raw, start=1):
+            text = item.get("text") if isinstance(item, dict) \
+                else item
+            items.append({
+                "text": f"({i}/{total}) " + _clean_text(text),
+                "day_offset": start + (i - 1) * interval,
+                "time": f"{hour:02d}:{minute:02d}"})
+        return {"action": kind, "posts": items,
+                "topic": str(action.get("topic") or "").strip()[:200]}
+    if kind == "shorten_post":
+        plan = {"action": kind,
+                "text": _clean_text(action.get("text"))}
+        if action.get("new_time"):
+            when = core.parse_when(str(action["new_time"]), tz_name)
+            if when <= datetime.now(timezone.utc):
+                raise ValueError("past_time")
+            plan["new_time"] = core.iso(when)
+        return plan
+    if kind == "translate_last":
+        if not published:
+            raise ValueError("bad_position")
+        return {"action": kind, "source_id": published[0]["id"],
+                "text": _clean_text(action.get("text")),
+                "language": str(action.get("language")
+                                or "").strip()[:20],
+                "channel_name": str(
+                    action.get("channel_name") or "").strip()}
+    if kind == "hashtags_all":
+        raw = action.get("items")
+        if not isinstance(raw, list) or not raw \
+                or len(raw) > len(posts):
+            raise ValueError("bad_caption")
+        items = []
+        for item in raw:
+            if not isinstance(item, dict):
+                raise ValueError("bad_caption")
+            post = _post_at(posts, item.get("position"))
+            tags = _clean_text(item.get("hashtags"), 300)
+            if "#" not in tags:
+                raise ValueError("bad_caption")
+            items.append({"post_id": post["id"],
+                          "position": item["position"],
+                          "hashtags": tags})
+        return {"action": kind, "items": items,
+                "post_ids": [i["post_id"] for i in items]}
+    if kind == "set_alert":
+        event = str(action.get("event") or "").strip()
+        if event not in ALERT_EVENTS:
+            raise ValueError("bad_caption")
+        return {"action": kind, "event": event,
+                "enabled": bool(action.get("enabled", True)),
+                "phrase": str(action.get("phrase")
+                              or "").strip()[:200]}
+    if kind == "review_all":
+        return {"action": kind,
+                "issues": review_all_posts(posts, tz_name),
+                "post_ids": [p["id"] for p in posts]}
+    return None
+
+
+def bulk_plan_cost(plan: dict) -> int:
+    if plan.get("action") in ("create_series", "hashtags_all"):
+        return max(1, len(plan.get("posts")
+                          or plan.get("items") or []))
+    if plan.get("action") in ("set_alert", "review_all",
+                              "bulk_reschedule_day"):
+        return 0
+    return extra_plan_cost(plan)
+
+
+_WEEKDAY_AR = ("الاثنين", "الثلاثاء", "الأربعاء", "الخميس",
+               "الجمعة", "السبت", "الأحد")
+_WEEKDAY_EN = ("Monday", "Tuesday", "Wednesday", "Thursday",
+               "Friday", "Saturday", "Sunday")
+_ALERT_AR = {"published": "نزول منشور جديد",
+             "failed": "فشل نشر منشور",
+             "low": "قلة المنشورات المجدولة",
+             "before_publish": "قبل نشر منشور مهم بساعة"}
+_ALERT_EN = {"published": "a new post publishing",
+             "failed": "a post failing to publish",
+             "low": "scheduled posts running low",
+             "before_publish": "one hour before an important post"}
+
+
+def summarize_bulk(plan: dict, lang: str = "ar",
+                   tz_name: str = "Asia/Riyadh") -> str:
+    en = lang == "en"
+    kind = plan["action"]
+    if kind == "recurring_post":
+        day = (_WEEKDAY_EN if en else _WEEKDAY_AR)[plan["weekday"]]
+        clock = _clock_text(plan["time"], lang)
+        head = (f"Publish every {day} at {clock}, starting "
+                f"{core.format_dt(plan['new_time'], tz_name, lang)}:"
+                if en else
+                f"النشر كل {day} الساعة {clock}، بداية من "
+                f"{core.format_dt(plan['new_time'], tz_name, lang)}:")
+        return head + "\n\n" + plan["text"]
+    if kind == "bulk_reschedule_day":
+        clock = _clock_text(plan["time_of_day"], lang)
+        day = ("today" if plan["day_offset"] == 0 else
+               "tomorrow" if plan["day_offset"] == 1 else
+               f"in {plan['day_offset']} days") if en else \
+              ("اليوم" if plan["day_offset"] == 0 else
+               "بكرة" if plan["day_offset"] == 1 else
+               f"بعد {plan['day_offset']} أيام")
+        return (f"Move all {len(plan['post_ids'])} post(s) of "
+                f"{day} to {clock}." if en else
+                f"نقل كل منشورات {day} "
+                f"({len(plan['post_ids'])} منشور) إلى الساعة "
+                f"{clock}.")
+    if kind == "create_series":
+        lines = [f"{p['text'][:120]}" for p in plan["posts"]]
+        head = (f"Numbered series of {len(lines)} posts, "
+                "scheduled consecutively:" if en else
+                f"سلسلة مرقمة من {len(lines)} منشورات، "
+                "تُجدول متتابعة:")
+        return head + "\n\n" + "\n".join(lines)
+    if kind == "shorten_post":
+        head = "Publish this shortened text:" if en else \
+            "نشر هذا النص المختصر:"
+        return head + "\n\n" + plan["text"]
+    if kind == "translate_last":
+        head = (f"Translate the last published post into "
+                f"{plan.get('channel_title') or 'the target channel'}:"
+                if en else
+                "ترجمة آخر منشور منشور ونشره في "
+                f"{plan.get('channel_title') or 'القناة الثانية'}:")
+        return head + "\n\n" + plan["text"]
+    if kind == "hashtags_all":
+        lines = [f"{it['position']}. {it['hashtags']}"
+                 for it in plan["items"]]
+        head = (f"Add hashtags to {len(lines)} scheduled post(s):"
+                if en else
+                f"إضافة هاشتاقات إلى {len(lines)} منشور مجدول:")
+        return head + "\n\n" + "\n".join(lines)
+    if kind == "set_alert":
+        what = (_ALERT_EN if en else _ALERT_AR)[plan["event"]]
+        if en:
+            return (f"{'Enable' if plan['enabled'] else 'Disable'} "
+                    f"alerts for {what}.")
+        return (f"{'تفعيل' if plan['enabled'] else 'إيقاف'} "
+                f"تنبيه: {what}.")
+    if kind == "review_all":
+        issues = plan.get("issues") or []
+        if not issues:
+            return ("No errors found in your scheduled posts."
+                    if en else
+                    "ما لقيت أخطاء في منشوراتك المجدولة.")
+        lines = [f"- {i['detail']} | "
+                 + ("fix: " if en else "الإصلاح: ") + i["fix"]
+                 for i in issues]
+        head = (f"Found {len(issues)} issue(s). Confirm to apply "
+                "all fixes:" if en else
+                f"لقيت {len(issues)} خطأ. أكد لتطبيق كل "
+                "الإصلاحات:")
+        return head + "\n\n" + "\n".join(lines)
+    return plan.get("message", "")
+
+
+def review_all_posts(posts: list[dict],
+                     tz_name: str = "Asia/Riyadh") -> list[dict]:
+    """Deterministic full review with a concrete fix per issue.
+
+    Each issue: {post_id, kind, detail, fix, ...fix data}. Fixes
+    are applied only after the user confirms the preview."""
+    issues = []
+    now = datetime.now(timezone.utc)
+    seen_text: dict = {}
+    seen_time: dict = {}
+    for index, post in enumerate(posts, start=1):
+        content = post.get("content") or {}
+        text = (content.get("text") or post.get("caption") or "")
+        label = f"المنشور {index} ({post.get('channel_title') or '-'})"
+        for url in re.findall(r"https?://[^\s]+", text):
+            host = url.split("://", 1)[1].split("/")[0]
+            reasons = core.suspicious_link_reasons(url) \
+                if hasattr(core, "suspicious_link_reasons") else []
+            if "." not in host:
+                issues.append({
+                    "post_id": post["id"], "kind": "broken_link",
+                    "url": url,
+                    "detail": f"{label}: رابط ناقص {url}",
+                    "fix": "حذف الرابط الناقص من النص"})
+            elif reasons:
+                issues.append({
+                    "post_id": post["id"], "kind": "suspicious_link",
+                    "url": url,
+                    "detail": f"{label}: رابط مريب {url} "
+                              f"({reasons[0]})",
+                    "fix": "حذف الرابط المريب من النص"})
+        for btn, reasons in core.suspicious_buttons(
+                post.get("buttons") or []):
+            issues.append({
+                "post_id": post["id"], "kind": "suspicious_button",
+                "url": btn.get("url", ""),
+                "detail": f"{label}: زر رابطه مريب "
+                          f"{btn.get('url', '')}",
+                "fix": "حذف الزر المريب"})
+        norm = " ".join(text.split()).lower()
+        if norm:
+            key = (post.get("channel_doc"), norm)
+            if key in seen_text:
+                issues.append({
+                    "post_id": post["id"], "kind": "duplicate",
+                    "detail": f"{label}: نفس نص المنشور "
+                              f"{seen_text[key]} في نفس القناة",
+                    "fix": "حذف هذا المكرر (يروح سلة المحذوفات)"})
+            else:
+                seen_text[key] = index
+        when = core.parse_iso(post.get("scheduled_at"))
+        if when is not None:
+            if when <= now:
+                issues.append({
+                    "post_id": post["id"], "kind": "past_time",
+                    "detail": f"{label}: وقته صار في الماضي",
+                    "fix": "تأجيله لبكرة بنفس الساعة"})
+            tkey = (post.get("channel_doc"),
+                    when.strftime("%Y-%m-%d %H:%M"))
+            if tkey in seen_time:
+                issues.append({
+                    "post_id": post["id"], "kind": "time_conflict",
+                    "detail": f"{label}: نفس وقت المنشور "
+                              f"{seen_time[tkey]} في نفس القناة",
+                    "fix": "تأجيله 30 دقيقة"})
+            else:
+                seen_time[tkey] = index
+        if content.get("type") in ("photo", "video", "animation") \
+                and not (post.get("caption") or "").strip():
+            issues.append({
+                "post_id": post["id"], "kind": "missing_caption",
+                "detail": f"{label}: وسائط بدون وصف",
+                "fix": "إضافة وصف باسم القناة"})
+    return issues
+
+
+# ------------------------------------- growth actions (third ten)
+# Khaled 2027-01-01 «سوّها كلها» (third batch): daily rephrasing,
+# full seasonal pack, low-content threshold, welcome post, channel
+# comparison, conditional bulk delete, whole-week shift, caption in
+# the user's own style, story (honest Bot API limit), month plan.
+GROWTH_ACTIONS = ("daily_rephrase", "seasonal_pack",
+                  "low_content_alert", "welcome_post",
+                  "compare_channels", "delete_matching",
+                  "shift_week", "style_caption", "story_post",
+                  "month_plan")
+ALLOWED_ACTIONS = ALLOWED_ACTIONS + GROWTH_ACTIONS
+
+# Bot API has no method for a bot to post a Story (stories are a
+# user-account feature); stated plainly, never faked.
+STORY_LIMIT_AR = (
+    "الستوري ما يقدر البوت ينشره: تلجرام ما يعطي البوتات طريقة "
+    "نشر ستوري، الستوري لحسابات الأشخاص فقط.\n\n"
+    "البديل: أنشرها منشورًا في قناتك وأثبّته فوق، أو جدولها "
+    "منشورًا عاديًا. قول «انشرها في قناتي وثبتها» وأسويها بعد "
+    "معاينتك.")
+STORY_LIMIT_EN = (
+    "A bot cannot post Stories: Telegram gives bots no story "
+    "method; stories are for personal accounts only.\n\n"
+    "Alternative: publish it as a channel post and pin it, or "
+    "schedule it as a normal post. Say \"publish and pin it\" and "
+    "I will, after your preview.")
+
+
+def _norm_match(text: str) -> str:
+    cleaned = (text or "").strip().lower()
+    for src, dst in (("أ", "ا"), ("إ", "ا"), ("آ", "ا"),
+                     ("ى", "ي"), ("ة", "ه"), ("ؤ", "و"),
+                     ("ئ", "ي"), ("ـ", "")):
+        cleaned = cleaned.replace(src, dst)
+    cleaned = re.sub(r"[ً-ٰٟ]", "", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _growth_posts(action: dict, lo: int, hi: int) -> list[dict]:
+    raw = action.get("posts")
+    if not isinstance(raw, list) or not lo <= len(raw) <= hi:
+        raise ValueError("bad_caption")
+    hour, minute = core.parse_time_of_day(
+        str(action.get("time") or "20:00"))
+    start = action.get("start_offset", 0)
+    interval = action.get("interval_days", 1)
+    for value, cap in ((start, 62), (interval, 30)):
+        if not isinstance(value, int) or isinstance(value, bool) \
+                or not 0 <= value <= cap:
+            raise ValueError("bad_time")
+    if interval < 1:
+        raise ValueError("bad_time")
+    items, seen = [], set()
+    for i, item in enumerate(raw):
+        text = item.get("text") if isinstance(item, dict) else item
+        offset = item.get("day_offset") if isinstance(item, dict) \
+            else None
+        if offset is None:
+            offset = start + i * interval
+        if not isinstance(offset, int) or isinstance(offset, bool) \
+                or not 0 <= offset <= 92:
+            raise ValueError("bad_time")
+        text = _clean_text(text)
+        key = _norm_match(text)
+        if key in seen:
+            raise ValueError("bad_caption")
+        seen.add(key)
+        items.append({"text": text, "day_offset": offset,
+                      "time": f"{hour:02d}:{minute:02d}"})
+    return items
+
+
+def validate_growth_action(action: dict, posts: list[dict],
+                           published: list[dict], tz_name: str):
+    kind = action.get("action")
+    if kind == "daily_rephrase":
+        return {"action": kind,
+                "idea": str(action.get("idea") or "").strip()[:300],
+                "posts": _growth_posts(action, 2, 31),
+                "channel_name": str(
+                    action.get("channel_name") or "").strip()}
+    if kind == "seasonal_pack":
+        return {"action": kind,
+                "season": str(action.get("season")
+                              or "").strip()[:100],
+                "posts": _growth_posts(action, 2, 62),
+                "channel_name": str(
+                    action.get("channel_name") or "").strip()}
+    if kind == "month_plan":
+        return {"action": kind,
+                "topic": str(action.get("topic") or "").strip()[:200],
+                "posts": _growth_posts(action, 7, 62),
+                "channel_name": str(
+                    action.get("channel_name") or "").strip()}
+    if kind == "low_content_alert":
+        threshold = action.get("threshold", 5)
+        if not isinstance(threshold, int) \
+                or isinstance(threshold, bool) \
+                or not 0 <= threshold <= 100:
+            raise ValueError("bad_caption")
+        return {"action": kind, "threshold": threshold,
+                "enabled": bool(action.get("enabled", True))}
+    if kind == "welcome_post":
+        plan = {"action": kind,
+                "text": _clean_text(action.get("text")),
+                "channel_name": str(
+                    action.get("channel_name") or "").strip()}
+        if action.get("new_time"):
+            when = core.parse_when(str(action["new_time"]), tz_name)
+            if when <= datetime.now(timezone.utc):
+                raise ValueError("past_time")
+            plan["new_time"] = core.iso(when)
+        return plan
+    if kind == "compare_channels":
+        return {"action": kind}
+    if kind == "delete_matching":
+        keyword = str(action.get("keyword") or "").strip()[:100]
+        if not keyword:
+            raise ValueError("bad_caption")
+        needle = _norm_match(keyword)
+        targets = []
+        for post in posts:
+            content = post.get("content") or {}
+            hay = _norm_match(
+                (content.get("text") or "") + " "
+                + (post.get("caption") or ""))
+            if needle and needle in hay:
+                targets.append(post)
+        if not targets:
+            raise ValueError("bad_position")
+        return {"action": kind, "keyword": keyword,
+                "post_ids": [p["id"] for p in targets],
+                "previews": [
+                    ((p.get("content") or {}).get("text")
+                     or p.get("caption") or "")[:120]
+                    for p in targets]}
+    if kind == "shift_week":
+        hours = action.get("shift_hours")
+        if not isinstance(hours, (int, float)) \
+                or isinstance(hours, bool) \
+                or not -168 <= hours <= 168 or hours == 0:
+            raise ValueError("bad_time")
+        week_offset = action.get("week_offset", 0)
+        if not isinstance(week_offset, int) \
+                or isinstance(week_offset, bool) \
+                or not 0 <= week_offset <= 8:
+            raise ValueError("bad_time")
+        zone = core.tz(tz_name)
+        start_day = (datetime.now(zone)
+                     + timedelta(days=7 * week_offset)).date()
+        end_day = start_day + timedelta(days=7)
+        targets, times = [], []
+        for post in posts:
+            when = core.parse_iso(post.get("scheduled_at"))
+            if when is None:
+                continue
+            day = when.astimezone(zone).date()
+            if not start_day <= day < end_day:
+                continue
+            new_when = when + timedelta(hours=hours)
+            if new_when <= datetime.now(timezone.utc):
+                raise ValueError("past_time")
+            targets.append(post["id"])
+            times.append(core.iso(new_when))
+        if not targets:
+            raise ValueError("bad_position")
+        return {"action": kind, "post_ids": targets,
+                "new_times": times, "shift_hours": hours,
+                "week_offset": week_offset}
+    if kind == "style_caption":
+        plan = {"action": kind,
+                "text": _clean_text(action.get("text")),
+                "channel_name": str(
+                    action.get("channel_name") or "").strip()}
+        if action.get("new_time"):
+            when = core.parse_when(str(action["new_time"]), tz_name)
+            if when <= datetime.now(timezone.utc):
+                raise ValueError("past_time")
+            plan["new_time"] = core.iso(when)
+        return plan
+    if kind == "story_post":
+        return {"action": kind}
+    return None
+
+
+def growth_plan_cost(plan: dict) -> int:
+    if plan.get("action") in ("daily_rephrase", "seasonal_pack",
+                              "month_plan"):
+        return max(1, len(plan.get("posts") or []))
+    if plan.get("action") in ("low_content_alert",
+                              "compare_channels", "delete_matching",
+                              "shift_week", "story_post"):
+        return 0
+    return 1
+
+
+def summarize_growth(plan: dict, lang: str = "ar",
+                     tz_name: str = "Asia/Riyadh") -> str:
+    en = lang == "en"
+    kind = plan["action"]
+    if kind in ("daily_rephrase", "seasonal_pack", "month_plan"):
+        heads = {
+            "daily_rephrase": (
+                f"Same idea daily, {len(plan['posts'])} different "
+                "wordings, scheduled day by day:",
+                f"نفس الفكرة كل يوم بصياغة مختلفة، "
+                f"{len(plan['posts'])} صياغة تُجدول يومًا بعد يوم:"),
+            "seasonal_pack": (
+                f"Seasonal pack ({plan.get('season') or ''}), "
+                f"{len(plan['posts'])} posts scheduled at once:",
+                f"محتوى موسمي ({plan.get('season') or ''})، "
+                f"{len(plan['posts'])} منشور يُجدول دفعة واحدة:"),
+            "month_plan": (
+                f"One-month content plan, {len(plan['posts'])} "
+                "posts scheduled at once:",
+                f"خطة محتوى شهر كامل، {len(plan['posts'])} منشور "
+                "يُجدول دفعة واحدة:"),
+        }
+        head = heads[kind][0 if en else 1]
+        lines = [f"{i}. {p['text'][:110]}" for i, p in
+                 enumerate(plan["posts"], start=1)]
+        return head + "\n\n" + "\n".join(lines)
+    if kind == "low_content_alert":
+        if en:
+            return (f"{'Enable' if plan['enabled'] else 'Disable'} "
+                    "the low-content alert"
+                    + (f" when scheduled posts drop below "
+                       f"{plan['threshold']}."
+                       if plan["enabled"] else "."))
+        return ((f"تفعيل تنبيه نفاد المحتوى إذا نقص المجدول عن "
+                 f"{plan['threshold']}."
+                 if plan["enabled"] else
+                 "إيقاف تنبيه نفاد المحتوى."))
+    if kind == "welcome_post":
+        head = ("Welcome post for new subscribers:"
+                if en else "منشور ترحيب بالمشتركين الجدد:")
+        return head + "\n\n" + plan["text"]
+    if kind == "compare_channels":
+        return ("Compare your channels by activity."
+                if en else "مقارنة قنواتك حسب النشاط.")
+    if kind == "delete_matching":
+        lines = [f"- {p}" for p in plan["previews"]]
+        head = (f"Delete {len(lines)} scheduled post(s) "
+                f"containing «{plan['keyword']}» "
+                "(to the 7-day trash):"
+                if en else
+                f"حذف {len(lines)} منشور مجدول فيه كلمة "
+                f"«{plan['keyword']}» (يروح سلة المحذوفات 7 أيام):")
+        return head + "\n\n" + "\n".join(lines)
+    if kind == "shift_week":
+        hours = plan["shift_hours"]
+        direction = ("later" if hours > 0 else "earlier") if en \
+            else ("تأخير" if hours > 0 else "تقديم")
+        week = ("this week" if plan["week_offset"] == 0 else
+                f"week +{plan['week_offset']}") if en else \
+            ("هذا الأسبوع" if plan["week_offset"] == 0 else
+             f"الأسبوع بعد {plan['week_offset']}")
+        if en:
+            return (f"Shift {len(plan['post_ids'])} post(s) of "
+                    f"{week} {abs(hours):g} hour(s) {direction}.")
+        return (f"{direction} كل منشورات {week} "
+                f"({len(plan['post_ids'])} منشور) "
+                f"{abs(hours):g} ساعة.")
+    if kind == "style_caption":
+        head = ("Caption in your own style:" if en else
+                "وصف مكتوب بأسلوبك:")
+        return head + "\n\n" + plan["text"]
+    if kind == "story_post":
+        return STORY_LIMIT_EN if en else STORY_LIMIT_AR
+    return plan.get("message", "")

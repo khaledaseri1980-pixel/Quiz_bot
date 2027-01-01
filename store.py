@@ -23,7 +23,7 @@ from copy import deepcopy
 COLLECTIONS = ("channels", "templates", "posts", "media", "roles", "logs",
                "settings", "subscriptions", "payments", "users",
                "discount_codes", "ai_usage", "addons", "trash",
-               "reactions", "comments")
+               "reactions", "comments", "reminders")
 
 
 class JsonStore:
@@ -84,6 +84,9 @@ class JsonStore:
 
     async def aput_many(self, collection: str, docs: list[dict]):
         return await asyncio.to_thread(self.put_many, collection, docs)
+
+    async def alist(self, collection: str):
+        return self.list(collection)
 
     async def adelete_many(self, collection: str, doc_ids: list):
         return await asyncio.to_thread(
