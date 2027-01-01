@@ -232,3 +232,11 @@ def test_channel_picker_failure_falls_back_to_manual(tmp_path, monkeypatch):
     asyncio.run(bot.send_channel_picker(make_update(OWNER), context))
     assert "تعذر فتح منتقي القنوات" in captured["text"]
     assert "أدخل المعرف بنفسي" in labels(captured["markup"])
+    # With a registered channel, the fallback offers it as a button
+    # first instead of only asking for a typed identifier.
+    bot.store.put("channels", "ch_-1001", {
+        "id": "ch_-1001", "chat_id": -1001, "title": "قناتي",
+        "username": "@mychan", "added_by": OWNER, "paused": False})
+    asyncio.run(bot.send_channel_picker(make_update(OWNER), context))
+    assert "قنواتك المسجلة" in captured["text"]
+    assert any("قناتي" in label for label in labels(captured["markup"]))

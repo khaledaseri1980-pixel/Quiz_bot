@@ -98,7 +98,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-ads-features"
+BUILD_ID = "2027-01-01-channel-picker-fix"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -15876,21 +15876,38 @@ async def show_add_channel(update, context):
         reply_markup=InlineKeyboardMarkup(rows))
 
 
-async def send_channel_picker(update, context):
-    context.user_data["state"] = "add_channel"
-    rights = ChatAdministratorRights(
-        is_anonymous=False, can_manage_chat=False,
+def _channel_admin_rights(*, promote: bool) -> ChatAdministratorRights:
+    """Rights for Telegram's native channel picker.
+
+    can_manage_chat is implied by every administrator privilege, so a
+    bot rights object with can_post_messages=True but
+    can_manage_chat=False is inconsistent and Telegram rejects the
+    picker message outright (Khaled saw «تعذر فتح منتقي القنوات» on
+    his phone, 2027-01-01).  The user's required rights must also be
+    a superset of the bot's and include can_promote_members, because
+    picking a channel is what adds the bot as its administrator.
+    """
+    return ChatAdministratorRights(
+        is_anonymous=False, can_manage_chat=True,
         can_delete_messages=False, can_manage_video_chats=False,
-        can_restrict_members=False, can_promote_members=False,
+        can_restrict_members=False, can_promote_members=promote,
         can_change_info=False, can_invite_users=False,
         can_post_stories=False, can_edit_stories=False,
-        can_delete_stories=False, can_post_messages=True)
+        can_delete_stories=False, can_post_messages=True,
+        can_edit_messages=False, can_pin_messages=False)
+
+
+async def send_channel_picker(update, context):
+    context.user_data["state"] = "add_channel"
     markup = ReplyKeyboardMarkup(
         [[KeyboardButton(
             "اختر القناة",
             request_chat=KeyboardButtonRequestChat(
                 request_id=1, chat_is_channel=True,
-                bot_administrator_rights=rights,
+                user_administrator_rights=_channel_admin_rights(
+                    promote=True),
+                bot_administrator_rights=_channel_admin_rights(
+                    promote=False),
                 request_title=True, request_username=True))],
          [KeyboardButton("إلغاء")]],
         resize_keyboard=True, one_time_keyboard=True)
@@ -15901,15 +15918,34 @@ async def send_channel_picker(update, context):
             reply_markup=markup)
     except TelegramError as exc:
         print(f"[bot] channel picker failed: {exc!r}")
+        # Smooth fallback, never a dead end: his registered channels
+        # as buttons first, manual entry only as an option.
+        rows = []
+        try:
+            registered = channels_for(update.effective_user.id)
+        except Exception:
+            registered = []
+        for ch in registered[:10]:
+            rows.append([InlineKeyboardButton(
+                core.strip_emojis(
+                    f"{ch.get('title')} "
+                    f"({ch.get('username') or ch.get('chat_id')})")
+                or "قناة",
+                callback_data=f"ch:{ch['id']}")])
+        rows.append([InlineKeyboardButton("أدخل المعرف بنفسي",
+                                          callback_data="ch_type")])
+        rows.append([InlineKeyboardButton("الرجوع",
+                                          callback_data="channels")])
         await render(update, context,
             "تعذر فتح منتقي القنوات من تلجرام.\n\n"
-            "تقدر تدخل معرف القناة بنفسك، مثل @YourChannel، "
-            "بعد ما تضيف البوت أدمن فيها بصلاحية نشر.",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("أدخل المعرف بنفسي",
-                                      callback_data="ch_type")],
-                [InlineKeyboardButton("الرجوع",
-                                      callback_data="channels")]]))
+            + ("قنواتك المسجلة تحت، اضغط وحدة منها. "
+               "ولإضافة قناة جديدة أدخل معرفها بنفسك، مثل "
+               "@YourChannel، بعد ما تضيف البوت أدمن فيها "
+               "بصلاحية نشر."
+               if registered else
+               "تقدر تدخل معرف القناة بنفسك، مثل @YourChannel، "
+               "بعد ما تضيف البوت أدمن فيها بصلاحية نشر."),
+            reply_markup=InlineKeyboardMarkup(rows))
 
 
 # Rank names are this bot's own, not Jabal's (Khaled 2027-01-01).
@@ -18226,6 +18262,17 @@ async def _on_message_inner(update: Update,
             notice="ربطت مجموعة التحكم.")
         return
     if chat_shared is not None:
+        # Only the channel picker's own request (id 1) may add a
+        # channel; a stale button from another picker must not.
+        # add_channel itself re-verifies with Telegram that the user
+        # administers the channel and the bot can post there.
+        if getattr(chat_shared, "request_id", 1) != 1:
+            clear_state(context)
+            await context.bot.send_message(
+                update.effective_chat.id,
+                "انتهت خطوة اختيار القناة. ابدأ من شاشة القنوات.",
+                reply_markup=ReplyKeyboardRemove())
+            return
         await context.bot.send_message(
             update.effective_chat.id, "تم اختيار القناة.",
             reply_markup=ReplyKeyboardRemove())

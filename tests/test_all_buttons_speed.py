@@ -95,6 +95,18 @@ def test_channel_and_user_pickers_are_native_buttons():
     assert button.request_chat is not None
     assert button.request_chat.chat_is_channel is True
     assert button.request_chat.bot_administrator_rights.can_post_messages
+    # Regression (Khaled's phone, 2027-01-01): can_manage_chat is
+    # implied by any admin privilege; False beside can_post_messages
+    # made Telegram reject the picker.  User rights must be a
+    # superset of the bot's and include promoting the bot to admin.
+    bot_rights = button.request_chat.bot_administrator_rights
+    user_rights = button.request_chat.user_administrator_rights
+    assert bot_rights.can_manage_chat is True
+    assert user_rights is not None
+    assert user_rights.can_manage_chat is True
+    assert user_rights.can_post_messages is True
+    assert user_rights.can_promote_members is True
+    assert bot_rights.can_promote_members is False
     asyncio.run(bot.send_user_picker(upd(), ctx, "editor"))
     button = sent[-1][1].keyboard[0][0]
     assert button.request_users is not None
