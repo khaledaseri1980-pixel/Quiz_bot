@@ -1047,7 +1047,11 @@ def call_gemini_media_publish(media, request_text: str,
         if not raw:
             return {"clarify": "متى أنشرها بالضبط؟ اكتب اليوم "
                                "والساعة، أو قل انشرها الحين."}
-        when = core.parse_when(raw, tz_name)
+        try:
+            when = core.parse_when(raw, tz_name)
+        except ValueError:
+            return {"clarify": "الوقت اللي فهمته صار في الماضي. "
+                               "اكتب وقتًا قادمًا بوضوح."}
         if when <= datetime.now(timezone.utc):
             return {"clarify": "الوقت اللي فهمته صار في الماضي. "
                                "اكتب وقتًا قادمًا بوضوح."}

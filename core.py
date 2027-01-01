@@ -128,6 +128,18 @@ def parse_when(text: str, tz_name: str = DEFAULT_TZ,
         if delta > timedelta(days=366):
             raise ValueError("وقت بعيد جدًا، أقصى إزاحة سنة")
         return base + delta
+    def _checked(d: datetime) -> datetime:
+        # An explicit past/far date is a typo, not "publish now":
+        # immediate publishing has its own words/buttons above.
+        if d <= base:
+            raise ValueError(
+                "الوقت في الماضي، فما جدولته. اكتب وقتًا قادمًا "
+                "مثل «بكرة 8 مساءً» أو اختر بالأزرار، وللنشر "
+                "الفوري اكتب «الآن».")
+        if d > base + timedelta(days=366):
+            raise ValueError("وقت بعيد جدًا، أقصى جدولة سنة من اليوم")
+        return d
+
     for word, days in (("اليوم", 0), ("today", 0), ("بكرة", 1), ("بكره", 1),
                        ("غدا", 1), ("غدًا", 1), ("tomorrow", 1)):
         if low.startswith(word):
@@ -135,13 +147,14 @@ def parse_when(text: str, tz_name: str = DEFAULT_TZ,
             h, mi = parse_time_of_day(rest)
             d = (base + timedelta(days=days)).replace(
                 hour=h, minute=mi, second=0, microsecond=0)
-            return d
+            return _checked(d)
     for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%d/%m/%Y %H:%M",
                 "%d-%m-%Y %H:%M", "%Y/%m/%d %H:%M"):
         try:
-            return datetime.strptime(s_norm, fmt).replace(tzinfo=zone)
+            parsed = datetime.strptime(s_norm, fmt).replace(tzinfo=zone)
         except ValueError:
-            pass
+            continue
+        return _checked(parsed)
     # bare time of day
     h, mi = parse_time_of_day(s_norm)
     d = base.replace(hour=h, minute=mi, second=0, microsecond=0)
@@ -161,18 +174,31 @@ def distribute_batch(count: int, start: datetime,
 
 
 def next_recurrence(current: datetime, rule: dict | None) -> datetime | None:
-    """rule: {kind: daily|weekly|interval, days: n, weekdays: [0..6 Mon=0]}"""
-    if not rule:
+    """rule: {kind: daily|weekly|interval, days: n, weekdays: [0..6 Mon=0]}
+
+    A malformed stored/restored rule returns None instead of
+    crashing the publish tick for every other due post."""
+    if not current or not isinstance(rule, dict) or not rule:
         return None
+
+    def _weekdays() -> set[int]:
+        raw = rule.get("weekdays")
+        if not isinstance(raw, (list, tuple, set)):
+            return set()
+        return {d for d in raw
+                if isinstance(d, int) and not isinstance(d, bool)
+                and 0 <= d <= 6}
+
     kind = rule.get("kind")
     if kind == "daily":
         return current + timedelta(days=1)
     if kind == "weekly":
         return current + timedelta(days=7)
     if kind == "interval":
-        return current + timedelta(days=max(1, int(rule.get("days", 1))))
+        days = safe_int(rule.get("days"), 1)
+        return current + timedelta(days=max(1, min(days, 365)))
     if kind == "weekdays":
-        days = sorted({int(d) % 7 for d in rule.get("weekdays", [])})
+        days = _weekdays()
         if not days:
             return None
         for step in range(1, 8):
@@ -182,16 +208,21 @@ def next_recurrence(current: datetime, rule: dict | None) -> datetime | None:
     if kind == "times":
         # Advanced (Basic+): specific weekdays + several times a day.
         # rule: {weekdays: [0..6] or [], times: ["08:00", "20:00"]}
-        times = sorted(rule.get("times") or [])
+        raw_times = rule.get("times")
+        times = []
+        if isinstance(raw_times, (list, tuple, set)):
+            for hhmm in raw_times:
+                m = re.fullmatch(r"(\d{1,2}):(\d{2})", str(hhmm).strip())
+                if m and int(m.group(1)) <= 23 and int(m.group(2)) <= 59:
+                    times.append((int(m.group(1)), int(m.group(2))))
         if not times:
             return None
-        days = {int(d) % 7 for d in rule.get("weekdays", [])}
+        days = _weekdays()
         for step in range(0, 8):
             day = current + timedelta(days=step)
             if days and day.weekday() not in days:
                 continue
-            for hhmm in times:
-                hour, minute = (int(x) for x in hhmm.split(":"))
+            for hour, minute in sorted(set(times)):
                 cand = day.replace(hour=hour, minute=minute,
                                    second=0, microsecond=0)
                 if cand > current:
@@ -205,24 +236,48 @@ def parse_recurrence(text: str) -> dict | None:
     s = s.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
     if s in ("", "لا", "مرة وحدة", "مرة واحدة", "بدون تكرار", "none", "no"):
         return None
+    # Explicit negation wins over the keyword it negates:
+    # «لا تكرر يوميا» is one-off, not daily. A stated alternative
+    # («مو يوميا، أسبوعيا») survives in the cleaned text.
+    negated = False
+    for pattern in (
+            r"بدون\s+تكرار(\s+(يوميًا|يوميا|أسبوعيًا|اسبوعيا|أسبوعيا))?",
+            r"لا\s+تكرر(\s+(يوميًا|يوميا|أسبوعيًا|اسبوعيا|أسبوعيا))?",
+            r"(مو|مش)\s+(يوميًا|يوميا|أسبوعيًا|اسبوعيا|أسبوعيا)",
+            r"(don't|do not|no)\s+repeat(\s+(daily|weekly))?",
+            r"not\s+(daily|weekly)",
+            r"مرة\s+(وحدة|واحدة)"):
+        s, hits = re.subn(pattern, " ", s)
+        negated = negated or bool(hits)
+    s = s.strip(" ،,")
     if "يوميا" in s or "يوميًا" in s or s == "daily":
         return {"kind": "daily"}
     if "أسبوعيا" in s or "اسبوعيا" in s or "أسبوعيًا" in s or s == "weekly":
         return {"kind": "weekly"}
     m = re.search(r"كل\s*(\d+)\s*(يوم|أيام|ايام)", s)
     if m:
-        return {"kind": "interval", "days": int(m.group(1))}
+        days = int(m.group(1))
+        if not 1 <= days <= 365:
+            raise ValueError("فاصل التكرار بين 1 و365 يومًا، "
+                             "مثال: كل 3 أيام")
+        return {"kind": "interval", "days": days}
     time_hits = re.findall(r"(\d{1,2})\s*[:：]\s*(\d{2})", s)
     names = {"الاثنين": 0, "الثلاثاء": 1, "الأربعاء": 2, "الاربعاء": 2,
              "الخميس": 3, "الجمعة": 4, "السبت": 5, "الأحد": 6, "الاحد": 6}
     found = [v for k, v in names.items() if k in s]
     if time_hits:
-        times = sorted({f"{int(h) % 24:02d}:{int(m) % 60:02d}"
-                        for h, m in time_hits})
+        times = set()
+        for h, m in time_hits:
+            if int(h) > 23 or int(m) > 59:
+                raise ValueError("وقت التكرار خارج النطاق، "
+                                 "مثال: السبت 20:00")
+            times.add(f"{int(h):02d}:{int(m):02d}")
         return {"kind": "times", "weekdays": sorted(set(found)),
-                "times": times}
+                "times": sorted(times)}
     if found:
         return {"kind": "weekdays", "weekdays": sorted(set(found))}
+    if negated:
+        return None
     raise ValueError("تكرار غير مفهوم: يوميًا / أسبوعيًا / كل 3 أيام / "
                      "أيام السبت والاثنين / بدون تكرار")
 
@@ -299,6 +354,27 @@ def strip_emojis(text: str) -> str:
     return re.sub(r"\s+", " ", _EMOJI_RE.sub("", text or "")).strip()
 
 
+def valid_button_url(url: str) -> bool:
+    """A button link Telegram can actually open: scheme + host,
+    no spaces/control characters, bounded length. Suspicious but
+    well-formed links stay warn-only elsewhere, never blocked."""
+    url = (url or "").strip()
+    if not url or len(url) > 2048:
+        return False
+    if any(ord(c) <= 32 or ord(c) == 127 or c in '<>|^`{}"\\'
+           for c in url):
+        return False
+    m = re.match(r"(https?|tg)://([^/?#]+)", url, re.IGNORECASE)
+    if not m:
+        return False
+    host = m.group(2).rsplit("@", 1)[-1].split(":")[0]
+    if not host:
+        return False
+    if m.group(1).lower() in ("http", "https"):
+        return "." in host or host.lower() == "localhost"
+    return True
+
+
 def parse_inline_buttons(text: str) -> list[list[dict]]:
     """Lines 'النص | https://...' ; ';;' separates buttons in one row."""
     rows: list[list[dict]] = []
@@ -315,7 +391,11 @@ def parse_inline_buttons(text: str) -> list[list[dict]]:
                     "يعني: اسم الزر، ثم |، ثم الرابط.")
             label, url = [p.strip() for p in part.split("|", 1)]
             label = strip_emojis(label)
-            if not label or not re.match(r"https?://|tg://", url):
+            if len(label) > 100:
+                raise ValueError(
+                    "اسم الزر طويل جدًا (الأقصى 100 حرف). "
+                    "قصّره مثل: اشترك في القناة")
+            if not label or not valid_button_url(url):
                 raise ValueError(
                     "الرابط غير صالح. لازم يبدأ بـ https:// مثل:\n"
                     "الموقع | https://example.com")
@@ -474,7 +554,7 @@ def preset_button(key: str, url: str) -> list[list[dict]]:
     if not label:
         raise ValueError("زر جاهز غير معروف.")
     url = (url or "").strip()
-    if not re.match(r"https?://|tg://", url):
+    if not valid_button_url(url):
         raise ValueError(
             "أرسل الرابط بس، ولازم يبدأ بـ https:// مثل:\n"
             "https://t.me/YourChannel")

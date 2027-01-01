@@ -141,3 +141,65 @@ def test_button_errors_explain_with_example():
         raise AssertionError("accepted")
     except ValueError as exc:
         assert "اشترك | https://t.me/YourChannel" in str(exc)
+
+
+def test_parse_when_rejects_explicit_past_and_far():
+    # Simulation 2027-01-01 15:58: a typed past time must not
+    # silently publish now, and year 9999 is not a schedule.
+    for bad in ("اليوم 8 صباحا", "2020-01-01 20:00",
+                "9999-12-31 20:00"):
+        try:
+            core.parse_when(bad, base=BASE)
+            raise AssertionError(f"accepted {bad}")
+        except ValueError:
+            pass
+    assert core.parse_when("الآن", base=BASE) == BASE
+    assert core.parse_when("بكرة 8 مساءً", base=BASE).day == 31
+
+
+def test_recurrence_negation_and_bounds():
+    assert core.parse_recurrence("لا تكرر يوميا") is None
+    assert core.parse_recurrence("بدون تكرار يوميًا") is None
+    assert core.parse_recurrence("مو يوميا، مرة وحدة بس") is None
+    assert core.parse_recurrence("مو يوميا، أسبوعيا") == \
+        {"kind": "weekly"}
+    for bad in ("كل 0 يوم", "كل 9999 يوم", "السبت 25:99"):
+        try:
+            core.parse_recurrence(bad)
+            raise AssertionError(f"accepted {bad}")
+        except ValueError:
+            pass
+
+
+def test_next_recurrence_malformed_rule_never_crashes():
+    assert core.next_recurrence(
+        BASE, {"kind": "times", "weekdays": [5],
+               "times": ["25:99"]}) is None
+    assert core.next_recurrence(
+        BASE, {"kind": "weekdays", "weekdays": ["x"]}) is None
+    nxt = core.next_recurrence(BASE, {"kind": "interval",
+                                      "days": "x"})
+    assert (nxt - BASE).days == 1
+    nxt = core.next_recurrence(BASE, {"kind": "interval",
+                                      "days": 10 ** 9})
+    assert (nxt - BASE).days == 365
+    assert core.next_recurrence(None, {"kind": "daily"}) is None
+
+
+def test_button_url_and_label_validation():
+    for bad in ("اشترك | https://exa mple.com/a b",
+                "اشترك | https://",
+                "x" * 101 + " | https://example.com"):
+        try:
+            core.parse_inline_buttons(bad)
+            raise AssertionError(f"accepted {bad[:30]}")
+        except ValueError:
+            pass
+    try:
+        core.preset_button("website", "https://")
+        raise AssertionError("accepted empty host")
+    except ValueError:
+        pass
+    rows = core.parse_inline_buttons(
+        "اشترك | tg://resolve?domain=Kahrabidia")
+    assert rows[0][0]["url"].startswith("tg://")
