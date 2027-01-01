@@ -16,16 +16,29 @@ WITHDRAW_MIN_STARS = 1000
 WITHDRAW_HOLD_DAYS = 21
 STAR_WITHDRAW_USD = 0.013
 BANNED_PATTERNS = [
-    r"ربح\s*مضمون|guaranteed\s*(profit|returns?)|double\s*your\s*(money|crypto|stars)",
+    r"ربح\s*مضمون|guaranteed\s*(profit|returns?)|double\s*your\s*(money|crypto|stars?)",
     r"استثمار\s*مضمون|عائد\s*(يومي\s*)?مضمون|عائد\s*ثابت",
     r"بدون\s*(اي\s*)?(مخاطره|خساره|مخاطر)|no[\s-]?risk|risk[\s-]?free\s*(profit|returns?|investment)",
     r"كلمه\s*(المرور|السر)|password|seed\s*phrase|عباره\s*(الاسترداد|البذره)",
     r"تحقق\s*من\s*حسابك|verify\s*your\s*account",
     r"(سجل|تسجيل)\s*دخولك?\s*(من|عبر|في)\s*الرابط|login\s*(to|via)\s*(claim|receive|get)",
     r"يضاعف\s*(نجومك|رصيدك|اموالك)|مضاعفه\s*(النجوم|الرصيد)",
-    r"bit\s*\.\s*ly|tinyurl|cutt\s*\.\s*ly|t\s*\.\s*co/|shorturl",
+    r"bit\s*\.\s*ly|tinyurl|cutt\s*\.\s*ly|t\s*\.\s*co/|shorturl|"
+    r"rb\s*\.\s*gy|is\s*\.\s*gd|v\s*\.\s*gd|tiny\s*\.\s*cc|"
+    r"rebrand\s*\.\s*ly|bl\s*\.\s*ink|ow\s*\.\s*ly|buff\s*\.\s*ly|"
+    r"goo\s*\.\s*gl|adf\s*\.\s*ly|lnkd\s*\.\s*in|short\s*\.\s*io|"
+    r"s\s*\.\s*id/|qr\s*\.\s*ae|bc\s*\.\s*vc|shorte\s*\.\s*st",
     r"قرض\s*فوري|بطاقه\s*ائتمان\s*مجانيه",
 ]
+
+
+def _safe_int(value, default=0):
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 def _safe_amount(value, default=1000):
@@ -146,7 +159,9 @@ def new_deal(channel_doc, channel_title, channel_owner, advertiser,
 
 def transition(deal, status, note=""):
     deal["status"] = status
-    deal.setdefault("history", []).append(
+    if not isinstance(deal.get("history"), list):
+        deal["history"] = []
+    deal["history"].append(
         {"status": status, "note": note, "at": now_iso()})
     deal["updated_at"] = now_iso()
     return deal
@@ -155,7 +170,7 @@ def transition(deal, status, note=""):
 def owner_decide(deal, owner_id, approve):
     if deal["status"] != "pending_owner":
         raise ValueError("الصفقة ليست بانتظار موافقة صاحب القناة")
-    if int(owner_id) != int(deal["channel_owner"]):
+    if _safe_int(owner_id, -1) != _safe_int(deal.get("channel_owner"), -2):
         raise ValueError("ليس صاحب القناة")
     return transition(deal, "awaiting_payment" if approve
                       else "rejected_by_owner",
@@ -170,9 +185,9 @@ def mark_paid(deal, advertiser, amount, charge_id):
         return deal, False
     if deal["status"] != "awaiting_payment":
         raise ValueError("الصفقة ليست بانتظار الدفع")
-    if int(advertiser) != int(deal["advertiser"]):
+    if _safe_int(advertiser, -1) != _safe_int(deal.get("advertiser"), -2):
         raise ValueError("الدافع ليس المعلن")
-    if int(amount) != int(deal["amount"]):
+    if _safe_int(amount, -1) != _safe_int(deal.get("amount"), -2):
         raise ValueError("المبلغ لا يطابق الاتفاق")
     deal["charge_id"] = charge_id
     deal["paid_at"] = now_iso()
@@ -182,10 +197,11 @@ def mark_paid(deal, advertiser, amount, charge_id):
 def mark_published(deal, message_id):
     if deal["status"] != "paid_escrow":
         raise ValueError("لا نشر قبل حجز الدفع")
-    deal["message_id"] = int(message_id)
+    deal["message_id"] = _safe_int(message_id)
     deal["published_at"] = now_iso()
+    days = min(30, max(1, _safe_int(deal.get("days"), 1)))
     deal["ends_at"] = (datetime.now(timezone.utc)
-                       + timedelta(days=int(deal["days"]))).isoformat()
+                       + timedelta(days=days)).isoformat()
     return transition(deal, "live", "published")
 
 
@@ -194,8 +210,11 @@ def verify_outcome(deal, still_visible, at=None):
     if deal["status"] != "live":
         return deal, "noop"
     at = at or datetime.now(timezone.utc)
-    ends = datetime.fromisoformat(str(deal["ends_at"]))
-    published = datetime.fromisoformat(str(deal["published_at"]))
+    try:
+        ends = datetime.fromisoformat(str(deal.get("ends_at")))
+        published = datetime.fromisoformat(str(deal.get("published_at")))
+    except (TypeError, ValueError):
+        return deal, "noop"
     if ends.tzinfo is None:
         ends = ends.replace(tzinfo=timezone.utc)
     if published.tzinfo is None:
@@ -205,15 +224,23 @@ def verify_outcome(deal, still_visible, at=None):
     if at >= ends:
         # The full period elapsed: deletion after the end does not
         # claw back the owner's earned share.
-        deal["owner_credited"] = int(deal.get("owner_share") or 0)
+        share = _safe_int(deal.get("owner_share"))
+        if share <= 0:
+            share = split_amount(
+                _safe_int(deal.get("amount")))["owner_share"] \
+                if _safe_int(deal.get("amount")) > 0 else 0
+        deal["owner_credited"] = share
         return transition(deal, "completed",
                           "full period verified"), "credit_owner"
     if not still_visible:
         total = max((ends - published).total_seconds(), 1)
         elapsed = max(min((at - published).total_seconds(), total), 0)
-        refund = int(round(int(deal["amount"]) * (1 - elapsed / total)))
+        amount = _safe_int(deal.get("amount"))
+        if amount <= 0:
+            return deal, "noop"
+        refund = int(round(amount * (1 - elapsed / total)))
         deal["refund_amount"] = refund
-        earned = max(0, int(deal["amount"]) - refund)
+        earned = max(0, amount - refund)
         deal["owner_credited"] = earned - earned * FEE_PERCENT // 100
         return transition(deal, "refunded_early_delete",
                           f"refund {refund}"), "refund"

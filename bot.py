@@ -101,7 +101,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-our-channels-after-first-use"
+BUILD_ID = "2027-01-01-sim-fixes-5"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -20674,7 +20674,20 @@ async def _credit_ad_balance(uid, amount):
     store.put("ad_balances", doc["id"], doc)
 
 
+_AD_PUBLISH_LOCK = asyncio.Lock()
+
+
 async def _publish_ad_deal(bot, deal):
+    async with _AD_PUBLISH_LOCK:
+        fresh = store.get("ad_deals", deal.get("id") or "") or deal
+        if fresh.get("status") == "live":
+            return fresh
+        if fresh.get("status") != "paid_escrow":
+            return None
+        return await _publish_ad_deal_locked(bot, fresh)
+
+
+async def _publish_ad_deal_locked(bot, deal):
     """Publish a paid escrow deal; refund in full if impossible.
 
     Returns the published deal, or None while a retry is pending
@@ -20836,13 +20849,24 @@ async def verify_ad_deals(bot):
                     deal.get("owner_credited"))
                 if refund_amount >= amount and amount > 0 \
                         and deal.get("charge_id"):
+                    refunded = False
                     try:
                         await bot.refund_star_payment(
                             deal["advertiser"], deal["charge_id"])
+                        refunded = True
                     except Exception:
                         pass
-                    note = (f"ورد مبلغك كاملًا {amount} نجمة "
-                            "عبر تلجرام.")
+                    if refunded:
+                        note = (f"ورد مبلغك كاملًا {amount} نجمة "
+                                "عبر تلجرام.")
+                    else:
+                        await _credit_ad_balance(
+                            deal["advertiser"], refund_amount)
+                        await _credit_ad_balance(
+                            deal["channel_owner"], owner_share)
+                        note = (f"تعذر رد النجوم عبر تلجرام، "
+                                f"فأضيف {refund_amount} نجمة "
+                                "لرصيدك داخل البوت بدلًا من ذلك.")
                 else:
                     await _credit_ad_balance(
                         deal["advertiser"], refund_amount)
