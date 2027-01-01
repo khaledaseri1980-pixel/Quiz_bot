@@ -101,7 +101,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-paid-plans-sim80"
+BUILD_ID = "2027-01-01-repeat-seconds"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -8544,6 +8544,10 @@ async def start_schedule(update: Update, context, ch_id: str | None = None):
         await show_channels(update, context)
         return
     context.user_data.update({"state": "sched_content", "channel": ch})
+    if context.user_data.pop("pending_understood", None) \
+            and context.user_data.get("content"):
+        await show_schedule_understanding(update, context)
+        return
     default_tpl = get_user_settings(
         update.effective_user.id).get("default_template_id")
     if default_tpl and not context.user_data.get("template_body"):
@@ -8571,8 +8575,54 @@ async def schedule_content_received(update: Update, context):
                      reply_markup=back_markup("schedule"))
         return
     caption = update.message.caption or ""
+    # «<حديث طويل> انشر بعد دقيقتين وكرره ٣ مرات كل دقيقتين»:
+    # the instruction tail is not part of the post. Split it and
+    # confirm the understanding instead of swallowing the whole
+    # message as content and asking daily-recurrence buttons.
+    if content.get("type") == "text":
+        split = core.split_schedule_instruction(content.get("text"))
+        if split and split["content"]:
+            context.user_data.update({
+                "content": {"type": "text", "text": split["content"]},
+                "caption": "",
+                "when": datetime.now(timezone.utc) + timedelta(
+                    seconds=split["delay_seconds"]),
+                "recurrence": split["recurrence"],
+                "sched_adjusted": split["adjusted"]})
+            await show_schedule_understanding(update, context)
+            return
     context.user_data.update({"content": content, "caption": caption})
     await show_when(update, context, back_target="schedule")
+
+
+async def show_schedule_understanding(update, context):
+    """Confirmation that shows exactly what was understood:
+    channel, first publish time, repeat interval and count."""
+    data = context.user_data
+    uid = update.effective_user.id
+    ch = data.get("channel") or {}
+    when = data.get("when") or datetime.now(timezone.utc)
+    content = data.get("content") or {}
+    preview = (content.get("text") or data.get("caption")
+               or "منشور وسائط").strip()[:300]
+    lines = ["فهمت طلبك:",
+             f"القناة: {ch.get('title') or 'قناتك'}",
+             "أول نشر: " + core.format_dt(
+                 when, user_timezone(uid))]
+    summary = core.recurrence_summary(data.get("recurrence"))
+    lines.append(summary or "بدون تكرار، مرة وحدة")
+    if data.get("sched_adjusted"):
+        lines.append(
+            "ضبطت أول نشر إلى بعد 30 ثانية وهو أقل وقت مسموح "
+            "حتى لا يصير سبامًا.")
+    lines += ["", preview, "", "أكد الجدولة أو ألغِ، ما جدولت شيئًا بعد."]
+    context.user_data["state"] = "sched_understood"
+    await render(update, context, "\n".join(lines),
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(
+                         "تأكيد الجدولة", callback_data="btn:confirm")],
+                     [InlineKeyboardButton(
+                         "الرجوع", callback_data="schedule")]]))
 
 
 def preset_when(key: str, tz_name: str = TZ_NAME) -> datetime:
@@ -8673,12 +8723,18 @@ async def ask_recurrence(update: Update, context):
          InlineKeyboardButton("كل 3 أيام", callback_data="rec:interval:3")],
         [InlineKeyboardButton("كل 5 أيام", callback_data="rec:interval:5"),
          InlineKeyboardButton("كل أسبوع", callback_data="rec:weekly")],
+        [InlineKeyboardButton("كل 5 دقائق",
+                              callback_data="rec:interval_s:300"),
+         InlineKeyboardButton("كل ساعة",
+                              callback_data="rec:interval_s:3600")],
         [InlineKeyboardButton("اختر عدد الأيام",
                               callback_data="rec:custom")],
         [InlineKeyboardButton("الرجوع", callback_data="back:when")],
     ]
     await render(update, context,
-        "التكرار؟ اختر بزر، ما يحتاج تكتب شيئًا.",
+        "التكرار؟ اختر بزر، ما يحتاج تكتب شيئًا.\n"
+        "أو اكتب مثل: كرره 3 مرات كل دقيقتين، أو كل 45 ثانية. "
+        "أقل فاصل 30 ثانية حتى لا يصير سبامًا.",
         reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -8847,8 +8903,19 @@ async def ask_buttons(update: Update, context):
                                       callback_data="btn:none")])
     rows.append([InlineKeyboardButton("الرجوع",
                                       callback_data="back:recurrence")])
+    _when = context.user_data.get("when")
+    _summary = core.recurrence_summary(
+        context.user_data.get("recurrence"))
+    _understood = ""
+    if _when:
+        _understood = ("فهمت: أول نشر "
+                       + core.format_dt(
+                           _when, user_timezone(update.effective_user.id))
+                       + (f"، {_summary}" if _summary
+                          else "، بدون تكرار") + ".\n\n")
     await render(update, context,
-        "أزرار تحت المنشور (اختياري)\n"
+        _understood
+        + "أزرار تحت المنشور (اختياري)\n"
         "يعني زر يضغطه المتابع فيفتح رابط. مثال: زر «اشترك في القناة» "
         "يفتح قناتك، وزر «الموقع» يفتح موقعك.\n\n"
         "اختر زر جاهز وبعدها اختر رابطه بزر، أو ابنِ أكثر من زر، "
@@ -11604,6 +11671,47 @@ async def ai_request_received(update, context, text: str):
             lang, "فهمت إنك ما تبغى أنفذ. ما نفذت شيئًا؛ "
             "إذا قصدك شيء ثانٍ وضحه.",
             "Understood: do not execute. Nothing ran."))
+        return
+    # «<نص طويل> انشر بعد دقيقتين وكرره ٣ مرات كل دقيقتين» as a
+    # direct request: understood locally and exactly (seconds,
+    # minutes, hours, counted repeats), no Gemini guess and no
+    # smart-request charge; confirmation shows the understanding.
+    try:
+        _split = core.split_schedule_instruction(request_text)
+    except ValueError as exc:
+        await show_ai(update, context, notice=str(exc))
+        return
+    if _split and _split["content"]:
+        _mine = [c for c in channels_for(uid)
+                 if not c.get("paused") and not channel_frozen(c)
+                 and jabal_actions.channel_can(
+                     bot_module(), c, uid, "schedule_post")]
+        if not _mine:
+            await show_ai(update, context, notice=tr(
+                lang,
+                "فهمت وقت النشر والتكرار، بس ما عندك قناة أو "
+                "مجموعة أضفتها بعد. أضف وحدة من «القنوات "
+                "والمجموعات» ثم أعد الطلب.",
+                "I understood the time and repeat, but you have "
+                "no channel or group added yet."))
+            return
+        context.user_data.update({
+            "content": {"type": "text", "text": _split["content"]},
+            "caption": "",
+            "when": datetime.now(timezone.utc) + timedelta(
+                seconds=_split["delay_seconds"]),
+            "recurrence": _split["recurrence"],
+            "sched_adjusted": _split["adjusted"],
+            "buttons": []})
+        if len(_mine) == 1:
+            context.user_data["channel"] = _mine[0]
+            await show_schedule_understanding(update, context)
+        else:
+            context.user_data["pending_understood"] = True
+            await render(update, context, tr(
+                lang, "فهمت طلبك. أنشر في أي قناة؟ اختر بزر:",
+                "Understood. Publish to which channel?"),
+                reply_markup=channel_picker("sched_ch", uid))
         return
     if request_text.strip() in ("كرر آخر طلب", "كرر اخر طلب",
                                 "repeat last request"):
@@ -16849,9 +16957,13 @@ async def _publish_post_inner(app: Application, post: dict) -> bool:
             except TelegramError:
                 pass
         else:
+            _rule = post.get("recurrence")
+            if isinstance(_rule, dict) and "remaining" in _rule:
+                _rule = {**_rule, "remaining": max(
+                    0, core.safe_int(_rule.get("remaining"), 0) - 1)}
             follow = make_post(channel_doc, content, nxt,
                                post.get("caption", ""), post.get("buttons"),
-                               post.get("recurrence"),
+                               _rule,
                                post.get("template_id", ""),
                                created_by=creator)
             store.put("posts", follow["id"], follow)
@@ -19852,6 +19964,13 @@ async def _on_callback_inner(update: Update,
         if kind == "default":
             context.user_data["recurrence"] = recurrence_from_setting(
                 get_user_settings(uid).get("default_recurrence", "none"))
+        elif kind.startswith("interval_s:"):
+            secs = max(core.MIN_INTERVAL_SECONDS,
+                       min(core.safe_int(kind.split(":")[1], 300),
+                           365 * 86400))
+            context.user_data["recurrence"] = {
+                "kind": "interval", "seconds": secs,
+                "remaining": core.MAX_REPEATS}
         elif kind.startswith("interval:"):
             context.user_data["recurrence"] = {
                 "kind": "interval", "days": int(kind.split(":")[1])}
@@ -20356,8 +20475,20 @@ async def _on_message_inner(update: Update,
                 update, context, "reschedule",
                 context.user_data.get("pending_bulk_mode", "selected"))
         elif state == "sched_when":
-            context.user_data["when"] = core.parse_when(msg.text or "", user_timezone(uid))
-            await ask_recurrence(update, context)
+            _typed = msg.text or ""
+            context.user_data["when"] = core.parse_when(
+                _typed, user_timezone(uid))
+            if "كرر" in _typed or "كل " in _typed:
+                # «بعد دقيقتين وكرره ٣ مرات كل دقيقتين» typed at
+                # the when step: both halves understood, no daily
+                # recurrence buttons forced on the user.
+                _tail = _typed[_typed.find("كرر"):] \
+                    if "كرر" in _typed else _typed
+                context.user_data["recurrence"] = \
+                    core.parse_recurrence(_tail)
+                await ask_buttons(update, context)
+            else:
+                await ask_recurrence(update, context)
         elif state == "sched_recurrence":
             rule = core.parse_recurrence(msg.text or "")
             if rule and rule.get("kind") in ("weekdays", "times") \

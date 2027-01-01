@@ -394,6 +394,8 @@ STATIC = {
     'كشف القناة': ('jb:inspect_pick',),
     'كل 3 أيام': ('batch_interval:3', 'rec:interval:3'),
     'كل 5 أيام': ('batch_interval:5', 'rec:interval:5'),
+    'كل 5 دقائق': ('rec:interval_s:300',),
+    'كل ساعة': ('rec:interval_s:3600',),
     'كل أسبوع': ('batch_interval:7', 'rec:weekly'),
     'كل الخطط': ('owner_code_plans_all',),
     'كل المستخدمين': ('owner_code_aud:all',),

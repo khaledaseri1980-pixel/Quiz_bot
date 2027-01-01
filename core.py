@@ -130,6 +130,96 @@ def parse_time_of_day(text: str) -> tuple[int, int]:
     return hour, minute
 
 
+# ------------------------------------------------- durations by words
+# «بعد 30 ثانية» / «كل دقيقتين» / «كرره ٣ مرات كل ساعتين»: a duration
+# phrase in Arabic (digits, Arabic-Indic digits, or number words) or
+# English. The scheduler ticks every 30 seconds, so 30s is also the
+# anti-spam floor for a first publish and for any repeat interval:
+# asking for less is adjusted up and the confirmation says so.
+MIN_INTERVAL_SECONDS = 30
+MAX_REPEATS = 100
+
+_AR_NUMBERS = {
+    "واحد": 1, "واحدة": 1, "وحدة": 1, "اثنين": 2, "اثنتين": 2,
+    "ثلاث": 3, "ثلاثة": 3, "أربع": 4, "اربعة": 4, "أربعة": 4,
+    "خمس": 5, "خمسة": 5, "ست": 6, "ستة": 6, "سبع": 7, "سبعة": 7,
+    "ثمان": 8, "ثمانية": 8, "تسع": 9, "تسعة": 9, "عشر": 10,
+    "عشرة": 10, "عشرين": 20, "ثلاثين": 30, "أربعين": 40,
+    "اربعين": 40, "خمسين": 50, "ستين": 60,
+}
+_UNIT_SECONDS = {
+    "ثانية": 1, "ثواني": 1, "ثوانٍ": 1, "ثوان": 1, "second": 1,
+    "seconds": 1, "sec": 1, "secs": 1,
+    "دقيقة": 60, "دقائق": 60, "دقايق": 60, "minute": 60,
+    "minutes": 60, "min": 60, "mins": 60,
+    "ساعة": 3600, "ساعات": 3600, "hour": 3600, "hours": 3600,
+    "يوم": 86400, "أيام": 86400, "ايام": 86400, "day": 86400,
+    "days": 86400,
+    "أسبوع": 604800, "اسبوع": 604800, "أسابيع": 604800,
+    "week": 604800, "weeks": 604800,
+}
+_DUAL_SECONDS = {
+    "ثانيتين": 2, "دقيقتين": 120, "ساعتين": 7200,
+    "يومين": 172800, "أسبوعين": 1209600, "اسبوعين": 1209600,
+}
+_DURATION_RE = re.compile(
+    r"(?P<num>\d+|" + "|".join(sorted(_AR_NUMBERS, key=len, reverse=True))
+    + r")?\s*(?P<unit>" + "|".join(
+        sorted(_UNIT_SECONDS, key=len, reverse=True)) + r")\b"
+    r"|(?P<dual>" + "|".join(_DUAL_SECONDS) + r")\b"
+    r"|(?P<half>نصف|ربع)\s+(?P<halfunit>ساعة|دقيقة)\b")
+
+
+def _norm_digits(text: str) -> str:
+    return (text or "").translate(
+        str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+
+
+def parse_duration_seconds(text: str) -> int | None:
+    """First duration phrase in text -> seconds, or None.
+
+    «دقيقتين» 120, «30 ثانية» 30, «ثلاث ساعات» 10800, «ساعة» 3600,
+    «نصف ساعة» 1800. A bare unit means one of it."""
+    s = _norm_digits(text or "").lower()
+    m = _DURATION_RE.search(s)
+    if not m:
+        return None
+    if m.group("dual"):
+        return _DUAL_SECONDS[m.group("dual")]
+    if m.group("half"):
+        base = _UNIT_SECONDS[m.group("halfunit")]
+        return base // 2 if m.group("half") == "نصف" else base // 4
+    raw = m.group("num")
+    if raw is None:
+        count = 1
+    elif raw.isdigit():
+        count = int(raw)
+    else:
+        count = _AR_NUMBERS.get(raw, 1)
+    if count <= 0 or count > 100000:
+        return None
+    return count * _UNIT_SECONDS[m.group("unit")]
+
+
+def duration_text(seconds: int) -> str:
+    """Human Arabic duration for confirmations: «دقيقتين» style."""
+    seconds = max(0, int(seconds))
+    for size, one, two, few, many in (
+            (604800, "أسبوع", "أسبوعين", "أسابيع", "أسبوعًا"),
+            (86400, "يوم", "يومين", "أيام", "يومًا"),
+            (3600, "ساعة", "ساعتين", "ساعات", "ساعة"),
+            (60, "دقيقة", "دقيقتين", "دقائق", "دقيقة"),
+            (1, "ثانية", "ثانيتين", "ثوانٍ", "ثانية")):
+        if seconds >= size and seconds % size == 0:
+            n = seconds // size
+            if n == 1:
+                return one
+            if n == 2:
+                return two
+            return f"{n} {few if n <= 10 else many}"
+    return f"{seconds} ثانية"
+
+
 def parse_when(text: str, tz_name: str = DEFAULT_TZ,
                base: datetime | None = None) -> datetime:
     """Parse a scheduling time.
@@ -145,14 +235,26 @@ def parse_when(text: str, tz_name: str = DEFAULT_TZ,
     low = s_norm.lower()
     if low in ("الآن", "الان", "now", "فوري", "مباشرة"):
         return base
-    m = re.fullmatch(r"\+(\d+)\s*([mhd])", low)
+    m = re.fullmatch(r"\+(\d+)\s*([smhd])", low)
     if m:
         n, unit = int(m.group(1)), m.group(2)
-        delta = {"m": timedelta(minutes=n), "h": timedelta(hours=n),
+        delta = {"s": timedelta(seconds=n),
+                 "m": timedelta(minutes=n), "h": timedelta(hours=n),
                  "d": timedelta(days=n)}[unit]
         if delta > timedelta(days=366):
             raise ValueError("وقت بعيد جدًا، أقصى إزاحة سنة")
-        return base + delta
+        return base + max(delta, timedelta(
+            seconds=MIN_INTERVAL_SECONDS))
+    # «بعد 30 ثانية» / «بعد دقيقتين» / «بعد ساعتين» anywhere in the
+    # typed time («انشر بعد دقيقتين»): relative, floored at the
+    # scheduler tick so a 5-second ask lands on the next tick.
+    if "بعد" in s_norm or low.startswith("in "):
+        secs = parse_duration_seconds(s_norm)
+        if secs is not None:
+            if secs > 366 * 86400:
+                raise ValueError("وقت بعيد جدًا، أقصى إزاحة سنة")
+            return base + timedelta(
+                seconds=max(secs, MIN_INTERVAL_SECONDS))
     def _checked(d: datetime) -> datetime:
         # An explicit past/far date is a typo, not "publish now":
         # immediate publishing has its own words/buttons above.
@@ -214,12 +316,20 @@ def next_recurrence(current: datetime, rule: dict | None) -> datetime | None:
                 if isinstance(d, int) and not isinstance(d, bool)
                 and 0 <= d <= 6}
 
+    # A counted repeat («كرره 3 مرات») stops when its repeats run
+    # out; the publisher decrements `remaining` on each follow-up.
+    if "remaining" in rule and safe_int(rule.get("remaining"), 0) <= 0:
+        return None
     kind = rule.get("kind")
     if kind == "daily":
         return current + timedelta(days=1)
     if kind == "weekly":
         return current + timedelta(days=7)
     if kind == "interval":
+        if rule.get("seconds") is not None:
+            secs = safe_int(rule.get("seconds"), 0)
+            return current + timedelta(seconds=max(
+                MIN_INTERVAL_SECONDS, min(secs, 365 * 86400)))
         days = safe_int(rule.get("days"), 1)
         return current + timedelta(days=max(1, min(days, 365)))
     if kind == "weekdays":
@@ -275,6 +385,49 @@ def parse_recurrence(text: str) -> dict | None:
         s, hits = re.subn(pattern, " ", s)
         negated = negated or bool(hits)
     s = s.strip(" ،,")
+    # Counted / sub-daily repeats: «كرره ٣ مرات كل دقيقتين»,
+    # «كل 45 ثانية», «كل ساعتين», «كل يومين 5 مرات». Anti-spam:
+    # interval floored at 30s (adjusted flag so the confirmation
+    # explains), repeats capped, and a sub-daily repeat with no
+    # count is capped too instead of running forever.
+    count = None
+    cm = re.search(
+        r"(?:كرر\w*\s+)?(\d+|" + "|".join(
+            sorted(_AR_NUMBERS, key=len, reverse=True))
+        + r")\s*(?:مرات|مرة)\b", s)
+    if cm:
+        raw = cm.group(1)
+        count = int(raw) if raw.isdigit() else _AR_NUMBERS[raw]
+        if not 1 <= count <= MAX_REPEATS:
+            raise ValueError(
+                f"عدد التكرارات بين 1 و{MAX_REPEATS} مرة، "
+                "مثال: كرره 3 مرات كل دقيقتين")
+    every = re.search(r"كل\s+(.+)$", s)
+    if every:
+        secs = parse_duration_seconds(every.group(1))
+        if secs is not None:
+            adjusted = secs < MIN_INTERVAL_SECONDS
+            secs = max(secs, MIN_INTERVAL_SECONDS)
+            if secs > 365 * 86400:
+                raise ValueError(
+                    "فاصل التكرار أقصاه سنة، مثال: كل 3 أيام")
+            if count is not None and secs * count > 366 * 86400:
+                raise ValueError(
+                    "التكرار كله يتجاوز سنة، قلّل العدد أو الفاصل")
+            rule = {"kind": "interval"}
+            if secs % 86400 == 0 and secs >= 86400:
+                rule["days"] = secs // 86400
+            else:
+                rule["seconds"] = secs
+            if count is not None:
+                rule["remaining"] = count
+            elif secs < 86400:
+                rule["remaining"] = MAX_REPEATS
+            if adjusted:
+                rule["adjusted"] = True
+            return rule
+    if count is not None and ("يوميا" in s or "يوميًا" in s):
+        return {"kind": "daily", "remaining": count}
     if "يوميا" in s or "يوميًا" in s or s == "daily":
         return {"kind": "daily"}
     if "أسبوعيا" in s or "اسبوعيا" in s or "أسبوعيًا" in s or s == "weekly":
@@ -303,8 +456,100 @@ def parse_recurrence(text: str) -> dict | None:
         return {"kind": "weekdays", "weekdays": sorted(set(found))}
     if negated:
         return None
-    raise ValueError("تكرار غير مفهوم: يوميًا / أسبوعيًا / كل 3 أيام / "
-                     "أيام السبت والاثنين / بدون تكرار")
+    raise ValueError(
+        "تكرار غير مفهوم، مثال: كرره 3 مرات كل دقيقتين / "
+        "كل 45 ثانية / كل ساعتين / يوميًا / كل 3 أيام / "
+        "بدون تكرار. أقل فاصل 30 ثانية حتى لا يصير سبامًا")
+
+
+def recurrence_summary(rule: dict | None) -> str:
+    """Arabic one-liner for confirmations; '' when no repeat."""
+    if not isinstance(rule, dict) or not rule:
+        return ""
+    kind = rule.get("kind")
+    if kind == "daily":
+        base = "يتكرر كل يوم"
+    elif kind == "weekly":
+        base = "يتكرر كل أسبوع"
+    elif kind == "interval":
+        if rule.get("seconds") is not None:
+            secs = max(MIN_INTERVAL_SECONDS,
+                       safe_int(rule.get("seconds"), 0))
+            base = f"يتكرر كل {duration_text(secs)}"
+        else:
+            days = max(1, safe_int(rule.get("days"), 1))
+            base = f"يتكرر كل {duration_text(days * 86400)}"
+    elif kind == "weekdays":
+        base = "يتكرر في أيام محددة"
+    elif kind == "times":
+        base = "يتكرر في أوقات محددة"
+    else:
+        return ""
+    if "remaining" in rule:
+        left = safe_int(rule.get("remaining"), 0)
+        base += f"، {left} تكرار بعد أول نشر (المجموع {left + 1})"
+    if rule.get("adjusted"):
+        base += ("، وضبطت الفاصل إلى 30 ثانية وهو أقل فاصل "
+                 "مسموح حتى لا يصير سبامًا")
+    return base
+
+
+_SCHEDULE_TAIL_RE = re.compile(
+    r"(?P<content>.*?)\s*"
+    r"(?<!لا )(?<!لا\s)(?:انشره|انشرها|انشر|جدوله|جدولها|جدول)\s+"
+    r"بعد\s+(?P<delay>[^.،,\n]+?)"
+    r"(?:\s*و?\s*(?P<repeat>كرره|كررها|كرر)\s+(?P<rest>[^.،,\n]+))?"
+    r"\s*[.。]?\s*$", re.DOTALL)
+
+
+def split_schedule_instruction(text: str) -> dict | None:
+    """«<post text> انشر بعد دقيقتين وكرره ٣ مرات كل دقيقتين».
+
+    A long post with the instruction at its tail (Khaled's hadith
+    message) must not be swallowed whole as content by the waiting
+    state, nor sent to Gemini to guess: split it deterministically.
+    Returns {content, delay_seconds, recurrence, adjusted} or None
+    when there is no clear publish-after instruction. Negation
+    («لا تنشر») never matches; the caller still confirms first."""
+    s = (text or "").strip()
+    if not s or "لا تنشر" in s or "لا تكرر" in s:
+        return None
+    m = _SCHEDULE_TAIL_RE.match(s)
+    if not m:
+        return None
+    # The delay phrase must be ONLY a duration: «انشر بعد دقيقتين
+    # ثم ضحك وكمل كلامه» is ordinary speech, not an instruction.
+    delay_text = _norm_digits(m.group("delay")).strip().lower()
+    if not re.fullmatch(
+            r"(?:\d+|" + "|".join(
+                sorted(_AR_NUMBERS, key=len, reverse=True))
+            + r")?\s*(?:" + "|".join(
+                sorted(_UNIT_SECONDS, key=len, reverse=True)) + r")"
+            r"|" + "|".join(_DUAL_SECONDS)
+            + r"|(?:نصف|ربع)\s+(?:ساعة|دقيقة)", delay_text):
+        return None
+    delay = parse_duration_seconds(delay_text)
+    if delay is None:
+        return None
+    if delay > 366 * 86400:
+        raise ValueError("وقت بعيد جدًا، أقصى جدولة سنة من اليوم")
+    recurrence = None
+    if m.group("repeat"):
+        rest = _norm_digits(m.group("rest") or "").strip().lower()
+        if not re.fullmatch(
+                r"(?:(?:\d+|" + "|".join(
+                    sorted(_AR_NUMBERS, key=len, reverse=True))
+                + r")\s*(?:مرات|مرة)\s+)?كل\s+.+"
+                r"|كل\s+.+\s+(?:\d+|" + "|".join(
+                    sorted(_AR_NUMBERS, key=len, reverse=True))
+                + r")\s*(?:مرات|مرة)", rest):
+            return None
+        recurrence = parse_recurrence("كرر " + rest)
+    adjusted = delay < MIN_INTERVAL_SECONDS
+    return {"content": (m.group("content") or "").strip(),
+            "delay_seconds": max(delay, MIN_INTERVAL_SECONDS),
+            "recurrence": recurrence,
+            "adjusted": adjusted}
 
 
 _PLACEHOLDER = re.compile(r"\{(\w+)\}")
