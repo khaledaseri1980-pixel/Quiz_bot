@@ -148,7 +148,7 @@ def validate(action, posts, published, tz_name):
                     or not 1 <= pos <= len(posts):
                 raise ValueError("bad_position")
             ids.append(posts[pos - 1]["id"])
-        if positions and len(positions) < 2:
+        if len(positions) < 2:
             raise ValueError("bad_position")
         return {"action": kind, "post_ids": ids,
                 "text": _clean(action.get("text")),
@@ -159,7 +159,9 @@ def validate(action, posts, published, tz_name):
                 "channel_names": _names(action)}
         if action.get("new_time"):
             when = core.parse_when(str(action["new_time"]), tz_name)
-            if when <= datetime.now(timezone.utc):
+            if when <= datetime.now(timezone.utc) \
+                    or when > datetime.now(timezone.utc) \
+                    + timedelta(days=366):
                 raise ValueError("past_time")
             plan["new_time"] = core.iso(when)
         return plan
@@ -198,7 +200,8 @@ def validate(action, posts, published, tz_name):
                 "target_name": target}
     if kind == "daily_suggestion":
         ideas = []
-        for idea in action.get("ideas") or []:
+        raw_ideas = action.get("ideas")
+        for idea in raw_ideas if isinstance(raw_ideas, list) else []:
             idea = str(idea or "").strip()[:200]
             if idea:
                 ideas.append(idea)

@@ -31,6 +31,11 @@ from telegram.error import TelegramError
 import core
 
 RANKS = ("manager", "supervisor", "editor", "vip", "viewer")
+
+# Per-(group, user) message timestamps for the discussion flood
+# limit in on_group_message. In-memory only; buckets are pruned
+# to the last minute on every message from that user.
+_RATE = {}
 # Rank names are this publishing bot's own, not Jabal's
 # (Khaled 2027-01-01: «الرتب غير اساميهم مو تخليها نفس جبل»).
 RANK_LABELS = {
@@ -117,7 +122,8 @@ def staff_rank(ch, uid):
             expires = core.parse_iso(entry.get("expires_at"))
             if expires and expires <= datetime.now(timezone.utc):
                 return None  # temporary permission ended
-            return entry.get("rank") or "viewer"
+            rank = entry.get("rank") or "viewer"
+            return rank if rank in RANKS else None
     return None
 
 
@@ -1178,12 +1184,20 @@ def _norm_entry(value):
 
 
 def _entry_matches(entry, url):
+    """Allow/block-list entry vs URL: host equality or a real
+    subdomain only. A substring test let evil-example.com and
+    example.com.evil.com pass an example.com allow entry."""
     entry = _norm_entry(entry)
-    host = (urlparse(url).hostname or "").lower()
-    return bool(entry) and (entry == host
-                            or entry == _norm_entry(url)
-                            or host.endswith("." + entry)
-                            or entry in url.lower())
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if not entry or not host:
+        return False
+    if entry.startswith("@"):
+        return host in ("t.me", "telegram.me") and \
+            parsed.path.lower().strip("/") == entry[1:]
+    if "/" in entry:  # host/path entry
+        return (host + parsed.path.lower()).startswith(entry)
+    return entry == host or host.endswith("." + entry)
 
 
 def moderation_verdict(B, ch, msg):
@@ -2751,6 +2765,10 @@ async def on_group_message(B, update, context):
         limit = 20  # reasonable default once protection is on
     if limit and uid:
         now_ts = datetime.now(timezone.utc).timestamp()
+        if len(_RATE) > 10000:  # drop stale buckets, bound memory
+            for key in [k for k, v in _RATE.items()
+                        if not v or now_ts - v[-1] >= 60]:
+                _RATE.pop(key, None)
         bucket = _RATE.setdefault((chat_id, uid), [])
         bucket[:] = [t for t in bucket if now_ts - t < 60]
         bucket.append(now_ts)

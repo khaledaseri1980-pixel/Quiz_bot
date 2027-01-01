@@ -95,13 +95,15 @@ def _names(action):
 
 
 def _when(action, tz_name):
-    if action.get("immediate"):
+    if action.get("immediate") is True:
         return "", True
     raw = str(action.get("new_time") or "").strip()
     if not raw:
         return "", True
     when = core.parse_when(raw, tz_name)
-    if when <= datetime.now(timezone.utc):
+    if when <= datetime.now(timezone.utc) \
+            or when > datetime.now(timezone.utc) \
+            + timedelta(days=366):
         raise ValueError("past_time")
     return core.iso(when), False
 
@@ -200,7 +202,7 @@ def validate(action, posts, published, tz_name):
                 or isinstance(days, bool) or not 0 < days <= 90:
             raise ValueError("bad_time")
         return {"action": kind, "days": float(days),
-                "enabled": bool(action.get("enabled", True)),
+                "enabled": action.get("enabled", True) is True,
                 "channel_names": names,
                 "all_channels": all_channels}
     return None
@@ -242,7 +244,11 @@ TOPICS = (
 def classify_item(item):
     """Topic from caption/file name only (no image vision); honest
     fallback «أخرى» when nothing matches."""
-    content = item.get("content") or {}
+    if not isinstance(item, dict):
+        return "أخرى"
+    content = item.get("content")
+    if not isinstance(content, dict):
+        content = {}
     hay = " ".join([str(item.get("caption") or ""),
                     str(content.get("file_name") or "")]).lower()
     if not hay.strip():

@@ -438,8 +438,15 @@ def fetch_link_text(url, opener=None):
                     pass
     except Exception as exc:
         raise ValueError("link_unavailable") from exc
-    page = raw.decode(charset, "replace") \
-        if isinstance(raw, (bytes, bytearray)) else str(raw)
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            page = raw.decode(charset, "replace")
+        except (LookupError, ValueError):
+            # A server naming a bogus charset must not crash the
+            # request; fall back to utf-8 like a missing header.
+            page = raw.decode("utf-8", "replace")
+    else:
+        page = str(raw)
     title = ""
     match = re.search(r"<title[^>]*>(.*?)</title>", page,
                       re.S | re.I)

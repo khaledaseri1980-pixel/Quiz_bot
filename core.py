@@ -34,6 +34,7 @@ _ROLE_RANK = {"viewer": 0, "vip": 1, "editor": 2, "supervisor": 3,
 _ACTION_MIN = {
     "view": "viewer",
     "schedule": "vip",
+    "schedule_post": "vip",
     "publish_now": "vip",
     "manage_media": "editor",
     "manage_templates": "editor",
@@ -114,6 +115,8 @@ def parse_when(text: str, tz_name: str = DEFAULT_TZ,
         n, unit = int(m.group(1)), m.group(2)
         delta = {"m": timedelta(minutes=n), "h": timedelta(hours=n),
                  "d": timedelta(days=n)}[unit]
+        if delta > timedelta(days=366):
+            raise ValueError("وقت بعيد جدًا، أقصى إزاحة سنة")
         return base + delta
     for word, days in (("اليوم", 0), ("today", 0), ("بكرة", 1), ("بكره", 1),
                        ("غدا", 1), ("غدًا", 1), ("tomorrow", 1)):

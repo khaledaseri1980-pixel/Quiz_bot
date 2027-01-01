@@ -24,8 +24,12 @@ from datetime import datetime, timedelta
 
 def split_amount(requested: int, available: int) -> tuple[int, int]:
     """(can_run_now, must_wait).  Never negative, never over."""
-    requested = max(0, int(requested or 0))
-    available = max(0, int(available or 0))
+    def _safe(value):
+        try:
+            return max(0, int(value))
+        except (TypeError, ValueError):
+            return 0
+    requested, available = _safe(requested), _safe(available)
     now = min(requested, available)
     return now, requested - now
 

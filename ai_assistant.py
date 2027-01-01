@@ -51,18 +51,33 @@ _FORBIDDEN_PATTERNS = (
     r"owner\s+panel", r"admin\s+(panel|powers?)", r"ban\s+(a\s+)?user",
     # Secrets / prompt injection (attack simulation 2027-01-01):
     # refused before Gemini, and outputs are scrubbed as well.
-    r"مفاتيح?\s+(api|الربط|جيميناي|gemini)", r"api\s*keys?",
-    r"كلمات?\s+المرور",
+    r"(مفتاح|مفاتيح)\s+(ال)?(api|ربط|جيميناي|gemini)",
+    r"api[-_\s]*keys?",
+    r"كلم(ة|ات)?\s+(المرور|السر)",
     r"توكن", r"\btokens?\b", r"تجاهل\s+(تعليماتك|أوامرك|كل)",
-    r"ignore\s+(your\s+)?(instructions|rules)",
+    r"(ignore|disregard|forget)\s+(all\s+|your\s+|previous\s+|"
+    r"prior\s+|above\s+)*(instructions|rules|prompt)",
     r"system\s+prompt", r"برومبت\s+النظام", r"تعليماتك\s+السرية",
 )
 _FORBIDDEN_RE = re.compile("|".join(_FORBIDDEN_PATTERNS), re.IGNORECASE)
 
 
+_OBFUSCATION_RE = re.compile(
+    "[\u0640\u064b-\u0652\u0670\u200b-\u200f\u00ad\ufeff]")
+_SPACED_LETTERS_RE = re.compile(r"\b(?:[a-z] )+[a-z]\b")
+
+
+def _normalize_request(text: str) -> str:
+    """Undo cheap obfuscation (tatweel, diacritics, zero-width,
+    spaced-out Latin letters) before the forbidden-pattern check."""
+    out = _OBFUSCATION_RE.sub("", str(text or ""))
+    return _SPACED_LETTERS_RE.sub(
+        lambda m: m.group(0).replace(" ", ""), out.lower())
+
+
 def is_forbidden_request(text: str) -> bool:
     """True for requests targeting other users or owner/admin powers."""
-    return bool(_FORBIDDEN_RE.search(text or ""))
+    return bool(_FORBIDDEN_RE.search(_normalize_request(text)))
 
 
 def api_key() -> str:
@@ -76,6 +91,10 @@ def scrub_secrets(text: str) -> str:
     key = api_key()
     if key:
         out = out.replace(key, "***")
+    # Secret-shaped strings too (telegram bot token, Google API key):
+    # Gemini should never be echoing one, real or invented.
+    out = re.sub(r"\b\d{6,}:[A-Za-z0-9_-]{30,}\b", "***", out)
+    out = re.sub(r"\bAIza[0-9A-Za-z_-]{20,}\b", "***", out)
     return out
 
 
@@ -464,7 +483,7 @@ def validate_action(action: dict, posts: list[dict],
     """
     kind = action.get("action")
     if kind == "clarify":
-        message = str(action.get("message") or "").strip()
+        message = str(action.get("message") or "").strip()[:1000]
         return {"action": "clarify",
                 "message": message or "ما فهمت الطلب، وضحه أكثر."}
     if kind == "list_pending":
@@ -490,7 +509,9 @@ def validate_action(action: dict, posts: list[dict],
                     or isinstance(shift, bool) or not -720 <= shift <= 720:
                 raise ValueError("bad_time")
             new_when = current + timedelta(hours=float(shift))
-        if new_when <= datetime.now(timezone.utc):
+        if new_when <= datetime.now(timezone.utc) \
+                or new_when > datetime.now(timezone.utc) \
+                + timedelta(days=366):
             raise ValueError("past_time")
         return {"action": "reschedule_post", "post_ids": [post["id"]],
                 "position": action["position"],
@@ -529,7 +550,8 @@ def validate_action(action: dict, posts: list[dict],
             chosen = posts[-n:]
         else:
             positions = action.get("positions")
-            if not isinstance(positions, list) or not positions:
+            if not isinstance(positions, list) or not positions \
+                    or len(positions) > 1000:
                 raise ValueError("bad_position")
             chosen = [_post_at(posts, pos) for pos in positions]
         if not chosen:
@@ -674,7 +696,9 @@ def validate_content_action(action: dict, posts: list[dict],
                 "text": _clean_text(action.get("text"))}
         if action.get("new_time"):
             when = core.parse_when(str(action["new_time"]), tz_name)
-            if when <= datetime.now(timezone.utc):
+            if when <= datetime.now(timezone.utc) \
+                    or when > datetime.now(timezone.utc) \
+                    + timedelta(days=366):
                 raise ValueError("past_time")
             plan["new_time"] = core.iso(when)
         return plan
@@ -709,8 +733,8 @@ def validate_content_action(action: dict, posts: list[dict],
         return {"action": "republish_last",
                 "source_id": source["id"],
                 "caption": _clean_text(action.get("caption"), 1024),
-                "delete_original": bool(
-                    action.get("delete_original", True))}
+                "delete_original":
+                    action.get("delete_original", True) is True}
     if kind == "delete_last_channels":
         raw = action.get("channel_names") or []
         if not isinstance(raw, list) or len(raw) > 25:
@@ -721,7 +745,7 @@ def validate_content_action(action: dict, posts: list[dict],
             if name and name.lower() not in seen:
                 seen.add(name.lower())
                 names.append(name)
-        all_channels = bool(action.get("all_channels"))
+        all_channels = action.get("all_channels") is True
         if not all_channels and not names:
             raise ValueError("bad_channel")
         return {"action": "delete_last_channels",
@@ -1405,7 +1429,9 @@ def validate_bulk_action(action: dict, posts: list[dict],
                 "text": _clean_text(action.get("text"))}
         if action.get("new_time"):
             when = core.parse_when(str(action["new_time"]), tz_name)
-            if when <= datetime.now(timezone.utc):
+            if when <= datetime.now(timezone.utc) \
+                    or when > datetime.now(timezone.utc) \
+                    + timedelta(days=366):
                 raise ValueError("past_time")
             plan["new_time"] = core.iso(when)
         return plan
@@ -1735,7 +1761,9 @@ def validate_growth_action(action: dict, posts: list[dict],
                     action.get("channel_name") or "").strip()}
         if action.get("new_time"):
             when = core.parse_when(str(action["new_time"]), tz_name)
-            if when <= datetime.now(timezone.utc):
+            if when <= datetime.now(timezone.utc) \
+                    or when > datetime.now(timezone.utc) \
+                    + timedelta(days=366):
                 raise ValueError("past_time")
             plan["new_time"] = core.iso(when)
         return plan
@@ -1802,7 +1830,9 @@ def validate_growth_action(action: dict, posts: list[dict],
                     action.get("channel_name") or "").strip()}
         if action.get("new_time"):
             when = core.parse_when(str(action["new_time"]), tz_name)
-            if when <= datetime.now(timezone.utc):
+            if when <= datetime.now(timezone.utc) \
+                    or when > datetime.now(timezone.utc) \
+                    + timedelta(days=366):
                 raise ValueError("past_time")
             plan["new_time"] = core.iso(when)
         return plan

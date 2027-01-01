@@ -94,7 +94,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-media-captions"
+BUILD_ID = "2027-01-01-simulation-fixes"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -555,6 +555,34 @@ def get_user_settings(user_id: int) -> dict:
     if settings.get("ad_currency") not in \
             ("",) + tuple(contest_ads_actions.CURRENCIES):
         settings["ad_currency"] = ""
+    # Corrupted/legacy/restored values must never crash a screen:
+    # sanitize every remaining setting the same way as the ones above.
+    try:
+        _h, _m = core.parse_time_of_day(
+            str(settings.get("default_time") or ""))
+        settings["default_time"] = f"{_h:02d}:{_m:02d}"
+    except ValueError:
+        settings["default_time"] = DEFAULT_USER_SETTINGS["default_time"]
+    _alerts = settings.get("custom_alerts")
+    settings["custom_alerts"] = (
+        [a for a in _alerts if isinstance(a, dict)]
+        if isinstance(_alerts, list) else [])
+    for _key, _hi in (("dedup_days", 365), ("low_threshold", 100)):
+        _v = settings.get(_key)
+        if not isinstance(_v, int) or isinstance(_v, bool) \
+                or not 0 <= _v <= _hi:
+            settings[_key] = DEFAULT_USER_SETTINGS[_key]
+    _rec = settings.get("default_recurrence")
+    if _rec not in ("none", "daily", "weekly") and not (
+            isinstance(_rec, str) and _rec.startswith("interval:")
+            and _rec[9:].isdigit() and 1 <= int(_rec[9:]) <= 365):
+        settings["default_recurrence"] = "none"
+    if not isinstance(settings.get("default_template_id"), str):
+        settings["default_template_id"] = ""
+    for _key, _default in DEFAULT_USER_SETTINGS.items():
+        if isinstance(_default, bool) and \
+                not isinstance(settings.get(_key), bool):
+            settings[_key] = _default
     if cache is not None:
         cache["settings"][user_id] = (_store_version("users"),
                                       dict(settings))
@@ -7168,7 +7196,11 @@ def recurrence_from_setting(value: str):
     if value == "weekly":
         return {"kind": "weekly"}
     if value.startswith("interval:"):
-        return {"kind": "interval", "days": int(value.split(":", 1)[1])}
+        try:
+            days = int(value.split(":", 1)[1])
+        except (TypeError, ValueError):
+            return None
+        return {"kind": "interval", "days": max(1, min(days, 365))}
     return None
 
 
@@ -7177,7 +7209,10 @@ def default_batch_interval(user_id: int) -> int:
     if value == "weekly":
         return 7
     if value.startswith("interval:"):
-        return int(value.split(":", 1)[1])
+        try:
+            return max(1, min(int(value.split(":", 1)[1]), 365))
+        except (TypeError, ValueError):
+            return 1
     return 1
 
 
@@ -11029,6 +11064,17 @@ async def ai_photo_received(update, context, content: dict,
         return
     if not await ai_gate(update, context, "photo_publish"):
         return
+    if not ai_own_channels(uid):
+        # No channel of his own: captioning would charge him and
+        # dead-end at an empty channel picker (sim 2027-01-01).
+        await show_ai(update, context, notice=tr(
+            lang,
+            "ما عندك قناة مضافة بعد، فما أقدر أنشر الوسائط ولا "
+            "أخصم عليك وصفها. أضف قناة أولًا ثم أرسلها.",
+            "You have no channel yet, so I cannot publish this "
+            "media or charge you for its caption. Add a channel "
+            "first, then send it again."))
+        return
     try:
         cost, kind = media_caption.estimate_cost(content)
     except media_caption.MediaCaptionError as exc:
@@ -11211,6 +11257,14 @@ async def _ai_media_execute(update, context, content, request_text,
         await show_exhausted(update, context, lang)
         return
     channels = ai_own_channels(uid)
+    if not channels:
+        await show_ai(update, context, notice=tr(
+            lang,
+            "ما عندك قناة مضافة بعد، فما خصمت شيئًا. أضف قناة "
+            "أولًا ثم أرسل الوسائط من جديد.",
+            "You have no channel yet, so nothing was charged. "
+            "Add a channel first, then send the media again."))
+        return
     # Atomic reservation of the full weighted cost: parallel
     # requests cannot both pass the same balance check.
     if not await _reserve("ai", uid, cost,
@@ -13161,6 +13215,15 @@ def parse_pending_word_request(text: str):
     if any(w in raw for w in ("وصف", "خليه", "خليها", "خله")) \
             and any(v in low for v in ("عدل", "عدّل", "غير", "غيّر")):
         return None
+    # Bulk requests («قدم كل منشوراتي يوم», «أخر كل المنشورات ساعة»)
+    # are Gemini's bulk_reschedule_day job; deterministic search
+    # stole them with a garbled query («كل اتي يوم»)
+    # (hourly simulation 2027-01-01 05:58).
+    if any(w in raw for w in ("منشوراتي", "المنشورات", "منشوراتنا")) \
+            or re.search(r"(?<![\w\u0600-\u06FF])(كل|جميع|كافة)"
+                         r"(?![\w\u0600-\u06FF])", raw) \
+            or "all posts" in low or "all my posts" in low:
+        return None
     for action, verbs in _WORD_ACTIONS:
         for verb in verbs:
             if re.search(r"(?<![\w\u0600-\u06FF])" + re.escape(verb)
@@ -13279,6 +13342,12 @@ async def shift_post(update, context, post_id: str, minutes: int):
     post = store.get("posts", post_id)
     if not post or not visible(post, uid, "created_by"):
         await render(update, context, "غير موجود.", reply_markup=BACK)
+        return
+    if post.get("status") != "pending":
+        await render(update, context,
+                     "هذا المنشور مو مجدول (منشور أو فاشل)، "
+                     "فما يتقدّم ولا يتأخّر. انسخه لو تبغى تنشره من جديد.",
+                     reply_markup=BACK)
         return
     when = core.parse_iso(post.get("scheduled_at")) \
         or datetime.now(timezone.utc)
@@ -14503,8 +14572,18 @@ async def show_template_builder(update, context, notice: str = ""):
                  reply_markup=InlineKeyboardMarkup(rows))
 
 
+TEMPLATE_BODY_MAX = 4096  # Telegram text limit; captions cap lower
+
+
 async def save_template(update, context, body: str):
     uid = update.effective_user.id
+    if len(body or "") > TEMPLATE_BODY_MAX:
+        await render(update, context,
+                     f"القالب طويل بزيادة ({len(body)} حرف، الحد "
+                     f"{TEMPLATE_BODY_MAX}). قصّره ثم احفظه من جديد؛ "
+                     "ما انحفظ شيء.",
+                     reply_markup=back_markup("templates"))
+        return
     own = [t for t in store.list("templates")
            if visible(t, uid, "added_by")]
     if len(own) >= template_limit(uid):
@@ -14514,7 +14593,8 @@ async def save_template(update, context, body: str):
             back="templates")
         return
     doc = {"id": core.new_id("tpl_"),
-           "name": context.user_data.get("template_name", "قالب"),
+           "name": str(context.user_data.get(
+               "template_name", "قالب"))[:64] or "قالب",
            "body": body, "added_by": uid,
            "created_at": core.iso(datetime.now(timezone.utc))}
     store.put("templates", doc["id"], doc)

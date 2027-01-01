@@ -10,6 +10,7 @@ Gemini only interprets/writes; ownership, validation, pricing
 math and execution live here and in bot.py."""
 from __future__ import annotations
 
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 
@@ -87,11 +88,23 @@ def normalize_currency(value):
     for code, (_ar, _en, _rate, aliases) in CURRENCIES.items():
         if text in aliases:
             return code
+    # Longest contained alias wins: «بالريال القطري» must resolve
+    # to QAR, not SAR via the shorter generic «ريال» (same for
+    # درهم مغربي/جنيه إسترليني). The definite article «ال» is
+    # stripped from both sides first, since «الريال القطري» does
+    # not literally contain the alias «ريال قطري».
+    def _bare(s):
+        return re.sub(r"(^|\s|[بل])ال(?=[\u0621-\u064a])",
+                      r"\1", s)
+    bare = _bare(text)
+    best, best_len = "", 0
     for code, (_ar, _en, _rate, aliases) in CURRENCIES.items():
-        if any(alias in text for alias in aliases
-               if len(alias) > 2):
-            return code
-    return ""
+        for alias in aliases:
+            alias_bare = _bare(alias)
+            if len(alias_bare) > 2 and alias_bare in bare \
+                    and len(alias_bare) > best_len:
+                best, best_len = code, len(alias_bare)
+    return best
 
 
 def currency_label(code, lang="ar"):
@@ -136,9 +149,21 @@ def _nice(value):
     return round(rounded, 1)
 
 
+def _safe_amount(value):
+    """Finite non-negative float from anything, else 0."""
+    try:
+        amount = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if amount != amount or amount in (float("inf"), float("-inf")):
+        return 0.0
+    return max(0.0, amount)
+
+
 def convert_range(low_sar, high_sar, code):
     rate = CURRENCIES.get(code, CURRENCIES["SAR"])[2]
-    low, high = _nice(low_sar * rate), _nice(high_sar * rate)
+    low = _nice(_safe_amount(low_sar) * rate)
+    high = _nice(_safe_amount(high_sar) * rate)
     if high <= low:
         high = _nice(low * 1.2 + 0.1)
     return low, high
@@ -162,13 +187,15 @@ def _clean(value, limit=3500):
 
 
 def _when(action, tz_name):
-    if action.get("immediate"):
+    if action.get("immediate") is True:
         return "", True
     raw = str(action.get("new_time") or "").strip()
     if not raw:
         return "", True
     when = core.parse_when(raw, tz_name)
-    if when <= datetime.now(timezone.utc):
+    if when <= datetime.now(timezone.utc) \
+            or when > datetime.now(timezone.utc) \
+            + timedelta(days=366):
         raise ValueError("past_time")
     return core.iso(when), False
 
@@ -282,13 +309,16 @@ def ad_price(stats):
     subscriber count means no price at all, never an invented
     one."""
     subs = stats.get("subscribers")
-    if not subs or subs < 50:
+    if isinstance(subs, bool) \
+            or not isinstance(subs, (int, float)) \
+            or subs != subs or subs < 50:
         return None, None, [], False
+    published = int(_safe_amount(stats.get("published")))
+    reactions = int(_safe_amount(stats.get("reactions_total")))
+    comments = int(_safe_amount(stats.get("comments_total")))
     per_post = 0.0
-    if stats["published"]:
-        per_post = ((stats["reactions_total"]
-                     + stats["comments_total"])
-                    / max(1, stats["published"]))
+    if published:
+        per_post = (reactions + comments) / max(1, published)
     rate = per_post / subs if subs else 0.0  # engagement per sub
     # SAR per 1,000 subscribers for one ad post.
     if rate >= 0.02:
@@ -308,14 +338,12 @@ def ad_price(stats):
     reasons = [
         f"المشتركون المرصودون: {subs}",
         f"متوسط التفاعل المرصود لكل منشور: {per_post:.1f} "
-        f"(تفاعلات {stats['reactions_total']} + تعليقات "
-        f"{stats['comments_total']} على {stats['published']} "
+        f"(تفاعلات {reactions} + تعليقات "
+        f"{comments} على {published} "
         "منشور منشور)",
         f"تصنيف التفاعل: {level}",
     ]
-    enough = bool(stats["published"] >= 5
-                  and (stats["reactions_total"]
-                       + stats["comments_total"]) > 0)
+    enough = bool(published >= 5 and (reactions + comments) > 0)
     return low, high, reasons, enough
 
 
