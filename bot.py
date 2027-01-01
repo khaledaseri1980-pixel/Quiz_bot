@@ -98,7 +98,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-sim-fixes-4"
+BUILD_ID = "2027-01-01-support-penalty-owner"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -318,14 +318,43 @@ def contact_url():
                         "AUTOMATION_CONTACT_USERNAME")
 
 
+def support_contact_url():
+    """Owner's personal Telegram account for support, or "".
+
+    Khaled 2027-01-01: «خلي الدعم على حسابي». Only
+    AUTOMATION_CONTACT_USERNAME is honoured here, and only as a
+    plain Telegram username (with or without @, or a t.me link to
+    one). Any other value -- another site, a phone number, spaces,
+    a path, a query -- yields "" so the support screen explains
+    the misconfiguration instead of showing a broken or foreign
+    link. The username is regex-validated before it is placed in
+    the URL, so no injection through the env value is possible.
+    """
+    value = os.environ.get("AUTOMATION_CONTACT_USERNAME", "").strip()
+    if not value or any(c.isspace() for c in value):
+        return ""
+    low = value.lower()
+    for host in ("https://t.me/", "http://t.me/",
+                 "https://telegram.me/", "http://telegram.me/",
+                 "t.me/", "telegram.me/"):
+        if low.startswith(host):
+            value = value[len(host):]
+            break
+    username = value.strip("/").lstrip("@")
+    if _USERNAME_RE.match(username):
+        return "https://t.me/" + username
+    return ""
+
+
 def ads_url():
     return _contact_url("AUTOMATION_ADS_URL", "AUTOMATION_ADS_USERNAME") or contact_url()
 
 
-def updates_url():
-    """Support/updates channel, configurable; "" = placeholder."""
-    return _contact_url("AUTOMATION_UPDATES_URL",
-                        "AUTOMATION_UPDATES_CHANNEL")
+def guide_channel_url():
+    """The one guide-and-updates channel (Khaled 2027-01-01:
+    «انت حاط قناة شرح وقناة تحديثات وهم نفس القناة»)."""
+    return f"https://t.me/{GUIDE_CHANNEL}" if GUIDE_CHANNEL else ""
+
 
 store, media_storage = make_store()
 
@@ -418,7 +447,8 @@ BUTTON_TRANSLATIONS_EN = {
     "رفع للمكتبة": "Upload to library",
     "زر اشترك في القناة (تلقائي)": "Join channel button (automatic)",
     "سجل النشر": "Publishing log", "شرح الاستخدام": "How to use",
-    "قالب جديد": "New template", "قناة التحديثات": "Updates channel",
+    "قالب جديد": "New template",
+    "قناة الشرح والتحديثات": "Guide and updates channel",
     "كل 3 أيام": "Every 3 days", "كل 5 أيام": "Every 5 days",
     "كل أسبوع": "Every week", "كل القنوات": "All channels",
     "كل يوم": "Every day", "كل يومين": "Every 2 days",
@@ -893,6 +923,14 @@ async def render(update: Update, context, text: str,
     panel for every photo. A transient edit failure never deletes the
     panel or piles up a new message.
     """
+    # A screen from an older update must never overwrite a newer
+    # command's screen: updates run concurrently, so a slow old tap
+    # (e.g. updates) can finish rendering after /protection.
+    _uid_seen = getattr(update, "update_id", None)
+    _newest = context.user_data.get("_ui_update_id")
+    if isinstance(_uid_seen, int) and isinstance(_newest, int) \
+            and _uid_seen < _newest:
+        return None
     user = getattr(update, "effective_user", None)
     lang = context.user_data.get("_language")
     if user is not None and not lang:
@@ -3300,7 +3338,7 @@ async def show_welcome(update, context):
         "والبوت نشر وحماية معًا: حماية مجموعة النقاش من الروابط "
         "والإعلانات والكلمات الممنوعة من /protection، وكل حماية "
         "اختيارية ومطفأة حتى تفعّلها.\n\n"
-        "شرح كامل بالأمثلة في قناة الشرح.",
+        "شرح كامل بالأمثلة وتحديثات البوت في قناة الشرح والتحديثات.",
         "Welcome to the Channel Automation Bot\n\n"
         "Prepare your posts once, and the bot publishes them to "
         "your channel at the time you choose.\n\n"
@@ -3313,14 +3351,16 @@ async def show_welcome(update, context):
         "Publishing and protection together: discussion "
         "protection from links, ads, and banned words in "
         "/protection, all optional and off until you enable it.\n\n"
-        "Full guide with examples in the guide channel.")
+        "Full guide with examples and bot updates in the "
+        "guide and updates channel.")
     rows = [[InlineKeyboardButton("ابدأ الآن",
                                   callback_data="welcome_start")],
             [InlineKeyboardButton("شرح الاستخدام",
                                   callback_data="help_guide")]]
     if GUIDE_CHANNEL:
         rows.append([InlineKeyboardButton(
-            tr(lang, "قناة الشرح", "Guide channel"),
+            tr(lang, "قناة الشرح والتحديثات",
+               "Guide and updates channel"),
             url=f"https://t.me/{GUIDE_CHANNEL}")])
     await render(update, context, text,
         reply_markup=InlineKeyboardMarkup(rows),
@@ -5606,11 +5646,11 @@ def help_menu(lang: str = "ar",
               settings: dict | None = None) -> InlineKeyboardMarkup:
     settings = settings or dict(DEFAULT_USER_SETTINGS)
     contact = contact_url()
-    updates = updates_url()
     rows = []
     if GUIDE_CHANNEL:
         rows.append([InlineKeyboardButton(
-            tr(lang, "قناة الشرح", "Guide channel"),
+            tr(lang, "قناة الشرح والتحديثات",
+               "Guide and updates channel"),
             url=f"https://t.me/{GUIDE_CHANNEL}")])
     rows.append([InlineKeyboardButton(
         tr(lang, "شرح الاستخدام", "How to use"),
@@ -5622,13 +5662,8 @@ def help_menu(lang: str = "ar",
     rows.append([
         InlineKeyboardButton("تحذيرات أمنية",
                              callback_data="jb:security"),
-        InlineKeyboardButton("آخر تحديث",
-                             callback_data="jb:last_update")])
-    rows.append([
         InlineKeyboardButton("تواصل معنا", url=contact) if contact else
-        InlineKeyboardButton("تواصل معنا", callback_data="contact"),
-        InlineKeyboardButton("قناة التحديثات", url=updates) if updates else
-        InlineKeyboardButton("قناة التحديثات", callback_data="updates")])
+        InlineKeyboardButton("تواصل معنا", callback_data="contact")])
     rows.append([InlineKeyboardButton("الرجوع", callback_data="home")])
     return reflow_markup(InlineKeyboardMarkup(rows),
                          settings.get("appearance_layout", "balanced"))
@@ -5690,9 +5725,10 @@ PRIVACY_TEXT = (
     "7. الحماية اختيارية: إذا فعّلتها يقرأ البوت تعليقات مجموعة "
     "النقاش لحذف المخالف، ويراقب اسم العضو الجديد وبايوه عند "
     "الدخول لتنبيه الطاقم، ويحفظ سجل إجراءات الطاقم والقائمة "
-    "السوداء وتذاكر الدعم. تلجرام ما يعطي البوت عمر الحساب ولا "
-    "مشاهدات المنشورات. الشكاوى عبر «الدعم والبلاغات» في "
-    "المساعدة وتصل مالك البوت.")
+    "السوداء وبلاغات الإساءة. تلجرام ما يعطي البوت عمر الحساب ولا "
+    "مشاهدات المنشورات. الدعم والاقتراحات على حساب مالك البوت "
+    "الشخصي من «الدعم والبلاغات» في المساعدة، وبلاغ الإساءة "
+    "يبقى تذكرة داخل البوت.")
 PRIVACY_TEXT_EN = (
     "Privacy\n\n"
     "1. We store only what the bot needs to work: your account ID "
@@ -5713,9 +5749,11 @@ PRIVACY_TEXT_EN = (
     "7. Protection is optional: when enabled, the bot reads "
     "discussion comments to delete violations, watches a new "
     "member name and bio on join to alert staff, and stores the "
-    "staff action log, blacklist, and support tickets. Telegram "
-    "does not give bots account age or post views. Complaints go "
-    "through Support and reports in Help to the bot owner.")
+    "staff action log, blacklist, and abuse reports. Telegram "
+    "does not give bots account age or post views. Support and "
+    "suggestions go to the bot owner's personal account through "
+    "Support and reports in Help; abuse reports stay as tickets "
+    "inside the bot.")
 
 
 def legal_menu(lang: str = "ar",
@@ -6301,7 +6339,8 @@ def features_menu(lang: str = "ar") -> InlineKeyboardMarkup:
         for key, ar, en, _ar_body, _en_body in FEATURE_CATEGORIES]
     if GUIDE_CHANNEL:
         rows.append([InlineKeyboardButton(
-            tr(lang, "شوف الشرح الكامل", "See the full guide"),
+            tr(lang, "قناة الشرح والتحديثات",
+               "Guide and updates channel"),
             url=f"https://t.me/{GUIDE_CHANNEL}")])
     rows.append([InlineKeyboardButton(
         tr(lang, "الرجوع", "Back"), callback_data="home")])
@@ -15668,8 +15707,9 @@ def link_source_choices(context) -> list:
         choices.append(("contact", "رابط التواصل معي", contact_url()))
     if ads_url() and ads_url() != contact_url():
         choices.append(("ads", "رابط الإعلانات", ads_url()))
-    if updates_url():
-        choices.append(("updates", "قناة التحديثات", updates_url()))
+    if guide_channel_url():
+        choices.append(("guide", "قناة الشرح والتحديثات",
+                        guide_channel_url()))
     return choices
 
 
@@ -16698,15 +16738,21 @@ async def _on_callback_inner(update: Update,
             update_user_setting(uid, key, not bool(current))
         await show_notification_settings(update, context)
     elif data == "updates":
+        _upd = guide_channel_url()
+        _rows = ([[InlineKeyboardButton(
+            tr(user_language(uid), "قناة الشرح والتحديثات",
+               "Guide and updates channel"), url=_upd)]]
+            if _upd else [])
+        _rows.append([InlineKeyboardButton(
+            tr(user_language(uid), "الرجوع", "Back"),
+            callback_data="help")])
         await render(update, context,
             tr(user_language(uid),
-               "قناة التحديثات والدعم قريبًا.\n"
-               "يضبطها صاحب البوت من إعدادات الاستضافة "
-               "(AUTOMATION_UPDATES_CHANNEL) وبتظهر هنا مباشرة.",
-               "The updates and support channel is coming soon.\n"
-               "The bot owner configures it in hosting settings "
-               "(AUTOMATION_UPDATES_CHANNEL), and it will appear here."),
-            reply_markup=back_markup("help"))
+               "شرح البوت وتحديثاته في قناة واحدة: اضغط الزر "
+               "لفتحها.",
+               "Bot guide and updates are in the guide channel: "
+               "tap the button to open it."),
+            reply_markup=InlineKeyboardMarkup(_rows))
     elif data == "contact":
         await show_contact(update, context)
     elif data == "ads":

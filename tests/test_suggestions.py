@@ -95,7 +95,7 @@ def test_auto_backup_due_daily():
 
 def test_help_terms_privacy_updates():
     labs = labels(bot.help_menu())
-    for label in ("شرح الاستخدام", "تواصل معنا", "قناة التحديثات",
+    for label in ("شرح الاستخدام", "تواصل معنا", "قناة الشرح والتحديثات",
                   "الرجوع"):
         assert label in labs
     for label in ("الإعدادات", "تغيير اللغة"):

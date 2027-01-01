@@ -46,11 +46,9 @@ def test_each_command_screen_only_own_branches(tmp_path, monkeypatch):
         bot, "store", store_module.JsonStore(str(tmp_path / "d.json")))
 
     help_menu = bot.help_menu()
-    assert callbacks(help_menu) in (
-        ["help_guide", "jb:index", "jb:support", "jb:security",
-         "jb:last_update", "updates", "home"],
-        ["help_guide", "jb:index", "jb:support", "jb:security",
-         "jb:last_update", "home"])
+    assert callbacks(help_menu) == [
+        "help_guide", "jb:index", "jb:support", "jb:security",
+        "home"]
     assert not {"settings", "language", "legal", "plans", "log",
                 "stats"} & set(callbacks(help_menu))
 

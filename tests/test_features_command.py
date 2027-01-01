@@ -33,7 +33,7 @@ def test_features_categories_menu_ar_en():
         "النشر بالكلام", "الإدارة", "الأتمتة",
         "الكتابة والمحتوى", "الإحصائيات والتقارير",
         "الخطط والمكافآت", "الأمان والتحكم", "الحماية والإدارة",
-        "شوف الشرح الكامل", "الرجوع"]
+        "قناة الشرح والتحديثات", "الرجوع"]
     assert callbacks(ar_menu) == \
         [f"features:{k}" for k in keys] + ["home"]
     en_menu = bot.features_menu("en")

@@ -30,8 +30,6 @@ services:
         sync: false
       - key: AUTOMATION_ADS_USERNAME
         sync: false
-      - key: AUTOMATION_UPDATES_CHANNEL
-        sync: false
       - key: AUTOMATION_TZ
         value: Asia/Riyadh
       - key: AUTOMATION_LOW_THRESHOLD

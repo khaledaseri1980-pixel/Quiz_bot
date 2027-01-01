@@ -537,9 +537,7 @@ async def show_hub(B, update, context, notice=""):
         [_btn(_t(B, lang, "سجل إجراءات الطاقم", "Staff action log"),
               "jb:stafflog_pick"),
          _btn(_t(B, lang, "فهرس الشرح", "Feature index"), "jb:index")],
-        [_btn(_t(B, lang, "الدعم والبلاغات", "Support and reports"),
-              "jb:support"),
-         _btn(_t(B, lang, "تحذيرات أمنية", "Security warnings"),
+        [_btn(_t(B, lang, "تحذيرات أمنية", "Security warnings"),
               "jb:security")],
         [_btn(_t(B, lang, "قسم الحماية", "Protection section"),
               "jb:protection"),
@@ -1528,25 +1526,56 @@ SUPPORT_TYPES = (("problem", "مشكلة", "Problem"),
 
 
 async def show_support(B, update, context, notice=""):
+    """Support lives on the owner's personal account (Khaled
+    2027-01-01: «خلي الدعم على حسابي»), not as in-bot tickets and
+    not inside the protection section. Only an abuse report stays
+    an internal ticket, because it needs its context attached."""
     uid = update.effective_user.id
     lang = _lang(B, uid)
-    rows = [[_btn(en if lang == "en" else ar,
-                  f"jb:support_type:{key}")]
-            for key, ar, en in SUPPORT_TYPES]
+    url = ""
+    getter = getattr(B, "support_contact_url", None)
+    if callable(getter):
+        try:
+            url = getter() or ""
+        except Exception:
+            url = ""
+    rows = []
+    if url:
+        rows.append([InlineKeyboardButton(
+            _t(B, lang, "الدعم على حساب المالك",
+               "Support on the owner's account"), url=url)])
+        body = _t(
+            B, lang,
+            "الدعم والاقتراحات على حساب مالك البوت الشخصي في "
+            "تلجرام: اضغط الزر واكتب له مباشرة.\n\n"
+            "بلاغ الإساءة وحده يبقى تذكرة داخل البوت، لأنه يحتاج "
+            "سياقه مرفقًا به. لا ترسل رمز تحقق أو كلمة مرور أبدًا.",
+            "Support and suggestions go to the bot owner's "
+            "personal Telegram account: tap the button and write "
+            "to him directly.\n\n"
+            "Only an abuse report stays as a ticket inside the "
+            "bot, because it needs its context attached. Never "
+            "send a verification code or password.")
+    else:
+        body = _t(
+            B, lang,
+            "حساب الدعم غير مضبوط بعد: يضبطه مالك البوت في "
+            "إعدادات الاستضافة بمعرفه في تلجرام الذي يبدأ بـ@، "
+            "لا برقم جوال أو رقم حساب.\n\n"
+            "بلاغ الإساءة وحده يبقى تذكرة داخل البوت، لأنه يحتاج "
+            "سياقه مرفقًا به. لا ترسل رمز تحقق أو كلمة مرور أبدًا.",
+            "The support account is not configured yet: the bot "
+            "owner sets it in hosting settings using a Telegram "
+            "username starting with @, not a phone number or "
+            "numeric account ID.\n\n"
+            "Only an abuse report stays as a ticket inside the "
+            "bot, because it needs its context attached. Never "
+            "send a verification code or password.")
+    rows.append([_btn(_t(B, lang, "بلاغ إساءة", "Abuse report"),
+                      "jb:support_type:report")])
     rows.append(_back(B, lang, "help"))
     await B.render(update, context,
-                   (notice + "\n\n" if notice else "") + _t(
-                       B, lang,
-                       "الدعم والبلاغات داخل هذا البوت نفسه، ما فيه "
-                       "بوت دعم منفصل: اكتب مشكلتك أو بلاغك وتصل "
-                       "مالك البوت برقم تذكرة، ويرد عليك هنا. لا "
-                       "ترسل رمز تحقق أو كلمة مرور أبدًا.",
-                       "Support and reports live inside this bot; "
-                       "there is no separate support bot. Write "
-                       "your problem or report and it reaches the "
-                       "bot owner with a ticket number; the reply "
-                       "comes here. Never send a verification code "
-                       "or password."),
+                   (notice + "\n\n" if notice else "") + body,
                    reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -1558,8 +1587,8 @@ async def support_preview(B, update, context, kind, text):
                   "jb:support_do")],
             _back(B, lang, "jb:support")]
     await B.render(update, context, _t(
-        B, lang, f"معاينة رسالة الدعم:\n\n{text}",
-        f"Support message preview:\n\n{text}"),
+        B, lang, f"معاينة بلاغ الإساءة:\n\n{text}",
+        f"Abuse report preview:\n\n{text}"),
         reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -1577,8 +1606,8 @@ async def support_send(B, update, context):
     if len(open_tickets) >= 3:
         await show_support(B, update, context, notice=_t(
             B, lang,
-            "عندك 3 تذاكر مفتوحة، انتظر رد المالك قبل فتح جديدة.",
-            "You have 3 open tickets; wait for the owner's reply "
+            "عندك 3 بلاغات مفتوحة، انتظر رد المالك قبل فتح بلاغ جديد.",
+            "You have 3 open reports; wait for the owner's reply "
             "before opening another."))
         return
     ticket_id = core.new_id("sup_")
@@ -1592,12 +1621,12 @@ async def support_send(B, update, context):
         "status": "open", "at": _now()})
     await B.notify_owners(
         context.bot,
-        f"تذكرة دعم جديدة {ticket_id}\nمن {uid}: {text}",
+        f"بلاغ إساءة جديد {ticket_id}\nمن {uid}: {text}",
         "owner_alerts")
     await show_support(B, update, context, notice=_t(
         B, lang,
-        f"وصلت رسالتك للمالك. رقم التذكرة: {ticket_id}",
-        f"Sent to the owner. Ticket: {ticket_id}"))
+        f"وصل بلاغك إلى المالك. رقم التذكرة: {ticket_id}",
+        f"Report sent to the owner. Ticket: {ticket_id}"))
 
 
 async def show_owner_tickets(B, update, context):
@@ -2087,11 +2116,17 @@ async def on_callback(B, update, context, data):
     elif head == "support":
         await show_support(B, update, context)
     elif head == "support_type":
+        if arg != "report":
+            # Stale problem/suggestion buttons: support moved to
+            # the owner's personal account, no ticket is opened.
+            await show_support(B, update, context)
+            return
         context.user_data.update({"state": "jb_support_text",
-                                  "jb_support_kind": arg})
+                                  "jb_support_kind": "report"})
         await B.render(update, context, _t(
-            B, lang, "اكتب رسالتك للمالك في رسالة وحدة.",
-            "Write your message to the owner in one message."),
+            B, lang, "اكتب بلاغ الإساءة في رسالة واحدة، مع سياقه.",
+            "Write the abuse report in one message, with its "
+            "context."),
             reply_markup=InlineKeyboardMarkup(
                 [_back(B, lang, "jb:support")]))
     elif head == "support_do":
@@ -2361,7 +2396,8 @@ async def on_state(B, update, context, state, text):
                     f"إضافة {entry} إلى {LIST_FIELDS[field][0]}")
         await show_list(B, update, context, ch_id, field)
     elif state == "jb_support_text":
-        kind = context.user_data.pop("jb_support_kind", "problem")
+        kind = "report"  # only abuse reports stay tickets
+        context.user_data.pop("jb_support_kind", None)
         context.user_data.pop("state", None)
         if text:
             await support_preview(B, update, context, kind, text[:2000])
@@ -2812,9 +2848,9 @@ async def on_group_message(B, update, context):
         _stored = B.store.get("channels", ch["id"]) or dict(ch)
         _stored["moderated_count"] = ch["moderated_count"]
         B.store.put("channels", ch["id"], _stored)
-        # Graduated penalties chosen by the owner: delete+warn,
-        # then restrict, then ban (mode caps the maximum).
-        mode = ch.get("penalty_mode") or "warn"
+        # Penalties configured by the group owner: each of
+        # warn/restrict/ban on or off, with own thresholds and
+        # restrict duration (legacy penalty_mode still honoured).
         if uid and reason != "blacklist":
             strike_id = f"{ch['id']}_{uid}"
             strike = B.store.get("protection_strikes", strike_id) \
@@ -2822,31 +2858,35 @@ async def on_group_message(B, update, context):
             last = core.parse_iso(strike.get("at"))
             if last and last < datetime.now(timezone.utc) - timedelta(days=30):
                 strike["count"] = 0  # strikes expire after 30 days
-            strike["count"] = int(strike.get("count") or 0) + 1
+            strike["count"] = _penalty_int(
+                strike.get("count"), 0, 0, 1000000) + 1
             strike["at"] = _now()
             B.store.put("protection_strikes", strike_id, strike)
             count = strike["count"]
-            if count == 1 or mode == "warn":
+            action = penalty_action(ch, count)
+            if action == "warn":
                 limiter = getattr(B, "RATE_LIMITER", None)
                 if limiter is None or limiter.allow(
                         f"warn:{chat_id}:{uid}", 1,
                         window_seconds=600):
                     await _send(B, context.bot, chat_id,
-                                "حذفت رسالتك لمخالفة حماية النقاش. "
-                                "التكرار يعرضك للتقييد ثم الحظر.")
-            elif count == 2 or mode == "restrict":
+                                "حذفت رسالتك لمخالفة حماية النقاش.")
+            elif action == "restrict":
+                hours = penalty_config(ch)["restrict_hours"]
                 try:
                     await context.bot.restrict_chat_member(
                         chat_id, uid,
                         permissions=ChatPermissions(
                             can_send_messages=False),
                         until_date=datetime.now(timezone.utc)
-                        + timedelta(hours=1))
-                    await _send(B, context.bot, chat_id,
-                                "قيّدتك ساعة لتكرار المخالفة.")
+                        + timedelta(hours=hours))
+                    await _send(
+                        B, context.bot, chat_id,
+                        "قيّدتك " + _duration_label("ar", hours)
+                        + " لتكرار المخالفة.")
                 except TelegramError:
                     pass
-            else:
+            elif action == "ban":
                 try:
                     await context.bot.ban_chat_member(chat_id, uid)
                 except TelegramError:
@@ -2970,8 +3010,8 @@ async def show_protection_home(B, update, context, notice=""):
               "jb:multi")],
         [_btn(_t(B, lang, "نسخة إعدادات الحماية",
                  "Protection settings backup"), "jb:prot_backup"),
-         _btn(_t(B, lang, "الدعم والشكاوى", "Support and complaints"),
-              "jb:support")],
+         _btn(_t(B, lang, "تحذيرات أمنية", "Security warnings"),
+              "jb:security")],
         _back(B, lang, "home"),
     ]
     body = _t(
@@ -3001,6 +3041,166 @@ async def show_protection_home(B, update, context, notice=""):
     await B.render(update, context,
                    (notice + "\n\n" if notice else "") + body,
                    reply_markup=InlineKeyboardMarkup(rows))
+
+
+
+# ------------------------------------------------- penalty controls
+# Khaled 2027-01-01: «خلي التحذير والتقييد والحظر بيد المستخدم
+# صاحب المجموعة» -- the group/channel owner controls each penalty
+# separately: on/off, violations before restrict/ban, restrict
+# duration. Legacy penalty_mode (warn/restrict/ban as a maximum)
+# still reads correctly and is kept in sync as the maximum.
+PENALTY_THRESHOLDS = (1, 2, 3, 4, 5, 7, 10)
+PENALTY_DURATIONS = (1, 24, 168)  # hours: hour / day / week
+
+
+def _penalty_int(value, default, lo, hi):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, number))
+
+
+def penalty_config(ch):
+    """Sanitised penalty settings; malformed values fall back."""
+    ch = ch or {}
+    mode = ch.get("penalty_mode")
+    if mode not in ("warn", "restrict", "ban"):
+        mode = "warn"
+    legacy = {"warn": (True, False, False),
+              "restrict": (True, True, False),
+              "ban": (True, True, True)}[mode]
+    def flag(key, fallback):
+        value = ch.get(key)
+        return value if isinstance(value, bool) else fallback
+    hours = _penalty_int(ch.get("penalty_restrict_hours"), 1, 1, 168)
+    if hours not in PENALTY_DURATIONS:
+        hours = min(PENALTY_DURATIONS, key=lambda h: abs(h - hours))
+    return {
+        "warn": flag("penalty_warn", legacy[0]),
+        "restrict": flag("penalty_restrict", legacy[1]),
+        "ban": flag("penalty_ban", legacy[2]),
+        "restrict_after": _penalty_int(
+            ch.get("penalty_restrict_after"), 2, 1, 20),
+        "ban_after": _penalty_int(ch.get("penalty_ban_after"), 3, 1, 20),
+        "restrict_hours": hours,
+    }
+
+
+def penalty_action(ch, count):
+    """'ban' / 'restrict' / 'warn' / None for this strike count."""
+    cfg = penalty_config(ch)
+    count = _penalty_int(count, 0, 0, 1000000)
+    if cfg["ban"] and count >= cfg["ban_after"]:
+        return "ban"
+    if cfg["restrict"] and count >= cfg["restrict_after"]:
+        return "restrict"
+    if cfg["warn"]:
+        return "warn"
+    return None
+
+
+def _store_penalty_config(ch, cfg):
+    ch["penalty_warn"] = bool(cfg["warn"])
+    ch["penalty_restrict"] = bool(cfg["restrict"])
+    ch["penalty_ban"] = bool(cfg["ban"])
+    ch["penalty_restrict_after"] = _penalty_int(
+        cfg["restrict_after"], 2, 1, 20)
+    ch["penalty_ban_after"] = _penalty_int(cfg["ban_after"], 3, 1, 20)
+    hours = _penalty_int(cfg["restrict_hours"], 1, 1, 168)
+    ch["penalty_restrict_hours"] = hours if hours in PENALTY_DURATIONS \
+        else 1
+    ch["penalty_mode"] = ("ban" if cfg["ban"] else
+                          "restrict" if cfg["restrict"] else "warn")
+
+
+def _penalty_owner_ok(B, ch, uid):
+    """Only the group/channel owner (or the bot owner) sets penalties."""
+    if not ch:
+        return False
+    if B.user_role(uid) == "owner":
+        return True
+    owner = core.safe_int(ch.get("added_by"))
+    return bool(owner) and owner == core.safe_int(uid)
+
+
+def _duration_label(lang, hours):
+    return {1: ("ساعة", "1 hour"), 24: ("يوم", "1 day"),
+            168: ("أسبوع", "1 week")}.get(
+                hours, (f"{hours} ساعة", f"{hours} hours"))[
+                    1 if lang == "en" else 0]
+
+
+async def show_penalty(B, update, context, ch_id, notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    ch = canonical_channel(B, ch_id)
+    if not _penalty_owner_ok(B, ch, uid):
+        await show_hub(B, update, context, notice=_t(
+            B, lang,
+            "إعدادات العقوبة بيد صاحب المجموعة وحده.",
+            "Penalty settings belong to the group owner only."))
+        return
+    cfg = penalty_config(ch)
+    def state(on):
+        return _t(B, lang, "مفعّل", "On") if on else _t(
+            B, lang, "معطّل", "Off")
+    rows = [
+        [_btn(_t(B, lang, "التحذير: ", "Warning: ") + state(cfg["warn"]),
+              f"jb:penalty_toggle:{ch['id']}:warn"),
+         _btn(_t(B, lang, "التقييد: ", "Restrict: ")
+              + state(cfg["restrict"]),
+              f"jb:penalty_toggle:{ch['id']}:restrict")],
+        [_btn(_t(B, lang, "الحظر: ", "Ban: ") + state(cfg["ban"]),
+              f"jb:penalty_toggle:{ch['id']}:ban"),
+         _btn(_t(B, lang, "مدة التقييد: ", "Restrict duration: ")
+              + _duration_label(lang, cfg["restrict_hours"]),
+              f"jb:penalty_cycle:{ch['id']}:duration")],
+        [_btn(_t(B, lang, "التقييد بعد مخالفات: ",
+                 "Restrict after violations: ")
+              + str(cfg["restrict_after"]),
+              f"jb:penalty_cycle:{ch['id']}:restrict_after"),
+         _btn(_t(B, lang, "الحظر بعد مخالفات: ",
+                 "Ban after violations: ") + str(cfg["ban_after"]),
+              f"jb:penalty_cycle:{ch['id']}:ban_after")],
+        _back(B, lang, f"jb:protect:{ch['id']}"),
+    ]
+    body = _t(
+        B, lang,
+        "عقوبات مخالفات الحماية بيدك أنت صاحب المجموعة: فعّل أو "
+        "عطّل كل عقوبة وحدها، وحدّد عدد المخالفات قبل التقييد "
+        "وقبل الحظر ومدة التقييد. اضغط زر العدد أو المدة لتبديله.\n\n"
+        "الرسالة المخالفة تُحذف دائمًا. التقييد والحظر يحتاجان "
+        "صلاحيات البوت في المجموعة، والمخالفات تُنسى بعد 30 يومًا "
+        "بلا مخالفة جديدة.",
+        "Protection penalties are yours as group owner: switch "
+        "each penalty on or off, set how many violations come "
+        "before restrict and before ban, and the restrict "
+        "duration. Tap a number or duration button to change it.\n\n"
+        "The violating message is always deleted. Restrict and ban "
+        "need bot permissions in the group, and violations are "
+        "forgotten after 30 days with no new violation.")
+    await B.render(update, context,
+                   (notice + "\n\n" if notice else "") + body,
+                   reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def _apply_penalty_change(B, update, context, ch, cfg):
+    """Gate + store a penalty config; False when plan-gated."""
+    uid = update.effective_user.id
+    if cfg["restrict"] or cfg["ban"]:
+        ok, gate_msg = protection_gate(
+            B, ch.get("added_by"), "ad_detection", ch)
+        if not ok:
+            await show_penalty(B, update, context, ch["id"],
+                               notice=gate_msg)
+            return False
+    _store_penalty_config(ch, cfg)
+    ch["protection_on"] = True
+    B.store.put("channels", ch["id"], ch)
+    await show_penalty(B, update, context, ch["id"])
+    return True
 
 
 # ------------------------------------------------ inspect/restrict
@@ -3227,7 +3427,9 @@ PROTECTION_FIELDS = (
     "forward_block", "link_strict", "forward_strict",
     "lock_comments", "lock_media", "lock_links", "lock_forwards",
     "banned_words", "competitor_usernames", "ad_detection",
-    "penalty_mode", "profile_watch", "new_account_watch",
+    "penalty_mode", "penalty_warn", "penalty_restrict",
+    "penalty_ban", "penalty_restrict_after", "penalty_ban_after",
+    "penalty_restrict_hours", "profile_watch", "new_account_watch",
     "rate_limit_per_minute", "auto_replies",
     "periodic_welcome_days", "protection_on")
 
@@ -3452,42 +3654,38 @@ async def on_callback_extra(B, update, context, data):
         await on_callback_extra(B, update, context,
                                 f"jb:words:{arg}:{arg2}")
     elif head == "penalty":
+        await show_penalty(B, update, context, arg)
+    elif head in ("penalty_toggle", "penalty_cycle", "penalty_set"):
         ch = canonical_channel(B, arg)
-        if not _moderate_ok(B, ch, uid):
-            await show_hub(B, update, context)
+        if not _penalty_owner_ok(B, ch, uid):
+            await show_hub(B, update, context, notice=_t(
+                B, lang,
+                "إعدادات العقوبة بيد صاحب المجموعة وحده.",
+                "Penalty settings belong to the group owner only."))
             return True
-        rows = [[_btn(_t(B, lang, label_ar, label_en),
-                      f"jb:penalty_set:{arg}:{mode}")]
-                for mode, label_ar, label_en in (
-                    ("warn", "حذف وتحذير فقط", "Delete and warn"),
-                    ("restrict", "حذف ثم تقييد",
-                     "Delete then restrict"),
-                    ("ban", "حذف ثم تقييد ثم حظر",
-                     "Delete, restrict, then ban"))]
-        rows.append(_back(B, lang, f"jb:protect:{arg}"))
-        await B.render(update, context, _t(
-            B, lang,
-            "العقوبة المتدرجة لمخالفات الحماية والإعلانات: اختر "
-            "أقصى عقوبة. الأولى حذف وتحذير، الثانية تقييد ساعة، "
-            "الثالثة حظر إذا اخترتها. الحظر والتقييد يحتاجان "
-            "صلاحيات البوت في المجموعة.",
-            "Graduated penalty: pick the maximum. First delete "
-            "and warn, second restrict one hour, third ban if "
-            "chosen. Restrict/ban need bot permissions."),
-            reply_markup=InlineKeyboardMarkup(rows))
-    elif head == "penalty_set":
-        ch = canonical_channel(B, arg)
-        if ch and channel_can(B, ch, uid, "moderate"):
-            ok, gate_msg = protection_gate(
-                B, ch.get("added_by"), "ad_detection", ch)
-            if not ok and arg2 != "warn":
-                await show_protect(B, update, context, arg,
-                                   notice=gate_msg)
-                return True
-            ch["penalty_mode"] = arg2
-            ch["protection_on"] = True
-            B.store.put("channels", ch["id"], ch)
-        await show_protect(B, update, context, arg)
+        cfg = penalty_config(ch)
+        if head == "penalty_toggle" and arg2 in (
+                "warn", "restrict", "ban"):
+            cfg[arg2] = not cfg[arg2]
+        elif head == "penalty_cycle" and arg2 in (
+                "restrict_after", "ban_after"):
+            current = cfg[arg2]
+            nxt = [v for v in PENALTY_THRESHOLDS if v > current]
+            cfg[arg2] = nxt[0] if nxt else PENALTY_THRESHOLDS[0]
+        elif head == "penalty_cycle" and arg2 == "duration":
+            idx = PENALTY_DURATIONS.index(cfg["restrict_hours"])
+            cfg["restrict_hours"] = PENALTY_DURATIONS[
+                (idx + 1) % len(PENALTY_DURATIONS)]
+        elif head == "penalty_set" and arg2 in (
+                "warn", "restrict", "ban"):
+            # Stale maximum-mode buttons from older panels.
+            cfg["warn"] = True
+            cfg["restrict"] = arg2 in ("restrict", "ban")
+            cfg["ban"] = arg2 == "ban"
+        else:
+            await show_penalty(B, update, context, arg)
+            return True
+        await _apply_penalty_change(B, update, context, ch, cfg)
     elif head == "rate_limit":
         if not _moderate_ok(B, canonical_channel(B, arg), uid):
             await show_hub(B, update, context)

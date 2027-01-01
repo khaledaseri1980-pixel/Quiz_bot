@@ -22,7 +22,8 @@ ADVANCED_PROTECTION_FIELDS = (
     "lock_media", "lock_comments", "lock_forwards",
     "competitor_usernames", "forward_block", "forward_allow",
     "forward_strict", "link_strict", "auto_replies",
-    "rate_limit_per_minute", "penalty_mode", "periodic_welcome")
+    "rate_limit_per_minute", "penalty_mode", "periodic_welcome",
+    "penalty_restrict", "penalty_ban")
 
 
 def _channel_key(ch):
