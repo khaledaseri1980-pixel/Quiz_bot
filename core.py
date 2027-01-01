@@ -69,7 +69,7 @@ def safe_int(value, default: int = 0) -> int:
         return default
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -800,8 +800,9 @@ def validate_backup(payload) -> dict:
                 return {k: _strip(v, depth + 1)
                         for k, v in value.items()
                         if not re.search(
-                            r"token|secret|password|api_key|credential"
-                            r"|auth|private_key", str(k), re.I)}
+                            r"token|secret|password|passwd|api_?key"
+                            r"|credential|auth|private_?key|session"
+                            r"|cookie|bearer", str(k), re.I)}
             if isinstance(value, list):
                 if len(value) > 5000:
                     raise ValueError("قائمة في النسخة كبيرة جدًا")
@@ -900,7 +901,9 @@ def suspicious_link_reasons(url: str) -> list[str]:
     """Arabic reasons a button link looks like phishing; [] = clean.
 
     Warning only: callers must still let the user continue."""
-    url = (url or "").strip()
+    if not isinstance(url, str):
+        return ["الرابط ما فيه نطاق واضح"] if url else []
+    url = url.strip()
     if not url or url.lower().startswith("tg://"):
         return []
     parsed = urlparse(url)
@@ -948,7 +951,11 @@ def suspicious_buttons(rows) -> list[tuple[dict, list[str]]]:
     """(button, reasons) for every suspicious button in rows."""
     out = []
     for row in rows or []:
+        if not isinstance(row, (list, tuple)):
+            continue
         for btn in row:
+            if not isinstance(btn, dict):
+                continue
             reasons = suspicious_link_reasons(btn.get("url", ""))
             if reasons:
                 out.append((btn, reasons))
@@ -957,12 +964,13 @@ def suspicious_buttons(rows) -> list[tuple[dict, list[str]]]:
 
 def buttons_preview_text(rows) -> str:
     """Human preview of post buttons before saving."""
-    flat = [b for row in (rows or []) for b in row]
+    flat = [b for row in (rows or []) if isinstance(row, (list, tuple))
+            for b in row if isinstance(b, dict)]
     if not flat:
         return "بدون أزرار تحت المنشور."
     lines = ["معاينة الأزرار تحت المنشور:"]
     for b in flat:
-        lines.append(f"- {b['text']} يفتح: {b['url']}")
+        lines.append(f"- {b.get('text', '')} يفتح: {b.get('url', '')}")
     lines.append("الأزرار اللي تحت هذي الرسالة هي نفسها اللي بتظهر "
                  "في القناة، جرّب تضغطها.")
     return "\n".join(lines)
@@ -1037,8 +1045,8 @@ def parse_addon_payload(payload: str) -> dict | None:
     if payload is None:
         return None
     m = re.fullmatch(
-        r"addon:(channel1|posts100|posts500|ai100|ai500):(\d+)"
-        r"(?::([A-Z0-9_-]{2,32}):(\d+))?", payload)
+        r"addon:(channel1|posts100|posts500|ai100|ai500):(\d{1,19})"
+        r"(?::([A-Z0-9_-]{2,32}):(\d{1,9}))?", payload)
     if not m:
         return None
     return {"addon": m.group(1), "user_id": int(m.group(2)),
@@ -1114,7 +1122,7 @@ def parse_invoice_payload(payload: str) -> tuple[str, int] | None:
 
 def parse_invoice_payload_full(payload: str) -> dict | None:
     m = re.fullmatch(
-        r"sub:(basic|pro|teams|agency):(\d+)(?::(year))?(?::([A-Z0-9_-]{2,32}):(\d+))?",
+        r"sub:(basic|pro|teams|agency):(\d{1,19})(?::(year))?(?::([A-Z0-9_-]{2,32}):(\d{1,9}))?",
         _unsigned_invoice_payload(payload) or "")
     if not m:
         return None
@@ -1805,7 +1813,7 @@ def validate_discount(code: dict | None, plan_key: str, user_id: int,
         return False, "first_only", base_price
     if audience == "specific":
         target = str(code.get("specific_user") or "").strip().lstrip("@")
-        if target.lower() not in (str(user_id),
+        if not target or target.lower() not in (str(user_id),
                                   (username or "").lower()):
             return False, "specific_only", base_price
     return True, "", compute_discount_price(code, base_price)
@@ -1829,9 +1837,9 @@ def redeem_discount(code: dict, user_id: int, plan_key: str,
         return code, False
     base = base or datetime.now(timezone.utc)
     redemptions.append({
-        "user_id": int(user_id), "plan": plan_key,
-        "price_before": int(price_before),
-        "price_after": int(price_after),
+        "user_id": safe_int(user_id), "plan": plan_key,
+        "price_before": safe_int(price_before),
+        "price_after": safe_int(price_after),
         "charge_id": charge_id, "at": iso(base)})
     updated = {**code, "redemptions": redemptions,
                "used_count": len(redemptions),
@@ -1915,13 +1923,14 @@ def referral_stats(code) -> dict:
     payouts = _dicts(code.get("commission_payouts")
                      if isinstance(code.get("commission_payouts"), list)
                      else [])
-    total = sum(safe_int(s.get("commission")) for s in sales)
-    paid = sum(safe_int(p.get("amount")) for p in payouts)
+    total = sum(max(0, safe_int(s.get("commission"))) for s in sales)
+    paid = sum(max(0, safe_int(p.get("amount"))) for p in payouts)
     return {
         "paying_users": len({safe_int(s.get("user_id"))
                              for s in sales if safe_int(s.get("user_id"))}),
         "sales_count": len(sales),
-        "gross_stars": sum(safe_int(s.get("amount")) for s in sales),
+        "gross_stars": sum(max(0, safe_int(s.get("amount")))
+                           for s in sales),
         "commission_total": total,
         "commission_paid": paid,
         "commission_remaining": max(0, total - paid),
