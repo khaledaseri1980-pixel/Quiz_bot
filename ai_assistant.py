@@ -153,6 +153,16 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         '- {"action":"comment_reply","message":"suggested reply"} '
         "the user pasted a channel comment; suggest a reply in "
         "their style. Never claim it was sent.\n"
+        "Seasonal series templates available (customize topics "
+        "to the channel and return create_posts): "
+        + "; ".join(f"{k}: {', '.join(v)}"
+                    for k, v in SEASONAL_TEMPLATES.items()) + "\n"
+        '- {"action":"best_time","hour":20,"message":"why"} best '
+        "posting hour from this user's own statistics; if data is "
+        "thin, say the suggestion is general.\n"
+        '- {"action":"copy_schedule","source_name":"channel A",'
+        '"target_name":"channel B","caption_suffix":"optional"} '
+        "copy pending schedule from one own channel to another.\n"
         '- {"action":"clarify","message":"..."} when the request is '
         "unclear, refers to a post that does not exist, or asks for "
         "anything outside the actions above. Write the message in "
@@ -695,3 +705,86 @@ def extra_plan_cost(plan: dict) -> int:
     if plan.get("action") == "translate_channel":
         return max(1, len(plan.get("items") or []))
     return plan_cost(plan)
+
+
+# ------------------------------------- seasonal / best time / copy
+SEASONAL_TEMPLATES = {
+    "ramadan": ["تهنئة رمضان", "نصيحة يومية في رمضان",
+                "وصفة إفطار سريعة", "دعاء اليوم", "تنظيم وقت رمضان"],
+    "eid": ["تهنئة العيد", "أفكار زيارات العيد", "حلويات العيد",
+            "رسالة معايدة للمتابعين"],
+    "national_day": ["تهنئة اليوم الوطني السعودي",
+                     "معلومة عن الوطن", "ألوان العلم ومعانيها",
+                     "مشاركة المتابعين احتفالهم"],
+    "school": ["بداية الدراسة: تنظيم الحقيبة", "نصائح مذاكرة",
+               "وجبة مدرسية صحية", "تحفيز الطلاب"],
+    "year_end": ["حصاد السنة", "أهداف السنة الجديدة",
+                 "أفضل منشوراتنا هذا العام", "رسالة شكر للمتابعين"],
+}
+MORE_ACTIONS = ("best_time", "copy_schedule")
+ALLOWED_ACTIONS = ALLOWED_ACTIONS + MORE_ACTIONS
+
+
+def validate_more_action(action: dict):
+    kind = action.get("action")
+    if kind == "best_time":
+        hour = action.get("hour")
+        if not isinstance(hour, int) or isinstance(hour, bool) \
+                or not 0 <= hour <= 23:
+            raise ValueError("bad_time")
+        return {"action": kind, "hour": hour,
+                "message": _clean_text(action.get("message"), 1500)}
+    if kind == "copy_schedule":
+        return {"action": kind,
+                "source_name": str(action.get("source_name")
+                                   or "").strip(),
+                "target_name": str(action.get("target_name")
+                                   or "").strip(),
+                "caption_suffix": str(action.get("caption_suffix")
+                                      or "").strip()[:200]}
+    return None
+
+
+def parse_telegram_link(url: str):
+    m = re.search(r"t\.me/(?:s/)?([A-Za-z0-9_]{3,})/(\d+)", url or "")
+    return (m.group(1), m.group(2)) if m else None
+
+
+def fetch_telegram_post(url: str, opener=None) -> dict:
+    """Fetch a public Telegram post's text/photo via its embed page.
+
+    Raises ValueError('link_unavailable') when the post is private,
+    deleted, or has no readable content; caller offers forwarding.
+    """
+    parsed = parse_telegram_link(url)
+    if not parsed:
+        raise ValueError("link_unavailable")
+    username, msg_id = parsed
+    embed = f"https://t.me/{username}/{msg_id}?embed=1"
+    req = urllib.request.Request(
+        embed, headers={"User-Agent": "Mozilla/5.0"})
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=20) as resp:
+            html = resp.read().decode("utf-8", "replace")
+    except Exception as exc:
+        raise ValueError("link_unavailable") from exc
+    text = ""
+    m = re.search(
+        r'class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>',
+        html, re.S)
+    if m:
+        raw = re.sub(r"<br\s*/?>", "\n", m.group(1))
+        raw = re.sub(r"<[^>]+>", "", raw)
+        import html as html_module
+        text = html_module.unescape(raw).strip()
+    photo = ""
+    m = re.search(
+        r"tgme_widget_message_photo_wrap[^>]*"
+        r"background-image:url\('([^']+)'\)", html)
+    if m:
+        photo = m.group(1)
+    if not text and not photo:
+        raise ValueError("link_unavailable")
+    return {"text": text[:3500], "photo_url": photo,
+            "source": f"@{username}/{msg_id}"}

@@ -433,6 +433,31 @@ PLANS = {
 }
 SUBSCRIPTION_DAYS = 30
 
+# One-time add-on packs (Stars), on top of any plan including free.
+# Extra channel is permanent; post/AI balances never expire at month
+# end and are used after the plan allowance.
+ADDONS = {
+    "channel1": {"name": "قناة إضافية دائمة", "name_en": "Permanent extra channel",
+                 "stars": 100, "kind": "channels", "amount": 1},
+    "posts100": {"name": "100 منشور مجدول إضافي", "name_en": "100 extra scheduled posts",
+                 "stars": 50, "kind": "posts", "amount": 100},
+    "posts500": {"name": "500 منشور مجدول إضافي", "name_en": "500 extra scheduled posts",
+                 "stars": 200, "kind": "posts", "amount": 500},
+    "ai100": {"name": "100 طلب ذكي إضافي", "name_en": "100 extra smart requests",
+              "stars": 50, "kind": "ai", "amount": 100},
+}
+
+
+def parse_addon_payload(payload: str) -> dict | None:
+    m = re.fullmatch(
+        r"addon:(channel1|posts100|posts500|ai100):(\d+)"
+        r"(?::([A-Z0-9_-]{2,32}):(\d+))?", payload or "")
+    if not m:
+        return None
+    return {"addon": m.group(1), "user_id": int(m.group(2)),
+            "code": m.group(3) or "",
+            "amount": int(m.group(4)) if m.group(4) else None}
+
 
 def effective_plan(sub: dict | None,
                    base: datetime | None = None) -> str:
@@ -969,10 +994,16 @@ def compute_discount_price(code: dict, base_price: int) -> int:
 def validate_discount(code: dict | None, plan_key: str, user_id: int,
                       username: str = "", used_by_user: int = 0,
                       is_new: bool = False, is_first_paid: bool = False,
-                      base: datetime | None = None):
-    """Return (ok, error_key, final_price)."""
+                      base: datetime | None = None,
+                      base_price: int | None = None):
+    """Return (ok, error_key, final_price).
+
+    base_price overrides the plan price (add-on packs); a code
+    restricted to specific plans does not apply to add-ons.
+    """
     base = base or datetime.now(timezone.utc)
-    base_price = PLANS.get(plan_key, PLANS["free"])["stars"]
+    if base_price is None:
+        base_price = PLANS.get(plan_key, PLANS["free"])["stars"]
     if not code:
         return False, "not_found", base_price
     if not code.get("active", True):

@@ -309,7 +309,7 @@ def test_entry_points_keep_start_menu_unchanged(tmp_path, monkeypatch):
     assert "المساعد الذكي" in labels(settings)
     assert all(core.strip_emojis(x) == x for x in labels(settings))
     assert ("ai", "المساعد الذكي") in bot.BOT_COMMANDS["ar"]
-    assert bot.BUILD_ID == "2027-01-01-ai-assistant-v2"
+    assert bot.BUILD_ID == "2027-01-01-assistant-extras"
     assert bot.BUILD_ID in bot.dev_status_text()
 
 
@@ -733,3 +733,170 @@ def test_owner_report_features_and_dropoff(tmp_path, monkeypatch):
     assert "create_posts (1)" in text
     assert "تقرير الأسبوع ونقاط التوقف" in text
     assert "بلا قناة مضافة" in text
+
+
+def test_addon_packs_limits_and_ai_balance(tmp_path, monkeypatch):
+    setup_bot(tmp_path, monkeypatch, [])
+    assert bot.plan_limit(UID, "channels") == 1  # free plan
+    assert bot.plan_limit(UID, "posts") == 10
+    assert bot.grant_addon(UID, "channel1", "charge_a")
+    assert bot.grant_addon(UID, "posts100", "charge_b")
+    assert bot.grant_addon(UID, "ai100", "charge_c")
+    assert bot.plan_limit(UID, "channels") == 2
+    assert bot.plan_limit(UID, "posts") == 110
+    # Duplicate charge never grants twice.
+    assert not bot.grant_addon(UID, "channel1", "charge_a")
+    assert bot.plan_limit(UID, "channels") == 2
+    # AI: monthly free allowance (20) first, then purchased balance.
+    assert bot.ai_credits_remaining(UID) == 20 + 100
+    bot.ai_record_request(UID, credits=25, feature="create_posts")
+    assert bot.user_addons(UID)["ai_balance"] == 95
+    assert bot.ai_credits_remaining(UID) == 95
+
+
+def test_addon_payment_idempotent_and_discount(tmp_path, monkeypatch):
+    fresh, seen = setup_bot(tmp_path, monkeypatch, [])
+    monkeypatch.setattr(bot, "notify_owners",
+                        lambda *a, **k: _async_none())
+    payment = SimpleNamespace(
+        invoice_payload=f"addon:posts500:{UID}", currency="XTR",
+        total_amount=200, telegram_payment_charge_id="charge_x")
+    update = make_update()
+    update.message = SimpleNamespace(successful_payment=payment)
+    ctx = make_context()
+    ctx.bot = FakeBot()
+    asyncio.run(bot.on_successful_payment(update, ctx))
+    assert bot.user_addons(UID)["posts_balance"] == 500
+    # Replayed payment notification: no double grant.
+    asyncio.run(bot.on_successful_payment(update, ctx))
+    assert bot.user_addons(UID)["posts_balance"] == 500
+    # Discount code without plan restriction applies to addons.
+    fresh.put("discount_codes", "SAVE10", {
+        "code": "SAVE10", "active": True, "type": "percent",
+        "value": 10, "plans": [], "redemptions": []})
+    ok, _err, final, _code = bot.check_discount(
+        "SAVE10", "addon:channel1", UID)
+    assert ok and final == 90
+    assert core.parse_addon_payload(
+        f"addon:ai100:{UID}:SAVE10:45")["amount"] == 45
+
+
+async def _async_none():
+    return None
+
+
+def test_trash_restore_and_purge(tmp_path, monkeypatch):
+    posts = make_posts(2)
+    fresh, seen = setup_bot(tmp_path, monkeypatch, posts)
+    bot.trash_posts(posts[:1], UID)
+    assert fresh.get("posts", "post_1") is None
+    assert len(bot.own_trash(UID)) == 1
+    asyncio.run(bot.restore_trash(make_update(), make_context(),
+                                  "post_1"))
+    assert fresh.get("posts", "post_1")["status"] == "pending"
+    assert bot.own_trash(UID) == []
+    bot.trash_posts([fresh.get("posts", "post_2")], UID)
+    item = fresh.get("trash", "post_2")
+    item["purge_at"] = core.iso(
+        datetime.now(timezone.utc) - timedelta(days=1))
+    fresh.put("trash", "post_2", item)
+    assert bot.purge_expired_trash() == 1
+    assert bot.own_trash(UID) == []
+
+
+def test_link_fetch_parse_and_failure():
+    html = ('<div class="tgme_widget_message_text">مرحبا<br>بالعالم</div>'
+            '<a class="tgme_widget_message_photo_wrap" '
+            'style="background-image:url(\'https://cdn.example/p.jpg\')">')
+    import io as _io
+
+    class FakeResponse(_io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    result = ai_assistant.fetch_telegram_post(
+        "https://t.me/Kahrabidia/123",
+        opener=lambda req, timeout=None: FakeResponse(
+            html.encode("utf-8")))
+    assert result["text"] == "مرحبا\nبالعالم"
+    assert result["photo_url"] == "https://cdn.example/p.jpg"
+    try:
+        ai_assistant.fetch_telegram_post(
+            "https://t.me/Kahrabidia/999",
+            opener=lambda req, timeout=None: FakeResponse(b"<html>"))
+        raise AssertionError("empty link accepted")
+    except ValueError as exc:
+        assert str(exc) == "link_unavailable"
+
+
+def test_seasonal_best_time_copy_schedule(tmp_path, monkeypatch):
+    posts = make_posts(2)
+    for p in posts:
+        p["channel_doc"] = "ch1"
+    fresh, seen = setup_bot(tmp_path, monkeypatch, posts)
+    fresh.put("channels", "ch1", make_channel())
+    fresh.put("channels", "ch2", make_channel("ch2", "قناتي الثانية"))
+    assert "ramadan" in ai_assistant.SEASONAL_TEMPLATES
+    mock_gemini(monkeypatch, {"action": "create_posts", "posts": [
+        {"text": "تهنئة رمضان", "day_offset": 1, "time": "20:00"}]})
+    ctx = make_context()
+    asyncio.run(bot.ai_request_received(
+        make_update(), ctx, "سلسلة رمضان لقناتي"))
+    assert ctx.user_data["ai_plan"]["posts"][0]["text"] == \
+        "تهنئة رمضان"
+
+    mock_gemini(monkeypatch, {"action": "best_time", "hour": 20,
+                              "message": "أغلب نشرك مساءً"})
+    asyncio.run(bot.ai_request_received(
+        make_update(), make_context(), "وش أفضل وقت للنشر؟"))
+    assert "أفضل وقت للنشر" in seen[-1][0]
+    assert "الاقتراح عام" in seen[-1][0]
+    assert "ai_best_apply:20" in callbacks(seen[-1][1])
+
+    mock_gemini(monkeypatch, {
+        "action": "copy_schedule", "source_name": "كهربيديا",
+        "target_name": "قناتي الثانية", "caption_suffix": "منقول"})
+    ctx = make_context()
+    asyncio.run(bot.ai_request_received(
+        make_update(), ctx, "انسخ جدولة كهربيديا لقناتي الثانية"))
+    assert "نسخ 2 منشور" in seen[-1][0]
+    asyncio.run(bot.ai_execute(make_update(), ctx))
+    copied = [p for p in fresh.list("posts")
+              if p["channel_title"] == "قناتي الثانية"]
+    assert len(copied) == 2
+    assert all("منقول" in p["caption"] for p in copied)
+
+
+def test_pre_publish_alert_and_channel_stats(tmp_path, monkeypatch):
+    posts = make_posts(1)
+    posts[0]["scheduled_at"] = core.iso(
+        datetime.now(timezone.utc) + timedelta(minutes=60))
+    posts[0]["channel_doc"] = "ch1"
+    fresh, seen = setup_bot(tmp_path, monkeypatch, posts)
+    fresh.put("channels", "ch1", make_channel())
+    bot.update_user_setting(UID, "notify_before_publish", True)
+    sent = []
+
+    class AlertBot:
+        async def send_message(self, chat_id, text, reply_markup=None):
+            sent.append((chat_id, text, reply_markup))
+
+        async def get_chat_member_count(self, chat_id):
+            return 1234
+
+    app = SimpleNamespace(bot=AlertBot())
+    asyncio.run(bot.pre_publish_alerts(app))
+    assert len(sent) == 1
+    assert "تأجيل ساعة" in labels(sent[0][2])
+    asyncio.run(bot.pre_publish_alerts(app))
+    assert len(sent) == 1  # once only
+
+    ctx = make_context()
+    ctx.bot = AlertBot()
+    asyncio.run(bot.show_channel_stats(make_update(), ctx, "ch1"))
+    text = seen[-1][0]
+    assert "1234" in text
+    assert "ما يوفرها للبوت" in text

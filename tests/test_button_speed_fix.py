@@ -136,7 +136,8 @@ def test_free_tap_reads_each_doc_once(tmp_path, monkeypatch):
         # with roles read 5-7 times for a free user).
         assert counting.reads, data
         assert max(counting.reads.values()) == 1, (data, counting.reads)
-        assert sum(counting.reads.values()) <= 5, (data, counting.reads)
+        # plans also reads the add-on balance doc once.
+        assert sum(counting.reads.values()) <= 6, (data, counting.reads)
 
 
 def test_second_tap_skips_forced_join_checks(tmp_path, monkeypatch):
