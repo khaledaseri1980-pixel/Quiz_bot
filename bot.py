@@ -57,7 +57,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-features-titled-categories"
+BUILD_ID = "2027-01-01-contest-ads-profile"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -4656,7 +4656,11 @@ FEATURE_CATEGORIES = [
      "6. وضع إجازة وإعلان موحد\n"
      "محتوى خفيف أقل تكرارًا والعادي يتأجل، أو إعلان واحد "
      "لكل قنواتك.\n"
-     "مثال: «جدول إجازتي أسبوعين محتوى خفيف»",
+     "مثال: «جدول إجازتي أسبوعين محتوى خفيف»\n\n"
+     "7. مسابقة للمتابعين\n"
+     "منشور مسابقة بشروط ومدة، مشاركون من تعليقات النقاش إن "
+     "وصلت للبوت، فائز عشوائي بعد تأكيدك وإعلان بمعاينة.\n"
+     "مثال: «سوّ مسابقة لمتابعيني» ثم «اختر فائز المسابقة»",
      "1. Just describe what you want\n"
      "Write in your dialect or English, no commands; the bot acts "
      "after your preview and confirmation.\n"
@@ -4679,7 +4683,13 @@ FEATURE_CATEGORIES = [
      "6. Vacation mode and one announcement\n"
      "Light, less frequent content with regular posts postponed, "
      "or one announcement to every channel.\n"
-     "Example: \"Schedule my two-week vacation, light content\""),
+     "Example: \"Schedule my two-week vacation, light content\"\n\n"
+     "7. Follower contest\n"
+     "A contest post with terms and duration, participants from "
+     "discussion comments when they reach the bot, a random "
+     "winner after your confirmation, previewed announcement.\n"
+     "Example: \"Run a contest for my followers\", then "
+     "\"Pick the contest winner\""),
     ("multi", "الإدارة", "Management",
      "1. نشر واحد لعدة قنوات بأوصاف مختلفة\n"
      "صورة وحدة لقناتين أو أكثر أو كل قنواتك، لكل قناة وصفها "
@@ -4821,7 +4831,14 @@ FEATURE_CATEGORIES = [
      "مثال: يصلك تلقائيًا، ويُوقف من الإعدادات\n\n"
      "4. سجل نشر منظم\n"
      "كل منشور بحالته ووقته وقناته، مع بحث وتصفية.\n"
-     "مثال: /log",
+     "مثال: /log\n\n"
+     "5. سعر إعلان مقترح\n"
+     "نطاق سعري من المشتركين والتفاعل المرصود فقط، مع السبب "
+     "وتصريح إن قلّت البيانات.\n"
+     "مثال: «راجع أسعار إعلاناتي»\n\n"
+     "6. ملف تعريف للمعلنين\n"
+     "نص جاهز للإرسال بأرقام حقيقية مرصودة، بلا مشاهدات مدعاة.\n"
+     "مثال: «جهز ملف تعريف قناتي للمعلنين»",
      "1. Tables and charts\n"
      "Subscribers and growth, published, scheduled and failed, "
      "tracked reactions and comments.\n"
@@ -4835,7 +4852,15 @@ FEATURE_CATEGORIES = [
      "Example: arrives automatically, switchable in Settings\n\n"
      "4. Organised publishing log\n"
      "Every post with its status, time, and channel, searchable.\n"
-     "Example: /log"),
+     "Example: /log\n\n"
+     "5. Suggested ad price\n"
+     "A price range from tracked subscribers and engagement "
+     "only, with reasons and a thin-data note.\n"
+     "Example: \"Review my ad prices\"\n\n"
+     "6. Advertiser profile\n"
+     "Ready-to-send text with real tracked numbers, no claimed "
+     "views.\n"
+     "Example: \"Prepare my channel profile for advertisers\""),
     ("plans", "الخطط والمكافآت", "Plans and rewards",
      "1. خطط بالنجوم\n"
      "مجاني وأساسي واحترافي وفرق، والإحصائيات للاحترافي وفوق.\n"
