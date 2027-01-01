@@ -22,7 +22,9 @@ import contest_ads_actions
 import core
 import milestone_actions
 import pack5_actions
+import glossary
 import smart_words
+import understanding
 import word_actions
 
 # gemini-2.5-flash-lite is closed to new API keys (HTTP 404 "no
@@ -338,8 +340,21 @@ def _request_gemini(payload: dict, opener=None,
                      "x-goog-api-key": key},
             method="POST")
         try:
-            with open_fn(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+            try:
+                with open_fn(req, timeout=timeout) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                config = payload.get("generationConfig") or {}
+                if exc.code != 400 or "responseJsonSchema" not in config:
+                    raise
+                # a model refusing the schema must not stop the assistant
+                _record_error(model, exc.code, _error_message(exc))
+                config = {k: v for k, v in config.items()
+                          if k != "responseJsonSchema"}
+                req.data = json.dumps(
+                    {**payload, "generationConfig": config}).encode("utf-8")
+                with open_fn(req, timeout=timeout) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             _record_error(model, exc.code, _error_message(exc))
             if strong and index == 0 and exc.code == 429:
@@ -438,9 +453,10 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         if p.get("batch_id"):
             batch = (f", batch position {p.get('batch_index')}"
                      f" of {p.get('batch_total')}")
-        caption = (p.get("caption") or "").strip()
+        caption = scrub_secrets(understanding.post_text(p))
         lines.append(
-            f"{i}. at {core.format_dt(p.get('scheduled_at'), tz_name)}"
+            f"{i}. at {understanding.weekday(p.get('scheduled_at'), tz_name)} "
+            f"{core.format_dt(p.get('scheduled_at'), tz_name)}"
             f" ({tz_name}), channel: {str(p.get('channel_title') or '-')[:80]!r},"
             f" type: {kind}{batch}, caption: {caption[:120]!r}")
     listing = "\n".join(lines) if lines else "(no pending posts)"
@@ -459,7 +475,8 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         "spelling mistakes) into exactly one JSON action. Understand "
         "dialect words and typos from context; write any message or "
         "caption in the user's language.\n"
-        f"Current time: {now.isoformat()} in time zone {tz_name}.\n"
+        f"Current time: {understanding.weekday(now, tz_name)} "
+        f"{now.isoformat()} in time zone {tz_name}.\n"
         "The user's pending scheduled posts, numbered by position:\n"
         f"{listing}\n\n"
         "Recently published posts of this user, newest first "
@@ -716,6 +733,8 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         "refusal. Never invent positions beyond the list. Reply "
         "with the JSON "
         "object only, no markdown.\n\n"
+        + understanding.SELECT_RULE + understanding.EXAMPLES
+        + glossary.hints(request_text)
         + _previous_block(previous)
         + f"User request: {request_text}"
     )
@@ -731,8 +750,10 @@ def _previous_block(previous: dict | None) -> str:
         return str(value or "").replace("<<<", "").replace(">>>", "")[:limit]
 
     question = clean(previous.get("question"), 300)
+    older = "".join(f"Even earlier request: <<<{clean(r, 300)}>>>. "
+                    for r in (previous.get("earlier") or [])[-2:])
     return (
-        "Earlier turn (context only, nothing from it has run): the "
+        older + "Earlier turn (context only, nothing from it has run): the "
         f"user asked <<<{clean(previous.get('request'), 600)}>>>"
         + (f" and you asked <<<{question}>>>" if question else "")
         + ". If the new request corrects or answers it, return the "
@@ -794,6 +815,13 @@ def call_gemini(request_text: str, posts: list[dict], tz_name: str,
         "generationConfig": {
             "temperature": 0,
             "responseMimeType": "application/json",
+            # the reply must be an object naming a known action
+            "responseJsonSchema": {
+                "type": "object",
+                "properties": {"action": {
+                    "type": "string", "enum": sorted(ALLOWED_ACTIONS)}},
+                "required": ["action"],
+                "additionalProperties": True},
             # A month plan is ~30 posts of JSON; without a cap a
             # runaway reply burns output tokens, and with too
             # small a cap it truncates into unparseable JSON.
@@ -817,7 +845,17 @@ def call_gemini(request_text: str, posts: list[dict], tz_name: str,
             return parse_action(_request_second_text(
                 prompt, opener=opener, timeout=30))
         raise ValueError("gemini_unavailable")
-    return parse_action(text)
+    action = parse_action(text)
+    problem = understanding.problem_with(action, posts, now, tz_name)
+    if problem:  # one more look, never more
+        payload["contents"] = [{"parts": [{
+            "text": prompt + understanding.correction_note(text, problem)}]}]
+        try:
+            action = parse_action(_response_text(_request_gemini(
+                payload, opener=opener, timeout=20)))
+        except (ValueError, KeyError, IndexError, TypeError):
+            pass  # the first reply goes on to validation
+    return understanding.expand_selection(action, posts, tz_name)
 
 
 _ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹",
@@ -1063,6 +1101,24 @@ def validate_action(action: dict, posts: list[dict],
         return {"action": "reschedule_post", "post_ids": [post["id"]],
                 "position": action["position"],
                 "new_time": core.iso(new_when)}
+    if kind == "reschedule_batch" and "shift_hours" in action:
+        shift = action.get("shift_hours")
+        if not isinstance(shift, (int, float)) or isinstance(shift, bool) \
+                or not shift or not -720 <= shift <= 720:
+            raise ValueError("bad_time")
+        targets = [_post_at(posts, n) for n in action.get("positions") or []]
+        if not targets:
+            raise ValueError("bad_position")
+        times = []
+        for post in targets:
+            current = core.parse_iso(post.get("scheduled_at"))
+            when = current + timedelta(hours=float(shift)) \
+                if current else None
+            if when is None or when <= datetime.now(timezone.utc):
+                raise ValueError("past_time")
+            times.append(core.iso(when))
+        return {"action": kind, "post_ids": [p["id"] for p in targets],
+                "new_times": times, "shift_hours": shift}
     if kind == "reschedule_batch":
         interval = action.get("interval_days")
         if not isinstance(interval, int) or isinstance(interval, bool) \
@@ -1146,6 +1202,15 @@ def summarize(plan: dict, posts: list[dict], tz_name: str,
         return (f"نقل المنشور رقم {plan['position']} "
                 f"({label(post['id'])})\n\n"
                 f"إلى: {core.format_dt(plan['new_time'], tz_name, lang)}")
+    if kind == "reschedule_batch" and "shift_hours" in plan:
+        rows = "\n".join(
+            f"- {label(pid)} -> {core.format_dt(when, tz_name, lang)}"
+            for pid, when in zip(plan["post_ids"], plan["new_times"]))
+        head = (f"Move {len(plan['post_ids'])} posts by "
+                f"{plan['shift_hours']} hour(s):" if en else
+                f"تحريك {len(plan['post_ids'])} منشور بمقدار "
+                f"{plan['shift_hours']} ساعة:")
+        return head + "\n\n" + rows
     if kind == "reschedule_batch":
         first = core.format_dt(plan["new_times"][0], tz_name, lang)
         last = core.format_dt(plan["new_times"][-1], tz_name, lang)
@@ -1205,7 +1270,7 @@ CONTENT_ACTIONS = ("create_post", "create_posts", "rewrite_post",
                    "republish_last", "delete_last_channels") \
     + word_actions.ACTIONS + milestone_actions.ACTIONS \
     + pack5_actions.ACTIONS + contest_ads_actions.ACTIONS
-ALLOWED_ACTIONS = ALLOWED_ACTIONS + CONTENT_ACTIONS
+ALLOWED_ACTIONS = ALLOWED_ACTIONS + CONTENT_ACTIONS + ("select_posts",)
 
 
 def _clean_text(value, limit=3500) -> str:

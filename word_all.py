@@ -27,6 +27,12 @@ CONSTRUCTIONS = 968
 
 # label -> tuple of callbacks (or url:/wordcmd: pseudo targets)
 STATIC = {
+    'Do not keep': ('ai_learn_no',),
+    'لا تتذكرها': ('ai_learn_no',),
+    'Yes remember': ('ai_learn_yes',),
+    'نعم تذكرها': ('ai_learn_yes',),
+    'You got it wrong': ('ai_misread',),
+    'فهمتني غلط': ('ai_misread',),
     'اعرض المجدولة': ('pending',),
     'عام': ('settings:sec:general',),
     'General': ('settings:sec:general',),

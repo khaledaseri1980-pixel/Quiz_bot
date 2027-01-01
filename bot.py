@@ -51,6 +51,7 @@ import jabal_actions
 import limit_overflow
 import batch_cycles
 import pending_state
+import understanding
 import plan_freeze
 import media_caption
 import word_nav
@@ -7212,8 +7213,10 @@ PRIVACY_TEXT = (
     "5. أوامرك الكتابية والوسائط والملفات اللي ترسلها للوصف تُعالج لتنفيذ "
     "طلبك فقط، والأرقام اللي تسجلها بنفسك (مثل المشاهدات) "
     "تنحفظ مع إحصائياتك. ولفهم الأمر الكتابي يُرسل نصه مع "
-    "مواعيد منشوراتك ووصفها وأسماء قنواتك (والوسائط اللي تطلب "
-    "وصفها) إلى مزود ذكاء اصطناعي: Google Gemini أو مزود احتياطي.\n"
+    "مواعيد منشوراتك ونصوصها ووصفها وأسماء قنواتك (والوسائط اللي تطلب "
+    "وصفها) إلى مزود ذكاء اصطناعي: Google Gemini أو مزود احتياطي. "
+    "ولو ضغطت «فهمتني غلط» تنحفظ جملتك ويطلع عليها مالك البوت "
+    "لتحسين الفهم.\n"
     "6. تقدر تصدّر بياناتك أو تحذفها من الإعدادات، أو تطلب المساعدة "
     "من زر «تواصل معنا» في المساعدة.\n"
     "7. الحماية اختيارية: إذا فعّلتها يقرأ البوت تعليقات مجموعة "
@@ -7238,9 +7241,10 @@ PRIVACY_TEXT_EN = (
     "processed only to carry out your request, and numbers you "
     "record yourself (such as views) are stored with your "
     "statistics. To understand a written command, its text, your "
-    "pending post times and captions, channel names (and media you "
+    "pending post times, texts and captions, channel names (and media you "
     "ask to caption) are sent to an AI provider: Google Gemini or "
-    "a backup provider.\n"
+    "a backup provider. If you tap «You got it wrong», your sentence "
+    "is kept and the bot owner can read it to improve it.\n"
     "6. You can export or delete your data from Settings, or ask "
     "for help through Contact us in Help.\n"
     "7. Protection is optional: when enabled, the bot reads "
@@ -8635,6 +8639,7 @@ async def delete_my_data(update, context):
         "templates": ("added_by",), "media": ("added_by",),
         "roles": ("user_id",), "addons": ("user_id",),
         "ai_usage": ("user_id",), "ai_pending": ("user_id",),
+        "ai_misses": ("user_id",),
         "trash": ("created_by", "user_id"),
         "logs": ("created_by",), "reactions": ("user_id",),
         "comments": ("user_id",), "reminders": ("user_id",),
@@ -12349,6 +12354,103 @@ _CORRECTION_STARTS = ("لا ", "لا،", "لا,", "مو ", "مش ", "قصدي", 
                       "actually", "instead")
 
 
+_REFERS_BACK = ("نفس", "زيه", "زيها", "مثله", "كمان", "برضو", "برضه",
+                "و ", "ونفس", "same", "also", "too")
+
+
+def ai_record_miss(uid: int, sentence: str):
+    now = datetime.now(timezone.utc)
+    doc_id = f"{uid}-{now.strftime('%Y%m%d%H%M%S%f')}"
+    store.put("ai_misses", doc_id, {
+        "id": doc_id, "user_id": uid, "at": core.iso(now),
+        "text": ai_assistant.scrub_secrets(sentence)[:300]})
+
+
+async def ai_misread(update, context):
+    """«فهمتني غلط»: withdraw the plan and keep the sentence."""
+    uid = update.effective_user.id
+    lang = ai_reply_language(uid, context)
+    turn = context.user_data.get("ai_turn") or {}
+    sentence = turn.get("request") or ""
+    ai_drop_waiting_plan(uid, context)
+    context.user_data.pop("smart_clarify", None)
+    context.user_data.pop("ai_turn", None)
+    if sentence:
+        ai_record_miss(uid, sentence)
+        context.user_data["ai_misread"] = sentence
+    await render(update, context, tr(
+        lang, "ما نفذت شيئًا. اكتب قصدك بكلمات ثانية.",
+        "Nothing ran. Say it in other words."),
+        reply_markup=back_markup("ai"))
+
+
+async def ai_offer_to_learn(update, context):
+    """After a corrected request is confirmed, offer to remember it."""
+    pair = context.user_data.pop("ai_learn", None)
+    if not pair:
+        return
+    lang = ai_reply_language(update.effective_user.id, context)
+    context.user_data["ai_learn_offer"] = pair
+    await context.bot.send_message(update.effective_chat.id, tr(
+        lang, f"أتذكر أن «{pair[0]}» تعني «{pair[1]}»؟",
+        f"Remember that «{pair[0]}» means «{pair[1]}»?"),
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton(tr(lang, "نعم تذكرها", "Yes remember"),
+                                 callback_data="ai_learn_yes"),
+            InlineKeyboardButton(tr(lang, "لا تتذكرها", "Do not keep"),
+                                 callback_data="ai_learn_no")]]))
+
+
+async def ai_learn_answer(update, context, yes: bool):
+    uid = update.effective_user.id
+    lang = ai_reply_language(uid, context)
+    pair = context.user_data.pop("ai_learn_offer", None)
+    if yes and pair:
+        doc = store.get("users", str(uid)) or {"id": str(uid)}
+        shortcuts = dict(doc.get("ai_shortcuts") or {})
+        shortcuts[pair[0]] = pair[1]
+        doc["ai_shortcuts"] = dict(list(shortcuts.items())[-20:])
+        store.put("users", str(uid), doc)
+    await render(update, context, tr(
+        lang, "حفظتها لك وحدك." if yes and pair else "تمام، ما حفظتها.",
+        "Saved for you." if yes and pair else "Not saved."),
+        reply_markup=back_markup("ai"))
+
+
+async def ai_word_commands(update, context, text: str) -> bool:
+    """Channel nicknames, and the owner's list of missed sentences."""
+    uid = update.effective_user.id
+    lang = ai_reply_language(uid, context)
+    if text in ("جمل ما فهمتها", "misunderstood sentences") \
+            and user_role(uid) == "owner":
+        rows = sorted(store.list("ai_misses"),
+                      key=lambda d: d.get("at") or "", reverse=True)[:20]
+        body = "\n".join(f"- {d.get('text')}" for d in rows) \
+            or tr(lang, "ما فيه شيء مسجل.", "Nothing recorded.")
+        await render(update, context, body[:3500],
+                     reply_markup=back_markup("ai"))
+        return True
+    alias = understanding.parse_alias(text)
+    if not alias:
+        return False
+    matches = _ai_match_channel(uid, alias[0])
+    if len(matches) != 1:
+        await show_ai(update, context, notice=tr(
+            lang, "ما عرفت أي قناة تقصد. اكتب اسمها كاملًا.",
+            "Which channel? Write its full name."))
+        return True
+    doc = store.get("users", str(uid)) or {"id": str(uid)}
+    aliases = dict(doc.get("ai_aliases") or {})
+    aliases[alias[1]] = matches[0]["id"]
+    doc["ai_aliases"] = dict(list(aliases.items())[-20:])
+    store.put("users", str(uid), doc)
+    await render(update, context, tr(
+        lang, f"تمام: «قناة {alias[1]}» تعني {matches[0].get('title')}.",
+        f"Saved: channel {alias[1]} = {matches[0].get('title')}."),
+        reply_markup=back_markup("ai"))
+    return True
+
+
 def ai_previous_turn(context, text: str) -> dict | None:
     """The earlier turn to send along: for the answer to a clarifying
     question, or for a correction of what was just understood."""
@@ -12356,8 +12458,10 @@ def ai_previous_turn(context, text: str) -> dict | None:
     if not turn or time.time() - turn.get("at", 0) > AI_TURN_SECONDS:
         context.user_data.pop("ai_turn", None)
         return None
-    if turn.get("question") \
-            or text.strip().lower().startswith(_CORRECTION_STARTS):
+    low = text.strip().lower()
+    if turn.get("question") or low.startswith(_CORRECTION_STARTS) \
+            or any(w in low for w in _REFERS_BACK if w != "و ") \
+            or low.startswith("و "):
         return turn
     return None
 
@@ -12592,6 +12696,11 @@ async def ai_request_received(update, context, text: str):
     # Short memory + own shortcuts + natural time, resolved
     # locally against the requester's own data only.
     _titles = [c.get("title") or "" for c in ai_own_channels(uid)]
+    if await ai_word_commands(update, context, request_text):
+        return
+    request_text = understanding.apply_aliases(
+        request_text, _user_doc.get("ai_aliases"),
+        {c.get("id"): c.get("title") for c in ai_own_channels(uid)})
     request_text = smart_words.numbers_in_words(request_text)
     request_text = smart_words.apply_shortcuts(
         request_text, _user_doc.get("ai_shortcuts"))
@@ -12766,11 +12875,14 @@ async def ai_request_received(update, context, text: str):
         == _failed_before)
     # Paid plans only (Khaled 2027-01-01); free stays light
     # always, with no user-facing mention of any difference.
-    _strong = bool(get_user_settings(uid).get(
+    _may_strong = bool(get_user_settings(uid).get(
         "strong_routing", True)) and (
-            is_unlimited(uid) or user_plan(uid) != "free") \
-        and ai_assistant.is_hard_request(
-            request_text, retry=_retry)
+            is_unlimited(uid) or user_plan(uid) != "free")
+    _strong = _may_strong and ai_assistant.is_hard_request(
+        request_text, retry=_retry)
+    # wider rule: used only while a slot is free, never blocks
+    _extra = _may_strong and not _strong \
+        and understanding.is_harder(request_text)
     if not await _reserve("ai", uid, 1, ai_credits_remaining(uid)):
         await show_exhausted(update, context, lang)
         return
@@ -12802,6 +12914,8 @@ async def ai_request_received(update, context, text: str):
             "renews tomorrow. Nothing was charged; try a "
             "simpler request or the buttons."))
         return
+    if _extra:
+        _strong = reserve_strong_slot()
     _previous = ai_previous_turn(context, _full_text or request_text)
     try:
         action = await asyncio.to_thread(
@@ -13118,7 +13232,12 @@ async def ai_request_received(update, context, text: str):
         return
     if plan.get("message"):
         plan["message"] = ai_assistant.scrub_secrets(plan["message"])
+    _old = context.user_data.get("ai_turn") or {}
+    if time.time() - _old.get("at", 0) > AI_TURN_SECONDS:
+        _old = {}
     context.user_data["ai_turn"] = {
+        "earlier": [*(_old.get("earlier") or []),
+                    *([_old["request"]] if _old.get("request") else [])][-2:],
         "request": request_text, "at": time.time(),
         "question": plan.get("message", "")
         if plan["action"] == "clarify" else ""}
@@ -13137,6 +13256,9 @@ async def ai_request_received(update, context, text: str):
             _rows = [[InlineKeyboardButton(
                 _opt, callback_data=f"smart_clarify:{_i}")]
                 for _i, _opt in enumerate(_options)]
+            _rows.append([InlineKeyboardButton(
+                tr(lang, "فهمتني غلط", "You got it wrong"),
+                callback_data="ai_misread")])
             _rows.append([InlineKeyboardButton(
                 "الرجوع", callback_data="ai")])
             await render(update, context, tr(
@@ -13507,6 +13629,10 @@ async def ai_plan_preview(update, context, plan, lang):
         f"\n\nتكلفة الأمر: {_cost} أمر كتابي.",
         f"\n\nCommand cost: {_cost} written command(s).") \
         if _cost else ""
+    _short = understanding.summary_line(
+        plan, posts, user_timezone(uid), lang == "en")
+    if _short:
+        summary = _short + "\n\n" + summary
     body = tr(lang,
               "فهمت طلبك كذا:\n\n" + summary + _cost_line +
               "\n\nما نفذت شيئًا بعد. اضغط تأكيد للتنفيذ، أو إلغاء "
@@ -13533,6 +13659,9 @@ async def ai_plan_preview(update, context, plan, lang):
                       InlineKeyboardButton(
                           tr(lang, "إلغاء", "Cancel"),
                           callback_data="ai_cancel")],
+                     [InlineKeyboardButton(
+                         tr(lang, "فهمتني غلط", "You got it wrong"),
+                         callback_data="ai_misread")],
                      [InlineKeyboardButton("الرجوع",
                                            callback_data="ai")],
                  ]))
@@ -14389,7 +14518,9 @@ async def _ai_execute_dispatch(update, context):
             post["scheduled_at"] = when
             post["next_retry_at"] = None
         await store.aput_many("posts", targets)
-        notice = tr(lang,
+        notice = tr(lang, f"غيرت موعد {len(targets)} منشور.",
+                    f"Moved {len(targets)} post(s).") \
+            if "shift_hours" in plan else tr(lang,
                     f"وزعت {len(targets)} منشور، منشور كل "
                     f"{plan['interval_days']} يوم الساعة "
                     f"{plan['time_of_day']}.",
@@ -20446,10 +20577,20 @@ async def _on_callback_inner(update: Update,
             "I heard:\n\n") + _text,
             reply_markup=back_markup("ai"))
         await ai_request_received(update, context, _text)
+    elif data == "ai_misread":
+        await ai_misread(update, context)
+    elif data in ("ai_learn_yes", "ai_learn_no"):
+        await ai_learn_answer(update, context, data == "ai_learn_yes")
     elif data == "ai_confirm":
+        _wrong = context.user_data.pop("ai_misread", None)
+        _right = (context.user_data.get("ai_turn") or {}).get("request")
+        if _wrong and _right and _wrong != _right \
+                and len(_wrong) <= 40 and len(_right) <= 80:
+            context.user_data["ai_learn"] = [_wrong, _right]
         _plan = context.user_data.get("ai_plan") or {}
         context.user_data.pop("ai_execute_failed", None)
         await ai_execute(update, context)
+        await ai_offer_to_learn(update, context)
         _sugs = [] if context.user_data.pop(
             "ai_execute_failed", None) else smart_words.suggestions(
             _plan, user_language(uid))

@@ -13,7 +13,8 @@ COLLECTION = "ai_pending"
 PENDING_KEYS = (
     "ai_plan", "ai_photo_plan", "ai_photo_content", "ai_media_pending",
     "ai_cap_items", "ai_charge_receipt", "smart_bulk_cancel", "smart_undo",
-    "smart_voice", "smart_clarify", "smart_suggestions", "bulk_delete_ok", "ai_turn")
+    "smart_voice", "smart_clarify", "smart_suggestions", "bulk_delete_ok", "ai_turn",
+    "ai_misread", "ai_learn_offer")
 _seen: dict = {}  # uid -> (store, has a saved record)
 
 
