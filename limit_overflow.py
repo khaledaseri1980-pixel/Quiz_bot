@@ -83,7 +83,14 @@ def overflow_text(kind: str, requested: int, available: int,
             lines += ["", f"Your limit renews: {reset_label}."]
         lines += ["", "Your already scheduled posts keep "
                       "publishing; hitting the limit never "
-                      "deletes them."]
+                      "deletes them.",
+                  "",
+                  "Your request needs more than your remaining "
+                  "balance. You can run what fits now and let "
+                  "the rest wait, or get extra requests free by "
+                  "inviting a friend: 20 requests for you and 20 "
+                  "for them after their first real use. Or "
+                  "continue with the buttons."]
         return "\n".join(lines)
     what = {"posts": "منشور مجدول",
             "captions": "وصف صورة",
@@ -101,7 +108,12 @@ def overflow_text(kind: str, requested: int, available: int,
     if reset_label:
         lines += ["", f"يتجدد حدك: {reset_label}."]
     lines += ["", "مجدولاتك القائمة تبقى تنشر، وبلوغ الحد ما "
-                  "يحذفها أبدًا."]
+                  "يحذفها أبدًا.",
+              "",
+              "طلبك يحتاج أكثر من باقي رصيدك. تقدر تنفذ الممكن "
+              "الحين وينتظر الباقي، أو تحصل على طلبات إضافية "
+              "مجانًا بدعوة صديق: 20 طلبًا لك و20 له بعد أول "
+              "استخدام حقيقي. أو أكمل من الأزرار."]
     return "\n".join(lines)
 
 
@@ -126,9 +138,15 @@ def exhausted_text(lang: str = "ar", daily_reset_label: str = "",
             "keep publishing, statistics you recorded, and "
             "protection you enabled.",
             "",
-            "To continue now: buy a request pack or upgrade "
-            "your plan with the buttons below. Nothing was "
-            "charged for the request that did not run.",
+            "You have used up this month's requests, but you "
+            "can get extra requests free: invite a friend "
+            "with your personal link, and once they actually "
+            "start using the bot, you each get 20 free "
+            "requests and 15 extra permanent scheduled-post "
+            "slots. Or continue with the buttons — manual "
+            "scheduling and your scheduled posts keep working "
+            "as usual. Nothing was charged for the request "
+            "that did not run.",
         ]
         return "\n".join(lines)
     lines = ["خلص رصيد طلباتك الذكية."]
@@ -144,8 +162,12 @@ def exhausted_text(lang: str = "ar", daily_reset_label: str = "",
         "ضمن حدها، ومجدولاتك تبقى تنشر، وإحصائياتك المسجلة، "
         "والحماية اللي فعلتها.",
         "",
-        "عشان تكمل الحين: اشتر باقة طلبات أو رقّ خطتك من "
-        "الأزرار تحت. وما انخصم شيء عن الطلب اللي ما تنفذ.",
+        "خلصت طلباتك لهذا الشهر، لكن تقدر تحصل على طلبات "
+        "إضافية مجانًا: ادعُ صديقًا من رابطك الخاص، وإذا بدأ "
+        "يستخدم البوت فعلًا، يأخذ كل واحد منكم 20 طلبًا "
+        "مجانيًا و15 سعة جدولة إضافية دائمة. أو أكمل من "
+        "الأزرار، فالجدولة اليدوية ومنشوراتك المجدولة تشتغل "
+        "عادي. وما انخصم شيء عن الطلب اللي ما تنفذ.",
     ]
     return "\n".join(lines)
 

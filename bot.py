@@ -1174,6 +1174,9 @@ def overflow_markup(lang: str, confirm_data: str):
              tr(lang, "الاشتراك والترقية", "Upgrade plan"),
              callback_data="plans")],
         [InlineKeyboardButton(
+            tr(lang, "رابط دعوتي", "My invite link"),
+            callback_data="invite:home")],
+        [InlineKeyboardButton(
             tr(lang, "إلغاء", "Cancel"),
             callback_data="overflow_cancel")]])
 
@@ -1194,6 +1197,9 @@ async def show_exhausted(update, context, lang: str = "",
              InlineKeyboardButton(
                  tr(lang, "الاشتراك والترقية", "Upgrade plan"),
                  callback_data="plans")],
+            [InlineKeyboardButton(
+                tr(lang, "رابط دعوتي", "My invite link"),
+                callback_data="invite:home")],
             [InlineKeyboardButton(
                 tr(lang, "الرجوع", "Back"), callback_data="home")]]))
 
@@ -9943,6 +9949,9 @@ async def overflow_resume(update, context, queue_id: str):
                  InlineKeyboardButton(
                      tr(lang, "الاشتراك والترقية", "Upgrade plan"),
                      callback_data="plans")],
+                [InlineKeyboardButton(
+                    tr(lang, "رابط دعوتي", "My invite link"),
+                    callback_data="invite:home")],
                 [InlineKeyboardButton(
                     tr(lang, "الرجوع", "Back"),
                     callback_data="home")]]))
