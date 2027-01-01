@@ -590,7 +590,7 @@ ADDONS = {
 
 def parse_addon_payload(payload: str) -> dict | None:
     m = re.fullmatch(
-        r"addon:(channel1|posts100|posts500|ai100):(\d+)"
+        r"addon:(channel1|posts100|posts500|ai100|ai500):(\d+)"
         r"(?::([A-Z0-9_-]{2,32}):(\d+))?", payload or "")
     if not m:
         return None

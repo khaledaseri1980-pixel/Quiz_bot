@@ -60,7 +60,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-command-menu-order"
+BUILD_ID = "2027-01-01-stale-audit-fixes"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -1075,9 +1075,10 @@ PLAN_COPY = {
                                    "إيقاف النشر مؤقتًا واستئنافه",
                                    "تذكير شخصي وتنبيهات تختارها",
                                    "مراجعة المنشورات المجدولة وكشف أخطائها",
-                                   "مقارنة قنواتك وتصنيف مكتبة الوسائط"]),
+                                   "مقارنة قنواتك وتصنيف مكتبة الوسائط",
+                                   "إنذار صمت إذا وقف نشر قناتك"]),
             ("أدوات", ["سلة محذوفات 7 أيام", "مكتبة وسائط",
-                        "سجل نشر", "رابط دعوة يكسبك طلبات مجانية"]),
+                        "سجل نشر", "رابط دعوة يكسبك طلبات مجانية وسعة جدولة إضافية"]),
             ("ملاحظة", ["تتطلب الاشتراك في @EnglishIdiomDaily و@Kahrabidia",
                          "قد تظهر فيها إعلانات"]),
         ],
@@ -1105,7 +1106,10 @@ PLAN_COPY = {
                                    "وضع إجازة بمحتوى خفيف",
                                    "إعلان موحد لكل قنواتك ونسخ إعدادات قناة لقناة",
                                    "اقتراح وش تنشر اليوم",
-                                   "منشور ترحيب ووصف بأسلوبك وصياغة مختلفة كل يوم"]),
+                                   "منشور ترحيب ووصف بأسلوبك وصياغة مختلفة كل يوم",
+                                   "ملخص أسبوعي لمنشوراتك ينشر منشورًا واحدًا",
+                                   "منشورا احتمالين تختار بينهما بضغطة، وجدولة حول حدث أو مباراة",
+                                   "نسخة مختصرة وطويلة من مقال لقناتين"]),
         ],
     },
     "pro": {
@@ -1166,7 +1170,8 @@ PLAN_COPY_EN = {
               "Pause and resume publishing",
               "Personal reminders and alerts you choose",
               "Review scheduled posts and find their errors",
-              "Compare your channels and classify the media library"]),
+              "Compare your channels and classify the media library",
+              "Silence alarm if your channel stops publishing"]),
             ("Tools", ["7-day trash", "Media library", "Publishing log",
                        "Invite link that earns free requests and post slots"]),
             ("Note", ["Requires joining @EnglishIdiomDaily and @Kahrabidia",
@@ -1199,7 +1204,10 @@ PLAN_COPY_EN = {
               "Vacation mode with lighter content",
               "One announcement to all channels and copying channel settings",
               "A suggestion for what to publish today",
-              "Welcome post, captions in your style, different wording daily"]),
+              "Welcome post, captions in your style, different wording daily",
+              "Weekly summary of your posts published as one post",
+              "Two outcome posts you pick between with one tap, and scheduling around an event or match",
+              "Short and long versions of an article for two channels"]),
         ],
     },
     "pro": {
@@ -2371,14 +2379,18 @@ async def show_welcome(update, context):
         "كيف تبدأ؟\n\n"
         "1. أضف البوت أدمن في قناتك بصلاحية نشر.\n\n"
         "2. ارفع نصًا أو صورة أو مقطعًا.\n\n"
-        "3. اختر وقت النشر، والبوت يتكفل بالباقي.",
+        "3. اختر وقت النشر، والبوت يتكفل بالباقي.\n\n"
+        "أو اكتب للبوت وش تبي مباشرة، وهو ينفذه لك بعد معاينة "
+        "وتأكيد. وكل المزايا في /features.",
         "Welcome to the Channel Automation Bot\n\n"
         "Prepare your posts once, and the bot publishes them to "
         "your channel at the time you choose.\n\n"
         "How to start\n\n"
         "1. Add the bot as a channel admin with posting permission.\n\n"
         "2. Upload text, a photo, or a video.\n\n"
-        "3. Choose a publish time, and the bot handles the rest.")
+        "3. Choose a publish time, and the bot handles the rest.\n\n"
+        "Or just write what you want and the bot does it after "
+        "your preview and confirmation. All features: /features.")
     await render(update, context, text,
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("ابدأ الآن",
@@ -4650,7 +4662,8 @@ TERMS_TEXT = (
     "2. ممنوع استخدام البوت في السبام أو المحتوى المخالف لأنظمة "
     "تلجرام أو القوانين المعمول بها.\n"
     "3. الاشتراكات المدفوعة بالنجوم لمدة 30 يوم، والتجديد يضيف "
-    "30 يوم فوق المدة الباقية.\n"
+    "30 يوم فوق المدة الباقية. الباقات الإضافية دفعة وحدة "
+    "وما تنتهي.\n"
     "4. الخطة المجانية تتطلب الاشتراك في قنوات صاحب البوت، وقد "
     "تظهر فيها إعلانات. الاشتراك المدفوع يعفيك من الاشتراك "
     "الإجباري ومن الإعلانات.\n"
@@ -4667,7 +4680,8 @@ TERMS_TEXT_EN = (
     "2. Do not use the bot for spam or content that violates "
     "Telegram rules or applicable law.\n"
     "3. Paid subscriptions use Telegram Stars for 30 days. Renewing "
-    "adds 30 days to any remaining time.\n"
+    "adds 30 days to any remaining time. Add-on packs are one-time "
+    "and never expire.\n"
     "4. The free plan requires joining the bot owner's channels and "
     "may show ads. A paid subscription exempts you from forced "
     "joining and ads.\n"
@@ -4689,7 +4703,10 @@ PRIVACY_TEXT = (
     "فقط لإعادة نشرها لك.\n"
     "4. الدفع يتم بالنجوم داخل تلجرام، ولا نستلم ولا نحفظ بيانات "
     "بطاقتك البنكية.\n"
-    "5. تقدر تصدّر بياناتك أو تحذفها من الإعدادات، أو تطلب المساعدة "
+    "5. طلباتك بالكلام والصور اللي ترسلها للوصف تُعالج لتنفيذ "
+    "طلبك فقط، والأرقام اللي تسجلها بنفسك (مثل المشاهدات) "
+    "تنحفظ مع إحصائياتك.\n"
+    "6. تقدر تصدّر بياناتك أو تحذفها من الإعدادات، أو تطلب المساعدة "
     "من زر «تواصل معنا» في المساعدة.")
 PRIVACY_TEXT_EN = (
     "Privacy\n\n"
@@ -4702,7 +4719,11 @@ PRIVACY_TEXT_EN = (
     "IDs so the bot can publish them again for you.\n"
     "4. Payment uses Telegram Stars. We never receive or store your "
     "bank card details.\n"
-    "5. You can export or delete your data from Settings, or ask "
+    "5. Your word requests and photos you send for captions are "
+    "processed only to carry out your request, and numbers you "
+    "record yourself (such as views) are stored with your "
+    "statistics.\n"
+    "6. You can export or delete your data from Settings, or ask "
     "for help through Contact us in Help.")
 
 
@@ -4858,7 +4879,15 @@ FEATURE_CATEGORIES = [
      "7. مسابقة للمتابعين\n"
      "منشور مسابقة بشروط ومدة، مشاركون من تعليقات النقاش إن "
      "وصلت للبوت، فائز عشوائي بعد تأكيدك وإعلان بمعاينة.\n"
-     "مثال: «سوّ مسابقة لمتابعيني» ثم «اختر فائز المسابقة»",
+     "مثال: «سوّ مسابقة لمتابعيني» ثم «اختر فائز المسابقة»\n\n"
+     "8. منشورا احتمالين وجدولة حول حدث\n"
+     "منشور فوز ومنشور خسارة جاهزان، ضغطة وحدة وقت النتيجة "
+     "تنشر المختار. أو منشورات قبل مباراة وبعدها بمواعيدك.\n"
+     "مثال: «جهز منشورين إذا فاز فريقي أو خسر»\n\n"
+     "9. رد تعليق ينشر بعد تأكيدك\n"
+     "الصق تعليقًا والبوت يكتب ردًا بأسلوبك ويعرضه، ولا ينشره "
+     "إلا بضغطتك.\n"
+     "مثال: «اكتب ردًا على ذا التعليق وانشره»",
      "1. Just describe what you want\n"
      "Write in your dialect or English, no commands; the bot acts "
      "after your preview and confirmation.\n"
@@ -4887,7 +4916,16 @@ FEATURE_CATEGORIES = [
      "discussion comments when they reach the bot, a random "
      "winner after your confirmation, previewed announcement.\n"
      "Example: \"Run a contest for my followers\", then "
-     "\"Pick the contest winner\""),
+     "\"Pick the contest winner\"\n\n"
+     "8. Two outcome posts and event scheduling\n"
+     "A win post and a lose post ready; one tap at the result "
+     "publishes your pick. Or posts before and after a match "
+     "at your times.\n"
+     "Example: \"Prepare two posts if my team wins or loses\"\n\n"
+     "9. Comment reply published after your confirmation\n"
+     "Paste a comment; the bot writes a reply in your style and "
+     "previews it, publishing only when you tap.\n"
+     "Example: \"Write a reply to this comment and publish it\""),
     ("multi", "الإدارة", "Management",
      "1. نشر واحد لعدة قنوات بأوصاف مختلفة\n"
      "صورة وحدة لقناتين أو أكثر أو كل قنواتك، لكل قناة وصفها "
@@ -4901,7 +4939,11 @@ FEATURE_CATEGORIES = [
      "مثال: «ترجم منشوراتي للإنجليزي وحطها بقناتي الثانية»\n\n"
      "4. نسخ منشور لقناة ثانية\n"
      "من السجل بضغطة، بدون إعادة رفع أو كتابة.\n"
-     "مثال: من «سجل النشر» اضغط «انشره في قناة ثانية»",
+     "مثال: من «سجل النشر» اضغط «انشره في قناة ثانية»\n\n"
+     "5. ترجمة كل المجدول في مكانه\n"
+     "كل منشوراتك المجدولة تترجم للغة تختارها، نفس المنشورات "
+     "والأوقات بدون نسخ لقناة ثانية.\n"
+     "مثال: «غيّر لغة كل المجدول للإنجليزي»",
      "1. One post to many channels, different captions\n"
      "One photo to two or more channels, or all of them, each with "
      "its own language or fitting caption, one confirmation.\n"
@@ -4916,7 +4958,11 @@ FEATURE_CATEGORIES = [
      "Example: \"Translate my posts to English, second channel\"\n\n"
      "4. Copy a post to another channel\n"
      "From the log in one tap, no re-upload or rewriting.\n"
-     "Example: in Publishing log tap \"Post to another channel\""),
+     "Example: in Publishing log tap \"Post to another channel\"\n\n"
+     "5. Translate all scheduled posts in place\n"
+     "Every scheduled post translated to your chosen language, "
+     "same posts and times, no copy to another channel.\n"
+     "Example: \"Change all scheduled posts to English\""),
     ("schedule", "الأتمتة", "Automation",
      "1. دفعات صور مرة وحدة\n"
      "ارفع صورًا كثيرة والبوت يوزعها يوميًا أو كل كم يوم، وكل "
@@ -4939,7 +4985,15 @@ FEATURE_CATEGORIES = [
      "6. مكتبة وسائط وأزرار روابط\n"
      "كل ما ترفعه محفوظ بوصفه للبحث وإعادة الجدولة، وأزرار "
      "روابط تحت المنشور مع تحذير فقط من الرابط المريب.\n"
-     "مثال: من «مكتبة الوسائط» ابحث بكلمة من الوصف",
+     "مثال: من «مكتبة الوسائط» ابحث بكلمة من الوصف\n\n"
+     "7. تصنيف المكتبة ومعاينتها بصورها\n"
+     "عناصرك تتصنف حسب الموضوع وتترقم بوقت إضافتها، وزر "
+     "معاينة يرسل كل صورة نفسها وزر اختيار تحتها.\n"
+     "مثال: «رتّب صوري حسب الموضوع»\n\n"
+     "8. إنذار صمت القناة\n"
+     "تنبيه إذا وقف نشر قناتك مدة تحددها، مرة وحدة لكل فترة "
+     "صمت، ويوقف بالكلام.\n"
+     "مثال: «نبهني إذا وقف النشر يوم»",
      "1. Photo batches in one go\n"
      "Upload many photos; the bot spreads them daily or every few "
      "days, each with its caption.\n"
@@ -4963,7 +5017,16 @@ FEATURE_CATEGORIES = [
      "Uploads kept with captions for search and rescheduling, and "
      "link buttons under posts with a warning only for suspicious "
      "links.\n"
-     "Example: in Media library search a caption word"),
+     "Example: in Media library search a caption word\n\n"
+     "7. Library classification and photo preview\n"
+     "Items classified by topic and numbered with their added "
+     "time; a preview button sends each photo itself with a "
+     "select button under it.\n"
+     "Example: \"Sort my photos by topic\"\n\n"
+     "8. Channel silence alarm\n"
+     "An alert if your channel stops publishing for a period "
+     "you set, once per silence period, stopped by words.\n"
+     "Example: \"Alert me if publishing stops for a day\""),
     ("content", "الكتابة والمحتوى", "Writing and content",
      "1. وصف من الصورة نفسها\n"
      "البوت يشوف الصورة ويكتب وصفًا مناسبًا وهاشتاقات.\n"
@@ -4978,8 +5041,8 @@ FEATURE_CATEGORIES = [
      "صياغة جديدة، ترجمة، أو ملخص رابط ينشر في قناتك.\n"
      "مثال: «انشر ذا الرابط بملخص»\n\n"
      "4. أفكار مواضيع وردود تعليقات\n"
-     "عناوين لمجال قناتك ورد مقترح بأسلوبك، لا يُرسل إلا "
-     "بموافقتك.\n"
+     "عناوين لمجال قناتك ورد بأسلوبك يعرض عليك أولًا، ولا ينشر "
+     "إلا بموافقتك.\n"
      "مثال: «علّق عندي: المحتوى صار ممل، شو أرد؟»\n\n"
      "5. إعادة نشر وتدوير محتوى\n"
      "كرر منشورًا سابقًا أو جدّد صياغته من السجل.\n"
@@ -4991,7 +5054,11 @@ FEATURE_CATEGORIES = [
      "7. عنوان أقوى واقتراح اليوم\n"
      "عنوان أقوى لآخر منشور يعدّله بعد تأكيدك، واقتراح وش "
      "تنشر اليوم من قناتك وجدولك.\n"
-     "مثال: «قول لي وش أنشر اليوم»",
+     "مثال: «قول لي وش أنشر اليوم»\n\n"
+     "8. ملخص أسبوعي ونسختا مقال\n"
+     "ملخص منشورات أسبوعك ينشر منشورًا واحدًا، أو مقال بنسخة "
+     "مختصرة لقناة وطويلة لقناة ثانية بتأكيد واحد.\n"
+     "مثال: «سوّ ملخص أسبوعي لمنشوراتي وانشره»",
      "1. Captions from the image itself\n"
      "The bot sees the photo and writes a fitting caption and "
      "hashtags.\n"
@@ -5023,7 +5090,12 @@ FEATURE_CATEGORIES = [
      "A stronger title for the last post, edited after your "
      "confirmation, and what to post today from your channel and "
      "schedule.\n"
-     "Example: \"Tell me what to post today\""),
+     "Example: \"Tell me what to post today\"\n\n"
+     "8. Weekly summary and two article versions\n"
+     "A summary of your week published as one post, or an "
+     "article in a short version for one channel and long for "
+     "another, one confirmation.\n"
+     "Example: \"Make a weekly summary of my posts and post it\""),
     ("stats", "الإحصائيات والتقارير", "Statistics and reports",
      "1. إحصائيات مرتبة ورسم واضح\n"
      "أقسام تختار اللي يظهر منها، مختصرة أو كاملة أو قسم واحد، "
@@ -5069,7 +5141,7 @@ FEATURE_CATEGORIES = [
      "5. Suggested ad price\n"
      "A price range from tracked subscribers and engagement "
      "only, with reasons and a thin-data note.\n"
-     "Example: \"Review my ad prices\"\n\n"
+     "Example: \"Review my ad prices in dollars\"\n\n"
      "6. Advertiser profile\n"
      "Ready-to-send text with real tracked numbers, no claimed "
      "views.\n"
@@ -5205,7 +5277,9 @@ HELP_GUIDE_TEXT = (
     "6. اختر وقت النشر والتكرار، مثل بكرة 8 مساءً أو كل يوم.\n"
     "7. اختر أزرارًا جاهزة تحت المنشور أو بدون أزرار.\n"
     "8. راجع المعاينة واضغط تأكيد الجدولة، "
-    "والبوت ينشر في الوقت المحدد.")
+    "والبوت ينشر في الوقت المحدد.\n"
+    "9. أو اكتب طلبك بالكلام مباشرة، مثل: جدول ذي الصورة بكرة "
+    "8 بالليل واكتب وصف مناسب. وكل المزايا مرتبة في /features.")
 HELP_GUIDE_TEXT_EN = (
     "How to use\n"
     "1. Open the bot and tap /start.\n"
@@ -5219,7 +5293,10 @@ HELP_GUIDE_TEXT_EN = (
     "8 PM or every day.\n"
     "7. Choose ready-made buttons under the post, or no buttons.\n"
     "8. Review the preview and tap Confirm schedule. The bot "
-    "publishes at the selected time.")
+    "publishes at the selected time.\n"
+    "9. Or write your request in words, e.g. schedule this photo "
+    "tomorrow 8 PM with a fitting caption. All features are "
+    "organised in /features.")
 
 
 async def show_help_guide(update: Update, context):
@@ -6754,7 +6831,10 @@ MEDIA_HELP_TEXT = (
     "اضغط «رفع للمكتبة» وأرسل صورة أو فيديو أو ملفًا، وبعدها اختر "
     "وصفه بزر عشان تلقاه في البحث. نفس الملف ما يتكرر في مكتبتك.\n\n"
     "كيف تستخدم عنصرًا؟\n"
-    "فلتر حسب النوع أو ابحث بالوصف أو اسم الملف، ثم اضغط العنصر "
+    "كل عنصر مرقم مع وصفه أو موضوعه وساعة إضافته، وزر «معاينة "
+    "العناصر بصورها» يرسل كل صورة نفسها وزر اختيار تحتها. تقدر "
+    "تقول للبوت «رتّب صوري حسب الموضوع» فيصنفها تلقائيًا. فلتر "
+    "حسب النوع أو ابحث بالوصف أو اسم الملف، ثم اضغط العنصر "
     "واختر «جدولة من المكتبة»، وبعدها القناة ووقت النشر.\n\n"
     "ملاحظة: البوت يحفظ معرف الملف في تلجرام، مو نسخة منه عندك، "
     "فاحتفظ بملفاتك الأصلية. إذا تغير البوت أو توكنه قد تحتاج "
