@@ -115,7 +115,7 @@ def test_plans_screen_comparison_current_and_neat_buttons(monkeypatch):
     assert [[b.text for b in row] for row in markup.inline_keyboard] == [
         ["مزايا المجانية", "الأساسية - 150 نجمة"],
         ["الاحترافية - 400 نجمة", "الفرق - 1000 نجمة"],
-        ["الوكالات - 2500 نجمة", "خدمة إعداد قناة كاملة - 500 نجمة"],
+        ["الوكالات - 2500 نجمة"],
         ["خطتي الحالية"],
         ["إهداء اشتراك لغيري", "استبدال كود هدية"],
         ["نقاط الولاء"],
@@ -124,7 +124,7 @@ def test_plans_screen_comparison_current_and_neat_buttons(monkeypatch):
     ]
     assert _callbacks(markup) == [
         "plan_detail:free", "plan_detail:basic", "plan_detail:pro",
-        "plan_detail:teams", "plan_detail:agency", "setup_service",
+        "plan_detail:teams", "plan_detail:agency",
         "plan_detail:current", "gift_buy", "gift_redeem",
         "loyalty", "addons",
         "invite:plans", "home"]
@@ -228,3 +228,38 @@ def test_each_plan_detail_lists_benefits_in_sections(monkeypatch):
         assert "الأكثر اختيارًا" not in text
         assert len(text) < 4096
         assert "plans" in _callbacks(markup)
+
+
+def test_setup_service_hidden_temporarily(monkeypatch):
+    assert core.SETUP_SERVICE_VISIBLE is False
+    seen = _capture(monkeypatch)
+    monkeypatch.setattr(bot, "user_role", lambda uid: None)
+    monkeypatch.setattr(bot, "subscription", lambda uid: None)
+    monkeypatch.setattr(bot, "channel_count", lambda uid: 0)
+    monkeypatch.setattr(bot, "pending_count", lambda uid: 0)
+    asyncio.run(bot.show_plans(_update(), SimpleNamespace(user_data={})))
+    text, markup = seen[-1]
+    assert "إعداد قناة كاملة" not in text
+    assert "setup_service" not in _callbacks(markup)
+    # An old invoice cannot be paid while hidden.
+    answers = []
+
+    class Query:
+        invoice_payload = core.sign_invoice_payload(
+            f"setup:7:{core.SETUP_SERVICE_STARS}")
+        from_user = SimpleNamespace(id=7)
+        total_amount = core.SETUP_SERVICE_STARS
+        currency = "XTR"
+
+        async def answer(self, ok, error_message=None):
+            answers.append(ok)
+
+    monkeypatch.setattr(bot, "is_banned", lambda uid: False)
+    asyncio.run(bot.on_pre_checkout(
+        SimpleNamespace(pre_checkout_query=Query()),
+        SimpleNamespace(user_data={})))
+    assert answers == [False]
+    # Code and old-request storage stay for re-showing later.
+    assert core.SETUP_SERVICE_STARS == 500
+    import store
+    assert "setup_requests" in store.COLLECTIONS

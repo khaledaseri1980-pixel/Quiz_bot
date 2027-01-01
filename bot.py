@@ -101,7 +101,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-sim-fixes-5"
+BUILD_ID = "2027-01-01-hide-setup-service"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -1589,6 +1589,21 @@ PLAN_COPY = {
                              "طلبات بالكلام بكثافة يومية دون قلق بشأن الرصيد"]),
         ],
     },
+    "agency": {
+        "audience": "مناسبة للوكالات ومديري حسابات كثيرة يديرون قنوات عملاء متعددين من حساب واحد.",
+        "sections": [
+            ("ما تشمله خطتك", ["60 قناة", "15000 منشور مجدول",
+                         "15000 طلب بالكلام بالشهر"]),
+            ("المزايا", ["ما يصل إلى 1000 قالب وصف",
+                          "كل مزايا الفرق كاملة بدون استثناء",
+                          "إحصائيات وخطط محتوى وترجمة قنوات ومسابقات",
+                          "إعفاء من الانضمام إلى قنواتنا ومن الإعلانات",
+                          "سلة محذوفات وتنبيهات فشل وقبل النشر"]),
+            ("لمن تناسب", ["إدارة قنوات عملاء كثيرين من حساب واحد",
+                             "محتوى مجدول لأشهر مقبلة لكل عميل",
+                             "طلبات بالكلام بكثافة عالية دون قلق بشأن الرصيد"]),
+        ],
+    },
 }
 
 
@@ -1691,6 +1706,21 @@ PLAN_COPY_EN = {
             ("Best for", ["Managing many channels from one account",
                           "Content scheduled weeks or months ahead",
                           "Heavy daily word requests without worrying about balance"]),
+        ],
+    },
+    "agency": {
+        "audience": "For agencies and account managers running many client channels from one account.",
+        "sections": [
+            ("What your plan includes", ["60 channels", "15000 scheduled posts",
+                        "15000 word requests/month"]),
+            ("Features", ["Up to 1000 caption templates",
+                          "Every Teams feature, no exceptions",
+                          "Statistics, content plans, channel translation and contests",
+                          "No need to join our channels, and no ads",
+                          "Trash, failure alerts and pre-publish alerts"]),
+            ("Best for", ["Managing many client channels from one account",
+                          "Content scheduled months ahead for each client",
+                          "Very heavy daily word requests without worrying about balance"]),
         ],
     },
 }
@@ -1937,7 +1967,7 @@ async def show_plans(update: Update, context):
                     sub.get("expires_at"), user_timezone(uid)))
             lines.append("")
         lines += ["Plan comparison (30 days)", ""]
-        for key in ("free", "basic", "pro", "teams"):
+        for key in ("free", "basic", "pro", "teams", "agency"):
             info = core.PLANS[key]
             price = "Free" if key == "free" else f"{info['stars']} Stars"
             tags = []
@@ -1968,7 +1998,7 @@ async def show_plans(update: Update, context):
                   "smart requests on top of any plan.", "",
                   "Choose a plan or a pack:"]
         rows = []
-        if plan in ("basic", "pro", "teams"):
+        if plan in ("basic", "pro", "teams", "agency"):
             rows.append([InlineKeyboardButton(
                 f"Renew my plan - {core.PLANS[plan]['stars']} Stars",
                 callback_data=f"plan_buy:{plan}")])
@@ -1986,10 +2016,11 @@ async def show_plans(update: Update, context):
                       callback_data="plan_detail:teams")],
                  [InlineKeyboardButton(
                       f"Agency - {core.PLANS['agency']['stars']} Stars",
-                      callback_data="plan_detail:agency"),
-                  InlineKeyboardButton(
+                      callback_data="plan_detail:agency")] + (
+                  [InlineKeyboardButton(
                       "Channel setup service - 500 Stars",
-                      callback_data="setup_service")],
+                      callback_data="setup_service")]
+                  if core.SETUP_SERVICE_VISIBLE else []),
                  [InlineKeyboardButton("My current plan",
                                        callback_data="plan_detail:current")]]
         rows.append([InlineKeyboardButton(
@@ -2033,7 +2064,7 @@ async def show_plans(update: Update, context):
                 f"تنتهي: {core.format_dt(sub.get('expires_at'), user_timezone(uid))}")
         lines.append("")
     lines += ["مقارنة الخطط (30 يوم)", ""]
-    for key in ("free", "basic", "pro", "teams"):
+    for key in ("free", "basic", "pro", "teams", "agency"):
         info = core.PLANS[key]
         price = "مجانية" if key == "free" else f"{info['stars']} نجمة"
         tags = []
@@ -2061,8 +2092,9 @@ async def show_plans(update: Update, context):
         "الدفع بالنجوم داخل تلجرام، والتفعيل مباشرة بعد الدفع.",
         "التجديد قبل الانتهاء يضيف 30 يومًا إلى المدة المتبقية.",
         "السنوي المخفض يعادل 10 شهور بدل 12 لكل خطة مدفوعة، "
-        "وباقة الوكالات لقنوات عملاء كثيرين مع تقارير لكل عميل، "
-        "وخدمة إعداد قناة كاملة مرة واحدة 500 نجمة.",
+        "وباقة الوكالات لقنوات عملاء كثيرين مع تقارير لكل عميل"
+        + ("، وخدمة إعداد قناة كاملة مرة واحدة 500 نجمة."
+           if core.SETUP_SERVICE_VISIBLE else "."),
         "",
         "باقات إضافية (دفعة واحدة، لا تنتهي)",
         "",
@@ -2072,7 +2104,7 @@ async def show_plans(update: Update, context):
         "اختر خطة أو باقة:",
     ]
     rows = []
-    if plan in ("basic", "pro", "teams"):
+    if plan in ("basic", "pro", "teams", "agency"):
         info = core.PLANS[plan]
         rows.append([InlineKeyboardButton(
             core.strip_emojis(
@@ -2083,10 +2115,11 @@ async def show_plans(update: Update, context):
                               callback_data="plan_detail:free"),
          _plan_button("basic", plan)],
         [_plan_button("pro", plan), _plan_button("teams", plan)],
-        [_plan_button("agency", plan),
-         InlineKeyboardButton(
+        [_plan_button("agency", plan)] + (
+         [InlineKeyboardButton(
              "خدمة إعداد قناة كاملة - 500 نجمة",
-             callback_data="setup_service")],
+             callback_data="setup_service")]
+         if core.SETUP_SERVICE_VISIBLE else []),
         [InlineKeyboardButton("خطتي الحالية",
                              callback_data="plan_detail:current")],
         [InlineKeyboardButton("إهداء اشتراك لغيري",
@@ -2142,6 +2175,7 @@ async def show_plan_detail(update: Update, context, plan_key: str):
             "pro": "Several groups, per-group settings, main "
                    "management across all",
             "teams": "All protection and management, bigger limits",
+            "agency": "All protection and management across up to 60 channels/groups",
         }[plan_key]]
         if plan == "owner":
             role_name = "owner" if user_role(uid) == "owner" else "bot operator"
@@ -2199,6 +2233,7 @@ async def show_plan_detail(update: Update, context, plan_key: str):
         "pro": "حماية عدة مجموعات وإعدادات لكل مجموعة وإدارة "
                "رئيسية بإجراء واحد على الكل",
         "teams": "كل الحماية والإدارة بحدود أكبر",
+        "agency": "كل الحماية والإدارة لما يصل إلى 60 قناة ومجموعة",
     }[plan_key]]
     if plan == "owner":
         role_name = "المالك" if user_role(uid) == "owner" else "مسؤول البوت"
@@ -2480,7 +2515,7 @@ async def on_pre_checkout(update: Update, context):
         return
     if unsigned.startswith("setup:"):
         parts = unsigned.split(":")
-        ok = bool(len(parts) == 3
+        ok = bool(core.SETUP_SERVICE_VISIBLE and len(parts) == 3
                   and core.safe_int(parts[1]) == query.from_user.id
                   and core.safe_int(parts[2]) == core.SETUP_SERVICE_STARS
                   and query.total_amount
@@ -3617,7 +3652,7 @@ async def show_owner_plans(update, context):
              f"إجمالي المستخدمين: {d['total_users']}",
              f"مدفوع فعال: {d['active_paid']} "
              f"(نسبة التحويل: {d['conversion_rate']}%)", ""]
-    for key in ("free", "basic", "pro", "teams"):
+    for key in ("free", "basic", "pro", "teams", "agency"):
         lines.append(f"- {core.PLANS[key]['name']}: "
                      f"{d['by_plan'][key]} "
                      f"({d['plan_percentages'][key]}%)")
@@ -3764,7 +3799,7 @@ async def show_owner_grant(update, context, uid: int):
     rows = [[InlineKeyboardButton(
         core.PLANS[key]["name"],
         callback_data=f"owner_grant_plan:{uid}:{key}")]
-        for key in ("basic", "pro", "teams")]
+        for key in ("basic", "pro", "teams", "agency")]
     rows.append([InlineKeyboardButton("الرجوع",
                                       callback_data=f"owner_user:{uid}")])
     await render(update, context, "اختر الخطة اللي تمنحها أو تمددها:",
@@ -3774,7 +3809,7 @@ async def show_owner_grant(update, context, uid: int):
 async def show_owner_grant_days(update, context, uid: int, plan: str):
     if not _is_owner(update):
         return await deny(update, context)
-    if plan not in ("basic", "pro", "teams"):
+    if plan not in ("basic", "pro", "teams", "agency"):
         return await show_owner_grant(update, context, uid)
     rows = [[InlineKeyboardButton(
         f"{days} يوم",
@@ -4400,7 +4435,7 @@ async def show_discount_enter(update, context, plan_key: str):
                      reply_markup=back_markup(
                          f"addon_detail:{addon_key}"))
         return
-    if plan_key not in ("basic", "pro", "teams"):
+    if plan_key not in ("basic", "pro", "teams", "agency"):
         return await show_plans(update, context)
     context.user_data["discount_plan"] = plan_key
     context.user_data["state"] = "discount_code"
@@ -5015,7 +5050,7 @@ async def show_code_plans(update, context):
     selected = draft.get("plans") or []
     rows = [[InlineKeyboardButton(
         "كل الخطط", callback_data="owner_code_plans_all")]]
-    for key in ("basic", "pro", "teams"):
+    for key in ("basic", "pro", "teams", "agency"):
         mark = "مختارة: " if key in selected else ""
         rows.append([InlineKeyboardButton(
             f"{mark}{core.PLANS[key]['name']}",
@@ -9820,7 +9855,7 @@ async def template_detail(update: Update, context, tpl_id: str):
 
 # ---------------------------------------------------------------- media lib
 MEDIA_LIBRARY_CAPS = {"free": 100, "basic": 1000,
-                      "pro": 5000, "teams": 20000}
+                      "pro": 5000, "teams": 20000, "agency": 50000}
 
 
 def save_media_item(content: dict, caption: str, user_id: int) -> dict:
@@ -14482,7 +14517,7 @@ async def pre_publish_alerts(app):
 # Telegram never gives views to bots: manual numbers are the user's
 # own records and are labelled as such everywhere they appear.
 def _stats_allowed(uid: int) -> bool:
-    return user_plan(uid) in ("pro", "teams") or is_unlimited(uid)
+    return user_plan(uid) in ("pro", "teams", "agency") or is_unlimited(uid)
 
 
 def _views_log(ch: dict) -> list:
@@ -15063,7 +15098,7 @@ async def show_channel_stats(update, context, ch_id: str,
         await render(update, context, "القناة غير موجودة.",
                      reply_markup=back_markup("channels"))
         return
-    if user_plan(uid) not in ("pro", "teams") \
+    if user_plan(uid) not in ("pro", "teams", "agency") \
             and not is_unlimited(uid):
         await render(update, context, tr(
             lang,
@@ -18657,7 +18692,7 @@ async def _on_callback_inner(update: Update,
         plan_key = data.split(":", 1)[1]
         uid = update.effective_user.id
         info = core.PLANS.get(plan_key)
-        if info and plan_key in ("basic", "pro", "teams"):
+        if info and plan_key in ("basic", "pro", "teams", "agency"):
             await context.bot.send_invoice(
                 chat_id=update.effective_chat.id,
                 title=f"هدية اشتراك {info['name']}",
@@ -18721,6 +18756,9 @@ async def _on_callback_inner(update: Update,
                          "نقاطك أقل من 100، أكمل اشتراكك لتجميعها.",
                          reply_markup=back_markup("plans"))
     elif data == "setup_service":
+        if not core.SETUP_SERVICE_VISIBLE:
+            await show_plans(update, context)
+            return
         uid = update.effective_user.id
         await context.bot.send_invoice(
             chat_id=update.effective_chat.id,

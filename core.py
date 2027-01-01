@@ -731,6 +731,8 @@ PLANS = {
 YEARLY_STARS = {key: info["stars"] * 10
                 for key, info in PLANS.items() if info["stars"]}
 SETUP_SERVICE_STARS = 500
+# Temporarily hidden from users (2027-01-01); code and old requests stay.
+SETUP_SERVICE_VISIBLE = False
 SUBSCRIPTION_DAYS = 30
 
 # One-time add-on packs (Stars), on top of any plan including free.
