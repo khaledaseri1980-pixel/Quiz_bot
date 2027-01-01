@@ -59,7 +59,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-invite-link-security"
+BUILD_ID = "2027-01-01-invite-reward-posts"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -1162,7 +1162,7 @@ PLAN_COPY_EN = {
               "Review scheduled posts and find their errors",
               "Compare your channels and classify the media library"]),
             ("Tools", ["7-day trash", "Media library", "Publishing log",
-                       "Invite link that earns free requests"]),
+                       "Invite link that earns free requests and post slots"]),
             ("Note", ["Requires joining @EnglishIdiomDaily and @Kahrabidia",
                       "May show ads"]),
         ],
@@ -1252,6 +1252,7 @@ def _plan_button(key: str, current: str) -> InlineKeyboardButton:
 # requests once the invited person actually uses the bot (adds a
 # channel or schedules a post), which blunts fake-account farming.
 INVITE_REWARD = 20
+INVITE_POSTS_REWARD = 15  # permanent extra scheduled-post capacity
 INVITE_REWARD_CAP = 100  # max rewarded invitees per inviter, lifetime
 INVITE_DAILY_CAP = 10  # max rewarded invitees per inviter per day
 
@@ -1304,12 +1305,14 @@ def invite_stats(uid: int) -> dict:
                if u.get("invited_by") == uid]
     rewarded = [u for u in invited if u.get("invite_rewarded")]
     return {"invited": len(invited), "activated": len(rewarded),
-            "earned": len(rewarded) * INVITE_REWARD}
+            "earned": len(rewarded) * INVITE_REWARD,
+            "earned_posts": len(rewarded) * INVITE_POSTS_REWARD}
 
 
 def _grant_invite_requests(uid: int, invitee_id: int) -> bool:
-    """+INVITE_REWARD smart requests once per invitee (charge-id
-    idempotency, same addons balance as purchased packs)."""
+    """+INVITE_REWARD smart requests and +INVITE_POSTS_REWARD
+    permanent scheduled-post capacity, once per invitee (charge-id
+    idempotency, same addons balances as purchased packs)."""
     charge_id = f"invite:{invitee_id}:{uid}"
     doc = store.get("addons", str(uid)) or {
         "id": str(uid), "user_id": uid, "extra_channels": 0,
@@ -1318,6 +1321,8 @@ def _grant_invite_requests(uid: int, invitee_id: int) -> bool:
            for x in doc.get("purchases") or []):
         return False
     doc["ai_balance"] = int(doc.get("ai_balance") or 0) + INVITE_REWARD
+    doc["posts_balance"] = (int(doc.get("posts_balance") or 0)
+                            + INVITE_POSTS_REWARD)
     doc["purchases"] = list(doc.get("purchases") or []) + [{
         "addon": "invite_reward", "charge_id": charge_id,
         "at": core.iso(datetime.now(timezone.utc))}]
@@ -1375,10 +1380,12 @@ async def maybe_reward_invite(context, uid: int) -> bool:
         for target, text in (
                 (int(inviter),
                  f"انضم صديق دعوته وبدأ يستخدم البوت. "
-                 f"أضفت لك {INVITE_REWARD} طلب ذكي مجاني."),
+                 f"أضفت لك {INVITE_REWARD} طلب ذكي مجاني و"
+                 f"{INVITE_POSTS_REWARD} سعة جدولة إضافية دائمة."),
                 (uid,
                  f"أهلًا بك. أضفت لك {INVITE_REWARD} طلب ذكي "
-                 "مجاني هدية الدعوة.")):
+                 f"مجاني و{INVITE_POSTS_REWARD} سعة جدولة "
+                 "إضافية دائمة هدية الدعوة.")):
             try:
                 await bot.send_message(target, text)
             except Exception:
@@ -1397,28 +1404,44 @@ async def show_invite(update, context, back: str = "plans"):
                  "Invite friends to the bot. When a friend joins "
                  "through your link and actually starts using it "
                  "(adds a channel or schedules a post), you both "
-                 f"get {INVITE_REWARD} free smart requests.", "",
+                 f"get {INVITE_REWARD} free smart requests and "
+                 f"{INVITE_POSTS_REWARD} extra permanent "
+                 "scheduled-post slots.", "",
                  "Your link (tap to copy):", link, "",
                  f"Invited: {stats['invited']}",
                  f"Activated: {stats['activated']}",
-                 f"Requests earned: {stats['earned']}"]
+                 f"Requests earned: {stats['earned']}",
+                 f"Extra post slots earned: {stats['earned_posts']}"]
     else:
         lines = ["رابط دعوتي", "",
                  "ادعُ أصحابك للبوت. إذا انضم صديقك من رابطك وبدأ "
                  "يستخدمه فعلًا (أضاف قناة أو جدول منشورًا)، "
-                 f"تأخذان أنت وهو {INVITE_REWARD} طلب ذكي مجاني "
+                 f"تأخذان أنت وهو {INVITE_REWARD} طلب ذكي مجاني و"
+                 f"{INVITE_POSTS_REWARD} سعة جدولة إضافية دائمة "
                  "لكل واحد.", "",
                  "رابطك (اضغطه للنسخ):", link, "",
                  f"عدد المدعوين: {stats['invited']}",
                  f"فعّلوا واستخدموا البوت: {stats['activated']}",
-                 f"طلبات كسبتها: {stats['earned']}"]
+                 f"طلبات كسبتها: {stats['earned']}",
+                 f"سعة جدولة إضافية كسبتها: {stats['earned_posts']}"]
     from urllib.parse import quote as _quote
     share = ("https://t.me/share/url?url=" + _quote(link)
              + "&text=" + _quote(tr(
                  lang,
-                 "بوت النشر التلقائي لقنوات تلجرام: جدول منشوراتك "
-                 "مرة وحدة وخله ينشر عنك كل يوم.",
-                 "Automatic posting bot for Telegram channels.")))
+                 "مدير قناتك في تلجرام بالكلام: قول للبوت وش تبي "
+                 "وهو يجدول منشوراتك، يكتب الوصف والهاشتاقات، "
+                 "ينشر في قناة أو عدة قنوات، ويتابع إحصائيات "
+                 "قناتك. ادخل من رابطي وابدأ تستخدمه، وكل واحد "
+                 f"منا يأخذ {INVITE_REWARD} طلبًا مجانيًا و"
+                 f"{INVITE_POSTS_REWARD} سعة جدولة إضافية دائمة.",
+                 "Manage your Telegram channel just by asking: "
+                 "the bot schedules your posts, writes captions "
+                 "and hashtags, publishes to one or several "
+                 "channels, and tracks your channel statistics. "
+                 "Join through my link and start using it, and "
+                 f"we each get {INVITE_REWARD} free requests and "
+                 f"{INVITE_POSTS_REWARD} extra permanent "
+                 "scheduled-post slots.")))
     rows = [[InlineKeyboardButton(
                 tr(lang, "مشاركة رابط الدعوة", "Share invite link"),
                 url=share)],
@@ -5046,7 +5069,7 @@ FEATURE_CATEGORIES = [
      "قناة إضافية أو منشورات أو طلبات فوق أي خطة.\n"
      "مثال: من «الاشتراك» اختر «الباقات الإضافية»\n\n"
      "3. رابط دعوة شخصي\n"
-     "ادعُ أصحابك واكسب طلبات مجانية عند استخدامهم البوت.\n"
+     "ادعُ أصحابك واكسب طلبات مجانية وسعة جدولة إضافية عند استخدامهم البوت.\n"
      "مثال: من «الاشتراك» انسخ رابط دعوتك\n\n"
      "4. أكواد خصم وإحالة\n"
      "خصم عند الاشتراك وعمولة للمسوّقين على المبيعات.\n"
@@ -5059,7 +5082,7 @@ FEATURE_CATEGORIES = [
      "An extra channel, posts, or requests above any plan.\n"
      "Example: in Subscription choose \"Add-on packs\"\n\n"
      "3. Personal invite link\n"
-     "Invite friends and earn free requests when they use the bot.\n"
+     "Invite friends and earn free requests and extra post slots when they use the bot.\n"
      "Example: copy your invite link from Subscription\n\n"
      "4. Discount and referral codes\n"
      "A discount at checkout and marketer commission on sales.\n"

@@ -75,11 +75,15 @@ def test_invite_reward_only_after_real_use_once(monkeypatch):
     assert asyncio.run(bot.maybe_reward_invite(ctx, 2)) is True
     assert data["addons"]["1"]["ai_balance"] == bot.INVITE_REWARD
     assert data["addons"]["2"]["ai_balance"] == bot.INVITE_REWARD
+    assert data["addons"]["1"]["posts_balance"] == bot.INVITE_POSTS_REWARD
+    assert data["addons"]["2"]["posts_balance"] == bot.INVITE_POSTS_REWARD
     # Once only.
     assert asyncio.run(bot.maybe_reward_invite(ctx, 2)) is False
     assert data["addons"]["1"]["ai_balance"] == bot.INVITE_REWARD
+    assert data["addons"]["1"]["posts_balance"] == bot.INVITE_POSTS_REWARD
     assert bot.invite_stats(1) == {
-        "invited": 1, "activated": 1, "earned": bot.INVITE_REWARD}
+        "invited": 1, "activated": 1, "earned": bot.INVITE_REWARD,
+        "earned_posts": bot.INVITE_POSTS_REWARD}
     assert len(sent) == 2
 
 

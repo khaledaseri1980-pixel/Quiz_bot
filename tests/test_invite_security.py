@@ -85,6 +85,8 @@ def test_same_invitee_cannot_earn_twice_even_after_reset(monkeypatch):
     setup(monkeypatch, data)
     assert asyncio.run(bot.maybe_reward_invite(ctx(), 2)) is True
     assert data["addons"]["1"]["ai_balance"] == bot.INVITE_REWARD
+    assert data["addons"]["1"]["posts_balance"] == bot.INVITE_POSTS_REWARD
+    assert data["addons"]["2"]["posts_balance"] == bot.INVITE_POSTS_REWARD
     # Account deleted and rejoined through a different inviter's link.
     data["users"]["3"] = {"id": "3", "user_id": 3}
     data["users"]["2"] = {"id": "2", "user_id": 2, "invited_by": 3}
