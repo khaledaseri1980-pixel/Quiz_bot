@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
+import contest_ads_actions
 import core
 import milestone_actions
 import pack5_actions
@@ -377,6 +378,7 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         + word_actions.PROMPT_LINES
         + milestone_actions.PROMPT_LINES
         + pack5_actions.PROMPT_LINES
+        + contest_ads_actions.PROMPT_LINES
         + '- {"action":"clarify","message":"..."} when the request is '
         "unclear, refers to a post that does not exist, or asks for "
         "anything outside the actions above. Write the message in "
@@ -623,7 +625,7 @@ CONTENT_ACTIONS = ("create_post", "create_posts", "rewrite_post",
                    "analyze", "channel_stats", "recycle_post",
                    "republish_last", "delete_last_channels") \
     + word_actions.ACTIONS + milestone_actions.ACTIONS \
-    + pack5_actions.ACTIONS
+    + pack5_actions.ACTIONS + contest_ads_actions.ACTIONS
 ALLOWED_ACTIONS = ALLOWED_ACTIONS + CONTENT_ACTIONS
 
 
@@ -651,6 +653,10 @@ def validate_content_action(action: dict, posts: list[dict],
                                         tz_name)
     if pack5_plan is not None:
         return pack5_plan
+    contest_plan = contest_ads_actions.validate(
+        action, posts, published, tz_name)
+    if contest_plan is not None:
+        return contest_plan
     if kind == "analyze":
         return {"action": "analyze",
                 "message": _clean_text(action.get("message"), 3000)}
@@ -755,6 +761,8 @@ def summarize_content(plan: dict, lang: str = "ar",
         return milestone_actions.summarize(plan, lang, tz_name)
     if kind in pack5_actions.ACTIONS:
         return pack5_actions.summarize(plan, lang, tz_name)
+    if kind in contest_ads_actions.ACTIONS:
+        return contest_ads_actions.summarize(plan, lang, tz_name)
     if kind == "create_post":
         when = plan.get("new_time")
         head = "Create and schedule this post:" if en \
@@ -1176,7 +1184,8 @@ PLAN_FEATURES = {
               "conditional_post", "milestone_celebration",
               "merge_posts", "quote_image", "stronger_title",
               "vacation_mode", "announce_all",
-              "daily_suggestion"},
+              "daily_suggestion", "create_contest",
+              "pick_contest_winner"},
     "pro": {"create_posts", "translate_channel", "trend_ideas",
             "comment_reply", "recycle_post", "best_time",
             "copy_schedule", "link_repost", "seasonal",

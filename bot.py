@@ -38,6 +38,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
 from telegram.request import HTTPXRequest
 
 import ai_assistant
+import contest_ads_actions
 import milestone_actions
 import pack5_actions
 import word_actions
@@ -56,7 +57,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-milestone-actions"
+BUILD_ID = "2027-01-01-features-titled-categories"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -4679,7 +4680,7 @@ FEATURE_CATEGORIES = [
      "Light, less frequent content with regular posts postponed, "
      "or one announcement to every channel.\n"
      "Example: \"Schedule my two-week vacation, light content\""),
-    ("multi", "القنوات المتعددة", "Multiple channels",
+    ("multi", "الإدارة", "Management",
      "1. نشر واحد لعدة قنوات بأوصاف مختلفة\n"
      "صورة وحدة لقناتين أو أكثر أو كل قنواتك، لكل قناة وصفها "
      "بلغتها أو المناسب لها، بتأكيد واحد.\n"
@@ -4708,7 +4709,7 @@ FEATURE_CATEGORIES = [
      "4. Copy a post to another channel\n"
      "From the log in one tap, no re-upload or rewriting.\n"
      "Example: in Publishing log tap \"Post to another channel\""),
-    ("schedule", "الجدولة والتنظيم", "Scheduling and organising",
+    ("schedule", "الأتمتة", "Automation",
      "1. دفعات صور مرة وحدة\n"
      "ارفع صورًا كثيرة والبوت يوزعها يوميًا أو كل كم يوم، وكل "
      "صورة بوصفها.\n"
@@ -7775,6 +7776,10 @@ async def ai_request_received(update, context, text: str):
         if plan and plan["action"] in pack5_actions.ACTIONS:
             if not pack5_actions.enrich(bot_module(), uid, plan):
                 raise ValueError("bad_channel")
+        if plan and plan["action"] in contest_ads_actions.ACTIONS:
+            if not contest_ads_actions.enrich(
+                    bot_module(), uid, plan):
+                raise ValueError("bad_channel")
         if plan is None:
             plan = ai_assistant.validate_action(
                 action, posts, user_timezone(uid))
@@ -7840,6 +7845,8 @@ async def ai_request_received(update, context, text: str):
             if plan["action"] in milestone_actions.ACTIONS
             else pack5_actions.plan_cost(plan)
             if plan["action"] in pack5_actions.ACTIONS
+            else contest_ads_actions.plan_cost(plan)
+            if plan["action"] in contest_ads_actions.ACTIONS
             else ai_assistant.growth_plan_cost(plan)
             if plan["action"] in ai_assistant.GROWTH_ACTIONS
             else ai_assistant.bulk_plan_cost(plan))
@@ -8586,6 +8593,10 @@ async def ai_execute(update, context):
     if plan["action"] in pack5_actions.ACTIONS:
         await pack5_actions.execute(bot_module(), update, context,
                                     plan)
+        return
+    if plan["action"] in contest_ads_actions.ACTIONS:
+        await contest_ads_actions.execute(
+            bot_module(), update, context, plan)
         return
     if plan["action"] in ai_assistant.GROWTH_ACTIONS:
         await ai_growth_execute(update, context, plan)
@@ -9772,6 +9783,19 @@ def record_discussion_comment(msg) -> bool:
         "id": doc_id, "chat_id": channel.id,
         "message_id": channel_msg_id, "count": 0}
     doc["count"] = int(doc.get("count") or 0) + 1
+    # Keep unique commenters too, so a contest can collect its
+    # participants from discussion comments (Khaled 2027-01-01).
+    author = getattr(msg, "from_user", None)
+    if author is not None and getattr(author, "id", None):
+        people = list(doc.get("participants") or [])
+        if not any(x.get("user_id") == author.id for x in people):
+            people.append({
+                "user_id": author.id,
+                "name": (getattr(author, "first_name", "") or "")[:80],
+                "username": ("@" + author.username
+                             if getattr(author, "username", None)
+                             else "")})
+            doc["participants"] = people[-1000:]
     doc["updated_at"] = core.iso(datetime.now(timezone.utc))
     store.put("comments", doc_id, doc)
     return True
@@ -12034,6 +12058,10 @@ async def _on_callback_inner(update: Update,
             bot_module(), update, context, _parts[1],
             int(_parts[2]) if len(_parts) > 2
             and _parts[2].isdigit() else -1)
+    elif data.startswith("contest_announce:"):
+        await contest_ads_actions.announce_winner(
+            bot_module(), update, context,
+            data.split(":", 1)[1])
     elif data.startswith("ai_idea:"):
         ideas = context.user_data.get("ai_ideas") or []
         index = int(data.split(":", 1)[1])

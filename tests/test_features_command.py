@@ -30,7 +30,7 @@ def test_features_categories_menu_ar_en():
                     "stats", "plans", "safety"]
     ar_menu = bot.features_menu("ar")
     assert labels(ar_menu) == [
-        "النشر بالكلام", "القنوات المتعددة", "الجدولة والتنظيم",
+        "النشر بالكلام", "الإدارة", "الأتمتة",
         "الكتابة والمحتوى", "الإحصائيات والتقارير",
         "الخطط والمكافآت", "الأمان والتحكم", "الرجوع"]
     assert callbacks(ar_menu) == \

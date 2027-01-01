@@ -318,7 +318,7 @@ def test_entry_points_direct_button_on_start(tmp_path, monkeypatch):
     assert "ai" not in [c for c, _ in bot.BOT_COMMANDS["ar"]]
     # Back from the assistant screen returns home.
     assert bot.ai_menu("ar").inline_keyboard[-1][0].callback_data == "home"
-    assert bot.BUILD_ID == "2027-01-01-milestone-actions"
+    assert bot.BUILD_ID == "2027-01-01-features-titled-categories"
     assert bot.BUILD_ID in bot.dev_status_text()
 
 
