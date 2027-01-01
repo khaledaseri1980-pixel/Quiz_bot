@@ -318,7 +318,7 @@ def test_entry_points_direct_button_on_start(tmp_path, monkeypatch):
     assert "ai" not in [c for c, _ in bot.BOT_COMMANDS["ar"]]
     # Back from the assistant screen returns home.
     assert bot.ai_menu("ar").inline_keyboard[-1][0].callback_data == "home"
-    assert bot.BUILD_ID == "2027-01-01-ad-price-currency"
+    assert bot.BUILD_ID == "2027-01-01-media-library-preview"
     assert bot.BUILD_ID in bot.dev_status_text()
 
 
@@ -1219,10 +1219,11 @@ def test_stats_by_words_opens_tables_not_paragraph(tmp_path,
         make_update(), ctx, "هات إحصائيات قناتي"))
     text = seen[-1][0]
     assert "إحصائيات قناة كهربيديا" in text
-    assert "الملخص" in text and "المشتركون الآن" in text
-    assert "1500" in text
+    # Redesigned screen (2027-01-01): clear sections, one fact
+    # per line, no pipe tables; types live in full details.
+    assert "المشتركون" in text and "المشتركون الآن: 1500" in text
     assert "النشاط" in text and "آخر 14 يومًا" in text
-    assert "المنشورات حسب النوع" in text
+    assert " | " not in text
     assert "التفاعلات المرصودة" in text and "42" in text
     assert "التعليقات المرصودة" in text
     assert "المشاهدات: تلجرام ما يوفرها للبوت" in text

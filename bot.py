@@ -45,6 +45,7 @@ import milestone_actions
 import pack5_actions
 import word_actions
 import stats_chart
+import stats_flex
 import core
 from store import make_store
 
@@ -59,7 +60,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-ad-price-currency"
+BUILD_ID = "2027-01-01-media-library-preview"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -5024,10 +5025,10 @@ FEATURE_CATEGORIES = [
      "schedule.\n"
      "Example: \"Tell me what to post today\""),
     ("stats", "الإحصائيات والتقارير", "Statistics and reports",
-     "1. جداول ورسوم بيانية\n"
-     "المشتركون ونموهم، المنشورة والمجدولة والفاشلة، التفاعلات "
-     "والتعليقات المرصودة.\n"
-     "مثال: «هات إحصائيات قناتي»\n\n"
+     "1. إحصائيات مرتبة ورسم واضح\n"
+     "أقسام تختار اللي يظهر منها، مختصرة أو كاملة أو قسم واحد، "
+     "وتصدير ملف وصورة.\n"
+     "مثال: «هات إحصائيات قناتي» أو «هاتها مختصرة»\n\n"
      "2. أفضل وقت للنشر\n"
      "اقتراح من نشاط قناتك، ويُعلن عامًا إن قلّت البيانات.\n"
      "مثال: «متى أفضل وقت أنشر؟»\n\n"
@@ -5044,10 +5045,16 @@ FEATURE_CATEGORIES = [
      "مثال: «راجع أسعار إعلاناتي بالدولار»\n\n"
      "6. ملف تعريف للمعلنين\n"
      "نص جاهز للإرسال بأرقام حقيقية مرصودة، بلا مشاهدات مدعاة.\n"
-     "مثال: «جهز ملف تعريف قناتي للمعلنين»",
-     "1. Tables and charts\n"
-     "Subscribers and growth, published, scheduled and failed, "
-     "tracked reactions and comments.\n"
+     "مثال: «جهز ملف تعريف قناتي للمعلنين»\n\n"
+     "7. مشاهدات وأرقام تسجلها بنفسك\n"
+     "تلجرام ما يعطي المشاهدات للبوتات، فتسجلها بالكلام وتترتب "
+     "مع إحصائياتك: تصحيح وحذف بمعاينة، مقارنة أسبوعين، تنبيه "
+     "نزول، هدف يتابع تقدمه، تذكير أسبوعي، وأي رقم آخر مثل "
+     "المبيعات.\n"
+     "مثال: «مشاهدات قناتي 5000» أو «هدفي 1000 مشترك»",
+     "1. Neat statistics and a clear chart\n"
+     "Sections you choose to show, brief, full, or one section, "
+     "plus file and image export.\n"
      "Example: \"Show my channel statistics\"\n\n"
      "2. Best posting time\n"
      "Suggested from your channel activity, declared general when "
@@ -5066,7 +5073,16 @@ FEATURE_CATEGORIES = [
      "6. Advertiser profile\n"
      "Ready-to-send text with real tracked numbers, no claimed "
      "views.\n"
-     "Example: \"Prepare my channel profile for advertisers\""),
+     "Example: \"Prepare my channel profile for advertisers\""
+     "\n\n"
+     "7. Views and numbers you record yourself\n"
+     "Telegram gives no views to bots, so you record them by "
+     "words and they are arranged with your statistics: correct "
+     "or delete with preview, compare two weeks, low alert, a "
+     "tracked goal, weekly reminder, and any other number like "
+     "sales.\n"
+     "Example: \"My channel views 5000\" or \"My goal 1000 "
+     "subscribers\""),
     ("plans", "الخطط والمكافآت", "Plans and rewards",
      "1. خطط بالنجوم\n"
      "مجاني وأساسي واحترافي وفرق، والإحصائيات للاحترافي وفوق.\n"
@@ -6746,13 +6762,55 @@ MEDIA_HELP_TEXT = (
 )
 
 
-def media_label(item: dict, tz_name: str = TZ_NAME) -> str:
+MEDIA_TYPE_LABELS_EN = {"photo": "Photo", "video": "Video",
+                        "animation": "Animation", "document": "File"}
+
+
+def media_label(item: dict, tz_name: str = TZ_NAME, lang: str = "ar",
+                number: int | None = None) -> str:
+    """One distinguishable library label (Khaled 2027-01-01: same-day
+    photos without captions all read alike). Carries the item's number
+    in the shown list, its caption or topic, and the day AND hour it
+    was added, so no two buttons in a list look identical."""
     content = item.get("content") or {}
-    kind = MEDIA_TYPE_LABELS.get(content.get("type"), content.get("type") or "وسائط")
+    english = normalize_language(lang) == "en"
+    labels = MEDIA_TYPE_LABELS_EN if english else MEDIA_TYPE_LABELS
+    kind = labels.get(content.get("type"),
+                      content.get("type") or ("Media" if english
+                                              else "وسائط"))
+    if number:
+        kind = f"{kind} {number}"
     title = (item.get("caption") or content.get("file_name") or "").strip()
-    title = core.strip_emojis(title)[:34]
-    date = core.format_dt(item.get("created_at"), tz_name).split(" ")[0]
-    return f"{kind} | {title or 'بدون وصف'} | {date}"
+    title = " ".join(core.strip_emojis(title).split())[:26]
+    topic = " ".join(core.strip_emojis(
+        str(item.get("topic") or "")).split())[:18]
+    if not title:
+        title = "no caption" if english else "بدون وصف"
+    if topic and topic not in title:
+        title = f"{title} ({topic})"
+    stamp = core.format_dt(item.get("created_at"), tz_name, lang)
+    if stamp != "-":
+        # 2026-12-30 4:15 مساءً -> 30-12 4:15 مساءً (fits the button,
+        # and the hour separates same-day items).
+        day, _, rest = stamp.partition(" ")
+        parts = day.split("-")
+        stamp = (f"{parts[2]}-{parts[1]} {rest}"
+                 if len(parts) == 3 else stamp)
+    return f"{kind} | {title} | {stamp}"
+
+
+def media_labels(items: list[dict], tz_name: str = TZ_NAME,
+                 lang: str = "ar") -> list[str]:
+    """Labels for a shown list, numbered per kind (صورة 1، صورة 2...)
+    in display order, matching the preview messages' captions."""
+    counters: dict[str, int] = {}
+    labels = []
+    for item in items:
+        kind = (item.get("content") or {}).get("type") or "media"
+        counters[kind] = counters.get(kind, 0) + 1
+        labels.append(media_label(item, tz_name, lang,
+                                  number=counters[kind]))
+    return labels
 
 
 def filter_media(items: list[dict], type_filter: str = "all",
@@ -6793,7 +6851,8 @@ def filter_media(items: list[dict], type_filter: str = "all",
             "counts": counts}
 
 
-async def show_media(update: Update, context, notice: str = ""):
+async def show_media(update: Update, context, notice: str = "",
+                     fresh: bool = False):
     data = context.user_data
     type_filter = data.get("media_filter", "all")
     query = data.get("media_query", "")
@@ -6825,9 +6884,16 @@ async def show_media(update: Update, context, notice: str = ""):
     if query:
         rows.append([InlineKeyboardButton(
             "مسح البحث", callback_data="media_clear_search")])
-    for m in result["items"]:
+    uid = update.effective_user.id
+    for m, label in zip(result["items"], media_labels(
+            result["items"], user_timezone(uid), user_language(uid))):
         rows.append([InlineKeyboardButton(
-            media_label(m, user_timezone(update.effective_user.id)), callback_data=f"media:{m['id']}")])
+            label, callback_data=f"media:{m['id']}")])
+    if result["items"]:
+        rows.append([InlineKeyboardButton(
+            tr(user_language(uid), "معاينة عناصر الصفحة بصورها",
+               "Preview this page with images"),
+            callback_data="media_preview:library")])
     nav = []
     if result["page"] > 1:
         nav.append(InlineKeyboardButton(
@@ -6855,9 +6921,12 @@ async def show_media(update: Update, context, notice: str = ""):
         text += ("\n\nلا توجد عناصر مطابقة. جرّب فلترًا آخر أو امسح "
                  "البحث، أو ارفع أول عنصر من «رفع للمكتبة».")
     else:
-        text += "\n\nاضغط أي عنصر لعرضه وجدولته أو حذفه."
+        text += ("\n\nاضغط أي عنصر لعرضه وجدولته أو حذفه. العناصر "
+                 "مرقمة (صورة 1، صورة 2) مع وقت إضافتها، وزر "
+                 "المعاينة يرسل عناصر الصفحة بصورها نفسها مرقمة "
+                 "بنفس الأرقام.")
     await render(update, context, text[:3500],
-                 reply_markup=InlineKeyboardMarkup(rows))
+                 reply_markup=InlineKeyboardMarkup(rows), fresh=fresh)
 
 
 async def media_detail(update: Update, context, media_id: str):
@@ -7855,6 +7924,8 @@ async def ai_request_received(update, context, text: str):
         link = next(w for w in request_text.split()
                     if "t.me/" in w)
         await ai_link_received(update, context, link)
+        return
+    if await stats_word_request(update, context, request_text):
         return
     if is_stats_request(request_text):
         await show_stats_by_words(update, context, request_text)
@@ -9782,8 +9853,585 @@ async def pre_publish_alerts(app):
             pass
 
 
+# --------------------------------- flexible statistics by words
+# Khaled 2027-01-01 «سويها كلها»: manual views (channel / last post
+# / named post), correct or delete a record with preview, compare
+# two weeks, low-views alert, visible sections, brief/full/one
+# section, export, other manual numbers, a goal, weekly reminder.
+# Telegram never gives views to bots: manual numbers are the user's
+# own records and are labelled as such everywhere they appear.
+def _stats_allowed(uid: int) -> bool:
+    return user_plan(uid) in ("pro", "teams") or is_unlimited(uid)
+
+
+def _views_log(ch: dict) -> list:
+    return [v for v in (ch.get("views_log") or [])
+            if isinstance(v, dict)
+            and isinstance(v.get("value"), int)]
+
+
+def _manual_log(ch: dict) -> list:
+    return [v for v in (ch.get("manual_metrics") or [])
+            if isinstance(v, dict)
+            and isinstance(v.get("value"), int) and v.get("name")]
+
+
+def _record_views(ch: dict, kind: str, label: str, value: int):
+    log = _views_log(ch)
+    log.append({"at": core.iso(datetime.now(timezone.utc)),
+                "kind": kind, "label": label or "",
+                "value": int(value)})
+    ch["views_log"] = log[-120:]
+    store.put("channels", ch["id"], ch)
+    return ch["views_log"][-1]
+
+
+def _record_manual(ch: dict, name: str, value: int):
+    log = _manual_log(ch)
+    log.append({"at": core.iso(datetime.now(timezone.utc)),
+                "name": name, "value": int(value)})
+    ch["manual_metrics"] = log[-120:]
+    store.put("channels", ch["id"], ch)
+    return ch["manual_metrics"][-1]
+
+
+async def _pick_stats_channel(update, context, text, pending, lang):
+    """Channel for a spoken stats request: named one, the only one,
+    or picker buttons (pending action kept in user_data)."""
+    uid = update.effective_user.id
+    mine = channels_for(uid)
+    if not mine:
+        await render(update, context, tr(
+            lang,
+            "ما عندك قنوات بعد. أضف قناة من «القنوات» أولًا.",
+            "You have no channels yet. Add one from Channels "
+            "first."),
+            reply_markup=back_markup("home", tr(lang, "الرجوع",
+                                                "Back")))
+        return None
+    low = (text or "").lower()
+    named = [c for c in mine
+             if (c.get("title") or "").strip()
+             and (c.get("title") or "").strip().lower() in low]
+    if len(named) == 1:
+        return named[0]
+    if len(mine) == 1:
+        return mine[0]
+    context.user_data["stats_pending"] = pending
+    rows = [[InlineKeyboardButton(
+        core.strip_emojis(c.get("title") or "قناة") or "قناة",
+        callback_data=f"ch_stats_act:{c['id']}")] for c in mine]
+    rows.append([InlineKeyboardButton(
+        tr(lang, "الرجوع", "Back"), callback_data="home")])
+    await render(update, context, tr(
+        lang, "لأي قناة؟ اختر بزر:",
+        "For which channel? Pick one:"),
+        reply_markup=InlineKeyboardMarkup(rows))
+    return None
+
+
+def _stats_back_markup(lang, ch_id):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            tr(lang, "الإحصائيات", "Statistics"),
+            callback_data=f"ch_stats:{ch_id}"),
+         InlineKeyboardButton(
+             tr(lang, "سجل المشاهدات", "Record views"),
+             callback_data=f"ch_views:{ch_id}")],
+        [InlineKeyboardButton(tr(lang, "الرجوع", "Back"),
+                              callback_data=f"ch:{ch_id}")]])
+
+
+async def _apply_stats_pending(update, context, ch, pending, lang):
+    """Execute one spoken stats action on a chosen channel."""
+    uid = update.effective_user.id
+    kind = pending.get("type")
+    title = ch.get("title") or ""
+    if kind == "views":
+        _record_views(ch, pending["kind"], pending.get("label", ""),
+                      pending["value"])
+        what = {"channel": tr(lang, "مشاهدات القناة",
+                              "Channel views"),
+                "post": tr(lang, "مشاهدات آخر منشور",
+                           "Last post views")}.get(
+                    pending["kind"],
+                    tr(lang, f"مشاهدات منشور {pending.get('label')}",
+                       f"Views of post {pending.get('label')}"))
+        notice = tr(
+            lang,
+            f"سجلت {what}: {pending['value']:,} لقناة {title} "
+            "بتاريخ اليوم (رقم يدوي منك).",
+            f"Recorded {what}: {pending['value']:,} for {title} "
+            "today (your manual number).")
+        threshold = ch.get("views_alert_threshold")
+        if (pending["kind"] == "channel" and threshold
+                and pending["value"] < int(threshold)):
+            notice += "\n" + tr(
+                lang,
+                f"تنبيه: المشاهدات نزلت عن حدك ({int(threshold):,}).",
+                f"Alert: views dropped below your limit "
+                f"({int(threshold):,}).")
+        await show_channel_stats(update, context, ch["id"],
+                                 notice=notice)
+        return
+    if kind == "metric":
+        _record_manual(ch, pending["name"], pending["value"])
+        await show_channel_stats(update, context, ch["id"], notice=tr(
+            lang,
+            f"سجلت {pending['name']}: {pending['value']:,} لقناة "
+            f"{title} بتاريخ اليوم (رقم يدوي منك).",
+            f"Recorded {pending['name']}: {pending['value']:,} for "
+            f"{title} today (your manual number)."))
+        return
+    if kind in ("correct", "delete"):
+        tz = core.tz(user_timezone(uid))
+        today = core.now_tz(user_timezone(uid)).date()
+        log = _views_log(ch)
+        target = None
+        for entry in reversed(log):
+            when = core.parse_iso(entry.get("at"))
+            if not when:
+                continue
+            day = when.astimezone(tz).date()
+            if pending["when"] == "last" or (
+                    pending["when"] == "today" and day == today) or (
+                    pending["when"] == "yesterday"
+                    and day == today - timedelta(days=1)):
+                target = entry
+                break
+        if target is None:
+            await render(update, context, tr(
+                lang,
+                "ما لقيت تسجيل مشاهدات في الوقت اللي ذكرته، فما "
+                "غيرت شيئًا.",
+                "No views record found for that time; nothing "
+                "changed."),
+                reply_markup=_stats_back_markup(lang, ch["id"]))
+            return
+        context.user_data["stats_confirm"] = {
+            "ch_id": ch["id"], "action": kind,
+            "at": target.get("at"), "old": target["value"],
+            "value": pending.get("value")}
+        label = {"channel": tr(lang, "القناة", "channel"),
+                 "post": tr(lang, "آخر منشور", "last post")}.get(
+                     target.get("kind"),
+                     tr(lang, f"منشور {target.get('label')}",
+                        f"post {target.get('label')}"))
+        day = core.parse_iso(target.get("at")).astimezone(
+            tz).strftime("%d-%m-%Y")
+        if kind == "correct":
+            text = tr(
+                lang,
+                f"معاينة التصحيح لقناة {title}:\n\n"
+                f"تسجيل {label} بتاريخ {day}\n"
+                f"من {target['value']:,} إلى "
+                f"{pending['value']:,}\n\nأكد التصحيح؟",
+                f"Correction preview for {title}:\n\n"
+                f"{label} record dated {day}\n"
+                f"From {target['value']:,} to "
+                f"{pending['value']:,}\n\nConfirm?")
+        else:
+            text = tr(
+                lang,
+                f"معاينة الحذف لقناة {title}:\n\n"
+                f"تسجيل {label} بتاريخ {day}: "
+                f"{target['value']:,}\n\nأكد الحذف؟",
+                f"Delete preview for {title}:\n\n"
+                f"{label} record dated {day}: "
+                f"{target['value']:,}\n\nConfirm deletion?")
+        await render(update, context, text,
+                     reply_markup=InlineKeyboardMarkup([
+                         [InlineKeyboardButton(
+                             tr(lang, "تأكيد", "Confirm"),
+                             callback_data="ch_stats_confirm"),
+                          InlineKeyboardButton(
+                              tr(lang, "إلغاء", "Cancel"),
+                              callback_data="ch_stats_cancel")]]))
+        return
+    if kind == "compare":
+        result = stats_flex.compare_weeks(
+            _views_log(ch), datetime.now(timezone.utc))
+        lines = [tr(lang, f"مقارنة مشاهدات {title}",
+                    f"Views comparison for {title}"), ""]
+        for key, label in (("channel", tr(lang, "مشاهدات القناة",
+                                          "Channel views")),
+                           ("post", tr(lang, "مشاهدات المنشورات",
+                                       "Post views"))):
+            row = result[key]
+            lines.append(label)
+            if row["this"] is None and row["last"] is None:
+                lines.append(tr(
+                    lang, "ما فيه تسجيلات كافية للمقارنة بعد.",
+                    "Not enough records to compare yet."))
+            else:
+                lines.append(tr(
+                    lang,
+                    "هذا الأسبوع: "
+                    + (f"{row['this']:,}"
+                       if row["this"] is not None else "لا تسجيل"),
+                    "This week: "
+                    + (f"{row['this']:,}"
+                       if row["this"] is not None else "no record")))
+                lines.append(tr(
+                    lang,
+                    "الأسبوع الماضي: "
+                    + (f"{row['last']:,}"
+                       if row["last"] is not None else "لا تسجيل"),
+                    "Last week: "
+                    + (f"{row['last']:,}"
+                       if row["last"] is not None else "no record")))
+                if row["delta"] is not None:
+                    lines.append(tr(
+                        lang, f"الفرق: {row['delta']:+,}",
+                        f"Difference: {row['delta']:+,}"))
+            lines.append("")
+        lines.append(tr(
+            lang,
+            "الأرقام من تسجيلاتك اليدوية، لأن تلجرام لا يعطي "
+            "المشاهدات للبوتات.",
+            "Numbers come from your manual records; Telegram does "
+            "not give views to bots."))
+        await render(update, context, "\n".join(lines),
+                     reply_markup=_stats_back_markup(lang, ch["id"]))
+        return
+    if kind == "threshold":
+        value = pending["value"]
+        ch["views_alert_threshold"] = value or None
+        store.put("channels", ch["id"], ch)
+        text = (tr(lang,
+                   f"تمام، أنبهك إذا سجلت مشاهدات قناة {title} "
+                   f"أقل من {value:,}.",
+                   f"Done. I will alert you when recorded views "
+                   f"for {title} fall below {value:,}.")
+                if value else tr(
+                    lang, f"أوقفت تنبيه نزول مشاهدات {title}.",
+                    f"Low-views alert for {title} is off."))
+        await render(update, context, text,
+                     reply_markup=_stats_back_markup(lang, ch["id"]))
+        return
+    if kind == "goal":
+        ch["stats_goal"] = {"metric": pending["metric"],
+                            "target": pending["target"],
+                            "set_at": core.iso(
+                                datetime.now(timezone.utc))}
+        store.put("channels", ch["id"], ch)
+        await show_channel_stats(update, context, ch["id"], notice=tr(
+            lang,
+            f"سجلت هدفك لقناة {title}، وأتابع تقدمك في "
+            "الإحصائيات.",
+            f"Goal saved for {title}; progress shows in "
+            "statistics."))
+        return
+    if kind == "reminder":
+        ch["views_reminder"] = bool(pending["value"])
+        ch["views_reminder_last"] = core.iso(
+            datetime.now(timezone.utc))
+        store.put("channels", ch["id"], ch)
+        await render(update, context, tr(
+            lang,
+            f"تمام، أذكرك كل أسبوع تسجل مشاهدات {title}."
+            if pending["value"] else
+            f"أوقفت تذكير تسجيل مشاهدات {title}.",
+            f"Done. Weekly reminder to record views for {title}."
+            if pending["value"] else
+            f"Views reminder for {title} is off."),
+            reply_markup=_stats_back_markup(lang, ch["id"]))
+        return
+    if kind == "section":
+        visible = list(ch.get("stats_sections")
+                       or stats_flex.SECTIONS)
+        if pending["visible"] and pending["section"] not in visible:
+            visible.append(pending["section"])
+        if not pending["visible"] and pending["section"] in visible:
+            visible.remove(pending["section"])
+        ch["stats_sections"] = visible
+        store.put("channels", ch["id"], ch)
+        await show_channel_stats(update, context, ch["id"])
+        return
+    if kind == "format":
+        await show_channel_stats(
+            update, context, ch["id"], mode=pending.get("mode"),
+            only_section=pending.get("section"))
+        return
+    if kind == "export":
+        await export_channel_stats(update, context, ch["id"])
+        return
+
+
+async def stats_word_request(update, context, text: str) -> bool:
+    """Deterministic spoken statistics requests, before Gemini and
+    with no credit: they operate the bot's own statistics screen."""
+    uid = update.effective_user.id
+    lang = ai_reply_language(uid, context)
+    pending = None
+    correction = stats_flex.parse_correction(text)
+    threshold = stats_flex.parse_threshold(text)
+    reminder = stats_flex.parse_reminder_toggle(text)
+    goal = stats_flex.parse_goal(text)
+    toggle = stats_flex.parse_section_toggle(text)
+    fmt = stats_flex.parse_stats_format(text)
+    views = stats_flex.parse_views_request(text)
+    metric = stats_flex.parse_manual_metric(text)
+    if correction:
+        pending = {"type": correction["action"],
+                   "when": correction["when"],
+                   "value": correction["value"]}
+    elif threshold is not None:
+        pending = {"type": "threshold", "value": threshold}
+    elif reminder is not None:
+        pending = {"type": "reminder", "value": reminder}
+    elif goal:
+        pending = {"type": "goal", **goal}
+    elif stats_flex.parse_compare(text):
+        pending = {"type": "compare"}
+    elif stats_flex.parse_export(text):
+        pending = {"type": "export"}
+    elif toggle:
+        pending = {"type": "section", **toggle}
+    elif fmt:
+        pending = {"type": "format", **fmt}
+    elif views:
+        pending = {"type": "views", **views}
+    elif metric:
+        pending = {"type": "metric", **metric}
+    elif (("مشاهدات" in text or "views" in text.lower())
+            and ("كم" in text or "?" in text or "؟" in text
+                 or "how" in text.lower())):
+        await show_stats_by_words(update, context, text)
+        return True
+    if pending is None:
+        return False
+    if not _stats_allowed(uid):
+        await render(update, context, tr(
+            lang,
+            "إحصائيات القناة وتسجيل المشاهدات من الخطة "
+            "الاحترافية وفوق.\n\nرقّ خطتك من شاشة الاشتراك.",
+            "Channel statistics and recording views need the "
+            "Professional plan or above. Upgrade from "
+            "Subscription."),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(
+                    tr(lang, "الاشتراك والترقية",
+                       "Subscription and upgrade"),
+                    callback_data="plans")],
+                [InlineKeyboardButton(
+                    tr(lang, "الرجوع", "Back"),
+                    callback_data="home")]]))
+        return True
+    ch = await _pick_stats_channel(update, context, text, pending,
+                                   lang)
+    if ch is not None:
+        await _apply_stats_pending(update, context, ch, pending,
+                                   lang)
+    return True
+
+
+async def show_views_record_prompt(update, context, ch_id: str):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    ch = store.get("channels", ch_id)
+    if not ch or ch.get("added_by") != uid:
+        await render(update, context, tr(
+            lang, "القناة غير موجودة.", "Channel not found."),
+            reply_markup=back_markup("channels"))
+        return
+    await render(update, context, tr(
+        lang,
+        f"سجل مشاهدات {ch.get('title')}\n\n"
+        "اختر نوع المشاهدات، أو اكتبها بالكلام مثل: "
+        "«مشاهدات قناتي 5000» أو «مشاهدات منشور المحرك 300».\n\n"
+        "المشاهدات ما يوفرها تلجرام للبوت، فتسجلها أنت يدويًا "
+        "وتترتب مع إحصائياتك بتاريخها.",
+        f"Record views for {ch.get('title')}\n\n"
+        "Pick the kind, or write it like: “my channel views 5000” "
+        "or “views of post Engine 300”.\n\n"
+        "Telegram does not provide views to bots, so you record "
+        "them manually and they are arranged with your statistics "
+        "by date."),
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton(
+                tr(lang, "مشاهدات القناة", "Channel views"),
+                callback_data=f"ch_views_kind:channel:{ch_id}")],
+            [InlineKeyboardButton(
+                tr(lang, "مشاهدات آخر منشور", "Last post views"),
+                callback_data=f"ch_views_kind:post:{ch_id}")],
+            [InlineKeyboardButton(
+                tr(lang, "الرجوع", "Back"),
+                callback_data=f"ch_stats:{ch_id}")]]))
+
+
+async def show_stats_sections(update, context, ch_id: str):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    ch = store.get("channels", ch_id)
+    if not ch or ch.get("added_by") != uid:
+        await render(update, context, tr(
+            lang, "القناة غير موجودة.", "Channel not found."),
+            reply_markup=back_markup("channels"))
+        return
+    visible = list(ch.get("stats_sections") or stats_flex.SECTIONS)
+    names = {
+        "subscribers": tr(lang, "المشتركون", "Subscribers"),
+        "publishing": tr(lang, "النشر", "Publishing"),
+        "activity": tr(lang, "النشاط", "Activity"),
+        "engagement": tr(lang, "التفاعل", "Engagement"),
+        "views": tr(lang, "المشاهدات", "Views"),
+        "manual": tr(lang, "أرقامي المسجلة", "My manual numbers"),
+        "goal": tr(lang, "الهدف", "Goal"),
+    }
+    rows = [[InlineKeyboardButton(
+        f"{names[s]}: "
+        + tr(lang, "ظاهر" if s in visible else "مخفي",
+             "shown" if s in visible else "hidden"),
+        callback_data=f"ch_stats_sec:{s}:{ch_id}")]
+        for s in stats_flex.SECTIONS]
+    rows.append([InlineKeyboardButton(
+        tr(lang, "الرجوع", "Back"),
+        callback_data=f"ch_stats:{ch_id}")])
+    await render(update, context, tr(
+        lang,
+        "أقسام الإحصائيات\n\nاضغط القسم لإظهاره أو إخفائه من "
+        "شاشة الإحصائيات.",
+        "Statistics sections\n\nTap a section to show or hide it "
+        "on the statistics screen."),
+        reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def export_channel_stats(update, context, ch_id: str):
+    """Export statistics as a CSV file plus the chart image, ready
+    to share. Manual numbers are labelled as the user's records."""
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    ch = store.get("channels", ch_id)
+    if not ch or ch.get("added_by") != uid:
+        await render(update, context, tr(
+            lang, "القناة غير موجودة.", "Channel not found."),
+            reply_markup=back_markup("channels"))
+        return
+    try:
+        subscribers = await context.bot.get_chat_member_count(
+            ch["chat_id"])
+    except Exception:
+        subscribers = None
+    mine = [p for p in store.list("posts")
+            if p.get("channel_doc") == ch_id
+            or p.get("channel_id") == ch.get("chat_id")]
+    published = [p for p in mine if p.get("status") == "published"]
+    pending = [p for p in mine if p.get("status") == "pending"]
+    failed = [p for p in mine if p.get("status") == "failed"]
+    rows = [["channel", ch.get("title") or ""],
+            ["exported_at", core.iso(datetime.now(timezone.utc))],
+            ["subscribers", subscribers if subscribers is not None
+             else ""],
+            ["published_posts", len(published)],
+            ["scheduled_posts", len(pending)],
+            ["failed_posts", len(failed)],
+            ["publish_success_rate",
+             _success_rate(len(published), len(failed))],
+            [],
+            ["manual_views_date", "kind", "label", "value",
+             "source"]]
+    for entry in _views_log(ch):
+        rows.append([entry.get("at"), entry.get("kind"),
+                     entry.get("label") or "", entry["value"],
+                     "recorded manually by user"])
+    rows += [[], ["manual_number_date", "name", "value", "source"]]
+    for entry in _manual_log(ch):
+        rows.append([entry.get("at"), entry.get("name"),
+                     entry["value"], "recorded manually by user"])
+    if ch.get("stats_goal"):
+        rows += [[], ["goal_metric", ch["stats_goal"].get("metric")],
+                 ["goal_target", ch["stats_goal"].get("target")]]
+    import csv as _csv
+    buffer = io.StringIO()
+    _csv.writer(buffer).writerows(rows)
+    data = ("﻿" + buffer.getvalue()).encode("utf-8")
+    await context.bot.send_document(
+        update.effective_chat.id, document=io.BytesIO(data),
+        filename="channel-statistics.csv",
+        caption=tr(lang,
+                   f"إحصائيات {ch.get('title')} — الأرقام اليدوية "
+                   "مسجلة منك، لأن تلجرام لا يعطي المشاهدات "
+                   "للبوتات.",
+                   f"Statistics for {ch.get('title')} — manual "
+                   "numbers are your records; Telegram does not "
+                   "give views to bots."))
+    tz = core.tz(user_timezone(uid))
+    per_day, by_hour = {}, [0] * 24
+    for post in published:
+        when = core.parse_iso(post.get("published_at")
+                              or post.get("scheduled_at"))
+        if when:
+            local = when.astimezone(tz)
+            by_hour[local.hour] += 1
+            key = local.strftime("%Y-%m-%d")
+            per_day[key] = per_day.get(key, 0) + 1
+    days = [(core.now_tz(user_timezone(uid))
+             - timedelta(days=13 - i)) for i in range(14)]
+    try:
+        chart = stats_chart.channel_chart(
+            [per_day.get(d.strftime("%Y-%m-%d"), 0) for d in days],
+            [d.strftime("%d") for d in days], by_hour,
+            [h.get("subscribers") for h in
+             (ch.get("stats_history") or [])
+             if isinstance(h.get("subscribers"), int)],
+            lang=lang,
+            title=tr(lang, f"إحصائيات {ch.get('title')}",
+                     f"{ch.get('title')} statistics"))
+        await context.bot.send_photo(
+            update.effective_chat.id, photo=io.BytesIO(chart),
+            caption=tr(lang, f"إحصائيات {ch.get('title')}",
+                       f"{ch.get('title')} statistics"))
+    except Exception:
+        pass
+    await render(update, context, tr(
+        lang, "صدرت الإحصائيات ملفًا وصورة جاهزة للمشاركة.",
+        "Statistics exported as a file and a shareable image."),
+        reply_markup=_stats_back_markup(lang, ch_id))
+
+
+async def views_reminders_check(app, now=None):
+    """Weekly reminder to record views, for channels that asked.
+    Marker on the channel doc prevents duplicates."""
+    now = now or datetime.now(timezone.utc)
+    sent = 0
+    for ch in channels():
+        if not ch.get("views_reminder"):
+            continue
+        owner = ch.get("added_by")
+        if not owner or is_banned(int(owner)):
+            continue
+        last = core.parse_iso(ch.get("views_reminder_last"))
+        if last and now - last < timedelta(days=7):
+            continue
+        lang = user_language(int(owner))
+        try:
+            await app.bot.send_message(
+                int(owner), tr(
+                    lang,
+                    f"تذكير أسبوعي: سجل مشاهدات {ch.get('title')} "
+                    "عشان تترتب مع إحصائياتك. اكتب مثلًا: "
+                    "«مشاهدات قناتي 5000» أو اضغط الزر.",
+                    f"Weekly reminder: record views for "
+                    f"{ch.get('title')} so they stay arranged with "
+                    "your statistics. Write e.g. “my channel views "
+                    "5000” or tap the button."),
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton(
+                        tr(lang, "سجل المشاهدات", "Record views"),
+                        callback_data=f"ch_views:{ch['id']}")]]))
+        except TelegramError:
+            continue
+        ch["views_reminder_last"] = core.iso(now)
+        store.put("channels", ch["id"], ch)
+        sent += 1
+    return sent
+
+
 # ------------------------------------------- channel stats page
-async def show_channel_stats(update, context, ch_id: str):
+async def show_channel_stats(update, context, ch_id: str,
+                             details=False, notice="",
+                             mode=None, only_section=None):
     """Pro/Teams: neat tables + generated chart image. Only real
     data; unavailable metrics are declared, never invented."""
     uid = update.effective_user.id
@@ -9802,10 +10450,13 @@ async def show_channel_stats(update, context, ch_id: str):
             "Channel statistics need the Professional plan or "
             "above. Upgrade from Subscription."),
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("الاشتراك والترقية",
-                                      callback_data="plans")],
                 [InlineKeyboardButton(
-                    "الرجوع", callback_data=f"ch:{ch_id}")]]))
+                    tr(lang, "الاشتراك والترقية",
+                       "Subscription and upgrade"),
+                    callback_data="plans")],
+                [InlineKeyboardButton(
+                    tr(lang, "الرجوع", "Back"),
+                    callback_data=f"ch:{ch_id}")]]))
         return
     try:
         subscribers = await context.bot.get_chat_member_count(
@@ -9850,14 +10501,8 @@ async def show_channel_stats(update, context, ch_id: str):
     growth = (sub_history[-1] - sub_history[0]
               if len(sub_history) >= 2 else None)
 
-    def table(rows):
-        if not rows:
-            return ""
-        width = max(len(str(r[0])) for r in rows)
-        return "\n".join(f"{str(a):<{width}} | {b}" for a, b in rows)
-
-    # Reactions/comments tracked from live updates since this
-    # feature shipped; Telegram gives bots no backfill for either.
+    # Reactions/comments tracked from live updates; Telegram gives
+    # bots no backfill for either, and never gives views at all.
     reactions = [r for r in store.list("reactions")
                  if r.get("chat_id") == ch.get("chat_id")]
     reactions_total = sum(int(r.get("total") or 0) for r in reactions)
@@ -9865,7 +10510,8 @@ async def show_channel_stats(update, context, ch_id: str):
     for r in reactions:
         for emoji, count in (r.get("breakdown") or {}).items():
             breakdown[emoji] = breakdown.get(emoji, 0) + int(count)
-    top_reacted = max(reactions, key=lambda r: int(r.get("total") or 0),
+    top_reacted = max(reactions,
+                      key=lambda r: int(r.get("total") or 0),
                       default=None)
     comments = [c for c in store.list("comments")
                 if c.get("chat_id") == ch.get("chat_id")]
@@ -9885,7 +10531,7 @@ async def show_channel_stats(update, context, ch_id: str):
     fortnight_total = sum(day_counts)
     busiest = max(range(14), key=lambda i: day_counts[i]) \
         if any(day_counts) else None
-    # Growth over the last 7/14 days from daily snapshots.
+
     def growth_since(days_back):
         if len(sub_history) < 2:
             return None
@@ -9897,107 +10543,370 @@ async def show_channel_stats(update, context, ch_id: str):
         if not past:
             return None
         return sub_history[-1] - past[-1]["subscribers"]
+
     growth7, growth14 = growth_since(7), growth_since(14)
     suggested_hour = best_hour if len(published) >= 5 else 20
 
-    def fmt_when(when):
-        return (core.format_dt(core.iso(when), user_timezone(uid))
-                if when else "لا يوجد")
+    ar = lang != "en"
+    if details:
+        mode = "full"
 
-    summary = table([
-        ("المشتركون الآن",
-         subscribers if subscribers is not None else "غير متاح"),
-        ("نمو المشتركين",
-         f"{growth:+d} منذ {history[0]['date']}"
-         if growth is not None
-         else "يبدأ التسجيل من اليوم، يظهر بعد ثاني قياس"),
-        ("النمو آخر 7 أيام",
-         f"{growth7:+d}" if growth7 is not None
-         else "ما فيه قياس قبل أسبوع بعد"),
-        ("النمو آخر 14 يومًا",
-         f"{growth14:+d}" if growth14 is not None
-         else "ما فيه قياس قبل أسبوعين بعد"),
-        ("منشورات منشورة", len(published)),
-        ("منشورات مجدولة", len(pending)),
-        ("منشورات فاشلة", len(failed)),
-        ("نسبة نجاح النشر",
-         _success_rate(len(published), len(failed))),
-        ("آخر نشر", fmt_when(last_published)),
-        ("أقرب منشور قادم", fmt_when(next_pending)),
-        ("حالة القناة",
-         "موقوفة مؤقتًا" if ch.get("paused") else "شغالة"),
-    ])
-    activity = table([
-        ("منشورات آخر 7 أيام", week_total),
-        ("منشورات آخر 14 يومًا", fortnight_total),
-        ("متوسط النشر اليومي (14 يومًا)",
-         f"{fortnight_total / 14:.1f}"),
-        ("أنشط يوم",
-         f"{days[busiest].strftime('%d-%m')} "
-         f"({day_counts[busiest]} منشور)"
-         if busiest is not None else "ما فيه نشر بعد"),
-        ("أكثر ساعة نشرًا",
-         f"{best_hour}:00" if best_hour is not None
-         else "ما فيه بيانات بعد"),
-        ("أفضل وقت مقترح",
-         f"{suggested_hour}:00"
-         + ("" if len(published) >= 5
-            else " (اقتراح عام، بياناتك قليلة)")),
-    ])
-    types_table = table([
-        (type_labels.get(kind, kind), count)
-        for kind, count in sorted(by_type.items(),
-                                  key=lambda kv: -kv[1])])
-    engagement = table([
-        ("التفاعلات المرصودة", reactions_total),
-        ("أكثر منشور تفاعلًا",
-         f"{int(top_reacted.get('total') or 0)} تفاعل"
-         if top_reacted and int(top_reacted.get("total") or 0)
-         else "ما رُصدت تفاعلات بعد"),
-        ("التعليقات المرصودة", comments_total),
-    ])
-    if breakdown:
-        engagement += "\n" + table([
-            (emoji, count) for emoji, count in
-            sorted(breakdown.items(), key=lambda kv: -kv[1])[:8]])
-    week = table([(d.strftime("%d-%m"), c)
-                  for d, c in zip(days[-7:], day_counts[-7:])])
-    fortnight = table([(d.strftime("%d-%m"), c)
-                       for d, c in zip(days, day_counts)])
-    top_hours = sorted(range(24), key=lambda h: -by_hour[h])[:5]
-    hours_table = table([(f"{h:02d}:00", by_hour[h])
-                         for h in top_hours if by_hour[h]])
-    lines = [f"إحصائيات قناة {ch.get('title')}", "",
-             "الملخص", summary, "",
-             "النشاط", activity]
-    if types_table:
-        lines += ["", "المنشورات حسب النوع", types_table]
-    lines += ["", "التفاعل", engagement, "",
-              "المنشورات آخر 7 أيام", week, "",
-              "المنشورات آخر 14 يومًا", fortnight]
-    if hours_table:
-        lines += ["", "أكثر ساعات النشر", hours_table]
-    lines += ["",
-              "الصورة فوق: "
-              + ("نمو المشتركين، ثم " if len(sub_history) >= 2
-                 else "")
-              + "المنشورات آخر 14 يوم، ثم توزيع النشر على ساعات "
-                "اليوم. الأرقام فوق الأعمدة هي القيم الفعلية.",
-              "",
-              "المشاهدات: تلجرام ما يوفرها للبوت أبدًا، فما "
-              "أخترع أرقامًا. التفاعلات والتعليقات تُرصد من اليوم "
-              "فقط (التعليقات تحتاج البوت مشرفًا في مجموعة "
-              "النقاش)، وما قبلها ما يوصل للبوت."]
-    try:
-        chart = stats_chart.channel_chart(
-            day_counts, day_labels, by_hour, sub_history)
-        await context.bot.send_photo(
-            update.effective_chat.id, photo=io.BytesIO(chart),
-            caption=f"إحصائيات {ch.get('title')}")
-    except Exception:
-        pass  # tables below still carry every number
+    def L(arabic, english):
+        return arabic if ar else english
+
+    def hour_label(hour):
+        if hour is None:
+            return L("ما فيه بيانات بعد", "No data yet")
+        if ar:
+            return _hour_label(hour)
+        return f"{hour % 12 or 12} {'AM' if hour < 12 else 'PM'}"
+
+    def fmt_when(when):
+        if not when:
+            return L("لا يوجد", "None")
+        return core.format_dt(core.iso(when), user_timezone(uid),
+                              lang=lang)
+
+    def fmt_day(iso_value):
+        when = core.parse_iso(iso_value)
+        if not when:
+            return ""
+        return when.astimezone(tz).strftime("%d-%m-%Y")
+
+    title = ch.get("title") or L("قناتي", "My channel")
+    views_log = _views_log(ch)
+    channel_views = [v for v in views_log
+                     if v.get("kind") == "channel"]
+    post_views = [v for v in views_log
+                  if v.get("kind") in ("post", "named")]
+    manual_log = _manual_log(ch)
+    views_note = L(
+        "المشاهدات: تلجرام ما يوفرها للبوت أبدًا، فالأرقام هنا "
+        "مسجلة يدويًا منك بتاريخها.",
+        "Views: Telegram never provides them to bots, so the "
+        "numbers here are recorded manually by you, with dates.")
+
+    def views_lines():
+        out = [L("المشاهدات (تسجلها أنت يدويًا)",
+                 "Views (recorded by you)")]
+        if not views_log:
+            out.append(L(
+                "ما سجلت مشاهدات بعد. اكتب «مشاهدات قناتي 5000» "
+                "أو اضغط «سجل المشاهدات».",
+                "No views recorded yet. Write “my channel views "
+                "5000” or tap “Record views”."))
+            return out
+        if channel_views:
+            last = channel_views[-1]
+            out.append(L(
+                f"آخر مشاهدات للقناة: {last['value']:,} "
+                f"({fmt_day(last.get('at'))})",
+                f"Latest channel views: {last['value']:,} "
+                f"({fmt_day(last.get('at'))})"))
+            if len(channel_views) >= 2:
+                delta = last["value"] - channel_views[-2]["value"]
+                out.append(L(
+                    f"التغير عن التسجيل السابق: {delta:+,}",
+                    f"Change since previous record: {delta:+,}"))
+            threshold = ch.get("views_alert_threshold")
+            if threshold and last["value"] < int(threshold):
+                out.append(L(
+                    f"تنبيه: المشاهدات أقل من حدك "
+                    f"({int(threshold):,}).",
+                    f"Alert: views are below your limit "
+                    f"({int(threshold):,})."))
+        named_latest = {}
+        for entry in post_views:
+            if entry.get("kind") == "named":
+                named_latest[entry.get("label") or ""] = entry
+        plain_post = [v for v in post_views
+                      if v.get("kind") == "post"]
+        if plain_post:
+            last = plain_post[-1]
+            out.append(L(
+                f"مشاهدات آخر منشور: {last['value']:,} "
+                f"({fmt_day(last.get('at'))})",
+                f"Last post views: {last['value']:,} "
+                f"({fmt_day(last.get('at'))})"))
+        for label, entry in list(named_latest.items())[-5:]:
+            out.append(L(
+                f"مشاهدات منشور {label}: {entry['value']:,} "
+                f"({fmt_day(entry.get('at'))})",
+                f"Views of post {label}: {entry['value']:,} "
+                f"({fmt_day(entry.get('at'))})"))
+        if post_views:
+            average = round(
+                sum(v["value"] for v in post_views) / len(post_views))
+            out.append(L(
+                f"متوسط مشاهدات المنشور: {average:,} "
+                f"(من {len(post_views)} تسجيلات)",
+                f"Average post views: {average:,} "
+                f"(from {len(post_views)} records)"))
+        return out
+
+    def manual_lines():
+        out = [L("أرقامي المسجلة (يدويًا)",
+                 "My manual numbers")]
+        if not manual_log:
+            out.append(L(
+                "ما سجلت أرقامًا بعد. اكتب مثلًا: «سجل مبيعات 20» "
+                "أو «سجل إيراد إعلانات 500».",
+                "No numbers recorded yet. Write e.g. “record sales "
+                "20” or “record ad revenue 500”."))
+            return out
+        latest = {}
+        previous = {}
+        for entry in manual_log:
+            if entry["name"] in latest:
+                previous[entry["name"]] = latest[entry["name"]]
+            latest[entry["name"]] = entry
+        for name, entry in list(latest.items())[-8:]:
+            line = L(f"{name}: {entry['value']:,} "
+                     f"({fmt_day(entry.get('at'))})",
+                     f"{name}: {entry['value']:,} "
+                     f"({fmt_day(entry.get('at'))})")
+            if name in previous:
+                delta = entry["value"] - previous[name]["value"]
+                line += L(f" — التغير {delta:+,}",
+                          f" — change {delta:+,}")
+            out.append(line)
+        return out
+
+    def goal_lines():
+        goal = ch.get("stats_goal")
+        out = [L("الهدف", "Goal")]
+        if not goal:
+            out.append(L(
+                "ما حددت هدفًا بعد. اكتب مثلًا: «هدفي 1000 مشترك».",
+                "No goal yet. Write e.g. “my goal 1000 "
+                "subscribers”."))
+            return out
+        latest_views = (channel_views[-1]["value"]
+                        if channel_views else None)
+        progress = stats_flex.goal_progress(
+            goal, subscribers, latest_views)
+        metric = L("مشترك" if goal.get("metric") == "subscribers"
+                   else "مشاهدة",
+                   "subscribers" if goal.get("metric")
+                   == "subscribers" else "views")
+        out.append(L(f"هدفك: {int(goal['target']):,} {metric}",
+                     f"Your goal: {int(goal['target']):,} {metric}"))
+        if progress and progress["current"] is not None:
+            out.append(L(
+                f"تقدمك: {progress['current']:,} من "
+                f"{progress['target']:,} ({progress['percent']}%)",
+                f"Progress: {progress['current']:,} of "
+                f"{progress['target']:,} ({progress['percent']}%)"))
+            if progress["remaining"]:
+                out.append(L(f"باقي لك: {progress['remaining']:,}",
+                             f"Remaining: "
+                             f"{progress['remaining']:,}"))
+            else:
+                out.append(L("وصلت هدفك، مبروك.",
+                             "Goal reached, congratulations."))
+        else:
+            out.append(L(
+                "التقدم يظهر بعد أول قياس أو تسجيل مشاهدات.",
+                "Progress shows after the first measurement or "
+                "views record."))
+        return out
+
+    subscribers_lines = [
+        L("المشتركون", "Subscribers"),
+        L("المشتركون الآن: "
+          + (str(subscribers) if subscribers is not None
+             else "غير متاح"),
+          "Subscribers now: "
+          + (str(subscribers) if subscribers is not None
+             else "unavailable"))]
+    if growth7 is not None:
+        subscribers_lines.append(L(
+            f"النمو آخر 7 أيام: {growth7:+d}",
+            f"Growth, last 7 days: {growth7:+d}"))
+    elif growth is not None:
+        subscribers_lines.append(L(
+            f"النمو منذ بدء التسجيل: {growth:+d}",
+            f"Growth since recording began: {growth:+d}"))
+    else:
+        subscribers_lines.append(L(
+            "النمو: يظهر بعد ثاني قياس",
+            "Growth: shows after the second measurement"))
+    sections = {
+        "subscribers": subscribers_lines,
+        "publishing": [
+            L("النشر", "Publishing"),
+            L(f"منشورات منشورة: {len(published)}",
+              f"Published posts: {len(published)}"),
+            L(f"منشورات مجدولة: {len(pending)}",
+              f"Scheduled posts: {len(pending)}"),
+            L(f"نسبة نجاح النشر: "
+              f"{_success_rate(len(published), len(failed))}",
+              f"Publish success rate: "
+              f"{_success_rate(len(published), len(failed))}"),
+            L(f"آخر نشر: {fmt_when(last_published)}",
+              f"Last published: {fmt_when(last_published)}"),
+            L(f"أقرب منشور قادم: {fmt_when(next_pending)}",
+              f"Next scheduled post: {fmt_when(next_pending)}")],
+        "activity": [
+            L("النشاط", "Activity"),
+            L(f"المنشورات آخر 7 أيام: {week_total}",
+              f"Posts, last 7 days: {week_total}"),
+            L(f"المنشورات آخر 14 يومًا: {fortnight_total}",
+              f"Posts, last 14 days: {fortnight_total}"),
+            L(f"أفضل وقت مقترح: {hour_label(suggested_hour)}"
+              + ("" if len(published) >= 5
+                 else " (اقتراح عام، بياناتك قليلة)"),
+              f"Suggested best time: {hour_label(suggested_hour)}"
+              + ("" if len(published) >= 5
+                 else " (general suggestion, little data yet)"))],
+        "engagement": [
+            L("التفاعل المرصود", "Observed engagement"),
+            L(f"التفاعلات المرصودة: {reactions_total}",
+              f"Observed reactions: {reactions_total}"),
+            L(f"التعليقات المرصودة: {comments_total}",
+              f"Observed comments: {comments_total}")],
+        "views": views_lines(),
+        "manual": manual_lines(),
+        "goal": goal_lines(),
+    }
+    visible = list(ch.get("stats_sections") or stats_flex.SECTIONS)
+    if mode == "brief":
+        wanted = [s for s in ("subscribers", "publishing", "views")
+                  if s in visible] or ["subscribers"]
+    elif mode == "section" and only_section in sections:
+        wanted = [only_section]
+    else:
+        wanted = [s for s in stats_flex.SECTIONS if s in visible]
+        # Manual/goal sections only clutter the main screen once
+        # the user actually uses them.
+        if mode != "full":
+            if not manual_log and "manual" in wanted:
+                wanted.remove("manual")
+            if not ch.get("stats_goal") and "goal" in wanted:
+                wanted.remove("goal")
+    lines = []
+    if notice:
+        lines += [notice, ""]
+    lines.append(L(f"إحصائيات قناة {title}",
+                   f"{title} statistics"))
+    for section in wanted:
+        lines += [""] + sections[section]
+    if mode == "full":
+        lines += ["", L("تفاصيل أكثر", "More details"),
+                  L(f"منشورات فاشلة: {len(failed)}",
+                    f"Failed posts: {len(failed)}"),
+                  L("حالة القناة: "
+                    + ("موقوفة مؤقتًا" if ch.get("paused")
+                       else "شغالة"),
+                    "Channel state: "
+                    + ("paused" if ch.get("paused") else "active")),
+                  L(f"متوسط النشر اليومي: "
+                    f"{fortnight_total / 14:.1f}",
+                    f"Average posts per day: "
+                    f"{fortnight_total / 14:.1f}"),
+                  L("أنشط يوم: "
+                    + (f"{days[busiest].strftime('%d-%m')} "
+                       f"({day_counts[busiest]} منشور)"
+                       if busiest is not None else "ما فيه نشر بعد"),
+                    "Busiest day: "
+                    + (f"{days[busiest].strftime('%d-%m')} "
+                       f"({day_counts[busiest]} posts)"
+                       if busiest is not None else "no posts yet")),
+                  L(f"أكثر ساعة نشرًا: {hour_label(best_hour)}",
+                    f"Most common posting hour: "
+                    f"{hour_label(best_hour)}")]
+        if growth14 is not None:
+            lines.append(L(f"النمو آخر 14 يومًا: {growth14:+d}",
+                           f"Growth, last 14 days: {growth14:+d}"))
+        if by_type:
+            lines += ["", L("المنشورات حسب النوع", "Posts by type")]
+            for kind, count in sorted(by_type.items(),
+                                      key=lambda kv: -kv[1]):
+                label = (type_labels.get(kind, kind) if ar
+                         else {"text": "Text", "photo": "Photo",
+                               "video": "Video",
+                               "animation": "Animation",
+                               "document": "File"}.get(kind, kind))
+                lines.append(f"{label}: {count}")
+        lines += ["", L("التفاعل", "Engagement"),
+                  L("أكثر منشور تفاعلًا: "
+                    + (f"{int(top_reacted.get('total') or 0)} تفاعل"
+                       if top_reacted
+                       and int(top_reacted.get("total") or 0)
+                       else "ما رُصدت تفاعلات بعد"),
+                    "Most reacted post: "
+                    + (f"{int(top_reacted.get('total') or 0)} "
+                       "reactions"
+                       if top_reacted
+                       and int(top_reacted.get("total") or 0)
+                       else "no reactions observed yet"))]
+        for emoji, count in sorted(breakdown.items(),
+                                   key=lambda kv: -kv[1])[:8]:
+            lines.append(f"{emoji}: {count}")
+        lines += ["", L("المنشورات آخر 14 يومًا",
+                        "Posts, last 14 days")]
+        active_days = [(d, c) for d, c in zip(days, day_counts) if c]
+        if active_days:
+            for d, c in active_days:
+                lines.append(f"{d.strftime('%d-%m')}: {c}")
+        else:
+            lines.append(L("ما فيه نشر آخر أسبوعين.",
+                           "No posts in the last two weeks."))
+        if views_log:
+            lines += ["", L("سجل المشاهدات", "Views history")]
+            for entry in views_log[-10:][::-1]:
+                kind_label = {
+                    "channel": L("القناة", "Channel"),
+                    "post": L("آخر منشور", "Last post")}.get(
+                        entry.get("kind"),
+                        L(f"منشور {entry.get('label')}",
+                          f"Post {entry.get('label')}"))
+                lines.append(
+                    f"{fmt_day(entry.get('at'))} — {kind_label}: "
+                    f"{entry['value']:,}")
+        if manual_log:
+            lines += ["", L("سجل الأرقام اليدوية",
+                            "Manual numbers history")]
+            for entry in manual_log[-10:][::-1]:
+                lines.append(
+                    f"{fmt_day(entry.get('at'))} — "
+                    f"{entry.get('name')}: {entry['value']:,}")
+        lines.append(L(
+            "التفاعلات والتعليقات تُرصد من يوم تفعيلها فقط، "
+            "والتعليقات تحتاج البوت مشرفًا في مجموعة النقاش.",
+            "Reactions and comments are observed only from "
+            "activation day; comments need the bot as admin in "
+            "the discussion group."))
+    lines += ["", views_note]
+    if mode not in ("brief", "section"):
+        try:
+            chart = stats_chart.channel_chart(
+                day_counts, day_labels, by_hour, sub_history,
+                lang=lang,
+                title=L(f"إحصائيات {title}", f"{title} statistics"))
+            await context.bot.send_photo(
+                update.effective_chat.id, photo=io.BytesIO(chart),
+                caption=L(f"إحصائيات {title}",
+                          f"{title} statistics"))
+        except Exception:
+            pass  # text below still carries every number
+    markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            L("سجل المشاهدات", "Record views"),
+            callback_data=f"ch_views:{ch_id}"),
+         InlineKeyboardButton(
+             L("تفاصيل أكثر", "More details"),
+             callback_data=f"ch_stats_more:{ch_id}")],
+        [InlineKeyboardButton(
+            L("تصدير الإحصائيات", "Export statistics"),
+            callback_data=f"ch_stats_export:{ch_id}"),
+         InlineKeyboardButton(
+             L("أقسام الإحصائيات", "Statistics sections"),
+             callback_data=f"ch_stats_sections:{ch_id}")],
+        [InlineKeyboardButton(L("الرجوع", "Back"),
+                              callback_data=f"ch:{ch_id}")]])
     await render(update, context, "\n".join(lines)[:3500],
-                 reply_markup=back_markup(f"ch:{ch_id}"), fresh=True)
+                 reply_markup=markup, fresh=True)
 
 # --------------------------------- engagement tracking (reactions)
 async def on_message_reaction_count(update, context):
@@ -10690,9 +11599,9 @@ def format_stats(stats: dict, channels: list[dict],
             "",
             f"{i}. {title}{state}",
             f"المشتركون: {subs if subs is not None else 'غير متاح'}",
-            f"مجدول قادم: {b.get('pending', 0)} | "
-            f"منشور: {b.get('published', 0)} | "
-            f"فاشل: {b.get('failed', 0)} | "
+            f"مجدول قادم: {b.get('pending', 0)}",
+            f"منشور: {b.get('published', 0)}",
+            f"فاشل: {b.get('failed', 0)}",
             f"مكرر تم تخطيه: {b.get('skipped', 0)}",
             f"نسبة نجاح النشر: "
             f"{_success_rate(b.get('published', 0), b.get('failed', 0))}",
@@ -11616,36 +12525,158 @@ async def save_uploaded_media(update, context, content, caption):
         "متى ما احتجته."))
 
 
-async def show_library_picker(update, context, mode: str):
-    """Pick existing library media with buttons (schedule or batch)."""
-    uid = update.effective_user.id
+def library_picker_items(uid: int) -> list[dict]:
+    """Newest library items first, so numbering is stable and the
+    most recent uploads are صورة 1, صورة 2... in picker and preview."""
     items = [m for m in store.list("media")
-             if visible(m, uid, "added_by")][-20:]
+             if visible(m, uid, "added_by")]
+    items.sort(key=lambda m: str(m.get("created_at") or ""),
+               reverse=True)
+    return items[:20]
+
+
+def library_picker_screen(context, uid: int, mode: str):
+    """(text, markup) for the library picker; shared by the panel and
+    by preview-toggle updates of that panel."""
+    lang = user_language(uid)
+    items = library_picker_items(uid)
+    labels = media_labels(items, user_timezone(uid), lang)
     if mode == "batch":
         selected = set(context.user_data.get("batch_media_selected", []))
         rows = [[InlineKeyboardButton(
-            ("[x] " if m["id"] in selected else "[ ] ")
-            + media_label(m, user_timezone(uid)),
+            ("[x] " if m["id"] in selected else "[ ] ") + label,
             callback_data=f"batch_media_toggle:{m['id']}")]
-            for m in items]
+            for m, label in zip(items, labels)]
+        if items:
+            rows.append([InlineKeyboardButton(
+                tr(lang, "معاينة العناصر بصورها",
+                   "Preview items with images"),
+                callback_data="media_preview:batch")])
         rows.append([InlineKeyboardButton(
-            f"تم، أضف المحدد ({len(selected)})",
+            tr(lang, f"تم، أضف المحدد ({len(selected)})",
+               f"Done, add selected ({len(selected)})"),
             callback_data="batch_media_done")])
-        rows.append([InlineKeyboardButton("الرجوع",
-                                          callback_data="back:batch")])
-        text = "اختر من مكتبة الوسائط بزر، ثم اضغط تم."
+        rows.append([InlineKeyboardButton(
+            tr(lang, "الرجوع", "Back"), callback_data="back:batch")])
+        text = tr(lang,
+                  "اختر من مكتبة الوسائط بزر، ثم اضغط تم. العناصر "
+                  "مرقمة (صورة 1، صورة 2) مع وقت إضافتها، وزر "
+                  "المعاينة يرسلها بصورها نفسها بنفس الأرقام.",
+                  "Pick from the media library, then tap Done. Items "
+                  "are numbered (Photo 1, Photo 2) with their added "
+                  "time, and Preview sends them as actual images "
+                  "with the same numbers.")
     else:
         rows = [[InlineKeyboardButton(
-            media_label(m, user_timezone(uid)),
-            callback_data=f"sched_media_pick:{m['id']}")]
-            for m in items]
-        rows.append([InlineKeyboardButton("الرجوع",
-                                          callback_data="schedule")])
-        text = "اختر منشورًا من مكتبة الوسائط بزر."
+            label, callback_data=f"sched_media_pick:{m['id']}")]
+            for m, label in zip(items, labels)]
+        if items:
+            rows.append([InlineKeyboardButton(
+                tr(lang, "معاينة العناصر بصورها",
+                   "Preview items with images"),
+                callback_data="media_preview:sched")])
+        rows.append([InlineKeyboardButton(
+            tr(lang, "الرجوع", "Back"), callback_data="schedule")])
+        text = tr(lang,
+                  "اختر منشورًا من مكتبة الوسائط بزر. العناصر مرقمة "
+                  "(صورة 1، صورة 2) مع وقت إضافتها، وزر المعاينة "
+                  "يرسلها بصورها نفسها بنفس الأرقام.",
+                  "Pick a post from the media library. Items are "
+                  "numbered (Photo 1, Photo 2) with their added "
+                  "time, and Preview sends them as actual images "
+                  "with the same numbers.")
     if not items:
-        text += "\nمكتبتك فاضية بعد، ارفع وسائط أولًا من مكتبة الوسائط."
-    await render(update, context, text,
-                 reply_markup=InlineKeyboardMarkup(rows))
+        text += tr(lang,
+                   "\nمكتبتك فاضية بعد، ارفع وسائط أولًا من مكتبة "
+                   "الوسائط.",
+                   "\nYour library is empty; upload media first.")
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def show_library_picker(update, context, mode: str,
+                              notice: str = "", fresh: bool = False):
+    """Pick existing library media with buttons (schedule or batch)."""
+    text, markup = library_picker_screen(
+        context, update.effective_user.id, mode)
+    if notice:
+        text = notice + "\n\n" + text
+    await render(update, context, text, reply_markup=markup,
+                 fresh=fresh)
+
+
+async def send_library_previews(update, context, mode: str):
+    """Send each shown item itself (photo/video/file) with its
+    numbered label as caption and a select/open button under it, so
+    same-day items without captions are told apart by sight. The
+    picker/library panel is re-sent below the previews."""
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    if mode == "library":
+        data = context.user_data
+        items = [m for m in store.list("media")
+                 if visible(m, uid, "added_by")]
+        items = filter_media(items, data.get("media_filter", "all"),
+                             data.get("media_query", ""),
+                             int(data.get("media_page", 1) or 1))["items"]
+    else:
+        items = library_picker_items(uid)
+    labels = media_labels(items, user_timezone(uid), lang)
+    selected = set(context.user_data.get("batch_media_selected", []))
+    senders = {"photo": "send_photo", "video": "send_video",
+               "animation": "send_animation",
+               "document": "send_document"}
+    sent = failed = 0
+    for m, label in zip(items, labels):
+        content = m.get("content") or {}
+        sender = getattr(context.bot,
+                         senders.get(content.get("type"), ""), None)
+        if sender is None or not content.get("file_id"):
+            failed += 1
+            continue
+        name = label.split("|")[0].strip()  # صورة 1 / Photo 1
+        if mode == "batch":
+            button = InlineKeyboardButton(
+                ("[x] " if m["id"] in selected else "[ ] ")
+                + tr(lang, f"اختيار {name}", f"Select {name}"),
+                callback_data=f"batch_media_toggle_preview:{m['id']}")
+        elif mode == "sched":
+            button = InlineKeyboardButton(
+                tr(lang, f"اختيار {name}", f"Select {name}"),
+                callback_data=f"sched_media_pick:{m['id']}")
+        else:
+            button = InlineKeyboardButton(
+                tr(lang, f"فتح {name}", f"Open {name}"),
+                callback_data=f"media:{m['id']}")
+        caption = label
+        full_caption = " ".join(
+            core.strip_emojis(str(m.get("caption") or "")).split())
+        if full_caption and full_caption not in label:
+            caption = f"{label}\n{full_caption[:300]}"
+        try:
+            await sender(update.effective_chat.id,
+                         content["file_id"], caption=caption[:1024],
+                         reply_markup=InlineKeyboardMarkup([[button]]))
+            sent += 1
+        except TelegramError:
+            failed += 1
+    notice = tr(lang,
+                f"المعاينة فوق: {sent} عنصر بصورته وزر اختياره "
+                "تحته، مرقمة بنفس أرقام الأزرار تحت.",
+                f"Previews above: {sent} item(s) as actual images "
+                "with a select button under each, numbered like "
+                "the buttons below.")
+    if failed:
+        notice += tr(lang,
+                     f" تعذّر إرسال {failed} عنصر (ملفه غير متاح "
+                     "للبوت الآن)، وزرّه تحت باقٍ للاختيار.",
+                     f" {failed} item(s) could not be sent (file "
+                     "unavailable to the bot); their buttons below "
+                     "still work.")
+    if mode == "library":
+        await show_media(update, context, notice=notice, fresh=True)
+    else:
+        await show_library_picker(update, context, mode,
+                                  notice=notice, fresh=True)
 
 
 def link_source_choices(context) -> list:
@@ -11990,6 +13021,48 @@ async def _on_callback_inner(update: Update,
             await show_when(update, context, back_target="schedule")
     elif data == "batch_media":
         await show_library_picker(update, context, "batch")
+    elif data.startswith("batch_media_toggle_preview:"):
+        # Toggle from a preview image: update that image's button and
+        # the picker panel below it, without stripping either.
+        mid = data.split(":", 1)[1]
+        selected = list(context.user_data.get("batch_media_selected", []))
+        if mid in selected:
+            selected.remove(mid)
+        else:
+            selected.append(mid)
+        context.user_data["batch_media_selected"] = selected
+        lang = user_language(uid)
+        items = library_picker_items(uid)
+        labels = media_labels(items, user_timezone(uid), lang)
+        name = next((label.split("|")[0].strip()
+                     for m, label in zip(items, labels)
+                     if m["id"] == mid), "")
+        try:
+            await query.edit_message_reply_markup(
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton(
+                        ("[x] " if mid in selected else "[ ] ")
+                        + tr(lang, f"اختيار {name}",
+                             f"Select {name}"),
+                        callback_data=(
+                            f"batch_media_toggle_preview:{mid}"))]]))
+        except TelegramError:
+            pass
+        panel_id = context.user_data.get("_panel_message_id")
+        panel_chat = context.user_data.get("_panel_chat_id")
+        text, markup = library_picker_screen(context, uid, "batch")
+        if panel_id and panel_chat is not None \
+                and panel_id != query.message.message_id:
+            try:
+                await context.bot.edit_message_text(
+                    text, chat_id=panel_chat, message_id=panel_id,
+                    reply_markup=markup)
+            except TelegramError:
+                await show_library_picker(update, context, "batch",
+                                          fresh=True)
+        else:
+            await show_library_picker(update, context, "batch",
+                                      fresh=True)
     elif data.startswith("batch_media_toggle:"):
         mid = data.split(":", 1)[1]
         selected = list(context.user_data.get("batch_media_selected", []))
@@ -12372,6 +13445,87 @@ async def _on_callback_inner(update: Update,
             user_language(uid),
             "ألغيت المنشور، وهو في سلة المحذوفات 7 أيام.",
             "Cancelled; it is in Trash for 7 days."))
+    elif data.startswith("ch_stats_more:"):
+        await show_channel_stats(update, context,
+                                 data.split(":", 1)[1],
+                                 details=True)
+    elif data.startswith("ch_stats_export:"):
+        await export_channel_stats(update, context,
+                                   data.split(":", 1)[1])
+    elif data.startswith("ch_stats_sections:"):
+        await show_stats_sections(update, context,
+                                  data.split(":", 1)[1])
+    elif data.startswith("ch_stats_sec:"):
+        _p = data.split(":")
+        _ch = store.get("channels", _p[2])
+        if _ch and _ch.get("added_by") == uid:
+            _vis = list(_ch.get("stats_sections")
+                        or stats_flex.SECTIONS)
+            if _p[1] in _vis:
+                _vis.remove(_p[1])
+            else:
+                _vis.append(_p[1])
+            _ch["stats_sections"] = _vis
+            store.put("channels", _p[2], _ch)
+        await show_stats_sections(update, context, _p[2])
+    elif data.startswith("ch_stats_act:"):
+        _pending = context.user_data.pop("stats_pending", None)
+        _ch = store.get("channels", data.split(":", 1)[1])
+        if _pending and _ch and _ch.get("added_by") == uid:
+            await _apply_stats_pending(
+                update, context, _ch, _pending,
+                user_language(uid))
+        else:
+            await show_channel_stats(update, context,
+                                     data.split(":", 1)[1])
+    elif data == "ch_stats_confirm":
+        _confirm = context.user_data.pop("stats_confirm", None)
+        _lang = user_language(uid)
+        if _confirm:
+            _ch = store.get("channels", _confirm["ch_id"])
+            if _ch and _ch.get("added_by") == uid:
+                _log = _views_log(_ch)
+                for _entry in _log:
+                    if _entry.get("at") == _confirm.get("at"):
+                        if _confirm["action"] == "correct":
+                            _entry["value"] = int(
+                                _confirm["value"])
+                        else:
+                            _log.remove(_entry)
+                        break
+                _ch["views_log"] = _log
+                store.put("channels", _ch["id"], _ch)
+                await show_channel_stats(
+                    update, context, _ch["id"], notice=tr(
+                        _lang,
+                        "صححت التسجيل." if _confirm["action"]
+                        == "correct" else "حذفت التسجيل.",
+                        "Record corrected."
+                        if _confirm["action"] == "correct"
+                        else "Record deleted."))
+            else:
+                await render(update, context, tr(
+                    _lang, "القناة غير موجودة.",
+                    "Channel not found."),
+                    reply_markup=back_markup("channels"))
+    elif data == "ch_stats_cancel":
+        _confirm = context.user_data.pop("stats_confirm", None)
+        if _confirm:
+            await show_channel_stats(update, context,
+                                     _confirm["ch_id"])
+    elif data.startswith("ch_views_kind:"):
+        _p = data.split(":")
+        context.user_data["state"] = f"views_input:{_p[1]}:{_p[2]}"
+        await render(update, context, tr(
+            user_language(uid),
+            "اكتب عدد المشاهدات رقمًا فقط، مثل: 5000",
+            "Write the views count as a number only, e.g. 5000"),
+            reply_markup=back_markup(f"ch_views:{_p[2]}",
+                                     tr(user_language(uid),
+                                        "الرجوع", "Back")))
+    elif data.startswith("ch_views:"):
+        await show_views_record_prompt(update, context,
+                                       data.split(":", 1)[1])
     elif data.startswith("ch_stats:"):
         await show_channel_stats(update, context,
                                  data.split(":", 1)[1])
@@ -12634,6 +13788,11 @@ async def _on_callback_inner(update: Update,
         if target.isdigit():
             context.user_data["media_page"] = int(target)
         await show_media(update, context)
+    elif data.startswith("media_preview:"):
+        mode = data.split(":", 1)[1]
+        await send_library_previews(
+            update, context,
+            mode if mode in ("batch", "sched") else "library")
     elif data == "media_search":
         await show_media_search_choices(update, context)
     elif data == "media_clear_search":
@@ -13302,6 +14461,26 @@ async def _on_message_inner(update: Update,
                     parts.append(" ")
                 parts.append(typed)
             await show_template_builder(update, context)
+        elif state and state.startswith("views_input:"):
+            _p = state.split(":")
+            context.user_data.pop("state", None)
+            _value = stats_flex.parse_number(msg.text or "")
+            _ch = store.get("channels", _p[2])
+            _lang = user_language(uid)
+            if _value is None or not _ch \
+                    or _ch.get("added_by") != uid:
+                await render(update, context, tr(
+                    _lang,
+                    "ما فهمت الرقم. اكتب عدد المشاهدات رقمًا فقط، "
+                    "مثل: 5000",
+                    "I did not understand the number. Write the "
+                    "views count only, e.g. 5000"),
+                    reply_markup=back_markup(f"ch_views:{_p[2]}"))
+            else:
+                await _apply_stats_pending(
+                    update, context, _ch,
+                    {"type": "views", "kind": _p[1], "label": "",
+                     "value": _value}, _lang)
         elif state == "pending_search":
             await show_search_results(update, context,
                                       (msg.text or "").strip())
@@ -13575,6 +14754,7 @@ async def scheduler_loop(app: Application):
                 await pack5_actions.silence_check(
                     bot_module(), app)
                 await weekly_reports_check(app)
+                await views_reminders_check(app)
                 await auto_backup_check(app)
                 purge_expired_trash()
         except Exception as exc:
