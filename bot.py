@@ -52,7 +52,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-direct-chat-requests"
+BUILD_ID = "2027-01-01-gemini-model-fix"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -4016,6 +4016,9 @@ def dev_status_text() -> str:
                              if ai_assistant.api_key()
                              else "غير مفعّل (GEMINI_API_KEY غير مضبوط)")
         + "\n"
+        f"نموذج Gemini: {ai_assistant.model_name()} "
+        f"(بديل: {ai_assistant.GEMINI_FALLBACK_MODEL})\n"
+        f"آخر خطأ Gemini: {ai_assistant.last_error_text()}\n"
         f"المالكون المضبوطون: {len(OWNER_IDS)}\n"
         f"المستخدمون: {counts['users']} | القنوات: {counts['channels']}\n"
         f"المنشورات: {counts['posts']} (مجدول قادم: {pending})\n"

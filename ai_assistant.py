@@ -19,7 +19,11 @@ from datetime import datetime, timedelta, timezone
 
 import core
 
-GEMINI_MODEL = "gemini-2.5-flash-lite"  # override: GEMINI_MODEL env
+# gemini-2.5-flash-lite is closed to new API keys (HTTP 404 "no
+# longer available to new users"), so the default is the cheapest
+# Flash-Lite a new key can call, with an automatic fallback model.
+GEMINI_MODEL = "gemini-3.1-flash-lite"  # override: GEMINI_MODEL env
+GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite"
 GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
               "{model}:generateContent")
 
@@ -52,6 +56,83 @@ def is_forbidden_request(text: str) -> bool:
 
 def api_key() -> str:
     return (os.environ.get("GEMINI_API_KEY") or "").strip()
+
+
+def model_candidates() -> list[str]:
+    primary = model_name()
+    models = [primary]
+    if GEMINI_FALLBACK_MODEL != primary:
+        models.append(GEMINI_FALLBACK_MODEL)
+    return models
+
+
+# Last real failure, for the owner (/devtools). Never holds the key.
+_LAST_ERROR: dict = {}
+
+
+def _record_error(model: str, status, message: str) -> None:
+    key = api_key()
+    clean = str(message or "").replace(key, "***") if key else str(message or "")
+    _LAST_ERROR.clear()
+    _LAST_ERROR.update({
+        "model": model, "status": status,
+        "message": clean.strip()[:300],
+        "at": datetime.now(timezone.utc).isoformat(),
+    })
+
+
+def last_error_text() -> str:
+    if not _LAST_ERROR:
+        return "لا يوجد خطأ مسجل منذ آخر تشغيل."
+    return (f"النموذج {_LAST_ERROR['model']} | HTTP "
+            f"{_LAST_ERROR['status']} | {_LAST_ERROR['message']} | "
+            f"{_LAST_ERROR['at']}")
+
+
+def _error_message(exc) -> str:
+    try:
+        body = exc.read().decode("utf-8", "replace")
+    except Exception:
+        return str(getattr(exc, "reason", exc))
+    try:
+        return json.loads(body)["error"]["message"]
+    except Exception:
+        return body[:300] or str(exc)
+
+
+def _request_gemini(payload: dict, opener=None,
+                    timeout: int = 30) -> dict:
+    """POST to Gemini, falling back to a second model on failure.
+
+    Key rejection (401/403) is not retried on the fallback -- the
+    same key would fail again -- but its real reason is recorded.
+    """
+    key = api_key()
+    if not key:
+        raise ValueError("not_enabled")
+    open_fn = opener or urllib.request.urlopen
+    models = model_candidates()
+    for index, model in enumerate(models):
+        req = urllib.request.Request(
+            GEMINI_URL.format(model=model),
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json",
+                     "x-goog-api-key": key},
+            method="POST")
+        try:
+            with open_fn(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            _record_error(model, exc.code, _error_message(exc))
+            if exc.code in (401, 403) or index == len(models) - 1:
+                raise ValueError("gemini_unavailable") from exc
+        except (urllib.error.URLError, TimeoutError, OSError,
+                json.JSONDecodeError) as exc:
+            _record_error(model, "-", str(
+                getattr(exc, "reason", exc)))
+            if index == len(models) - 1:
+                raise ValueError("gemini_unavailable") from exc
+    raise ValueError("gemini_unavailable")
 
 
 def daily_limit(plan: str, unlimited: bool = False):
@@ -196,19 +277,7 @@ def call_gemini(request_text: str, posts: list[dict], tz_name: str,
             "responseMimeType": "application/json",
         },
     }
-    req = urllib.request.Request(
-        GEMINI_URL.format(model=model_name()),
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json",
-                 "x-goog-api-key": key},
-        method="POST")
-    open_fn = opener or urllib.request.urlopen
-    try:
-        with open_fn(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, OSError,
-            json.JSONDecodeError) as exc:
-        raise ValueError("gemini_unavailable") from exc
+    data = _request_gemini(payload, opener=opener, timeout=30)
     try:
         text = data["candidates"][0]["content"]["parts"][0]["text"]
     except (KeyError, IndexError, TypeError) as exc:
@@ -406,7 +475,7 @@ def monthly_limit(plan: str, unlimited: bool = False):
 
 def model_name() -> str:
     return (os.environ.get("GEMINI_MODEL") or "").strip() \
-        or "gemini-2.5-flash-lite"
+        or GEMINI_MODEL
 
 
 def plan_cost(plan: dict) -> int:
@@ -524,19 +593,11 @@ def _gemini_json(parts: list, opener=None) -> dict:
                "generationConfig": {"temperature": 0.4,
                                     "responseMimeType":
                                         "application/json"}}
-    req = urllib.request.Request(
-        GEMINI_URL.format(model=model_name()),
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json",
-                 "x-goog-api-key": key}, method="POST")
-    open_fn = opener or urllib.request.urlopen
+    data = _request_gemini(payload, opener=opener, timeout=60)
     try:
-        with open_fn(req, timeout=60) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
         text = data["candidates"][0]["content"]["parts"][0]["text"]
-    except (urllib.error.URLError, TimeoutError, OSError,
-            json.JSONDecodeError, KeyError, IndexError,
-            TypeError) as exc:
+    except (KeyError, IndexError, TypeError) as exc:
+        _record_error(model_name(), "-", "رد بدون محتوى من Gemini")
         raise ValueError("gemini_unavailable") from exc
     cleaned = text.strip().strip("`")
     if cleaned.lower().startswith("json"):

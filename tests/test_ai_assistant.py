@@ -317,7 +317,7 @@ def test_entry_points_direct_button_on_start(tmp_path, monkeypatch):
     assert ("ai", "المساعد الذكي") in bot.BOT_COMMANDS["ar"]
     # Back from the assistant screen returns home.
     assert bot.ai_menu("ar").inline_keyboard[-1][0].callback_data == "home"
-    assert bot.BUILD_ID == "2027-01-01-direct-chat-requests"
+    assert bot.BUILD_ID == "2027-01-01-gemini-model-fix"
     assert bot.BUILD_ID in bot.dev_status_text()
 
 
@@ -669,7 +669,7 @@ def test_vision_calls_mocked_http(monkeypatch):
         opener=opener_for({"caption": "وصف", "channel_name": "كهربيديا",
                            "new_time": "", "immediate": True}))
     assert result["immediate"] is True
-    assert ai_assistant.model_name() == "gemini-2.5-flash-lite"
+    assert ai_assistant.model_name() == "gemini-3.1-flash-lite"
     monkeypatch.setenv("GEMINI_MODEL", "gemini-custom")
     assert ai_assistant.model_name() == "gemini-custom"
 
@@ -1090,3 +1090,78 @@ def test_addons_screen_organized_with_balance(tmp_path, monkeypatch):
     for key in ("channel1", "posts100", "posts500", "ai100", "ai500"):
         assert f"addon_detail:{key}" in cbs
     assert cbs[-1] == "plans"
+
+
+def _http_error(code, message):
+    import urllib.error
+    body = json.dumps({"error": {"message": message}}).encode()
+    return urllib.error.HTTPError(
+        "https://example.invalid", code, "err", {},
+        io.BytesIO(body))
+
+
+def _ok_response(action):
+    class FakeResponse(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+    payload = {"candidates": [{"content": {"parts": [
+        {"text": json.dumps(action)}]}}]}
+    return FakeResponse(json.dumps(payload).encode("utf-8"))
+
+
+def test_model_not_found_falls_back(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    urls = []
+
+    def opener(req, timeout=None):
+        urls.append(req.full_url)
+        if "gemini-3.1-flash-lite" in req.full_url:
+            raise _http_error(
+                404, "This model is no longer available to new users")
+        return _ok_response({"action": "list_pending"})
+
+    action = ai_assistant.call_gemini(
+        "اعرض المجدولة", [], "Asia/Riyadh", opener=opener)
+    assert action == {"action": "list_pending"}
+    assert "gemini-3.5-flash-lite" in urls[1]
+    assert "404" in ai_assistant.last_error_text()
+    assert "test-key-not-real" not in ai_assistant.last_error_text()
+
+
+def test_rejected_key_recorded_not_retried(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
+    calls = []
+
+    def opener(req, timeout=None):
+        calls.append(req.full_url)
+        raise _http_error(400, "API key not valid. Please pass a "
+                               "valid API key.")
+
+    try:
+        ai_assistant.call_gemini("اعرض", [], "Asia/Riyadh",
+                                 opener=opener)
+        raise AssertionError("rejected key succeeded")
+    except ValueError as exc:
+        assert str(exc) == "gemini_unavailable"
+    assert "API key not valid" in ai_assistant.last_error_text()
+
+
+def test_quota_error_falls_back_then_records(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
+
+    def opener(req, timeout=None):
+        raise _http_error(429, "Quota exceeded for quota metric")
+
+    try:
+        ai_assistant.call_gemini("اعرض", [], "Asia/Riyadh",
+                                 opener=opener)
+        raise AssertionError("quota call succeeded")
+    except ValueError as exc:
+        assert str(exc) == "gemini_unavailable"
+    text = ai_assistant.last_error_text()
+    assert "429" in text and "Quota exceeded" in text
+    assert "gemini-3.5-flash-lite" in text
