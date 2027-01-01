@@ -67,6 +67,61 @@ GUIDE_CHANNEL = _guide_raw if re.fullmatch(
     r"[A-Za-z0-9_]{5,32}", _guide_raw) else ""
 OWNER_IDS = {int(x) for x in os.environ.get(
     "AUTOMATION_OWNER_IDS", "").replace(" ", "").split(",") if x.isdigit()}
+# Accounts whose own arrival/subscription never alerts the owner
+# (the owner's other accounts). Telegram never gives the bot a
+# user's phone number, so the reliable key is the numeric
+# Telegram id (that account sends /myid to the bot); phone
+# matching only applies if a phone was ever stored on the user
+# document. Values live in Render env vars, never in code.
+ALERT_EXCLUDE_IDS = {int(x) for x in os.environ.get(
+    "AUTOMATION_ALERT_EXCLUDE_IDS", "").replace(" ", "").split(",")
+    if x.isdigit()}
+
+
+def _normalize_phone(raw) -> str:
+    digits = re.sub(r"\D", "", str(raw or ""))
+    if digits.startswith("00966"):
+        digits = digits[5:]
+    elif digits.startswith("966") and len(digits) == 12:
+        digits = digits[3:]
+    if len(digits) == 9 and digits.startswith("5"):
+        digits = "0" + digits
+    return digits
+
+
+ALERT_EXCLUDE_PHONES = {_normalize_phone(x) for x in os.environ.get(
+    "AUTOMATION_ALERT_EXCLUDE_PHONES", "").split(",")
+    if _normalize_phone(x)}
+
+
+def _owner_alert_excluded(uid, doc=None) -> bool:
+    """True for the owner and his excluded other accounts."""
+    try:
+        uid = int(uid)
+    except (TypeError, ValueError):
+        return False
+    if uid in OWNER_IDS or uid in ALERT_EXCLUDE_IDS:
+        return True
+    if doc is None and ALERT_EXCLUDE_PHONES:
+        try:
+            doc = store.get("users", str(uid)) or {}
+        except Exception:
+            doc = {}
+    for field in ("phone", "phone_number", "mobile"):
+        value = (doc or {}).get(field)
+        if value and _normalize_phone(value) in ALERT_EXCLUDE_PHONES:
+            return True
+    return False
+
+
+def _alert_label(value, fallback="بدون اسم") -> str:
+    """One-line, length-capped label for owner alert text.
+
+    A crafted first name must not forge extra alert lines.
+    """
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(value or ""))
+    text = " ".join(text.split())[:64].strip()
+    return text or fallback
 TZ_NAME = os.environ.get("AUTOMATION_TZ", core.DEFAULT_TZ)
 LOW_THRESHOLD = int(os.environ.get("AUTOMATION_LOW_THRESHOLD", "3"))
 DEDUP_WINDOW_HOURS = float(os.environ.get("AUTOMATION_DEDUP_HOURS", "720"))
@@ -101,7 +156,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-sim-fixes-6"
+BUILD_ID = "2027-01-01-owner-new-alerts"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -2661,6 +2716,16 @@ async def on_successful_payment(update: Update, context):
             "id": charge, "user_id": uid, "type": "upgrade",
             "plan": parts[1], "stars": payment.total_amount,
             "paid_at": core.iso(datetime.now(timezone.utc))})
+        tg = update.effective_user
+        handle = (f" @{_alert_label(tg.username, '')}"
+                  if getattr(tg, "username", "") else "")
+        await notify_owners(
+            context.bot,
+            f"ترقية اشتراك: "
+            f"{_alert_label(getattr(tg, 'first_name', ''))}{handle} "
+            f"({uid})\nالخطة: {core.PLANS[parts[1]]['name']} | "
+            f"{payment.total_amount} نجمة",
+            "owner_notify_payment", exclude_uid=uid)
         await render(update, context,
                      f"تمت ترقيتك فورًا إلى "
                      f"{core.PLANS[parts[1]]['name']} بفرق السعر "
@@ -2701,6 +2766,16 @@ async def on_successful_payment(update: Update, context):
             "charge_id": charge, "amount": payment.total_amount,
             "redeemed_by": None,
             "at": core.iso(datetime.now(timezone.utc))})
+        tg = update.effective_user
+        handle = (f" @{_alert_label(tg.username, '')}"
+                  if getattr(tg, "username", "") else "")
+        await notify_owners(
+            context.bot,
+            f"شراء هدية اشتراك: "
+            f"{_alert_label(getattr(tg, 'first_name', ''))}{handle} "
+            f"({uid})\nالخطة: {core.PLANS[parts[1]]['name']} | "
+            f"{payment.total_amount} نجمة",
+            "owner_notify_payment", exclude_uid=uid)
         await render(update, context,
                      f"تم شراء الهدية. كودها:\n{code}\n"
                      "أرسله لمن تهديه، يستخدم مرة واحدة فقط.",
@@ -2872,7 +2947,7 @@ async def on_successful_payment(update: Update, context):
     await notify_owners(
         context.bot,
         f"{'تجديد' if was_paid else 'شراء'} اشتراك: "
-        f"{getattr(tg, 'first_name', '') or 'بدون اسم'}{handle} "
+        f"{_alert_label(getattr(tg, 'first_name', ''))}{handle} "
         f"({uid})\nالخطة: {core.PLANS[plan_key]['name']} | "
         f"{payment.total_amount} نجمة\n"
         f"ينتهي: {_fmt_date(sub['expires_at'])}"
@@ -3130,7 +3205,7 @@ async def on_addon_payment(update, context, parsed, payment):
     handle = f" @{tg.username}" if getattr(tg, "username", "") else ""
     await notify_owners(
         context.bot,
-        f"شراء باقة إضافية: {getattr(tg, 'first_name', '') or 'بدون اسم'}"
+        f"شراء باقة إضافية: {_alert_label(getattr(tg, 'first_name', ''))}"
         f"{handle} ({uid})\nالباقة: {info['name']} | "
         f"{payment.total_amount} نجمة",
         "owner_notify_payment", exclude_uid=uid)
@@ -4530,7 +4605,13 @@ async def toggle_owner_alert(update, context, key: str):
 
 async def notify_owners(bot, text: str, kind: str,
                         exclude_uid: int | None = None):
-    """Instant owner alert, respecting the owner's alert settings."""
+    """Instant owner alert, respecting the owner's alert settings.
+
+    exclude_uid is the account the alert is about: the owner and
+    his excluded other accounts never generate an alert at all.
+    """
+    if exclude_uid is not None and _owner_alert_excluded(exclude_uid):
+        return
     for uid in OWNER_IDS:
         if uid == exclude_uid:
             continue
@@ -4553,52 +4634,47 @@ async def notify_owners(bot, text: str, kind: str,
 
 
 async def track_and_notify(update, context=None):
-    """Track the user; alert owners once for a brand-new user only.
+    """Track the user; alert owners once for every brand-new user.
 
-    Old user documents have no owner_notified_new flag and are treated
-    as already notified, so restarts never re-alert for old users.
+    Each new user gets his own instant alert (no hourly
+    aggregation). Old user documents have no owner_notified_new
+    flag and are treated as already notified, so restarts never
+    re-alert for old users. The flag is claimed atomically, so
+    parallel first messages cannot alert twice.
     """
     doc, _is_new = track_user(update, context)
     uid = update.effective_user.id
-    if doc.get("owner_notified_new") is False and uid not in OWNER_IDS:
+    if doc.get("owner_notified_new") is not False:
+        return doc, _is_new
+    if _owner_alert_excluded(uid, doc):
         doc["owner_notified_new"] = True
         store.put("users", str(uid), doc)
-        agg = store.get("settings", "new_user_agg") or {
-            "id": "new_user_agg", "hour": "", "count": 0,
-            "pending": 0, "last_summary": ""}
-        hour = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")
-        if agg.get("hour") != hour:
-            agg.update({"hour": hour, "count": 0})
-        agg["count"] = core.safe_int(agg.get("count") or 0) + 1
-        if agg["count"] > 5:
-            agg["pending"] = core.safe_int(agg.get("pending") or 0) + 1
-            last = core.parse_iso(agg.get("last_summary"))
-            store.put("settings", "new_user_agg", agg)
-            if last and datetime.now(timezone.utc) - last \
-                    < timedelta(hours=1):
-                return doc, _is_new
-            pending = agg["pending"]
-            agg["pending"] = 0
-            agg["last_summary"] = core.iso(
-                datetime.now(timezone.utc))
-            store.put("settings", "new_user_agg", agg)
-            if context is not None and getattr(context, "bot", None):
-                await notify_owners(
-                    context.bot,
-                    f"مستخدمون جدد: {pending} مستخدم جديد "
-                    "إضافي في الساعة الأخيرة (تجميع).",
-                    "owner_notify_new_user", exclude_uid=uid)
-            return doc, _is_new
-        store.put("settings", "new_user_agg", agg)
-        if context is not None and getattr(context, "bot", None):
-            handle = (f" @{doc['username']}"
-                      if doc.get("username") else "")
-            await notify_owners(
-                context.bot,
-                f"مستخدم جديد في البوت: "
-                f"{doc.get('first_name') or 'بدون اسم'}{handle}\n"
-                f"المعرف: {uid}",
-                "owner_notify_new_user", exclude_uid=uid)
+        return doc, _is_new
+
+    def _claim(current):
+        fresh = current[("users", str(uid))]
+        if not fresh or fresh.get("owner_notified_new") is not False:
+            return {}, False
+        fresh = dict(fresh)
+        fresh["owner_notified_new"] = True
+        return {("users", str(uid)): fresh}, True
+
+    try:
+        claimed = store.transact_docs([("users", str(uid))], _claim)
+    except Exception:
+        claimed = False
+    if not claimed:
+        return doc, _is_new
+    doc["owner_notified_new"] = True
+    if context is not None and getattr(context, "bot", None):
+        username = _alert_label(doc.get("username"), "")
+        handle = f" @{username}" if username else ""
+        await notify_owners(
+            context.bot,
+            f"مستخدم جديد في البوت: "
+            f"{_alert_label(doc.get('first_name'))}{handle}\n"
+            f"المعرف: {uid}",
+            "owner_notify_new_user", exclude_uid=uid)
     return doc, _is_new
 
 
@@ -21062,6 +21138,16 @@ async def _on_message_inner(update: Update,
                                  f"gift:{code}")
         sub["user_id"] = uid
         store.put("subscriptions", str(uid), sub)
+        tg = update.effective_user
+        handle = (f" @{_alert_label(tg.username, '')}"
+                  if getattr(tg, "username", "") else "")
+        await notify_owners(
+            context.bot,
+            f"مشترك جديد بهدية: "
+            f"{_alert_label(getattr(tg, 'first_name', ''))}{handle} "
+            f"({uid})\nالخطة: {core.PLANS[doc['plan']]['name']}\n"
+            f"ينتهي: {_fmt_date(sub['expires_at'])}",
+            "owner_notify_payment", exclude_uid=uid)
         await render(update, context,
                      f"تم تفعيل هدية اشتراك "
                      f"{core.PLANS[doc['plan']]['name']}.",

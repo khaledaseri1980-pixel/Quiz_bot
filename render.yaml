@@ -11,6 +11,14 @@ services:
         sync: false
       - key: AUTOMATION_OWNER_IDS
         sync: false
+      # Optional: owner's other Telegram account ids (comma
+      # separated, from /myid on that account) whose arrival or
+      # subscription never alerts the owner. Telegram does not
+      # give the bot phone numbers, so ids are the reliable key.
+      - key: AUTOMATION_ALERT_EXCLUDE_IDS
+        sync: false
+      - key: AUTOMATION_ALERT_EXCLUDE_PHONES
+        sync: false
       # Optional: signs personal invite links. Unset = bot token
       # is used as the signing key. Rotating it invalidates old links.
       - key: AUTOMATION_INVITE_SECRET
