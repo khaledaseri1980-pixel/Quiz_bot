@@ -179,7 +179,8 @@ def test_start_menu_core_only_moved_sections(tmp_path, monkeypatch):
                         store_module.JsonStore(str(tmp_path / "d.json")))
     core_labels = ["القنوات", "جدولة منشور", "دفعة صور/وسائط",
                    "مكتبة الوسائط", "القوالب", "المجدولة",
-                   "الاشتراك", "للإعلانات"]
+                   "الاشتراك", "للإعلانات",
+        "اوصف للبوت ما تريد"]
     for role in (None, "owner", "admin", "editor", "viewer"):
         assert labels(bot.main_menu(role)) == core_labels
     moved = {"المساعدة", "الشروط والخصوصية", "الإعدادات",

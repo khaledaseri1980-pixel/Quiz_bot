@@ -52,7 +52,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-basic-plus-stats"
+BUILD_ID = "2027-01-01-direct-chat-requests"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -4148,6 +4148,15 @@ def main_menu(role: str | None, lang: str = "ar",
                                     "الإعلانات", "Advertising"),
                               callback_data="ads"),
     ])
+    # One full-width row under the eight core buttons: the direct
+    # request entry, labelled with Khaled's line. Tapping it only
+    # explains with examples; users can also just type or send a
+    # photo with their request in chat, no command needed.
+    rows.append([InlineKeyboardButton(
+        label("اوصف للبوت ما تريد", "Describe what you want",
+              "اوصف للبوت ما تريد وينفذه لك",
+              "Describe what you want and it is done"),
+        callback_data="ai")])
     return reflow_markup(InlineKeyboardMarkup(rows),
                          settings.get("appearance_layout", "balanced"))
 
@@ -4187,6 +4196,8 @@ async def show_home(update: Update, context: ContextTypes.DEFAULT_TYPE,
     else:
         body = tr(lang,
                   "جدولة منشورات، دفعات صور يومية، قوالب، مكتبة وسائط.\n"
+                  "أو اوصف للبوت ما تريد مباشرة في المحادثة، "
+                  "وينفذه لك بعد تأكيدك.\n"
                   "المساعدة والإعدادات والشروط والسجل والإحصائيات "
                   "تلقاها في زر الأوامر / تحت.\n"
                   f"خطتك: {plan_name} • التخزين: {store.backend}",
@@ -4593,8 +4604,7 @@ def settings_menu(uid: int, settings: dict) -> InlineKeyboardMarkup:
                               callback_data="settings:export"),
          InlineKeyboardButton("حذف بياناتي",
                               callback_data="settings:delete")],
-        [InlineKeyboardButton("المساعد الذكي", callback_data="ai"),
-         InlineKeyboardButton("إعادة تعيين الإعدادات",
+        [InlineKeyboardButton("إعادة تعيين الإعدادات",
                               callback_data="settings:reset")],
     ]
     # Help, terms/privacy, log and statistics have their own "/"
@@ -6496,7 +6506,7 @@ def ai_menu(lang: str = "ar") -> InlineKeyboardMarkup:
         [InlineKeyboardButton(
             tr(lang, "عرض المجدولة", "Show scheduled"),
             callback_data="pending")],
-        [InlineKeyboardButton("الرجوع", callback_data="settings")],
+        [InlineKeyboardButton("الرجوع", callback_data="home")],
     ])
 
 
@@ -6537,7 +6547,9 @@ async def show_ai(update, context, notice: str = ""):
                     "Plain request = 1, each batch photo = 1, each "
                     "content-plan post = 1."))
         body = tr(lang,
-                  "مدخل واحد: اكتب طلبك بكلامك العادي وأوجهه "
+                  "اوصف للبوت ما تريد وينفذه لك مباشرة: اكتب طلبك "
+                  "هنا أو في المحادثة مباشرة بدون أي أمر، أو أرسل "
+                  "صورة واكتب طلبك معها. أوجهه "
                   "للميزة المناسبة، وأعرض وش بسوي قبل أي تنفيذ.\n\n"
                   "إدارة وجدولة:\n"
                   "- قدم منشور بكرة ساعتين / احذف آخر ثلاثة\n"
@@ -6620,6 +6632,122 @@ _AI_ERRORS = {
                   "That new time is in the past, so nothing was "
                   "changed. Pick a future time."),
 }
+
+
+
+# ------------------------------------------- direct chat requests
+# Khaled: «ابغاه يطلب مباشرة من الشات». Outside any waiting state,
+# a free message that reads like a request goes straight to the
+# assistant; an ambiguous one gets option buttons, never a guess.
+_REQUEST_WORDS = (
+    "انشر", "انشري", "نشر", "جدول", "جدولة", "احذف", "حذف",
+    "قدم", "أخر", "اخر المنشور", "أجل", "اجل", "عدل", "عدّل",
+    "غير وصف", "غيّر", "اكتب", "صياغة", "أعد صياغة", "اعادة صياغة",
+    "ترجم", "ترجمة", "اقترح", "أفكار", "افكار", "خطة محتوى",
+    "راجع", "حلل", "حلّل", "ليش ما", "لماذا لم", "كيف أجدول",
+    "كيف اجدول", "وش عندي", "ما عندي مجدول", "اعرض المجدولة",
+    "وريني", "أرني", "ارني", "أعد نشر", "اعادة نشر", "إعادة نشر",
+    "إعادة تدوير", "اعادة تدوير", "موسم", "أفضل وقت", "افضل وقت",
+    "إحصائيات", "احصائيات", "هاشتاق", "رد على التعليق",
+    "رد على تعليق", "انسخ جدولة", "انسخ المنشور", "كرر المنشور",
+    "سلة المحذوفات", "المحذوفات", "ترند", "وصف مناسب",
+    "اكتب الوصف", "وصف للصورة", "أوصاف", "اوصاف",
+    "publish", "schedule", "delete", "reschedule", "move the",
+    "write a post", "write me", "translate", "caption",
+    "content plan", "suggest", "ideas for", "review my",
+    "analyse", "analyze", "best time", "statistics",
+    "what is scheduled", "show scheduled", "hashtags",
+    "repost", "recycle", "seasonal", "trash",
+)
+_MEDIA_REQUEST_WORDS = (
+    "انشر", "نشر", "جدول", "جدولة", "وصف", "اكتب", "قناة",
+    "قناتي", "بكرة", "اليوم", "الحين", "الساعة", "مساء", "صباح",
+    "publish", "schedule", "caption", "channel", "tomorrow",
+    "today", "now", "at ",
+)
+
+
+def looks_like_request(text: str) -> bool:
+    """Heuristic gate for direct chat: request-like or ambiguous."""
+    cleaned = (text or "").strip().lower()
+    if not cleaned:
+        return False
+    if "t.me/" in cleaned:
+        return True
+    return any(word in cleaned for word in _REQUEST_WORDS)
+
+
+def media_caption_looks_like_request(caption: str) -> bool:
+    cleaned = (caption or "").strip().lower()
+    if not cleaned:
+        return False
+    return any(word in cleaned for word in _MEDIA_REQUEST_WORDS)
+
+
+async def direct_ambiguous_options(update, context, text: str = "",
+                                   content: dict | None = None):
+    """Ambiguous free message: offer buttons instead of guessing."""
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    if content:
+        context.user_data["direct_media_content"] = content
+        rows = [[InlineKeyboardButton(
+            tr(lang, "انشرها بطلب أكتبه", "Publish it, I will write"),
+            callback_data="direct_media_request")],
+            [InlineKeyboardButton(
+                tr(lang, "جدولة منشور بالأزرار", "Schedule with buttons"),
+                callback_data="schedule")]]
+        body = tr(lang,
+                  "استلمت الوسائط. وش تبغى أسوي فيها؟\n\n"
+                  "تقدر بعد ترسلها مع طلب مكتوب معها، مثل: "
+                  "«انشرها في قناتي بكرة 8 مساءً واكتب الوصف "
+                  "المناسب»، وأنفذه بعد تأكيدك.",
+                  "Got the media. What should I do with it?\n\n"
+                  "You can also send it with a written request, "
+                  "e.g. \"publish it in my channel tomorrow 8 pm "
+                  "with a fitting caption\".")
+    else:
+        context.user_data["direct_text"] = text
+        rows = [[InlineKeyboardButton(
+            tr(lang, "نفذها كطلب", "Treat it as a request"),
+            callback_data="direct_text_request")],
+            [InlineKeyboardButton(
+                tr(lang, "جدولة منشور بالأزرار", "Schedule with buttons"),
+                callback_data="schedule")]]
+        body = tr(lang,
+                  "ما فهمت طلبك بالضبط، وما أبغى أخمن.\n\n"
+                  "اوصف للبوت ما تريد مباشرة، مثل:\n"
+                  "- انشر الصورة في قناتي بكرة 8 مساءً واكتب الوصف\n"
+                  "- قدم منشور بكرة ساعتين\n"
+                  "- اكتب منشورًا عن موضوع\n\n"
+                  "أو اختر بزر:",
+                  "I did not quite get that, and I will not guess.\n\n"
+                  "Describe what you want directly, e.g. \"publish "
+                  "this in my channel tomorrow 8 pm\", or pick:")
+    rows.append([InlineKeyboardButton(
+        tr(lang, "القائمة الرئيسية", "Main menu"),
+        callback_data="home")])
+    await render(update, context, body,
+                 reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def direct_chat_received(update, context):
+    """Free message outside any waiting state (direct request)."""
+    msg = update.message
+    content = extract_content(msg)
+    caption = (msg.caption or "").strip()
+    if content and content["type"] != "text":
+        if media_caption_looks_like_request(caption):
+            await ai_photo_received(update, context, content, caption)
+        else:
+            await direct_ambiguous_options(update, context,
+                                           content=content)
+        return
+    text = (msg.text or "").strip()
+    if looks_like_request(text):
+        await ai_request_received(update, context, text)
+    else:
+        await direct_ambiguous_options(update, context, text=text)
 
 
 async def ai_request_received(update, context, text: str):
@@ -7114,10 +7242,16 @@ async def ai_photo_start(update, context):
         reply_markup=back_markup("ai"))
 
 
-async def _download_photo(context, file_id: str):
+_MEDIA_MIME = {"photo": "image/jpeg", "video": "video/mp4",
+               "animation": "video/mp4",
+               "document": "application/pdf"}
+
+
+async def _download_photo(context, file_id: str,
+                          content_type: str = "photo"):
     tg_file = await context.bot.get_file(file_id)
     data = await tg_file.download_as_bytearray()
-    return ("image/jpeg", bytes(data))
+    return (_MEDIA_MIME.get(content_type, "image/jpeg"), bytes(data))
 
 
 def _ai_match_channel(uid: int, name: str):
@@ -7154,7 +7288,8 @@ async def ai_photo_received(update, context, content: dict,
         return
     channels = ai_own_channels(uid)
     try:
-        image = await _download_photo(context, content["file_id"])
+        image = await _download_photo(
+            context, content["file_id"], content.get("type", "photo"))
         result = await asyncio.to_thread(
             ai_assistant.call_gemini_photo_publish, image,
             request_text, [c.get("title") or "" for c in channels],
@@ -7231,7 +7366,14 @@ async def ai_photo_preview(update, context):
                               callback_data="ai_cancel")],
         [InlineKeyboardButton("الرجوع", callback_data="ai")],
     ])
-    msg = await context.bot.send_photo(
+    sender_name = {"photo": "send_photo", "video": "send_video",
+                   "animation": "send_animation",
+                   "document": "send_document"}.get(
+                       plan["content"].get("type", "photo"),
+                       "send_photo")
+    sender = getattr(context.bot, sender_name,
+                     context.bot.send_photo)
+    msg = await sender(
         update.effective_chat.id, plan["content"]["file_id"],
         caption=caption[:1024], reply_markup=markup)
     _remember_panel(context, msg)
@@ -9263,6 +9405,27 @@ async def _on_callback_inner(update: Update,
         await show_ai(update, context)
     elif data == "ai_ask":
         await ai_ask(update, context)
+    elif data == "direct_text_request":
+        text = context.user_data.pop("direct_text", "")
+        if text:
+            await ai_request_received(update, context, text)
+        else:
+            await ai_ask(update, context)
+    elif data == "direct_media_request":
+        content = context.user_data.pop("direct_media_content", None)
+        if content:
+            context.user_data.update({
+                "state": "ai_photo_text",
+                "ai_photo_content": content})
+            await render(update, context, tr(
+                user_language(uid),
+                "اكتب طلبك في رسالة: في أي قناة ومتى أنشرها؟ "
+                "مثل: انشرها في قناتي بكرة 8 مساءً واكتب الوصف "
+                "المناسب.",
+                "Write your request: which channel and when?"),
+                reply_markup=back_markup("ai"))
+        else:
+            await show_ai(update, context)
     elif data == "ai_confirm":
         await ai_execute(update, context)
     elif data.startswith("ai_idea:"):
@@ -10213,7 +10376,10 @@ async def _on_message_inner(update: Update,
         elif state == "restore":
             await restore_backup(update, context)
         else:
-            await show_home(update, context)
+            # No waiting state: a direct request in chat, or option
+            # buttons when ambiguous. Waiting states above are never
+            # stolen by this route.
+            await direct_chat_received(update, context)
     except ValueError as exc:
         markup = (back_markup("dtp:back_day")
                   if context.user_data.get("dtp") else BACK)

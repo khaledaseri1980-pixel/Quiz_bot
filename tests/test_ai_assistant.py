@@ -299,17 +299,25 @@ def test_clarify_and_gemini_failure_change_nothing(
     assert len(fresh.list("posts")) == 6
 
 
-def test_entry_points_keep_start_menu_unchanged(tmp_path, monkeypatch):
+def test_entry_points_direct_button_on_start(tmp_path, monkeypatch):
     setup_bot(tmp_path, monkeypatch)
     menu = bot.main_menu(None, "ar", dict(bot.DEFAULT_USER_SETTINGS))
-    assert len(labels(menu)) == 8
-    assert "ai" not in callbacks(menu)
+    # Eight core buttons unchanged, plus one full-width direct
+    # request row underneath; no /ai typing needed.
+    assert labels(menu)[:8] == [
+        "القنوات", "جدولة منشور", "دفعة صور/وسائط", "مكتبة الوسائط",
+        "القوالب", "المجدولة", "الاشتراك", "للإعلانات"]
+    assert labels(menu)[-1] == "اوصف للبوت ما تريد"
+    assert menu.inline_keyboard[-1][0].callback_data == "ai"
+    assert len(menu.inline_keyboard[-1]) == 1
+    assert all(core.strip_emojis(x) == x for x in labels(menu))
+    # Duplicate settings entry removed; /ai still works if typed.
     settings = bot.settings_menu(UID, dict(bot.DEFAULT_USER_SETTINGS))
-    assert "ai" in callbacks(settings)
-    assert "المساعد الذكي" in labels(settings)
-    assert all(core.strip_emojis(x) == x for x in labels(settings))
+    assert "ai" not in callbacks(settings)
     assert ("ai", "المساعد الذكي") in bot.BOT_COMMANDS["ar"]
-    assert bot.BUILD_ID == "2027-01-01-basic-plus-stats"
+    # Back from the assistant screen returns home.
+    assert bot.ai_menu("ar").inline_keyboard[-1][0].callback_data == "home"
+    assert bot.BUILD_ID == "2027-01-01-direct-chat-requests"
     assert bot.BUILD_ID in bot.dev_status_text()
 
 
