@@ -39,7 +39,8 @@ def active_channel_ids(channels, capacity, selected=None):
         return [c["id"] for c in own]
     capacity = max(0, int(capacity))
     own_ids = [c["id"] for c in own]
-    chosen = [cid for cid in (selected or []) if cid in own_ids]
+    chosen = list(dict.fromkeys(
+        cid for cid in (selected or []) if cid in own_ids))
     for cid in own_ids:
         if len(chosen) >= capacity:
             break

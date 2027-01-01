@@ -63,6 +63,16 @@ def new_id(prefix: str = "") -> str:
     return f"{prefix}{uuid.uuid4().hex[:16]}"
 
 
+def safe_int(value, default: int = 0) -> int:
+    """int() that never raises on stored/restored junk (sim 12:58)."""
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def tz(name: str = DEFAULT_TZ) -> ZoneInfo:
     try:
         return ZoneInfo(name or DEFAULT_TZ)
@@ -416,10 +426,17 @@ def validate_backup(payload) -> dict:
         if not isinstance(items, list) or not all(
                 isinstance(i, dict) for i in items):
             raise ValueError(f"قسم {name} في النسخة غير صالح")
-        # never restore secrets even if present in the file
-        clean[name] = [{k: v for k, v in i.items()
-                        if not re.search(r"token|secret|password|api_key",
-                                         k, re.I)} for i in items]
+        # never restore secrets even if present in the file, at any
+        # nesting depth (a nested api_key survived before, sim 12:58)
+        def _strip(value):
+            if isinstance(value, dict):
+                return {k: _strip(v) for k, v in value.items()
+                        if not re.search(
+                            r"token|secret|password|api_key", k, re.I)}
+            if isinstance(value, list):
+                return [_strip(v) for v in value]
+            return value
+        clean[name] = [_strip(i) for i in items]
     # Roles are never restored: a crafted backup must not mint an
     # admin/owner (security audit 2027-01-01). Re-grant from the
     # roles screen after a restore.
@@ -1214,7 +1231,7 @@ def valid_discount_code(value: str) -> bool:
 def compute_discount_price(code: dict, base_price: int) -> int:
     """Final Stars price; never below 1 unless explicitly free."""
     kind = code.get("type")
-    value = int(code.get("value") or 0)
+    value = safe_int(code.get("value"))
     if kind == "free":
         return 0
     if kind == "none":
@@ -1228,7 +1245,7 @@ def compute_discount_price(code: dict, base_price: int) -> int:
         price = value
     else:
         price = base_price
-    floor = max(1, int(code.get("min_price") or 1))
+    floor = max(1, safe_int(code.get("min_price"), 1) or 1)
     return min(base_price, max(floor, price))
 
 
@@ -1256,12 +1273,16 @@ def validate_discount(code: dict | None, plan_key: str, user_id: int,
     if ends and base > ends:
         return False, "expired", base_price
     plans = code.get("plans") or []
+    if isinstance(plans, str):
+        plans = [plans]  # exact match, never substring (sim 12:58)
+    elif not isinstance(plans, (list, tuple)):
+        plans = []
     if plans and plan_key not in plans:
         return False, "plan_not_included", base_price
-    total_limit = int(code.get("total_limit") or 0)
-    if total_limit and int(code.get("used_count") or 0) >= total_limit:
+    total_limit = safe_int(code.get("total_limit"))
+    if total_limit and safe_int(code.get("used_count")) >= total_limit:
         return False, "exhausted", base_price
-    per_user = int(code.get("per_user_limit") or 0)
+    per_user = safe_int(code.get("per_user_limit"))
     if per_user and used_by_user >= per_user:
         return False, "already_used", base_price
     audience = code.get("audience") or "all"
@@ -1279,7 +1300,8 @@ def validate_discount(code: dict | None, plan_key: str, user_id: int,
 
 def discount_used_by_user(code: dict, user_id: int) -> int:
     return sum(1 for r in code.get("redemptions") or []
-               if int(r.get("user_id") or 0) == int(user_id))
+               if isinstance(r, dict)
+               and safe_int(r.get("user_id")) == safe_int(user_id))
 
 
 def redeem_discount(code: dict, user_id: int, plan_key: str,
@@ -1287,8 +1309,10 @@ def redeem_discount(code: dict, user_id: int, plan_key: str,
                     charge_id: str,
                     base: datetime | None = None) -> tuple[dict, bool]:
     """Consume once per charge_id. Returns (updated_code, consumed)."""
-    redemptions = list(code.get("redemptions") or [])
-    if any(r.get("charge_id") == charge_id for r in redemptions):
+    redemptions = [r for r in code.get("redemptions") or []
+                   if isinstance(r, dict)]
+    if charge_id and any(r.get("charge_id") == charge_id
+                         for r in redemptions):
         return code, False
     base = base or datetime.now(timezone.utc)
     redemptions.append({
@@ -1308,8 +1332,8 @@ def is_referral_code(code: dict | None) -> bool:
 
 def compute_commission(code: dict, amount: int) -> int:
     """Commission in Stars from the actual amount paid after discount."""
-    amount = max(0, int(amount or 0))
-    value = max(0, int(code.get("commission_value") or 0))
+    amount = max(0, safe_int(amount))
+    value = max(0, safe_int(code.get("commission_value")))
     if not amount or not value:
         return 0
     if code.get("commission_type") == "percent":

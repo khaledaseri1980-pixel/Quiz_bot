@@ -112,12 +112,18 @@ def canonical_channel(B, ch_id):
 
 
 def staff_of(ch):
-    return list((ch or {}).get("staff") or [])
+    # Malformed entries (old/restored data) must not crash every
+    # channel access check (sim 2027-01-01 12:58).
+    raw = (ch or {}).get("staff") or []
+    if not isinstance(raw, list):
+        return []
+    return [e for e in raw if isinstance(e, dict)]
 
 
 def staff_rank(ch, uid):
     for entry in staff_of(ch):
-        if int(entry.get("user_id") or 0) == int(uid):
+        if core.safe_int(entry.get("user_id")) == core.safe_int(uid) \
+                and core.safe_int(uid):
             if entry.get("access_ok", True) is False:
                 return None
             expires = core.parse_iso(entry.get("expires_at"))
@@ -148,7 +154,8 @@ def channel_can(B, ch, uid, action):
             and B.user_role(uid) not in ("owner", "admin"):
         return False  # revoked: view/recheck only
     entry = next((e for e in staff_of(ch)
-                  if int(e.get("user_id") or 0) == int(uid)), None)
+                  if core.safe_int(e.get("user_id"))
+                  == core.safe_int(uid) and core.safe_int(uid)), None)
     if entry is not None and staff_restricted(entry) \
             and action != "view":
         return False

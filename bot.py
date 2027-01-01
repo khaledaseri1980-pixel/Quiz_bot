@@ -98,7 +98,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-plan-freeze"
+BUILD_ID = "2027-01-01-sim-fixes-2"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -586,7 +586,8 @@ def get_user_settings(user_id: int) -> dict:
         settings["default_template_id"] = ""
     _active = settings.get("active_channel_ids")
     settings["active_channel_ids"] = (
-        [x for x in _active if isinstance(x, str)][:50]
+        list(dict.fromkeys(
+            x for x in _active if isinstance(x, str)))[:50]
         if isinstance(_active, list) else [])
     for _key, _default in DEFAULT_USER_SETTINGS.items():
         if isinstance(_default, bool) and \
@@ -1097,7 +1098,7 @@ def plan_limit(user_id: int, kind: str):
 def own_channel_docs(uid: int) -> list[dict]:
     return sorted(
         (c for c in _tap_list("channels")
-         if c.get("added_by") == uid),
+         if str(c.get("added_by")) == str(uid)),
         key=lambda c: (str(c.get("created_at") or ""),
                        str(c.get("id") or "")))
 
@@ -1145,7 +1146,7 @@ def freeze_summary(uid: int, frozen_ids=None) -> dict:
     active = set(active_channel_ids(uid))
     frozen_ch = [c for c in own if c["id"] not in active]
     posts = [p for p in _tap_list("posts")
-             if p.get("created_by") == uid
+             if str(p.get("created_by")) == str(uid)
              and p.get("status") == "pending"]
     if frozen_ids is None:
         frozen_ids = frozen_posts()
@@ -1228,6 +1229,16 @@ async def toggle_active_channel(update, context, ch_id: str):
     capacity = plan_limit(uid, "channels")
     selected = [cid for cid in active_channel_ids(uid)]
     if ch_id in selected:
+        if capacity is not None and len(own) <= capacity:
+            await show_freeze(update, context, notice=tr(
+                user_language(uid),
+                "كل قنواتك ضمن ما تشمله خطتك فهي فعالة كلها. "
+                "لإيقاف قناة مؤقتًا استخدم زر «إيقاف مؤقت» في "
+                "إعدادات القناة.",
+                "All your channels are within what your plan "
+                "includes, so all stay active. To pause one, "
+                "use pause publishing in the channel settings."))
+            return
         if len(selected) <= 1 and capacity:
             await show_freeze(update, context, notice=tr(
                 user_language(uid),
@@ -7955,6 +7966,8 @@ def _batch_posts(uid, ch, items, start, interval,
                 "title": caption, "n": index_offset + i,
                 "total": total, "channel": ch.get("title", ""),
                 "date": when.strftime("%Y-%m-%d")})
+        if item.get("type") != "text":
+            caption = caption[:1024]  # Telegram media caption cap
         posts.append(make_post(
             ch, item, when, caption, template_id=template_id,
             batch_id=batch_id, batch_index=index_offset + i,
@@ -9332,7 +9345,7 @@ def own_template_count(uid: int) -> int:
     # Own templates only: staff/owner visibility of other users'
     # templates must not eat this user's capacity (isolation).
     return sum(1 for t in store.list("templates")
-               if t.get("added_by") == uid)
+               if str(t.get("added_by")) == str(uid))
 
 
 def templates_capacity_left(uid: int):
@@ -12365,8 +12378,11 @@ def own_trash(user_id: int) -> list[dict]:
 
 def purge_expired_trash() -> int:
     now = datetime.now(timezone.utc)
+    # No/invalid purge_at (legacy or restored item) keeps the item:
+    # missing date must never delete recoverable work (sim 12:58).
     expired = [t for t in store.list("trash")
-               if (core.parse_iso(t.get("purge_at")) or now) <= now]
+               if core.parse_iso(t.get("purge_at")) is not None
+               and core.parse_iso(t.get("purge_at")) <= now]
     for item in expired:
         store.delete("trash", item["id"])
     return len(expired)
@@ -14851,13 +14867,14 @@ async def plan_expiry_alerts(app: Application):
     for sub in store.list("subscriptions"):
         uid = sub.get("user_id")
         plan = sub.get("plan")
-        if not uid or plan not in core.PLANS or plan == "free":
+        if not uid or plan not in core.PLANS:
             continue
         uid = int(uid)
         if is_unlimited(uid) or is_banned(uid):
             continue
         expiry = core.parse_iso(sub.get("expires_at") or "")
-        kind = plan_freeze.expiry_notice_kind(expiry, now)
+        kind = (plan_freeze.expiry_notice_kind(expiry, now)
+                if plan != "free" else None)
         if kind:
             key = f"{uid}:{kind}:{sub.get('expires_at')}"
             if key not in sent:
