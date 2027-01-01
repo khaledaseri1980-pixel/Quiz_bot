@@ -106,7 +106,7 @@ def test_plans_screen_comparison_current_and_neat_buttons(monkeypatch):
     assert "القنوات: 1 من 1" in text and "المنشورات المجدولة: 4 من 10" in text
     for needle in ("مقارنة الخطط", "الأساسية - 150 نجمة",
                    "الاحترافية - 400 نجمة",
-                   "الفرق - 1000 نجمة", "ليش ترقّي؟",
+                   "الفرق - 1000 نجمة", "لماذا الترقية؟",
                    "التفعيل مباشرة بعد الدفع"):
         assert needle in text
     assert [[b.text for b in row] for row in markup.inline_keyboard] == [
@@ -150,7 +150,7 @@ def test_plan_detail_buy_renew_and_back(monkeypatch):
     assert "الخطة الاحترافية" in text and "الأكثر اختيارًا" not in text
     assert "10 قنوات" in text and "1000 منشور مجدول" in text
     assert _labels(markup) == ["اشترك الآن - 400 نجمة",
-                               "عندي كود خصم",
+                               "لديّ رمز خصم",
                                "الرجوع لمقارنة الخطط"]
     assert _callbacks(markup) == ["plan_buy:pro",
                                    "discount_enter:pro", "plans"]
@@ -161,7 +161,7 @@ def test_plan_detail_buy_renew_and_back(monkeypatch):
     asyncio.run(bot.show_plan_detail(
         _update(), SimpleNamespace(user_data={}), "basic"))
     text, markup = seen[-1]
-    assert "هذي خطتك الحالية" in text
+    assert "هذه خطتك الحالية" in text
     assert _labels(markup)[0] == "جدد الآن - 150 نجمة"
     assert _callbacks(markup) == ["plan_buy:basic",
                                    "discount_enter:basic", "plans"]
@@ -203,10 +203,10 @@ def test_each_plan_detail_lists_benefits_in_sections(monkeypatch):
     monkeypatch.setattr(bot, "user_role", lambda uid: None)
     monkeypatch.setattr(bot, "subscription", lambda uid: None)
     expected = {
-        "free": ("الحدود", "قناة وحدة", "الاشتراك في"),
-        "basic": ("الحدود", "3 قنوات", "كل مزايا المجانية"),
-        "pro": ("الحدود", "10 قنوات", "إحصائيات القناة جداول"),
-        "teams": ("الحدود", "25 قناة", "كل مزايا الاحترافية"),
+        "free": ("ما تشمله خطتك", "قناة واحدة", "الاشتراك في"),
+        "basic": ("ما تشمله خطتك", "3 قنوات", "كل مزايا الخطة المجانية"),
+        "pro": ("ما تشمله خطتك", "10 قنوات", "إحصائيات القناة جداول"),
+        "teams": ("ما تشمله خطتك", "25 قناة", "كل مزايا الاحترافية"),
     }
     for key, needles in expected.items():
         asyncio.run(bot.show_plan_detail(

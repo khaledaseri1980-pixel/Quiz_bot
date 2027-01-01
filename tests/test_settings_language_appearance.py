@@ -186,12 +186,18 @@ def test_low_stock_uses_user_threshold_and_toggle(tmp_path, monkeypatch):
     sent = []
 
     class FakeBot:
-        async def send_message(self, chat_id, text):
+        async def send_message(self, chat_id, text, reply_markup=None):
             sent.append((chat_id, text))
 
     class FakeApp:
         bot = FakeBot()
 
+    from datetime import datetime, timedelta, timezone
+    for i in range(2):
+        fresh.put("posts", f"p{i}", {
+            "id": f"p{i}", "channel_id": -1002, "status": "pending",
+            "scheduled_at": (datetime.now(timezone.utc)
+                             + timedelta(days=i + 1)).isoformat()})
     bot.update_user_setting(uid, "low_threshold", 0)
     asyncio.run(bot.low_stock_check(FakeApp()))
     assert sent == []
@@ -199,7 +205,7 @@ def test_low_stock_uses_user_threshold_and_toggle(tmp_path, monkeypatch):
     asyncio.run(bot.low_stock_check(FakeApp()))
     assert len(sent) == 1 and sent[0][0] == uid
     asyncio.run(bot.low_stock_check(FakeApp()))
-    assert len(sent) == 1  # once per day
+    assert len(sent) == 1  # once per depletion, not daily
 
 
 def test_default_template_applies_to_schedule_and_batch(tmp_path, monkeypatch):

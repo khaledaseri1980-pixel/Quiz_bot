@@ -97,7 +97,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-batch-cycles"
+BUILD_ID = "2027-01-01-low-stock-alert"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -432,7 +432,7 @@ BUTTON_TRANSLATIONS_EN = {
     "إلغاء الاشتراك": "Cancel subscription",
     "حظر المستخدم": "Ban user", "إلغاء الحظر": "Unban user",
     "تأكيد": "Confirm", "إرسال الآن": "Send now",
-    "أكواد الخصم والإحالة": "Discount and referral codes", "إحصائيات المستخدمين": "User statistics", "عندي كود خصم": "I have a discount code",
+    "أكواد الخصم والإحالة": "Discount and referral codes", "إحصائيات المستخدمين": "User statistics", "لديّ رمز خصم": "I have a discount code",
     "إلغاء الكود": "Remove code",
     "أدوات المطور": "Developer tools",
     "حالة النظام": "System status",
@@ -1137,7 +1137,7 @@ async def limit_hit(update, context, kind: str, adding: int = 1) -> bool:
                  core.plan_limits(user_plan(uid))["name"])
     await render(update, context, tr(
         lang,
-        f"وصلت حد خطتك ({plan_name}): {current}/{limit} {label}.\n"
+        f"بلغت سعة خطتك ({plan_name}): {current}/{limit} {label}.\n"
         "رقّ خطتك أو جدّدها من زر الاشتراك عشان تكمل.",
         f"You reached your plan limit ({plan_name}): "
         f"{current}/{limit} {label}.\n"
@@ -1261,15 +1261,15 @@ def posts_capacity_left(uid: int):
 
 PLAN_COPY = {
     "free": {
-        "audience": "مناسبة لتجربة البوت وبدء جدولة قناة وحدة.",
+        "audience": "مناسبة لتجربة البوت وبدء جدولة قناة واحدة.",
         "sections": [
-            ("الحدود", ["قناة وحدة", "10 منشورات مجدولة",
+            ("ما تشمله خطتك", ["قناة واحدة", "10 منشورات مجدولة",
                          "10 طلبات بالكلام بالشهر"]),
             ("النشر والجدولة", ["جدولة نصوص وصور وفيديو وملفات",
                                   "دفعة صور أو وسائط توزع على الأيام",
                                   "تكرار يومي أو كل كم يوم أو أسبوعي",
                                   "زر رابط واحد تحت المنشور",
-                                  "قالب وصف واحد يبنى بالأزرار"]),
+                                  "قالب وصف واحد يُبنى بالأزرار"]),
             ("الإدارة بالكلام", ["عرض المجدول وتعديل وصفه وتقديمه وتأخيره وحذفه",
                                    "بحث في المجدول وتعديله بمرونة",
                                    "تثبيت آخر منشور وفك تثبيته",
@@ -1285,13 +1285,13 @@ PLAN_COPY = {
         ],
     },
     "basic": {
-        "audience": "مناسبة لصاحب قناة ينشر بانتظام ويبغى مساحة أكبر وقدرة كتابة ونشر بالكلام.",
+        "audience": "مناسبة لصاحب قناة ينشر بانتظام ويريد مساحة أكبر وقدرة على الكتابة والنشر بالكلام.",
         "sections": [
-            ("الحدود", ["3 قنوات", "100 منشور مجدول",
+            ("ما تشمله خطتك", ["3 قنوات", "100 منشور مجدول",
                          "300 طلب بالكلام بالشهر"]),
-            ("كل مزايا المجانية، وزيادة", ["إعفاء من الاشتراك الإجباري ومن الإعلانات",
-                                             "لين 4 أزرار روابط تحت المنشور",
-                                             "لين 20 قالب وصف",
+            ("كل مزايا الخطة المجانية، إضافة إلى", ["إعفاء من الاشتراك الإجباري ومن الإعلانات",
+                                             "ما يصل إلى 4 أزرار روابط تحت المنشور",
+                                             "ما يصل إلى 20 قالب وصف",
                                              "تنبيه فشل فوري مع زر إعادة محاولة",
                                              "تنبيه قبل نشر المنشور المهم"]),
             ("الكتابة والنشر بالكلام", ["كتابة منشور ووصف صورة وفيديو وصوت وملف من محتواه، بتكلفة موزونة تظهر قبل التنفيذ",
@@ -1306,7 +1306,7 @@ PLAN_COPY = {
                                    "نشر مشروط بعدد المشتركين واحتفال تلقائي عند كل عتبة",
                                    "وضع إجازة بمحتوى خفيف",
                                    "إعلان موحد لكل قنواتك ونسخ إعدادات قناة لقناة",
-                                   "اقتراح وش تنشر اليوم",
+                                   "اقتراح ما تنشره اليوم",
                                    "منشور ترحيب ووصف بأسلوبك وصياغة مختلفة كل يوم",
                                    "ملخص أسبوعي لمنشوراتك ينشر منشورًا واحدًا",
                                    "منشورا احتمالين تختار بينهما بضغطة، وجدولة حول حدث أو مباراة",
@@ -1314,37 +1314,37 @@ PLAN_COPY = {
         ],
     },
     "pro": {
-        "audience": "مناسبة للي يدير قنوات نشطة وينشر محتوى كثير ويبغى إحصائيات وخطط محتوى كاملة.",
+        "audience": "مناسبة لمن يدير قنوات نشطة وينشر محتوى كثيرًا ويريد إحصائيات وخطط محتوى كاملة.",
         "sections": [
-            ("الحدود", ["10 قنوات", "1000 منشور مجدول",
+            ("ما تشمله خطتك", ["10 قنوات", "1000 منشور مجدول",
                          "1500 طلب بالكلام بالشهر"]),
-            ("كل مزايا الأساسية، وزيادة", ["إعفاء من الاشتراك الإجباري ومن الإعلانات",
+            ("كل مزايا الخطة الأساسية، إضافة إلى", ["إعفاء من الاشتراك الإجباري ومن الإعلانات",
                                              "إحصائيات القناة جداول ورسوم بيانية: مشتركون ونمو وتفاعلات وتعليقات مرصودة",
                                              "مراجعة أسعار إعلانات قناتك وملف تعريف جاهز للمعلنين",
                                              "أفضل وقت للنشر من بيانات قناتك"]),
-            ("المحتوى الكامل", ["خطة محتوى أسبوع أو شهر كامل تتجدول دفعة وحدة",
+            ("المحتوى الكامل", ["خطة محتوى أسبوع أو شهر كامل تُجدول دفعة واحدة",
                                   "سلسلة منشورات مرقمة ومحتوى موسمي لأي موسم تسميه يتخصص لقناتك",
                                   "أفكار مواضيع جديدة لقناتك",
                                   "إعادة تدوير منشوراتك القديمة بصياغة جديدة",
                                   "رد مقترح على تعليق ونشره بعد تأكيدك"]),
             ("القنوات المتعددة", ["ترجمة قناة كاملة أو كل المجدول للغة ثانية",
                                      "نسخ جدولة قناة لقناة ثانية مع إزاحة زمنية",
-                                     "هاشتاقات مناسبة لكل المنشورات المجدولة دفعة وحدة",
+                                     "وسوم مناسبة لجميع المنشورات المجدولة دفعة واحدة",
                                      "إعادة نشر من رابط تلجرام في قناتك"]),
         ],
     },
     "teams": {
-        "audience": "مناسبة للفرق ومديري القنوات اللي عندهم قنوات ومحتوى كثير.",
+        "audience": "مناسبة للفرق ومديري القنوات الذين لديهم قنوات ومحتوى كثير.",
         "sections": [
-            ("الحدود", ["25 قناة", "5000 منشور مجدول",
+            ("ما تشمله خطتك", ["25 قناة", "5000 منشور مجدول",
                          "5000 طلب بالكلام بالشهر"]),
             ("المزايا", ["كل مزايا الاحترافية كاملة بدون استثناء",
                           "إحصائيات وخطط محتوى وترجمة قنوات ومسابقات",
                           "إعفاء من الاشتراك الإجباري ومن الإعلانات",
                           "سلة محذوفات وتنبيهات فشل وقبل النشر"]),
             ("لمن تناسب", ["إدارة قنوات كثيرة من حساب واحد",
-                             "محتوى مجدول لأسابيع أو شهور قدام",
-                             "طلبات بالكلام بكثافة يومية بدون قلق من الرصيد"]),
+                             "محتوى مجدول لأسابيع أو أشهر مقبلة",
+                             "طلبات بالكلام بكثافة يومية دون قلق بشأن الرصيد"]),
         ],
     },
 }
@@ -1751,7 +1751,7 @@ async def show_plans(update: Update, context):
     lines = [
         "الاشتراك",
         "",
-        "جهّز محتواك مرة وحدة، وخل قناتك تنشر بانتظام وانت مرتاح.",
+        "جهّز محتواك مرة واحدة، ودع قناتك تنشر بانتظام وأنت مرتاح.",
         "",
     ]
     if plan == "owner":
@@ -1784,25 +1784,25 @@ async def show_plans(update: Update, context):
             f" | {ai_assistant.MONTHLY_CREDIT_LIMITS[key]} طلب ذكي/شهر")
         lines.append("")
     lines += [
-        "ليش ترقّي؟",
+        "لماذا الترقية؟",
         "",
         "- قنوات ومنشورات مجدولة أكثر.",
-        "- تجهيز دفعات محتوى لأيام أو أسابيع من مرة وحدة.",
+        "- تجهيز دفعات محتوى لأيام أو أسابيع من مرة واحدة.",
         "- قوالب وأزرار وتنبيهات وإحصائيات وسجل نشر.",
         "",
         "الاشتراك الإجباري والإعلانات",
         "",
-        "للخطة المجانية فقط. أي خطة مدفوعة تعفيك منها.",
+        "للخطة المجانية فقط، وأي خطة مدفوعة تعفيك منها.",
         "",
         "الدفع والتجديد",
         "",
         "الدفع بالنجوم داخل تلجرام، والتفعيل مباشرة بعد الدفع.",
-        "التجديد قبل الانتهاء يضيف 30 يوم فوق المدة الباقية.",
+        "التجديد قبل الانتهاء يضيف 30 يومًا إلى المدة المتبقية.",
         "",
-        "باقات إضافية (مرة وحدة، ما تنتهي)",
+        "باقات إضافية (دفعة واحدة، لا تنتهي)",
         "",
         "قناة إضافية دائمة، أو سعة منشورات، أو طلبات ذكية، "
-        "تنضاف فوق أي خطة حتى المجانية.",
+        "تُضاف إلى أي خطة، حتى المجانية.",
         "",
         "اختر خطة أو باقة:",
     ]
@@ -1909,9 +1909,9 @@ async def show_plan_detail(update: Update, context, plan_key: str):
         lines += ["", heading, ""]
         lines += [f"- {item}" for item in items]
     lines += ["", "الحماية", "", "- " + {
-        "free": "قفل الروابط والكلمات الممنوعة في مجموعة وحدة، "
+        "free": "قفل الروابط والكلمات الممنوعة في مجموعة واحدة، "
                 "ترحيب، قوانين، بلاغات",
-        "basic": "كل الحماية لمجموعة وحدة، كشف إعلانات بعقوبات "
+        "basic": "الحماية كاملة لمجموعة واحدة، وكشف الإعلانات بعقوبات "
                  "متدرجة، سجل إجراءات، حظر عام",
         "pro": "حماية عدة مجموعات وإعدادات لكل مجموعة وإدارة "
                "رئيسية بإجراء واحد على الكل",
@@ -1920,24 +1920,24 @@ async def show_plan_detail(update: Update, context, plan_key: str):
     if plan == "owner":
         role_name = "المالك" if user_role(uid) == "owner" else "مسؤول البوت"
         lines += ["", f"أنت {role_name} وكل الميزات متاحة لك بدون حدود، "
-                  "فما تحتاج تشترك."]
+                  "فلا تحتاج إلى اشتراك."]
     elif plan_key == plan:
-        lines += ["", "هذي خطتك الحالية."]
+        lines += ["", "هذه خطتك الحالية."]
         sub = subscription(uid)
         if plan_key != "free" and sub:
             lines += [
                 f"تنتهي: {core.format_dt(sub.get('expires_at'), user_timezone(uid))}",
-                "إذا جددت الآن، تنضاف 30 يوم فوق المدة الباقية.",
+                "إذا جددت الآن أُضيف 30 يومًا إلى المدة المتبقية.",
             ]
     elif plan_key != "free":
-        lines += ["", "يتفعل الاشتراك مباشرة بعد الدفع بالنجوم "
+        lines += ["", "يُفعَّل الاشتراك مباشرة بعد الدفع بالنجوم "
                   "داخل تلجرام."]
     rows = []
     if plan != "owner" and plan_key != "free":
         verb = "جدد الآن" if plan_key == plan else "اشترك الآن"
         applied = applied_discount(context, uid, plan_key)
         if applied:
-            lines += ["", f"كود الخصم {applied[0]['code']}: "
+            lines += ["", f"رمز الخصم {applied[0]['code']}: "
                       f"السعر قبل {info['stars']} نجمة، "
                       f"بعد الخصم {applied[1]} نجمة"]
         price = applied[1] if applied else info["stars"]
@@ -1947,7 +1947,7 @@ async def show_plan_detail(update: Update, context, plan_key: str):
             core.strip_emojis(buy_label),
             callback_data=f"plan_buy:{plan_key}")])
         rows.append([InlineKeyboardButton(
-            "عندي كود خصم",
+            "لديّ رمز خصم",
             callback_data=f"discount_enter:{plan_key}")])
         if applied:
             rows.append([InlineKeyboardButton(
@@ -2203,7 +2203,7 @@ async def on_successful_payment(update: Update, context):
         f"({uid})\nالخطة: {core.PLANS[plan_key]['name']} | "
         f"{payment.total_amount} نجمة\n"
         f"ينتهي: {_fmt_date(sub['expires_at'])}"
-        + (f"\nكود الخصم: {parsed['code']}" if parsed["code"] else ""),
+        + (f"\nرمز الخصم: {parsed['code']}" if parsed["code"] else ""),
         "owner_notify_payment", exclude_uid=uid)
     if referral_sale:
         await notify_owners(
@@ -2317,7 +2317,7 @@ async def show_addon_detail(update, context, addon_key: str):
     if applied:
         lines.append(tr(
             lang,
-            f"كود الخصم {applied[0]['code']}: قبل {info['stars']} "
+            f"رمز الخصم {applied[0]['code']}: قبل {info['stars']} "
             f"نجمة، بعد {price} نجمة",
             f"Discount {applied[0]['code']}: {info['stars']} -> "
             f"{price} Stars"))
@@ -2331,7 +2331,7 @@ async def show_addon_detail(update, context, addon_key: str):
                 f"Buy now - {price} Stars")),
             callback_data=f"addon_buy:{addon_key}")])
         rows.append([InlineKeyboardButton(
-            tr(lang, "عندي كود خصم", "I have a discount code"),
+            tr(lang, "لديّ رمز خصم", "I have a discount code"),
             callback_data=f"discount_enter:addon:{addon_key}")])
         if applied:
             rows.append([InlineKeyboardButton(
@@ -2597,7 +2597,7 @@ async def on_successful_payment(update: Update, context):
         f"({uid})\nالخطة: {core.PLANS[plan_key]['name']} | "
         f"{payment.total_amount} نجمة\n"
         f"ينتهي: {_fmt_date(sub['expires_at'])}"
-        + (f"\nكود الخصم: {parsed['code']}" if parsed["code"] else ""),
+        + (f"\nرمز الخصم: {parsed['code']}" if parsed["code"] else ""),
         "owner_notify_payment", exclude_uid=uid)
     if referral_sale:
         await notify_owners(
@@ -2711,7 +2711,7 @@ async def show_addon_detail(update, context, addon_key: str):
     if applied:
         lines.append(tr(
             lang,
-            f"كود الخصم {applied[0]['code']}: قبل {info['stars']} "
+            f"رمز الخصم {applied[0]['code']}: قبل {info['stars']} "
             f"نجمة، بعد {price} نجمة",
             f"Discount {applied[0]['code']}: {info['stars']} -> "
             f"{price} Stars"))
@@ -2725,7 +2725,7 @@ async def show_addon_detail(update, context, addon_key: str):
                 f"Buy now - {price} Stars")),
             callback_data=f"addon_buy:{addon_key}")])
         rows.append([InlineKeyboardButton(
-            tr(lang, "عندي كود خصم", "I have a discount code"),
+            tr(lang, "لديّ رمز خصم", "I have a discount code"),
             callback_data=f"discount_enter:addon:{addon_key}")])
         if applied:
             rows.append([InlineKeyboardButton(
@@ -3031,7 +3031,7 @@ async def anti_spam_ok(update, context, limit_multiplier=1) -> bool:
         return True
     wait = RATE_LIMITER.retry_after_seconds(uid)
     await render(update, context,
-        f"هدّي شوي: وصلت حد الاستخدام العادل لخطتك "
+        f"هدّي شوي: بلغت سعة الاستخدام العادل لخطتك "
         f"({limit} إجراء بالدقيقة). حاول بعد {wait} ثانية.\n"
         "الخطط المدفوعة حدودها أعلى.",
         reply_markup=InlineKeyboardMarkup([
@@ -3055,7 +3055,7 @@ async def schedule_rate_ok(update, context, adding: int = 1) -> bool:
     if recent + adding <= limit:
         return True
     await render(update, context,
-        f"وصلت حد إنشاء المنشورات لخطتك ({limit} منشور بالساعة). "
+        f"بلغت سعة إنشاء المنشورات لخطتك ({limit} منشور بالساعة). "
         "انتظر شوي أو رقّ خطتك من زر الاشتراك.",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("الاشتراك والترقية",
@@ -4042,7 +4042,7 @@ DISCOUNT_ERRORS = {
     "not_started": "الكود غير صالح لهذا الشراء.",
     "expired": "الكود منتهي.",
     "plan_not_included": "الكود ما يشمل هذي الخطة.",
-    "exhausted": "الكود استنفد حد الاستخدام.",
+    "exhausted": "استُنفدت مرات استخدام الرمز.",
     "already_used": "استخدمت هذا الكود من قبل ووصلت حدك.",
     "new_only": "الكود مخصص للمستخدمين الجدد فقط.",
     "first_only": "الكود مخصص لأول اشتراك فقط.",
@@ -4107,7 +4107,7 @@ async def show_discount_enter(update, context, plan_key: str):
         context.user_data["discount_plan"] = plan_key
         context.user_data["state"] = "discount_code"
         await render(update, context,
-                     f"اكتب كود الخصم لباقة "
+                     f"اكتب رمز الخصم لباقة "
                      f"{core.ADDONS[addon_key]['name']}.",
                      reply_markup=back_markup(
                          f"addon_detail:{addon_key}"))
@@ -4117,7 +4117,7 @@ async def show_discount_enter(update, context, plan_key: str):
     context.user_data["discount_plan"] = plan_key
     context.user_data["state"] = "discount_code"
     await render(update, context,
-                 f"اكتب كود الخصم لخطة {core.PLANS[plan_key]['name']}.",
+                 f"اكتب رمز الخصم لخطة {core.PLANS[plan_key]['name']}.",
                  reply_markup=back_markup(f"plan_detail:{plan_key}"))
 
 
@@ -4147,7 +4147,7 @@ async def discount_code_received(update, context, text: str):
                      DISCOUNT_ERRORS.get(error, "الكود غير صالح."),
                      reply_markup=InlineKeyboardMarkup([
                          [InlineKeyboardButton(
-                             "عندي كود خصم",
+                             "لديّ رمز خصم",
                              callback_data=f"discount_enter:{plan_key}")],
                          [InlineKeyboardButton(
                              "الرجوع",
@@ -4263,7 +4263,7 @@ def _code_summary(code: dict) -> str:
         f"لكل مستخدم: {per if per else 'غير محدود'}",
         f"البداية: {_fmt_date(code.get('starts_at'))} | "
         f"النهاية: {_fmt_date(code.get('ends_at'))}",
-        f"حد أدنى للسعر: {code.get('min_price') or 1} نجمة",
+        f"أقل سعر: {code.get('min_price') or 1} نجمة",
         f"التقييد: {audience.get(code.get('audience') or 'all')}",
     ]
     if code.get("referral"):
@@ -4755,7 +4755,7 @@ async def show_code_total_limit(update, context):
                               callback_data="owner_code_total:custom")],
         [InlineKeyboardButton("الرجوع", callback_data="owner_codes")],
     ]
-    await render(update, context, "حد الاستخدام الإجمالي:",
+    await render(update, context, "أقصى استخدام إجمالي:",
                  reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -4769,7 +4769,7 @@ async def show_code_per_user(update, context):
                               callback_data="owner_code_per:custom")],
         [InlineKeyboardButton("الرجوع", callback_data="owner_codes")],
     ]
-    await render(update, context, "حد الاستخدام لكل مستخدم:",
+    await render(update, context, "أقصى استخدام لكل مستخدم:",
                  reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -4813,7 +4813,7 @@ async def show_code_min_price(update, context):
     if _draft(context).get("type") == "free":
         return await show_code_audience(update, context)
     rows = [
-        [InlineKeyboardButton("بدون حد أدنى (1 نجمة)",
+        [InlineKeyboardButton("دون أقل سعر (1 نجمة)",
                               callback_data="owner_code_min:1"),
          InlineKeyboardButton("10 نجوم",
                               callback_data="owner_code_min:10")],
@@ -4823,7 +4823,7 @@ async def show_code_min_price(update, context):
                               callback_data="owner_code_min:custom")],
         [InlineKeyboardButton("الرجوع", callback_data="owner_codes")],
     ]
-    await render(update, context, "الحد الأدنى للسعر بعد الخصم:",
+    await render(update, context, "أقل سعر بعد الخصم:",
                  reply_markup=InlineKeyboardMarkup(rows))
 
 
@@ -5780,7 +5780,7 @@ FEATURE_CATEGORIES = [
      "تنبيه إذا وقف نشر قناتك مدة تحددها، مرة وحدة لكل فترة "
      "صمت، ويوقف بالكلام.\n"
      "مثال: «نبهني إذا وقف النشر يوم»\n\n"
-     "9. تجاوز الحد بدون ضياع شغلك\n"
+     "9. تجاوز السعة دون ضياع عملك\n"
      "طلبت أكثر من حدك؟ البوت يعرض كم يقدر ينفذ الآن وكم "
      "ينتظر، وتختار تنفيذ الممكن وحفظ الباقي قائمة انتظار "
      "تنفذ عند التجدد أو باقة أو ترقية، أو إلغاء. ما ينخصم "
@@ -5831,7 +5831,7 @@ FEATURE_CATEGORIES = [
      "البوت يشوف الصورة أو الفيديو، يفرّغ الصوت، ويقرأ "
      "الملف، ويكتب وصفًا مناسبًا وهاشتاقات. الصورة بطلب "
      "واحد، والفيديو والصوت والملف تكلفتها موزونة حسب "
-     "المدة أو الحجم وتظهر لك قبل التنفيذ، بحد 10 دقائق "
+     "المدة أو الحجم وتظهر لك قبل التنفيذ، بما يصل إلى 10 دقائق "
      "و14 ميجا للوصف.\n"
      "مثال: «انشر ذا الفيديو واكتب الوصف اللي تشوفه مناسب»\n\n"
      "2. خطة محتوى ومحتوى موسمي\n"
@@ -5973,7 +5973,7 @@ FEATURE_CATEGORIES = [
      "مثال: من «الاشتراك» انسخ رابط دعوتك\n\n"
      "4. أكواد خصم وإحالة\n"
      "خصم عند الاشتراك وعمولة للمسوّقين على المبيعات.\n"
-     "مثال: عند الدفع اضغط «عندي كود خصم»",
+     "مثال: عند الدفع اضغط «لديّ رمز خصم»",
      "1. Plans in Stars\n"
      "Free, Basic, Professional, and Teams; statistics for "
      "Professional and above.\n"
@@ -6553,7 +6553,7 @@ async def show_notification_settings(update, context):
     ]
     for value in (0, 1, 2, 3, 5, 10, 20):
         rows.append([InlineKeyboardButton(
-            tr(lang, "حد قلة المجدول: ", "Low threshold: ")
+            tr(lang, "مقدار تنبيه قلة المجدول: ", "Low threshold: ")
             + _setting_value_label("low_threshold", value, lang)
             + (" (الحالية)" if settings["low_threshold"] == value else ""),
             callback_data=f"set:low_threshold:{value}")])
@@ -6566,7 +6566,7 @@ async def show_notification_settings(update, context):
         ]
     rows.append([InlineKeyboardButton("الرجوع", callback_data="settings")])
     body = tr(lang,
-              "اضغط أي تنبيه لتشغيله أو إيقافه. حد قلة المجدول يحدد "
+              "اضغط أي تنبيه لتشغيله أو إيقافه. مقدار تنبيه قلة المجدول يحدد "
               "متى ينبهك البوت أن منشورات قناة قربت تخلص.",
               "Tap a notification to turn it on or off. The low "
               "threshold controls when the bot warns that a channel "
@@ -9322,7 +9322,7 @@ async def show_ai(update, context, notice: str = ""):
         remaining = ai_credits_remaining(uid)
         month_limit = ai_assistant.monthly_limit(
             user_plan(uid), unlimited=is_unlimited(uid))
-        quota = (tr(lang, "رصيدك: بدون حد (مالك/أدمن).",
+        quota = (tr(lang, "رصيدك: غير محدود (مالك/مسؤول).",
                     "Your balance: unlimited (owner/admin).")
                  if limit is None else
                  tr(lang,
@@ -9408,7 +9408,7 @@ _AI_ERRORS = {
                      "اعرض المجدولة وتأكد من الرقم، ثم جرّب ثانية.",
                      "I could not find that post in your scheduled "
                      "posts. Check the number and try again."),
-    "bad_caption": ("الوصف طويل بزيادة (الحد 1024 حرف). قصّره "
+    "bad_caption": ("الوصف أطول مما ينبغي (الأقصى 1024 حرف). قصّره "
                     "وجرّب ثانية.",
                     "That caption is too long (1024 characters max)."),
     "bad_time": ("ما فهمت الوقت المطلوب. اكتبه بوضوح، مثل: بكرة "
@@ -11299,19 +11299,19 @@ _MEDIA_ERRORS = {
         "schedule it with buttons and your own caption. Nothing "
         "was charged."),
     "too_big": (
-        "الملف أكبر من حد الوصف (14 ميجا)، فما أرسلته ولا خصمت "
+        "الملف أكبر من سعة الوصف (14 ميجا)، فما أرسلته ولا خصمت "
         "شيئًا. صغّره أو قصّه، أو جدوله بالأزرار بوصفك.",
         "The file is over the captioning cap (14 MB), so I did "
         "not send it and charged nothing. Shrink or trim it, or "
         "schedule it with buttons and your own caption."),
     "too_long_video": (
-        "الفيديو أطول من حد الوصف (10 دقائق)، فما أرسلته ولا "
+        "الفيديو أطول من سعة الوصف (10 دقائق)، فما أرسلته ولا "
         "خصمت شيئًا. قصّه أو جدوله بالأزرار بوصفك.",
         "The video is over the captioning cap (10 minutes), so "
         "I did not send it and charged nothing. Trim it, or "
         "schedule it with buttons and your own caption."),
     "too_long_audio": (
-        "الصوت أطول من حد الوصف والتفريغ (10 دقائق)، فما "
+        "الصوت أطول من سعة الوصف والتفريغ (10 دقائق)، فما "
         "أرسلته ولا خصمت شيئًا.",
         "The audio is over the captioning cap (10 minutes), so "
         "I did not send it and charged nothing."),
@@ -14457,7 +14457,7 @@ async def publish_post(app: Application, post: dict) -> bool:
             try:
                 await app.bot.send_message(
                     creator,
-                    "وصلت حد منشورات خطتك، فما جدولت التكرار الجاي. "
+                    "بلغت سعة منشورات خطتك، فما جدولت التكرار الجاي. "
                     "رقّ أو جدّد من زر الاشتراك.")
             except TelegramError:
                 pass
@@ -14531,12 +14531,16 @@ async def alert_admins(app: Application, text: str):
 
 
 async def low_stock_check(app: Application):
-    """Daily per-user low-scheduled alert using each user's settings."""
-    stats = core.compute_stats(store.list("posts"), store.list("logs"),
-                               channels())
+    """One alert per channel per depletion: pending <= 3 (or the
+    user's higher threshold) or last post within 3 days. The
+    marker stores the last scheduled time it alerted for, so it
+    never repeats daily; a new batch (new last time) re-arms it.
+    Sent only to the channel's creator, never staff/others."""
     marker = store.get("settings", "low_alerts") or {"id": "low_alerts"}
     sent = marker.get("sent", {})
     changed = False
+    posts = store.list("posts")
+    now = datetime.now(timezone.utc)
     for channel in channels():
         if channel.get("paused"):
             continue
@@ -14544,33 +14548,54 @@ async def low_stock_check(app: Application):
         if not uid:
             continue
         settings = get_user_settings(uid)
-        threshold = int(settings.get("low_threshold") or 0)
-        if not settings.get("notify_low", True) or threshold <= 0:
+        if not settings.get("notify_low", True) \
+                or int(settings.get("low_threshold") or 0) <= 0:
             continue
-        bucket = stats["channels"].get(str(channel["chat_id"]), {})
-        pending = int(bucket.get("pending", 0))
-        if pending >= threshold:
+        threshold = max(3, int(settings.get("low_threshold") or 0))
+        pending = [x for x in posts
+                   if x.get("status") == "pending"
+                   and x.get("channel_id") == channel.get("chat_id")]
+        if not pending:
             continue
-        today = core.now_tz(settings["timezone"]).strftime("%Y-%m-%d")
-        key = f"{uid}:{channel['chat_id']}:{threshold}"
-        if sent.get(key) == today:
+        times = sorted(t for t in (core.parse_iso(
+            x.get("scheduled_at") or "") for x in pending) if t)
+        if not times:
             continue
-        sent[key] = today
+        last = times[-1]
+        if len(pending) > threshold and last > now + timedelta(days=3):
+            continue
+        key = f"{uid}:{channel['chat_id']}"
+        identity = core.iso(last)
+        if sent.get(key) == identity:
+            continue
+        sent[key] = identity
         changed = True
         lang = settings["language"]
+        last_label = core.format_dt(last, settings["timezone"])
         text = tr(lang,
-                  f"منشورات مجدولة قليلة في {channel.get('title')}: "
-                  f"باقي {pending}. جدول منشورات جديدة قبل ما تخلص.",
-                  f"Low scheduled posts in {channel.get('title')}: "
-                  f"{pending} remaining. Schedule more before they run out.")
+                  f"باقي لك {len(pending)} منشور مجدول في قناة "
+                  f"{channel.get('title')}، آخرها {last_label}. "
+                  "هل تريد تجهيز دفعة جديدة؟",
+                  f"You have {len(pending)} scheduled post(s) left "
+                  f"in {channel.get('title')}, last one "
+                  f"{last_label}. Prepare a new batch?")
+        markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton(
+                tr(lang, "إرسال دفعة جديدة", "Send a new batch"),
+                callback_data=f"batch_ch:{channel['id']}")],
+            [InlineKeyboardButton(
+                tr(lang, "فتح مكتبة الوسائط", "Open media library"),
+                callback_data="media"),
+             InlineKeyboardButton(
+                tr(lang, "تجاهل", "Ignore"), callback_data="home")]])
         try:
-            await app.bot.send_message(uid, text)
+            await send_pace(uid)
+            await app.bot.send_message(uid, text, reply_markup=markup)
         except TelegramError:
             pass
     if changed:
         marker["sent"] = sent
         store.put("settings", "low_alerts", marker)
-
 
 
 # ------------------------------------------------ weekly Friday report
@@ -15172,7 +15197,7 @@ async def apply_post_button(update, context, rows):
     if total > cap:
         await render(update, context,
             f"خطتك تسمح بـ {cap} زر رابط تحت المنشور"
-            + ("، والأساسي وفوق لين 4 أزرار. رقّ من شاشة الاشتراك."
+            + ("، والأساسية فأعلى ما يصل إلى 4 أزرار. رقّ من شاشة الاشتراك."
                if cap == 1 else "."),
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("الاشتراك والترقية",
@@ -15724,7 +15749,7 @@ async def _on_callback_inner(update: Update,
         _v = data.split(":", 1)[1]
         if _v == "custom":
             context.user_data["state"] = "owner_code_total"
-            await render(update, context, "اكتب حد الاستخدام الإجمالي.",
+            await render(update, context, "اكتب أقصى استخدام إجمالي.",
                          reply_markup=back_markup("owner_codes"))
         else:
             _draft(context)["total_limit"] = int(_v)
@@ -15734,7 +15759,7 @@ async def _on_callback_inner(update: Update,
         if _v == "custom":
             context.user_data["state"] = "owner_code_per"
             await render(update, context,
-                         "اكتب حد الاستخدام لكل مستخدم.",
+                         "اكتب أقصى استخدام لكل مستخدم.",
                          reply_markup=back_markup("owner_codes"))
         else:
             _draft(context)["per_user_limit"] = int(_v)
@@ -15772,7 +15797,7 @@ async def _on_callback_inner(update: Update,
         if _v == "custom":
             context.user_data["state"] = "owner_code_min"
             await render(update, context,
-                         "اكتب الحد الأدنى للسعر بالنجوم.",
+                         "اكتب أقل سعر بالنجوم.",
                          reply_markup=back_markup("owner_codes"))
         else:
             _draft(context)["min_price"] = int(_v)
@@ -17464,7 +17489,7 @@ def _current_command(handler):
                             f"cmd:{user.id}", 20):
                     await render(update, context, tr(
                         user_language(user.id),
-                        "هدّي شوي: حد الأوامر 20 بالدقيقة. "
+                        "هدّي شوي: سعة الأوامر 20 بالدقيقة. "
                         "حاول بعد دقيقة.",
                         "Slow down: command limit is 20/minute. "
                         "Try again in a minute."),

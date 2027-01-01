@@ -132,7 +132,7 @@ def test_plans_screen_section_spacing(tmp_path, monkeypatch):
     asyncio.run(bot.show_plans(make_update(OWNER), ctx()))
     text = captured["text"]
     for heading in ("خطتك الحالية", "مقارنة الخطط (30 يوم)",
-                    "ليش ترقّي؟", "الاشتراك الإجباري والإعلانات",
+                    "لماذا الترقية؟", "الاشتراك الإجباري والإعلانات",
                     "الدفع والتجديد"):
         assert f"\n\n{heading}\n\n" in f"\n{text}\n" or \
             text.startswith(heading) or f"\n{heading}\n\n" in text
