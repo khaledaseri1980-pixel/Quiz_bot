@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import hashlib
+import hmac
 import io
 import json
 import os
@@ -57,7 +59,7 @@ HELP_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "assets", "help-steps.webp")
 RATE_LIMITER = core.RateLimiter()
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-01-pack5-eight-features"
+BUILD_ID = "2027-01-01-invite-link-security"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -1250,19 +1252,49 @@ def _plan_button(key: str, current: str) -> InlineKeyboardButton:
 # requests once the invited person actually uses the bot (adds a
 # channel or schedules a post), which blunts fake-account farming.
 INVITE_REWARD = 20
-INVITE_REWARD_CAP = 100  # max rewarded invitees per inviter
+INVITE_REWARD_CAP = 100  # max rewarded invitees per inviter, lifetime
+INVITE_DAILY_CAP = 10  # max rewarded invitees per inviter per day
+
+
+def _invite_signature(uid: int) -> str:
+    """HMAC over the inviter id, keyed by a server-side secret.
+
+    The link used to be a bare ``inv_<uid>``, which anyone could forge
+    for any user id (credit rewards to themselves via a second account,
+    or to a stranger). Now only links this bot minted verify. The key
+    is AUTOMATION_INVITE_SECRET when set, else the bot token (already
+    a server secret); rotating either invalidates old invite links.
+    The local-dev fallback only applies where no token exists, i.e.
+    tests -- a running bot always has its token.
+    """
+    secret = (os.environ.get("AUTOMATION_INVITE_SECRET")
+              or os.environ.get("TELEGRAM_BOT_TOKEN")
+              or "local-dev-invite-secret")
+    return hmac.new(secret.encode(), f"invite:{uid}".encode(),
+                    hashlib.sha256).hexdigest()[:16]
+
+
+def invite_token(uid: int) -> str:
+    return f"inv_{uid}_{_invite_signature(uid)}"
 
 
 def invite_link(uid: int, bot_username: str = "") -> str:
     username = (bot_username or os.environ.get(
         "AUTOMATION_BOT_USERNAME", "") or "Quizyourself_bot").lstrip("@")
-    return f"https://t.me/{username}?start=inv_{uid}"
+    return f"https://t.me/{username}?start={invite_token(uid)}"
 
 
 def parse_invite_arg(args) -> int | None:
+    """Inviter id only from a correctly signed token.
+
+    Unsigned ``inv_<uid>`` (the old format, trivially forged), a
+    swapped uid, or a tampered signature all return None.
+    """
     for arg in args or []:
-        match = re.fullmatch(r"inv_(\d+)", str(arg).strip())
-        if match:
+        match = re.fullmatch(r"inv_(\d+)_([0-9a-f]{16})",
+                             str(arg).strip())
+        if match and hmac.compare_digest(
+                match.group(2), _invite_signature(int(match.group(1)))):
             return int(match.group(1))
     return None
 
@@ -1300,14 +1332,40 @@ async def maybe_reward_invite(context, uid: int) -> bool:
     inviter = doc.get("invited_by")
     if not inviter or doc.get("invite_rewarded") or inviter == uid:
         return False
+    inviter = int(inviter)
+    # The inviter must be a real, unbanned user of this bot; a forged
+    # or stale id must never accumulate a balance.
+    if not store.get("users", str(inviter)) or is_banned(inviter) \
+            or is_banned(uid):
+        return False
+    # Permanent per-invitee claim record, separate from the user doc:
+    # deleting/resetting the account and rejoining through another
+    # link cannot earn a second reward for the same Telegram id.
+    if store.get("invite_claims", str(uid)):
+        doc["invite_rewarded"] = True
+        store.put("users", str(uid), doc)
+        return False
     used = any(c.get("added_by") == uid for c in store.list("channels")) \
         or any(x.get("created_by") == uid for x in store.list("posts"))
     if not used:
         return False
-    if invite_stats(int(inviter))["activated"] >= INVITE_REWARD_CAP:
+    claims = [c for c in store.list("invite_claims")
+              if c.get("inviter") == inviter]
+    if max(len(claims), invite_stats(inviter)["activated"]) \
+            >= INVITE_REWARD_CAP:
         doc["invite_rewarded"] = True
         store.put("users", str(uid), doc)
         return False
+    today = datetime.now(timezone.utc).date().isoformat()
+    if sum(1 for c in claims
+           if str(c.get("at", "")).startswith(today)) \
+            >= INVITE_DAILY_CAP:
+        # Slows fake-account farming; stays pending and can still be
+        # rewarded on a later day when the invitee next uses the bot.
+        return False
+    store.put("invite_claims", str(uid), {
+        "id": str(uid), "invitee": uid, "inviter": inviter,
+        "at": core.iso(datetime.now(timezone.utc))})
     doc["invite_rewarded"] = True
     store.put("users", str(uid), doc)
     _grant_invite_requests(int(inviter), uid)
@@ -4512,8 +4570,13 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc, _is_new = await track_and_notify(update, context)
     inviter = parse_invite_arg(getattr(context, "args", None))
     if _is_new and inviter and inviter != update.effective_user.id \
-            and not doc.get("invited_by"):
+            and not doc.get("invited_by") \
+            and store.get("users", str(inviter)) \
+            and not is_banned(inviter) \
+            and not store.get("invite_claims",
+                              str(update.effective_user.id)):
         doc["invited_by"] = inviter
+        doc["invited_at"] = core.iso(datetime.now(timezone.utc))
         store.put("users", str(update.effective_user.id), doc)
     if is_banned(update.effective_user.id):
         await show_banned(update, context)

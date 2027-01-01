@@ -45,17 +45,20 @@ def callbacks(markup):
 
 
 def test_invite_link_and_parse():
-    assert bot.invite_link(42, "MyBot") == \
-        "https://t.me/MyBot?start=inv_42"
-    assert bot.parse_invite_arg(["inv_42"]) == 42
+    link = bot.invite_link(42, "MyBot")
+    assert link.startswith("https://t.me/MyBot?start=inv_42_")
+    assert bot.parse_invite_arg([link.split("start=")[1]]) == 42
+    assert bot.parse_invite_arg(["inv_42"]) is None  # unsigned = forged
     assert bot.parse_invite_arg(["other"]) is None
     assert bot.parse_invite_arg(None) is None
 
 
 def test_invite_reward_only_after_real_use_once(monkeypatch):
     data = {"users": {
+                "1": {"id": "1", "user_id": 1},
                 "2": {"id": "2", "user_id": 2, "invited_by": 1}},
-            "channels": {}, "posts": {}, "addons": {}}
+            "channels": {}, "posts": {}, "addons": {},
+            "invite_claims": {}}
     setup(monkeypatch, data)
     sent = []
 
@@ -89,7 +92,7 @@ def test_invite_screen_shows_link_and_counts(monkeypatch):
                           bot=SimpleNamespace(username="MyBot"))
     asyncio.run(bot.show_invite(upd(1), ctx, back="plans"))
     text, markup = seen[-1]
-    assert "https://t.me/MyBot?start=inv_1" in text
+    assert bot.invite_link(1, "MyBot") in text
     assert "عدد المدعوين: 1" in text
     assert "مشاركة رابط الدعوة" in labels(markup)
     assert "plans" in callbacks(markup)
