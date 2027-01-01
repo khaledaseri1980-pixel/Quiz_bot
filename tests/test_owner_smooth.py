@@ -132,12 +132,12 @@ def test_plans_screen_section_spacing(tmp_path, monkeypatch):
     asyncio.run(bot.show_plans(make_update(OWNER), ctx()))
     text = captured["text"]
     for heading in ("خطتك الحالية", "مقارنة الخطط (30 يوم)",
-                    "لماذا الترقية؟", "الاشتراك الإجباري والإعلانات",
+                    "لماذا الترقية؟", "قنواتنا والإعلانات",
                     "الدفع والتجديد"):
         assert f"\n\n{heading}\n\n" in f"\n{text}\n" or \
             text.startswith(heading) or f"\n{heading}\n\n" in text
-    # Forced joining explained once, not repeated in a stacked block.
-    assert text.count("الاشتراك الإجباري") == 1
+    # Join-our-channels explained once, not repeated in a block.
+    assert text.count("قنواتنا والإعلانات") == 1
     # Each plan is its own spaced paragraph.
     assert "مجانية" in text and "\n\n" in text
 

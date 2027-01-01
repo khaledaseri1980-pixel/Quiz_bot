@@ -3276,6 +3276,13 @@ async def ensure_access(update, context) -> bool:
     uid = update.effective_user.id
     if not core.needs_forced_join(user_plan(uid)):
         return True
+    doc = _tap_get("users", uid) or {}
+    verified = core.parse_iso(doc.get("forced_verified_at"))
+    if verified and datetime.now(timezone.utc) - verified < \
+            timedelta(hours=12):
+        context.user_data["_forced_ok_until"] = \
+            time.monotonic() + 12 * 3600
+        return True
     if not first_real_use_done(uid, context):
         return True
     missing = await missing_forced_channels(context, uid)
@@ -6098,7 +6105,7 @@ def owner_controls() -> dict:
     if _CONTROLS_CACHE["data"] is not None and \
             _t.monotonic() - _CONTROLS_CACHE["at"] < 30:
         return _CONTROLS_CACHE["data"]
-    doc = store.get("settings", "owner_controls") or {}
+    doc = _tap_get("settings", "owner_controls") or {}
     if not isinstance(doc, dict):
         doc = {}
     fair = core.safe_float(doc.get("fair_multiplier"), 1.0)
@@ -6138,7 +6145,7 @@ def _gate_message_inner(uid, is_new=False):
     Owner is never gated."""
     if uid in OWNER_IDS:
         return None
-    doc = store.get("users", str(uid)) or {}
+    doc = _tap_get("users", uid) or {}
     until = core.parse_iso(doc.get("suspended_until") or "")
     if until and until > datetime.now(timezone.utc):
         return ("حسابك معلق مؤقتًا حتى "

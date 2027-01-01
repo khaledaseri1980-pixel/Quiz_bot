@@ -22,9 +22,9 @@ def test_forced_markup_and_paid_exemption_copy():
     assert "تحققت من الاشتراك" in labs
     assert "الاشتراك المدفوع يعفيني" in labs
     assert all(core.strip_emojis(x) == x for x in labs)
-    assert "يعفيك من الاشتراك الإجباري" in core.PAID_EXEMPTION_NOTE
+    assert "تعفيك من الانضمام إلى قنواتنا" in core.PAID_EXEMPTION_NOTE
     for plan in ("basic", "pro", "teams"):
-        assert any("إعفاء من الاشتراك الإجباري" in item
+        assert any("إعفاء من الانضمام إلى قنواتنا" in item
                    for _h, items in bot.PLAN_COPY[plan]["sections"]
                    for item in items)
     assert any("EnglishIdiomDaily" in item
@@ -112,6 +112,6 @@ def test_help_terms_privacy_updates():
         assert command in commands
     legal = labels(bot.legal_menu())
     assert "الشروط والأحكام" in legal and "الخصوصية" in legal
-    assert "يعفيك من الاشتراك الإجباري" in bot.TERMS_TEXT
+    assert "تعفيك من الانضمام إلى قنواتنا" in bot.TERMS_TEXT
     assert "Firestore" in bot.PRIVACY_TEXT
     assert all(core.strip_emojis(x) == x for x in labs)

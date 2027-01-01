@@ -867,17 +867,17 @@ def parse_invoice_payload_full(payload: str) -> dict | None:
             "amount": int(m.group(5)) if m.group(5) else None}
 
 
-# ------------------------------------------------- forced join / ads
-# Free-plan users must join the owner's channels; paid plans and the
-# owner/admin are exempt, and any future in-bot ads are shown to the
+# ------------------------------------------- join our channels / ads
+# After their first real use, free-plan users join our channels;
+# paid plans and the owner/admin are exempt, and any future in-bot ads are shown to the
 # free plan only.
 FORCED_JOIN_CHANNELS = (
     {"username": "EnglishIdiomDaily",
      "title": "Daily English Idioms | تعبير إنجليزي يومي"},
     {"username": "Kahrabidia", "title": "كهربيديا | موسوعة الكهرباء"},
 )
-PAID_EXEMPTION_NOTE = ("الاشتراك المدفوع يعفيك من الاشتراك الإجباري "
-                       "في القنوات ومن الإعلانات.")
+PAID_EXEMPTION_NOTE = ("الخطة المدفوعة تعفيك من الانضمام إلى "
+                       "قنواتنا ومن الإعلانات.")
 
 
 def needs_forced_join(plan_key: str) -> bool:

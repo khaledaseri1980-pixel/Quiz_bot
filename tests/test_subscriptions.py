@@ -213,7 +213,7 @@ def test_each_plan_detail_lists_benefits_in_sections(monkeypatch):
     monkeypatch.setattr(bot, "user_role", lambda uid: None)
     monkeypatch.setattr(bot, "subscription", lambda uid: None)
     expected = {
-        "free": ("ما تشمله خطتك", "قناة واحدة", "الاشتراك في"),
+        "free": ("ما تشمله خطتك", "قناة واحدة", "قنواتنا"),
         "basic": ("ما تشمله خطتك", "3 قنوات", "كل مزايا الخطة المجانية"),
         "pro": ("ما تشمله خطتك", "10 قنوات", "إحصائيات القناة جداول"),
         "teams": ("ما تشمله خطتك", "25 قناة", "كل مزايا الاحترافية"),
