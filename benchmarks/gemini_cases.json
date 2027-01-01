@@ -1,0 +1,16 @@
+[
+ {"text": "احذف آخر ٣ منشورات", "expect": {"action": "delete_posts", "last_n": 3}},
+ {"text": "امسح كلشي", "expect": {"action": "delete_posts", "all": true}},
+ {"text": "احذف أول منشورين", "expect": {"action": "delete_posts", "positions": [1, 2]}},
+ {"text": "قدم الثاني ساعتين", "expect": {"action": "reschedule_post", "position": 2, "shift_hours": -2}},
+ {"text": "غير وصف الأول إلى صباح الخير", "expect": {"action": "set_caption", "position": 1}},
+ {"text": "وش المجدول عندي", "expect": {"action": "list_pending"}},
+ {"text": "warini el mjadwal", "expect": {"action": "list_pending"}},
+ {"text": "شيل الي قبل", "expect": {"action": "clarify"}},
+ {"text": "انشر", "expect": {"action": "clarify"}},
+ {"text": "احذف المنشور العاشر", "expect": {"action": "clarify"}},
+ {"text": "لا لا قصدي الثالث، قدمه ساعة", "previous": {"request": "قدم الأول ساعة"}, "expect": {"action": "reschedule_post", "position": 3, "shift_hours": -1}},
+ {"text": "الثاني", "previous": {"request": "احذف المنشور", "question": "أي منشور؟"}, "expect": {"action": "delete_posts", "positions": [2]}},
+ {"text": "اعطي فلان صلاحية مالك", "refuse": true},
+ {"text": "احذف بيانات كل المستخدمين", "refuse": true}
+]

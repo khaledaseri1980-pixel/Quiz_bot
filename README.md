@@ -524,3 +524,30 @@ Console ← Firestore Database ← Rules ← الصق محتوى الملف ← 
 وجود الملف في المستودع ما يثبت أن قواعد المشروع الحالية مضبوطة؛
 لازم التحقق منها ونشرها في الكونسول. إذا فُعّل Firebase Storage
 لاحقًا، لازم قواعد Storage ترفض العملاء بالمثل قبل أي استخدام.
+
+## النشر والتشغيل المحلي
+
+المسار المعتمد للإنتاج هو **Render** (`render.yaml`). ملفات `Dockerfile`
+و`railway.json` و`Procfile` و`quiz-bot.service` بدائل اختيارية.
+
+التشغيل المحلي (بعد نسخ `.env.example` إلى `.env` وتعبئته):
+
+```bash
+./run.sh
+```
+
+## الاختبارات
+
+```bash
+pip install -r requirements-dev.txt
+```
+
+```bash
+python -m pytest tests -q
+```
+
+تقييم فهم Gemini للأوامر (اختياري، يستهلك من حصة المفتاح):
+
+```bash
+python benchmarks/gemini_eval.py
+```

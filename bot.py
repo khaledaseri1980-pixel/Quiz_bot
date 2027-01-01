@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import os
 import re
 import threading
@@ -56,6 +57,8 @@ import word_all
 import smart_words
 import core
 from store import make_store
+
+logger = logging.getLogger(__name__)
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 # Guide channel username (without @), set by Khaled after he
@@ -1029,7 +1032,7 @@ async def render(update: Update, context, text: str,
             for row in _rows for b in row]
         context.user_data["_word_buttons_at"] = time.time()
     except Exception:
-        pass
+        logger.warning("suppressed error", exc_info=True)
     query = update.callback_query
     if query is not None and not fresh:
         _cancel_panel_task(context)
@@ -1974,7 +1977,7 @@ async def maybe_reward_invite(context, uid: int) -> bool:
             try:
                 await bot.send_message(target, text)
             except Exception:
-                pass
+                logger.warning("suppressed error", exc_info=True)
     return True
 
 
@@ -2583,7 +2586,7 @@ async def _auto_refund(context, uid, charge, amount, reason):
             f"{'تم الاسترداد تلقائيًا' if refunded else 'الاسترداد فشل ويحتاج مراجعة'}",
             "owner_notify_payment", exclude_uid=uid)
     except Exception:
-        pass
+        logger.warning("suppressed error", exc_info=True)
     return refunded
 
 
@@ -2880,7 +2883,7 @@ async def on_successful_payment(update: Update, context):
                 try:
                     await context.bot.send_message(target, text)
                 except Exception:
-                    pass
+                    logger.warning("suppressed error", exc_info=True)
         await render(update, context,
                      "تم حجز الدفع ونشر الإعلان بضمان البوت.",
                      reply_markup=BACK, fresh=True)
@@ -5821,7 +5824,7 @@ def _owner_log(action: str, detail: str = ""):
         doc["entries"] = entries
         store.put("settings", "owner_action_log", doc)
     except Exception:
-        pass
+        logger.warning("suppressed error", exc_info=True)
 
 
 def _paid_by_user(payments):
@@ -7208,7 +7211,9 @@ PRIVACY_TEXT = (
     "بطاقتك البنكية.\n"
     "5. أوامرك الكتابية والوسائط والملفات اللي ترسلها للوصف تُعالج لتنفيذ "
     "طلبك فقط، والأرقام اللي تسجلها بنفسك (مثل المشاهدات) "
-    "تنحفظ مع إحصائياتك.\n"
+    "تنحفظ مع إحصائياتك. ولفهم الأمر الكتابي يُرسل نصه مع "
+    "مواعيد منشوراتك ووصفها وأسماء قنواتك (والوسائط اللي تطلب "
+    "وصفها) إلى مزود ذكاء اصطناعي: Google Gemini أو مزود احتياطي.\n"
     "6. تقدر تصدّر بياناتك أو تحذفها من الإعدادات، أو تطلب المساعدة "
     "من زر «تواصل معنا» في المساعدة.\n"
     "7. الحماية اختيارية: إذا فعّلتها يقرأ البوت تعليقات مجموعة "
@@ -7232,7 +7237,10 @@ PRIVACY_TEXT_EN = (
     "5. Your written commands and media/files you send for captions are "
     "processed only to carry out your request, and numbers you "
     "record yourself (such as views) are stored with your "
-    "statistics.\n"
+    "statistics. To understand a written command, its text, your "
+    "pending post times and captions, channel names (and media you "
+    "ask to caption) are sent to an AI provider: Google Gemini or "
+    "a backup provider.\n"
     "6. You can export or delete your data from Settings, or ask "
     "for help through Contact us in Help.\n"
     "7. Protection is optional: when enabled, the bot reads "
@@ -9001,7 +9009,7 @@ def make_post(channel: dict, content: dict, when: datetime,
             bot_module(), channel, created_by, "جدولة",
             f"جدولة منشور في {channel.get('title')}")
     except Exception:
-        pass
+        logger.warning("suppressed error", exc_info=True)
     return {
         "id": core.new_id("post_"), "channel_id": channel["chat_id"],
         "channel_doc": channel["id"], "channel_title": channel.get("title"),
@@ -9924,7 +9932,7 @@ async def advance_batch_cycles(app) -> int:
                         "Nothing was deleted; it resumes when you "
                         "renew or buy a channel pack."))
                 except Exception:
-                    pass
+                    logger.warning("suppressed error", exc_info=True)
             continue
         if not ch or not jabal_actions.channel_can(
                 bot_module(), ch, uid, "schedule_post"):
@@ -9937,7 +9945,7 @@ async def advance_batch_cycles(app) -> int:
                     "Stopped a batch cycle: the channel is gone "
                     "or your permission changed."))
             except Exception:
-                pass
+                logger.warning("suppressed error", exc_info=True)
             continue
         capacity = posts_capacity_left(uid)
         if capacity is not None and len(items) > capacity:
@@ -9955,7 +9963,7 @@ async def advance_batch_cycles(app) -> int:
                         "It will schedule automatically when space "
                         "frees up, with no extra written commands."))
                 except Exception:
-                    pass
+                    logger.warning("suppressed error", exc_info=True)
             continue
         if not await _reserve("posts", uid, len(items),
                               posts_capacity_left(uid)):
@@ -12333,6 +12341,35 @@ async def show_stats_by_words(update, context, text: str,
         reply_markup=InlineKeyboardMarkup(rows))
 
 
+AI_DIALOG: dict[int, dict] = {}
+AI_DIALOG_SECONDS = 600
+_CORRECTION_STARTS = ("لا ", "لا،", "لا,", "مو ", "مش ", "قصدي", "اقصد",
+                      "أقصد", "خليه", "خليها", "خلها", "خله", "بدل",
+                      "بدال", "غيره", "غيرها", "no ", "no,", "make it",
+                      "actually", "instead")
+
+
+def ai_previous_turn(uid: int, text: str, pending: bool) -> dict | None:
+    """The earlier turn to send along: always for an answer to a
+    clarifying question; after a preview only for a correction."""
+    turn = AI_DIALOG.get(uid)
+    if not turn or time.monotonic() - turn["at"] > AI_DIALOG_SECONDS:
+        AI_DIALOG.pop(uid, None)
+        return None
+    if turn.get("question"):
+        return turn
+    if pending and text.strip().lower().startswith(_CORRECTION_STARTS):
+        return turn
+    return None
+
+
+def ai_remember_turn(uid: int, request: str, question: str = "") -> None:
+    if len(AI_DIALOG) > 5000:
+        AI_DIALOG.clear()
+    AI_DIALOG[uid] = {"request": request, "question": question,
+                      "at": time.monotonic()}
+
+
 async def ai_request_received(update, context, text: str):
     if await jabal_actions.word_request(bot_module(), update,
                                         context, text):
@@ -12752,6 +12789,8 @@ async def ai_request_received(update, context, text: str):
             "renews tomorrow. Nothing was charged; try a "
             "simpler request or the buttons."))
         return
+    _previous = ai_previous_turn(
+        uid, request_text, bool(context.user_data.get("ai_plan")))
     try:
         action = await asyncio.to_thread(
             lambda: ai_assistant.call_gemini(
@@ -12759,7 +12798,8 @@ async def ai_request_received(update, context, text: str):
                 None, published, ai_own_stats_text(uid),
                 [c.get("title") or ""
                  for c in ai_own_channels(uid)],
-                strong=_strong))
+                strong=_strong,
+                **({"previous": _previous} if _previous else {})))
         # Plan gate before validation (day simulation 2027-01-01):
         # a paid feature with a malformed payload must answer with
         # the upgrade gate, not a confusing validation error.
@@ -13065,6 +13105,9 @@ async def ai_request_received(update, context, text: str):
         return
     if plan.get("message"):
         plan["message"] = ai_assistant.scrub_secrets(plan["message"])
+    ai_remember_turn(
+        uid, request_text,
+        plan.get("message", "") if plan["action"] == "clarify" else "")
     if plan["action"] == "clarify":
         context.user_data["ai_last_failed"] = \
             ai_assistant._normalize_request(request_text)
@@ -13986,6 +14029,21 @@ async def ai_growth_execute(update, context, plan):
         lang, "ما نفذت شيئًا.", "Nothing was changed."))
 
 
+BULK_DELETE_CONFIRM = 5
+
+
+def bulk_delete_count(plan: dict) -> int:
+    """How many scheduled posts confirming this plan would delete."""
+    steps = plan.get("steps") if plan.get("action") == "compound" else [plan]
+    total = 0
+    for step in steps or []:
+        if step.get("action") == "delete_posts":
+            total += len(step.get("post_ids") or [])
+        elif step.get("action") == "delete_matching":
+            total += len(step.get("target_ids") or [])
+    return total
+
+
 async def ai_execute(update, context):
     """Execute with automatic refund: if nothing happened (data
     changed, frozen channel, limit, unknown action) or execution
@@ -14038,7 +14096,7 @@ async def ai_execute(update, context):
                         f"Refunded {done} written command(s) "
                         "because that part did not run."))
             except Exception:
-                pass
+                logger.warning("suppressed error", exc_info=True)
 
 
 async def _ai_execute_dispatch(update, context):
@@ -16030,7 +16088,7 @@ async def export_channel_stats(update, context, ch_id: str):
             caption=tr(lang, f"إحصائيات {ch.get('title')}",
                        f"{ch.get('title')} statistics"))
     except Exception:
-        pass
+        logger.warning("suppressed error", exc_info=True)
     await render(update, context, tr(
         lang, "صدرت الإحصائيات ملفًا وصورة جاهزة للمشاركة.",
         "Statistics exported as a file and a shareable image."),
@@ -20037,7 +20095,7 @@ async def _on_callback_inner(update: Update,
                         "Done."))
                     return
                 except Exception:
-                    pass
+                    logger.warning("suppressed error", exc_info=True)
         await show_ai(update, context, notice=tr(
             user_language(uid),
             "ما قدرت أنفذ على ذي الرسالة؛ تأكد إنها في قناتك "
@@ -20092,8 +20150,23 @@ async def _on_callback_inner(update: Update,
             "I heard:\n\n") + _text,
             reply_markup=back_markup("ai"))
         await ai_request_received(update, context, _text)
-    elif data == "ai_confirm":
+    elif data == "ai_confirm" and bulk_delete_count(
+            context.user_data.get("ai_plan") or {}) >= BULK_DELETE_CONFIRM:
+        _n = bulk_delete_count(context.user_data["ai_plan"])
+        _lang = user_language(uid := update.effective_user.id)
+        await render(update, context, tr(
+            _lang, f"تأكيد أخير: بتحذف {_n} منشور مجدول.",
+            f"Final check: {_n} scheduled posts will be deleted."),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(
+                    tr(_lang, "نعم، احذف نهائيًا", "Yes, delete them"),
+                    callback_data="ai_confirm_delete")],
+                [InlineKeyboardButton(
+                    tr(_lang, "إلغاء", "Cancel"),
+                    callback_data="ai_cancel")]]))
+    elif data in ("ai_confirm", "ai_confirm_delete"):
         _plan = context.user_data.get("ai_plan") or {}
+        AI_DIALOG.pop(update.effective_user.id, None)
         context.user_data.pop("ai_execute_failed", None)
         await ai_execute(update, context)
         _sugs = [] if context.user_data.pop(
@@ -20330,6 +20403,7 @@ async def _on_callback_inner(update: Update,
             "your scheduled posts keep publishing."),
             reply_markup=main_menu_for(uid))
     elif data == "ai_cancel":
+        AI_DIALOG.pop(update.effective_user.id, None)
         _receipt = context.user_data.pop("ai_charge_receipt", None)
         if _receipt:
             ai_refund_request(uid, _receipt)
@@ -21942,7 +22016,7 @@ async def _publish_ad_deal_locked(bot, deal):
                     deal["advertiser"], deal["charge_id"])
                 refunded = True
             except Exception:
-                pass
+                logger.warning("suppressed error", exc_info=True)
         deal["status"] = ("refunded_unpublished" if refunded
                           else "refund_failed")
         store.put("ad_deals", deal["id"], deal)
@@ -21953,7 +22027,7 @@ async def _publish_ad_deal_locked(bot, deal):
                 + ("تم استرداد مبلغك كاملًا." if refunded
                    else "سجلنا الاسترداد للمراجعة."))
         except Exception:
-            pass
+            logger.warning("suppressed error", exc_info=True)
         return None
     try:
         sent = await bot.send_message(ch.get("chat_id"),
@@ -21974,7 +22048,7 @@ async def _publish_ad_deal_locked(bot, deal):
                         deal["advertiser"], deal["charge_id"])
                     refunded = True
                 except Exception:
-                    pass
+                    logger.warning("suppressed error", exc_info=True)
             deal["status"] = ("refunded_unpublished" if refunded
                               else "refund_failed")
             try:
@@ -21984,7 +22058,7 @@ async def _publish_ad_deal_locked(bot, deal):
                     + ("تم استرداد مبلغك كاملًا." if refunded
                        else "سجلنا الاسترداد للمراجعة."))
             except Exception:
-                pass
+                logger.warning("suppressed error", exc_info=True)
         store.put("ad_deals", deal["id"], deal)
         return None
     deal = ads_market.mark_published(deal, sent.message_id)
@@ -22000,7 +22074,7 @@ async def _publish_ad_deal_locked(bot, deal):
         try:
             await bot.send_message(target, text)
         except Exception:
-            pass
+            logger.warning("suppressed error", exc_info=True)
     return deal
 
 
@@ -22033,7 +22107,7 @@ async def verify_ad_deals(bot):
                             "انتهت مهلة طلب إعلانك المعلّق "
                             "وألغي بلا أي خصم.")
                     except Exception:
-                        pass
+                        logger.warning("suppressed error", exc_info=True)
                 continue
             if deal.get("status") == "refund_failed":
                 # Resume state: a crash or Telegram outage during
@@ -22071,7 +22145,7 @@ async def verify_ad_deals(bot):
                             "تم استرداد مبلغ إعلانك كاملًا عبر "
                             "تلجرام.")
                     except Exception:
-                        pass
+                        logger.warning("suppressed error", exc_info=True)
                 continue
             if deal.get("status") == "paid_escrow":
                 last = core.parse_iso(
@@ -22104,7 +22178,7 @@ async def verify_ad_deals(bot):
                             deal["channel_owner"],
                             forwarded.message_id)
                     except Exception:
-                        pass
+                        logger.warning("suppressed error", exc_info=True)
                 except Exception as exc:
                     msg = str(exc).lower()
                     gone = ("message to forward not found" in msg
@@ -22135,7 +22209,7 @@ async def verify_ad_deals(bot):
                             deal["advertiser"], deal["charge_id"])
                         refunded = True
                     except Exception:
-                        pass
+                        logger.warning("suppressed error", exc_info=True)
                     if refunded:
                         if not _settle_ad_deal(
                                 deal, {deal["channel_owner"]:
@@ -22174,7 +22248,7 @@ async def verify_ad_deals(bot):
                                         deal.get("amount"),
                                         share=owner_share)))
                     except Exception:
-                        pass
+                        logger.warning("suppressed error", exc_info=True)
             elif action == "credit_owner":
                 if not _settle_ad_deal(deal, {
                         deal["channel_owner"]:
@@ -22193,7 +22267,7 @@ async def verify_ad_deals(bot):
                     try:
                         await bot.send_message(target, text)
                     except Exception:
-                        pass
+                        logger.warning("suppressed error", exc_info=True)
         except Exception as exc:
             print(f"[ad-deals] {deal.get('id') if isinstance(deal, dict) else '?'}: {exc}")
             continue
@@ -22242,7 +22316,7 @@ async def _approval_reminder_check_inner(app):
                                 "إيقاف المنشور",
                                 callback_data=f"jb:hold_post:{post['id']}")]]))
                 except Exception:
-                    pass
+                    logger.warning("suppressed error", exc_info=True)
         if core.safe_bool(ch.get("approval_before_publish")) \
                 and not post.get("approved") and now >= when \
                 and ch.get("approval_default") != "publish":
@@ -22265,7 +22339,7 @@ async def _approval_reminder_check_inner(app):
                     f"تذكير: منشورك في {ch.get('title')} ينشر "
                     f"بعد {reminder} دقيقة تقريبًا.")
             except Exception:
-                pass
+                logger.warning("suppressed error", exc_info=True)
 
 
 _SCHEDULER_INSTANCE = None
@@ -22359,7 +22433,7 @@ async def scheduler_loop(app: Application):
                             f"خطأ في {name}: {str(exc)[:200]}",
                             "owner_alerts")
                 except Exception:
-                    pass
+                    logger.warning("suppressed error", exc_info=True)
         if tick % 120 == 0:
             try:
                 purge_expired_trash()
@@ -22385,6 +22459,12 @@ async def post_init(app: Application):
 def main():
     if not TOKEN:
         raise SystemExit("TELEGRAM_BOT_TOKEN غير مضبوط في البيئة")
+    for _name in ("AUTOMATION_INVITE_SECRET", "AUTOMATION_INVOICE_SECRET"):
+        if not os.environ.get(_name):
+            # A warning, not a failure: requiring it now would stop a
+            # running deployment and void links already shared.
+            logger.warning("%s is unset; the bot token signs instead",
+                           _name)
     if not OWNER_IDS:
         print("[bot] تحذير: AUTOMATION_OWNER_IDS فاضي، "
               "ما أحد يقدر يدير البوت")
@@ -22426,7 +22506,7 @@ async def on_error(update, context):
             await context.bot.send_message(
                 chat.id, "صار خطأ داخلي وما اكتمل طلبك. جرّب مرة ثانية.")
         except Exception:
-            pass
+            logger.warning("suppressed error", exc_info=True)
     elif chat is not None:
         try:
             clear_state(context)
@@ -22443,7 +22523,7 @@ async def on_error(update, context):
                 reply_markup=InlineKeyboardMarkup(rows),
                 fresh=getattr(update, "callback_query", None) is None)
         except Exception:
-            pass
+            logger.warning("suppressed error", exc_info=True)
 
 
 def _current_command(handler):

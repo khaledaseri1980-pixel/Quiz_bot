@@ -23,6 +23,9 @@ services:
       # is used as the signing key. Rotating it invalidates old links.
       - key: AUTOMATION_INVITE_SECRET
         sync: false
+      # Signs Stars invoices. Unset = bot token is used.
+      - key: AUTOMATION_INVOICE_SECRET
+        sync: false
       - key: FIREBASE_CREDENTIALS_JSON
         sync: false
       # FIREBASE_STORAGE_BUCKET intentionally absent: Storage is
