@@ -66,8 +66,17 @@ def parse_options(text):
     # An explicit count («كرر 3 مرة», «999 مرة», «repeat once»)
     # always wins over a bare «كرر/repeat» and is capped: it must
     # never fall through to endless (sim1000).
-    m = re.search(r"(\d+)\s*(دورات|دورة|مرات|مرة|مره|times?|cycles?)",
-                  low)
+    def _negated_before(pos):
+        # Negation immediately before this count only («مو مرتين»,
+        # "not twice"); an earlier negated count must not poison a
+        # later positive one («مو مرتين، ثلاث مرات»).
+        window = low[max(0, pos - 16):pos]
+        return bool(re.search(
+            r"(?:^|[\s،,؛;])(?:مو|مش|لا|ليس|ليست|not|never|no)\s+$",
+            window))
+    m = next((mm for mm in re.finditer(
+        r"(-?\d+(?:[.,٫]\d+)?)\s*(دورات|دورة|مرات|مرة|مره|times?|cycles?)",
+        low) if not _negated_before(mm.start())), None)
     words = {"دورتين": 2, "مرتين": 2, "twice": 2}
     for stem, n in (("ثلاث", 3), ("أربع", 4), ("اربع", 4),
                     ("خمس", 5), ("ست", 6), ("سبع", 7),
@@ -80,13 +89,34 @@ def parse_options(text):
                     ("nine", 9), ("ten", 10)):
         for unit in ("times", "time", "cycles", "cycle"):
             words[f"{stem} {unit}"] = n
-    counted = next((n for w, n in words.items() if w in low), None)
+    # Earliest non-negated word count wins («ثلاث مرات مو مرتين»
+    # is three, not two).
+    _hits = []
+    for w, n in words.items():
+        start = 0
+        while True:
+            i = low.find(w, start)
+            if i < 0:
+                break
+            if not _negated_before(i):
+                _hits.append((i, -len(w), n))
+            start = i + 1
+    counted = min(_hits)[2] if _hits else None
     if m:
-        digits = m.group(1).translate(
-            str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")).lstrip("0") or "0"
-        # Never int() an attacker-sized digit string.
-        counted = (MAX_CYCLES if len(digits) > 3 else
-                   max(1, min(MAX_CYCLES, int(digits))))
+        raw = m.group(1).translate(
+            str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+        if raw.startswith("-"):
+            counted = 1  # «-3 times» never becomes three repeats
+        else:
+            whole, _, frac = raw.replace(",", ".").replace(
+                "٫", ".").partition(".")
+            whole = whole.lstrip("0") or "0"
+            # Never int() an attacker-sized digit string.
+            if len(whole) > 3:
+                counted = MAX_CYCLES
+            else:
+                value = int(whole) + (0.5 if frac[:1] >= "5" else 0)
+                counted = max(1, min(MAX_CYCLES, int(value + 0.5)))
     if negated:
         out["cycles"] = 1
     elif counted is not None:
@@ -127,12 +157,21 @@ def is_stop_request(text):
 
 
 def valid_cycles(value):
+    if isinstance(value, bool):
+        return 1  # restored False must never mean endless (0)
+    if isinstance(value, float):
+        if value != value:
+            return 1
+        if value == float("inf"):
+            return MAX_CYCLES
+        if value == float("-inf"):
+            return 1
     if isinstance(value, str) and len(value.strip().lstrip("+-")) > 3 \
             and value.strip().lstrip("+-").isdigit():
         return MAX_CYCLES if not value.strip().startswith("-") else 1
     try:
         n = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 1
     if n == 0:
         return 0

@@ -25,9 +25,19 @@ from datetime import datetime, timedelta
 def split_amount(requested: int, available: int) -> tuple[int, int]:
     """(can_run_now, must_wait).  Never negative, never over."""
     def _safe(value):
+        # Restored/corrupt values: bool is not a count, inf is a
+        # large finite cap, giant ints never reach the display or
+        # the waiting queue unbounded.
+        if isinstance(value, bool):
+            return 0
+        if isinstance(value, float):
+            if value != value or value == float("-inf"):
+                return 0
+            if value == float("inf"):
+                return 1_000_000
         try:
-            return max(0, int(value))
-        except (TypeError, ValueError):
+            return max(0, min(1_000_000, int(value)))
+        except (TypeError, ValueError, OverflowError):
             return 0
     requested, available = _safe(requested), _safe(available)
     now = min(requested, available)
@@ -179,7 +189,18 @@ def exhausted_text(lang: str = "ar", daily_reset_label: str = "",
 def queue_doc(user_id: int, kind: str, payload: dict,
               created_at: str, doc_id: str) -> dict:
     """One waiting-queue entry.  payload carries everything needed
-    to execute later without asking the user again."""
+    to execute later without asking the user again.  Secret-shaped
+    keys are stripped at any depth before it is stored."""
+    _secret = ("token", "secret", "password", "api_key", "apikey",
+               "session", "cookie", "bearer", "authorization")
+    def _clean(value):
+        if isinstance(value, dict):
+            return {k: _clean(v) for k, v in value.items()
+                    if not any(s in str(k).lower() for s in _secret)}
+        if isinstance(value, list):
+            return [_clean(v) for v in value]
+        return value
     return {"id": doc_id, "user_id": user_id, "kind": kind,
-            "payload": payload, "status": "waiting",
+            "payload": _clean(payload) if isinstance(payload, dict)
+            else {}, "status": "waiting",
             "created_at": created_at}

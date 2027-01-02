@@ -34,9 +34,21 @@ ADVANCED_PROTECTION_FIELDS = (
 
 
 def _safe_int(value, default=0):
+    # Restored/corrupt values: bool is not a capacity/rank, inf is
+    # a large finite bound, giant ints are capped.
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, float):
+        if value != value:
+            return default
+        if value == float("inf"):
+            return 1_000_000_000
+        if value == float("-inf"):
+            return default
     try:
-        return int(value)
-    except (TypeError, ValueError):
+        return max(-1_000_000_000,
+                   min(1_000_000_000, int(value)))
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -54,7 +66,8 @@ def _doc_id(doc):
     if not isinstance(doc, dict):
         return None
     doc_id = doc.get("id")
-    if doc_id is None or doc_id == "":
+    if doc_id is None or doc_id == "" \
+            or isinstance(doc_id, (bool, list, dict)):
         return None
     return doc_id
 
@@ -70,8 +83,12 @@ def active_channel_ids(channels, capacity, selected=None):
         return [c["id"] for c in own]
     capacity = max(0, _safe_int(capacity))
     own_ids = [c["id"] for c in own]
-    chosen = list(dict.fromkeys(
-        cid for cid in (selected or []) if cid in own_ids))
+    if not isinstance(selected, (list, tuple, set, frozenset)):
+        selected = []  # a restored string must not pick by chars
+    chosen = []
+    for cid in selected:
+        if cid in own_ids and cid not in chosen:
+            chosen.append(cid)
     for cid in own_ids:
         if len(chosen) >= capacity:
             break
@@ -96,18 +113,29 @@ def frozen_post_ids(posts, capacity_by_creator, frozen_channels):
     freeze, in scheduled order."""
     frozen = set()
     by_creator = {}
+    if not isinstance(capacity_by_creator, dict):
+        capacity_by_creator = {}
+    frozen_channels = frozen_channels or set()
     for post in posts or []:
         if not isinstance(post, dict) \
                 or post.get("status") != "pending" \
                 or _doc_id(post) is None:
             continue
-        if post.get("channel_doc") in (frozen_channels or set()):
+        try:
+            in_frozen = post.get("channel_doc") in frozen_channels
+        except TypeError:
+            in_frozen = True  # unverifiable channel: freeze, safe
+        if in_frozen:
             frozen.add(post["id"])
         else:
-            by_creator.setdefault(post.get("created_by"),
-                                  []).append(post)
+            creator = post.get("created_by")
+            try:
+                hash(creator)
+            except TypeError:
+                creator = str(creator)
+            by_creator.setdefault(creator, []).append(post)
     for creator, items in by_creator.items():
-        capacity = (capacity_by_creator or {}).get(creator)
+        capacity = capacity_by_creator.get(creator)
         if capacity is None:
             continue
         items.sort(key=_post_key)
@@ -126,7 +154,7 @@ def shifted_times(posts, now, min_gap_minutes=5):
                     if _doc_id(p) is not None), key=_post_key)
     if not items or not isinstance(now, datetime):
         return {}
-    min_gap_minutes = max(0, _safe_int(min_gap_minutes, 5))
+    min_gap_minutes = min(10080, max(0, _safe_int(min_gap_minutes, 5)))
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
     def parse(value):
@@ -147,6 +175,8 @@ def shifted_times(posts, now, min_gap_minutes=5):
     out = {}
     previous = None
     for post in items:
+        if post["id"] in out:
+            continue  # duplicate doc id: keep the earliest shift
         when = parse(post.get("scheduled_at"))
         if when is None:
             continue
@@ -182,7 +212,7 @@ def expiry_notice_kind(expires_at, now):
 def effective_protection(channel, owner_rank, first_protected=True):
     """Channel copy with only the protection the owner's current
     plan includes.  Stored settings are never modified."""
-    ch = dict(channel or {})
+    ch = dict(channel) if isinstance(channel, dict) else {}
     owner_rank = _safe_int(owner_rank)
     ch["_protection_rank"] = owner_rank
     if owner_rank >= 1:
