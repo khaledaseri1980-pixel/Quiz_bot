@@ -16,7 +16,12 @@ WITHDRAW_MIN_STARS = 1000
 WITHDRAW_HOLD_DAYS = 21
 STAR_WITHDRAW_USD = 0.013
 BANNED_PATTERNS = [
-    r"ربح\s*مضمون|guaranteed\s*(profit|returns?)|double\s*your\s*(money|crypto|stars?)",
+    r"(?:ال)?(?:ربح|ارباح|عوائد|عوايد|عائد|عايد)(?:ك|ها|هم|ي)?\s*مضمون\w*|"
+    r"مضمون\w*\s+(?:ال)?(?:ربح|ارباح|عوائد|عوايد)|"
+    r"guaranteed\s*(profit|returns?)|"
+    r"double[\s-]*(?:your|ur)[\s-]*(?:money|crypto|stars?)",
+    r"(?:ارسل|ابعث|شارك|ادخل|اكتب|send|share|enter)\b[^.\n]{0,25}"
+    r"(?:رمز\s*التحقق|كود\s*التحقق|verification\s*code|otp\s*code)",
     r"استثمار\s*مضمون|عايد\s*(يومي\s*)?مضمون|عايد\s*ثابت",
     r"بدون\s*(اي\s*)?(مخاطره|خساره|مخاطر)|no[\s-]?risk|risk[\s-]?free\s*(profit|returns?|investment)",
     r"كلمه\s*(المرور|السر)|password|seed\s*phrase|عباره\s*(الاسترداد|البذره)",
@@ -58,9 +63,14 @@ def _strict_int(value, label):
     if isinstance(value, bool):
         raise ValueError(label)
     if isinstance(value, int):
+        if abs(value) > 10 ** 19:
+            raise ValueError(label)
         return value
     if isinstance(value, str) and re.fullmatch(r"[+-]?\d+",
                                                 value.strip()):
+        digits = value.strip().lstrip("+-").lstrip("0") or "0"
+        if len(digits) > 19:
+            raise ValueError(label)
         return int(value.strip())
     raise ValueError(label)
 
@@ -194,6 +204,27 @@ def ad_text_safe(text):
         value = re.sub(r"تحقق\s*من\s*حسابك|verify\s*your\s*account",
                        "تنبيه", value, flags=re.I)
         squashed = _squash_spaced(value)
+    # A plain anti-scam warning that negates the scam («لا يوجد
+    # ربح مضمون... احذر», "no guaranteed profit, beware", «لا
+    # تشارك رمز التحقق») is legitimate: strip only the negated
+    # phrase, only with a warning context and no link/prize/
+    # login ask.  A second, unnegated scam phrase still blocks.
+    if re.search(r"(تنبيه|تحذير|احذر|warning|beware|scam)", value,
+                 re.I) and not re.search(
+            r"(https?://|www\.|t\s*\.\s*me/|رابط|link|جائزه|"
+            r"هديه|سجل\s*دخول|prize|gift|login)", value, re.I):
+        value = re.sub(
+            r"(?:لا\s*(?:يوجد|توجد)|ليس\s*هناك|ما\s*فيه|لا)\s+"
+            r"(?:ال)?(?:ربح|ارباح|عوائد|عوايد)(?:ك)?\s*مضمون\w*",
+            "تنبيه", value)
+        value = re.sub(
+            r"\bno\s+guaranteed\s+(?:profit|returns?)\b",
+            "warning", value, flags=re.I)
+        value = re.sub(
+            r"لا\s+(?:تشارك|ترسل|تبعث)\s+"
+            r"(?:رمز\s*التحقق|كود\s*التحقق)",
+            "تنبيه", value)
+        squashed = _squash_spaced(value)
     for pattern in BANNED_PATTERNS:
         if re.search(pattern, value, re.I) or \
                 re.search(pattern, squashed, re.I):
@@ -208,9 +239,18 @@ def ad_text_safe(text):
 
 
 def split_amount(amount):
-    fee = int(amount) * FEE_PERCENT // 100
-    return {"amount": int(amount), "fee": fee,
-            "owner_share": int(amount) - fee}
+    # Restored/corrupt amounts (inf, negative, bool, giant) split
+    # as zero or the deal cap, never crash or invent a share.
+    if isinstance(amount, bool):
+        amount = 0
+    try:
+        amount = int(amount)
+    except (TypeError, ValueError, OverflowError):
+        amount = 0
+    amount = min(100000, max(0, amount))
+    fee = amount * FEE_PERCENT // 100
+    return {"amount": amount, "fee": fee,
+            "owner_share": amount - fee}
 
 
 def new_deal(channel_doc, channel_title, channel_owner, advertiser,
@@ -271,7 +311,8 @@ def owner_decide(deal, owner_id, approve):
 
 def mark_paid(deal, advertiser, amount, charge_id):
     """Idempotent: same charge never credits twice."""
-    if not str(charge_id or "").strip():
+    if not isinstance(charge_id, str) or not charge_id.strip() \
+            or len(charge_id) > 200:
         raise ValueError("معرّف دفع فارغ")
     if deal.get("charge_id") == charge_id:
         return deal, False
@@ -326,6 +367,11 @@ def verify_outcome(deal, still_visible, at=None):
         published = published.replace(tzinfo=timezone.utc)
     if at.tzinfo is None:
         at = at.replace(tzinfo=timezone.utc)
+    if ends <= published:
+        # Corrupt restored window: never credit/refund on it.
+        return deal, "noop"
+    if not 10 <= _safe_int(deal.get("amount")) <= 100000:
+        return deal, "noop"
     if at >= ends and not still_visible:
         # Deleted before the end (only discovered at/after it):
         # credit only up to the last confirmed-visible moment.
@@ -351,11 +397,12 @@ def verify_outcome(deal, still_visible, at=None):
     if at >= ends:
         # The full period elapsed and the ad is still visible:
         # deletion after the end does not claw back the share.
+        expected = split_amount(
+            _safe_int(deal.get("amount")))["owner_share"]
         share = _safe_int(deal.get("owner_share"))
-        if share <= 0:
-            share = split_amount(
-                _safe_int(deal.get("amount")))["owner_share"] \
-                if _safe_int(deal.get("amount")) > 0 else 0
+        # A restored share above the deal amount never credits
+        # more than the agreed 90%.
+        share = min(share, expected) if share > 0 else expected
         deal["owner_credited"] = share
         return transition(deal, "completed",
                           "full period verified"), "credit_owner"

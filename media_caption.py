@@ -66,13 +66,17 @@ class MediaCaptionError(ValueError):
 
 
 def _ext(content: dict) -> str:
-    name = str(content.get("file_name") or "").lower()
+    if not isinstance(content, dict):
+        return ""
+    name = str(content.get("file_name") or "").strip().lower()
     dot = name.rfind(".")
     return name[dot:] if dot >= 0 else ""
 
 
 def classify(content: dict) -> str:
     """photo | video | audio | pdf | text | docx | unsupported."""
+    if not isinstance(content, dict):
+        return "unsupported"
     kind = str(content.get("type") or "")
     if kind == "photo":
         return "photo"
@@ -82,7 +86,8 @@ def classify(content: dict) -> str:
         return "audio"
     if kind == "document":
         ext = _ext(content)
-        mime = str(content.get("mime_type") or "").lower()
+        mime = str(content.get("mime_type") or "").lower()\
+            .split(";")[0].strip()
         if ext == ".pdf" or mime == "application/pdf":
             return "pdf"
         if ext in TEXT_EXTS or mime.startswith("text/"):
@@ -117,11 +122,15 @@ def _safe_int(value, over_cap: int) -> int:
 
 
 def _duration(content: dict) -> int:
+    if not isinstance(content, dict):
+        return 0
     return _safe_int(content.get("duration"),
                      MAX_VIDEO_SECONDS + 1)
 
 
 def _size(content: dict) -> int:
+    if not isinstance(content, dict):
+        return 0
     return _safe_int(content.get("file_size"),
                      MAX_INLINE_BYTES + 1)
 
@@ -172,6 +181,7 @@ def estimate_cost(content: dict) -> tuple[int, str]:
 
 
 def cost_explanation(kind: str, cost: int, lang: str = "ar") -> str:
+    cost = _safe_int(cost, 12)
     en = str(lang or "").lower().startswith("en")
     if en:
         rule = {
@@ -300,8 +310,9 @@ def validate_bytes(content: dict, data: bytes) -> dict:
     kind = classify(content)
     if kind == "unsupported":
         raise MediaCaptionError("unsupported")
-    if not data:
+    if not isinstance(data, (bytes, bytearray)) or not data:
         raise MediaCaptionError("unreadable")
+    data = bytes(data)
     if len(data) > MAX_INLINE_BYTES:
         raise MediaCaptionError("too_big")
     if kind in ("text", "docx"):
@@ -352,6 +363,8 @@ def actual_cost(content: dict, validated: dict) -> int:
     text length).  The caller compares it with the approved
     estimate and re-asks before charging more."""
     estimate, kind = estimate_cost(content)
+    if not isinstance(validated, dict):
+        validated = {}
     if kind == "pdf":
         try:
             pages = max(0, int(float(validated.get("pages") or 0)))
@@ -359,7 +372,8 @@ def actual_cost(content: dict, validated: dict) -> int:
             pages = 0
         return max(estimate, min(7, math.ceil(pages / 15) or 1))
     if kind in ("text", "docx"):
-        chars = len(validated.get("text") or "")
+        text = validated.get("text")
+        chars = len(text) if isinstance(text, str) else 0
         return max(estimate,
                    min(5, max(1, math.ceil(chars / 50_000))))
     return estimate
