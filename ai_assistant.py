@@ -1144,7 +1144,15 @@ def _parse_model_time(value, tz_name: str):
     text = re.sub(r"^(\d{4}-\d{2}-\d{2})[Tt ](\d{2}:\d{2})"
                   r"(:\d{2})?([+-]\d{2}:?\d{2}|[Zz])?$",
                   r"\1 \2", text)
-    return core.parse_when(text, tz_name)
+    try:
+        return core.parse_when(text, tz_name)
+    except ValueError as exc:
+        # parse_when speaks Arabic for typed input; model-time
+        # callers map short codes to friendly messages, so keep
+        # the code meaning (CI test_persona_sim_fixes).
+        if "الماضي" in str(exc):
+            raise ValueError("past_time") from None
+        raise ValueError("bad_time") from None
 
 
 def _post_at(posts: list[dict], position) -> dict:

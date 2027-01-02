@@ -188,7 +188,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-02-sim-fixes-9"
+BUILD_ID = "2027-01-02-ci-fixes"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -18228,6 +18228,25 @@ def parse_pending_word_request(text: str):
                 # Gemini's clarify flow, not deterministic search.
                 stop = {"ذاك", "هذا", "ذلك", "ال", "هو", "هي",
                         "that", "this", "it"}
+                # Positional/channel-scoped requests («احذف المنشور
+                # الأول», "delete post 2", «شيل منشور قناة العروض»)
+                # are the assistant's positional job; keyword search
+                # stole them with queries like «الأول»/«2» and then
+                # reported no match (CI test_persona_sim_fixes,
+                # failing since 2027-01-02 02:22).
+                positional = {
+                    "الأول", "الاول", "الأولى", "الاولى", "الثاني",
+                    "الثانية", "الثالث", "الرابع", "الخامس",
+                    "السادس", "السابع", "الثامن", "التاسع",
+                    "العاشر", "آخر", "اخر", "الأخير", "الاخير",
+                    "الأخيرة", "الاخيرة", "قبل", "first", "second",
+                    "third", "fourth", "fifth", "last", "قناة",
+                    "قناتي", "قناتنا", "منشورات", "منشورين",
+                    "منشوراتي", "منشوراتنا", "—", "-"}
+                words = query.lower().split() + raw.lower().split()
+                if any(w in positional or w.isdigit()
+                       for w in words):
+                    return None
                 if query and not all(
                         w in stop for w in query.split()):
                     return action, query
