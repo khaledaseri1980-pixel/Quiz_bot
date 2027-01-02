@@ -161,16 +161,20 @@ def test_ambiguous_message_gets_option_buttons(tmp_path, monkeypatch):
     monkeypatch.setattr(
         ai_assistant, "call_gemini",
         lambda *a, **k: calls.append(a) or {"action": "list_pending"})
+    # Greeting alone now gets a ready reply (Khaled 2027-01-02):
+    # still no Gemini spend, no credit, no extra buttons.
+    class _Bot:
+        sent = []
+
+        async def send_message(self, chat_id, text, **kw):
+            _Bot.sent.append(text)
+
     ctx = make_context()
+    ctx.bot = _Bot()
     asyncio.run(bot._on_message_inner(
         make_update(text="مرحبا"), ctx))
-    assert calls == []  # greeting: no Gemini spend, no credit
-    text, markup = seen[-1]
-    assert "هلا فيك" in text
-    assert "direct_text_request" in callbacks(markup)
-    assert "schedule" in callbacks(markup)
-    assert "home" in callbacks(markup)
-    assert ctx.user_data["direct_text"] == "مرحبا"
+    assert calls == []
+    assert "مرحبًا بك" in _Bot.sent[-1]
     # Photo without a request caption also gets options.
     ctx = make_context()
     asyncio.run(bot._on_message_inner(
@@ -289,17 +293,24 @@ def test_photo_then_separate_text_request_attaches(
     assert "direct_media_content" not in ctx.user_data
 
 
-def test_alo_alone_is_ambiguous(tmp_path, monkeypatch):
+def test_alo_alone_gets_ready_reply(tmp_path, monkeypatch):
     fresh, seen = setup_bot(tmp_path, monkeypatch)
     monkeypatch.setenv("GEMINI_API_KEY", "test-key-not-real")
     calls = []
     monkeypatch.setattr(
         ai_assistant, "call_gemini",
         lambda *a, **k: calls.append(a) or {"action": "list_pending"})
+    class _Bot:
+        sent = []
+
+        async def send_message(self, chat_id, text, **kw):
+            _Bot.sent.append(text)
+
     ctx = make_context()
+    ctx.bot = _Bot()
     asyncio.run(bot._on_message_inner(make_update(text="الو"), ctx))
     assert calls == []
-    assert "direct_text_request" in callbacks(seen[-1][1])
+    assert "أنا معك" in _Bot.sent[-1]
 
 
 def test_any_text_goes_straight_to_gemini(tmp_path, monkeypatch):

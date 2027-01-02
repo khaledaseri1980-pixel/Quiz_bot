@@ -59,6 +59,7 @@ import media_caption
 import word_nav
 import word_all
 import smart_words
+import quick_replies
 import core
 from store import make_store
 
@@ -188,7 +189,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-02-sim-fixes-10"
+BUILD_ID = "2027-01-02-quick-replies"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -490,6 +491,7 @@ DEFAULT_USER_SETTINGS = {
     "ad_currency": "",  # "" auto: SAR Arabic, USD English
     "active_channel_ids": [],  # channels kept active when over capacity
     "strong_routing": True,  # complex requests get extra processing
+    "quick_replies": True,  # ready replies to famous short phrases
 }
 
 # Exact Arabic UI button labels -> English. Dynamic labels are handled
@@ -8778,6 +8780,12 @@ def _settings_section(uid: int, settings: dict,
                     "strong_routing",
                     settings.get("strong_routing", True), lang),
                 callback_data="settings:strong_routing")],
+            [InlineKeyboardButton(
+                tr(lang, "الردود الجاهزة: ", "Ready replies: ")
+                + _setting_value_label(
+                    "quick_replies",
+                    settings.get("quick_replies", True), lang),
+                callback_data="settings:quick_replies")],
         ]
     elif section == "publishing":
         rows += [
@@ -12454,8 +12462,9 @@ def _fuzzy_publish_verb(cleaned: str) -> bool:
 
 
 def is_greeting_only(text: str) -> bool:
-    return _normalize_ar(text) in {
-        _normalize_ar(g) for g in _GREETINGS}
+    return quick_replies.quick_reply(text) is not None or \
+        _normalize_ar(text) in {
+            _normalize_ar(g) for g in _GREETINGS}
 
 
 def looks_like_request(text: str) -> bool:
@@ -12890,6 +12899,23 @@ async def try_word_all(update, context, text: str,
     return True
 
 
+def quick_reply_for(uid: int, text: str) -> str | None:
+    """Ready reply if this user kept the feature on (default on).
+
+    Whole famous phrase only; anything longer keeps its route.
+    """
+    if not core.safe_bool(
+            get_user_settings(uid).get("quick_replies", True),
+            default=True):
+        return None
+    return quick_replies.quick_reply(text, user_language(uid))
+
+
+async def send_quick_reply(update, context, reply: str):
+    """Plain fresh message, no extra buttons, no credit."""
+    await context.bot.send_message(update.effective_chat.id, reply)
+
+
 async def direct_chat_received(update, context):
     """Free message outside any waiting state (direct request).
 
@@ -12922,14 +12948,21 @@ async def _direct_chat_received(update, context):
         return
     text = (msg.text or "").strip()
     pending_media = context.user_data.get("direct_media_content")
-    if pending_media and text and not is_greeting_only(text):
+    _quick = quick_reply_for(update.effective_user.id, text) \
+        if text else None
+    if pending_media and text and not _quick \
+            and not is_greeting_only(text):
         # Media sent first, request written right after it in a
         # separate message («انشى ذي الصورة على قناة كهربيديا»):
         # attach the pending media instead of calling it ambiguous.
         context.user_data.pop("direct_media_content", None)
         await ai_photo_received(update, context, pending_media, text)
+    elif _quick:
+        # Famous phrase alone: ready reply, no Gemini, no credit.
+        # Pending media (if any) stays pending for a real request.
+        await send_quick_reply(update, context, _quick)
     elif is_greeting_only(text):
-        # Greeting alone: friendly options, no Gemini, no credit.
+        # Ready replies off: old friendly options, still no credit.
         await direct_ambiguous_options(update, context, text=text,
                                        greeting=True)
     elif text:
@@ -22211,11 +22244,11 @@ async def _on_callback_inner(update: Update,
         section = data.split(":", 1)[1]
         if section == "notifications":
             await show_notification_settings(update, context)
-        elif section == "strong_routing":
-            current = get_user_settings(uid).get(
-                "strong_routing", True)
-            update_user_setting(uid, "strong_routing",
-                                not bool(current))
+        elif section in ("strong_routing", "quick_replies"):
+            current = get_user_settings(uid).get(section, True)
+            # A distorted stored value ("false") must not read as on.
+            update_user_setting(uid, section,
+                                not core.safe_bool(current))
             await show_settings(update, context, notice=tr(
                 user_language(uid),
                 "تم حفظ الإعداد.",
@@ -22889,6 +22922,41 @@ async def _on_message_inner(update: Update,
     chat_type = getattr(getattr(msg, "chat", None), "type", "private")
     if chat_type in ("group", "supergroup"):
         _text = (msg.text or "").strip()
+        # Ready replies in groups only when the bot is addressed
+        # («يا بوت السلام عليكم») or replied to; never on every
+        # greeting between members. The sender own setting rules.
+        _addressed = re.sub(r"^يا\s*بوت[\s،,:]*", "", _text) \
+            if _text.startswith(("يا بوت", "يابوت")) else None
+        _reply_msg = getattr(msg, "reply_to_message", None)
+        _reply_from = getattr(_reply_msg, "from_user", None)
+        _replied_to_bot = bool(
+            _reply_from is not None
+            and getattr(_reply_from, "is_bot", False)
+            and getattr(context.bot, "id", None) is not None
+            and getattr(_reply_from, "id", None) == context.bot.id)
+        _group_quick = None
+        if not is_banned(uid):
+            if _addressed:
+                _group_quick = quick_reply_for(uid, _addressed)
+            elif _replied_to_bot:
+                _group_quick = quick_reply_for(uid, _text)
+        if _group_quick:
+            _now = time.monotonic()
+            _seen = context.user_data.setdefault(
+                "_quick_reply_at", {})
+            if not isinstance(_seen, dict):
+                _seen = {}
+                context.user_data["_quick_reply_at"] = _seen
+            if _now - float(_seen.get(msg.chat.id) or 0) < 10:
+                return
+            _seen[msg.chat.id] = _now
+            if len(_seen) > 50:
+                context.user_data["_quick_reply_at"] = {
+                    msg.chat.id: _now}
+            await context.bot.send_message(
+                msg.chat.id, _group_quick,
+                reply_to_message_id=getattr(msg, "message_id", None))
+            return
         if _text.startswith(("يا بوت", "يابوت")):
             if is_banned(uid):
                 return
