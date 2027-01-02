@@ -291,8 +291,15 @@ def test_search_card_grant_cancel_ban(tmp_path, monkeypatch):
     asyncio.run(bot.show_owner_user_card(make_update(OWNER), ctx(), 777))
     assert "Sara" in captured["text"]
     assert "owner_grant:777" in callbacks(captured["markup"])
-    asyncio.run(bot.do_owner_grant(make_update(OWNER), ctx(), 777,
-                                   "pro", 30))
+    _gctx = ctx()
+    asyncio.run(bot.confirm_owner_grant(make_update(OWNER), _gctx, 777,
+                                        "pro", 30))
+    _tok = _gctx.user_data["owner_grant_token"][0]
+    asyncio.run(bot.do_owner_grant(make_update(OWNER), _gctx, 777,
+                                   "pro", 30, _tok))
+    # replaying the same confirm must not extend again
+    asyncio.run(bot.do_owner_grant(make_update(OWNER), _gctx, 777,
+                                   "pro", 30, _tok))
     assert core.effective_plan(bot.subscription(777)) == "pro"
     manual = [p for p in bot.store.list("payments") if p.get("manual")]
     assert manual and manual[0]["type"] == "manual_grant"

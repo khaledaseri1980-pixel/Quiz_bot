@@ -190,7 +190,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-02-sim-fixes-12"
+BUILD_ID = "2027-01-02-full-audit-1"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -977,11 +977,10 @@ _NAV_SCREEN_PREFIXES = (
     "log_channel:", "media_page:", "media_filter:",
     "library_picker_page:", "pending_select_page:", "invite:",
     "stats_page:",
-    "churn:", "copy_ch:", "copy_to:", "copy_when:",
-    "freeze_ch:", "batch_cycles:", "batch_interval:",
+    "churn:", "copy_ch:", "copy_to:",
     "sched_ch:", "batch_ch:", "ai_ch:", "ai_cap_ch:",
     "ai_link_ch:", "ai_photo_ch:", "media_ch:", "media_sched:",
-    "media_preview:", "tpl:", "owner_bc_aud:",
+    "tpl:",
 )
 _JB_NAV_HEADS = frozenset({
     "hub", "protection", "protect", "protect_pick", "protect_sec",
@@ -1022,7 +1021,10 @@ def _is_nav_screen(data: str) -> bool:
     if data.startswith(("ch:", "post:")):
         return len(data.split(":")) == 2
     if data.startswith("settings:"):
-        return not data.endswith(("_confirm", ":export"))
+        # Only section/backup screens are navigation; toggles and
+        # pickers under settings: execute on tap and must never be
+        # replayed by «الرجوع».
+        return data.startswith("settings:sec:") or data == "settings:backup"
     if data.startswith("owner_users"):
         return True
     if data.startswith("bd:"):
@@ -3128,6 +3130,39 @@ async def on_pre_checkout(update: Update, context):
 
 
 async def on_successful_payment(update: Update, context):
+    """Stars are already taken when this fires: a storage outage
+    must never lose the payment. Retry with backoff; the inner
+    handler is idempotent by charge_id, so retries are safe."""
+    _last = None
+    for _attempt in range(6):
+        try:
+            await _on_successful_payment_once(update, context)
+            return
+        except Exception as exc:
+            _last = exc
+            print(f"[payment] attempt {_attempt + 1} failed: {exc}")
+            await asyncio.sleep(min(30, 2 ** _attempt))
+    try:
+        await notify_owners(
+            context.bot,
+            "دفعة نجوم تعذر تسجيلها بعد محاولات: "
+            f"مستخدم {update.effective_user.id}، "
+            f"charge {update.message.successful_payment.telegram_payment_charge_id}، "
+            f"مبلغ {update.message.successful_payment.total_amount}. "
+            "راجعها يدويًا من معاملات النجوم.",
+            "owner_alerts")
+    except Exception:
+        pass
+    try:
+        await update.message.reply_text(
+            "وصل دفعك، لكن تسجيله تأخر بسبب عطل مؤقت. "
+            "لا تدفع مرة ثانية؛ بنفعّله أو نرد المبلغ، "
+            "وإذا تأخر كلم الدعم.")
+    except Exception:
+        pass
+
+
+async def _on_successful_payment_once(update: Update, context):
     payment = update.message.successful_payment
     unsigned = core._unsigned_invoice_payload(
         payment.invoice_payload) or ""
@@ -4656,6 +4691,11 @@ async def confirm_owner_grant(update, context, uid: int, plan: str,
         await render(update, context, "ما يمدي منح هذا المستخدم.",
                      reply_markup=back_markup("owner_users:0"))
         return
+    import secrets as _secrets
+    _tok = _secrets.token_hex(6)
+    context.user_data["owner_grant_token"] = (
+        _tok, uid, plan, days,
+        (datetime.now(timezone.utc) + timedelta(minutes=10)).timestamp())
     await render(update, context,
                  f"تأكيد منح {_user_label(u)} خطة "
                  f"{core.PLANS[plan]['name']} لمدة {days} يوم؟\n"
@@ -4664,16 +4704,23 @@ async def confirm_owner_grant(update, context, uid: int, plan: str,
                      [InlineKeyboardButton(
                          "تأكيد",
                          callback_data=(
-                             f"owner_grant_do:{uid}:{plan}:{days}"))],
+                             f"owner_grant_do:{uid}:{plan}:{days}:{_tok}"))],
                      [InlineKeyboardButton(
                          "الرجوع",
                          callback_data=f"owner_grant:{uid}")]]))
 
 
 async def do_owner_grant(update, context, uid: int, plan: str,
-                         days: int):
+                         days: int, token: str = ""):
     if not _is_owner(update):
         return await deny(update, context)
+    _saved = context.user_data.pop("owner_grant_token", None)
+    if not _saved or _saved[:4] != (token, uid, plan, days) \
+            or _saved[4] < datetime.now(timezone.utc).timestamp():
+        await render(update, context,
+                     "زر قديم أو مستخدم من قبل؛ ابدأ المنح من جديد.",
+                     reply_markup=back_markup("owner_users:0"))
+        return
     if uid in OWNER_IDS:
         return await show_owner_user_card(update, context, uid)
     _owner_log("منح اشتراك", f"{uid} {plan} {days} يوم")
@@ -7071,15 +7118,10 @@ async def owner_weekly_report(update, context):
 async def owner_backup(update, context):
     if not _is_owner(update):
         return await deny(update, context)
-    import json as _json
-    snap = await owner_snapshot()
-    data = {k: v for k, v in snap["collections"].items()}
-    payload = _json.dumps(data, ensure_ascii=False, default=str,
-                          separators=(",", ":"))
+    raw = await asyncio.to_thread(backup_bytes)
     await context.bot.send_document(
         update.effective_chat.id,
-        document=io.BytesIO(gzip.compress(
-            payload.encode("utf-8"), compresslevel=6, mtime=0)),
+        document=io.BytesIO(raw),
         filename=f"bot-backup-{datetime.now():%Y%m%d-%H%M}.json.gz",
         caption="نسخة احتياطية مضغوطة عند الطلب. فيها بيانات مستخدمين، "
                 "احفظها في مكان آمن ولا تشاركها.")
@@ -9508,7 +9550,8 @@ async def channel_detail(update: Update, context, ch_id: str):
     rows.append([InlineKeyboardButton(
         "إعادة فحص الإشرافية",
         callback_data=f"jb:recheck:{ch_id}")])
-    if can("manage_channels"):
+    if str(ch.get("added_by")) == str(update.effective_user.id) \
+            or update.effective_user.id in OWNER_IDS:
         rows.append([InlineKeyboardButton(
             f"حذف {noun}", callback_data=f"ch_del:{ch_id}")])
     rows.append([InlineKeyboardButton("الرجوع",
@@ -10210,6 +10253,14 @@ async def preview_buttons(update: Update, context):
 
 async def confirm_schedule(update: Update, context):
     data = context.user_data
+    if data.get("_confirming_schedule"):
+        return
+    if not data.get("channel") or not data.get("when") \
+            or not data.get("content"):
+        await render(update, context, "زر قديم؛ ابدأ الجدولة من جديد.",
+                     reply_markup=main_menu_for(update.effective_user.id))
+        return
+    data["_confirming_schedule"] = True
     ch, when = data["channel"], data["when"]
     caption = data.get("caption", "")
     if data.get("template_body"):
@@ -10221,9 +10272,17 @@ async def confirm_schedule(update: Update, context):
             data["content"]["text"] = caption
             caption = ""
     if await limit_hit(update, context, "posts"):
+        data.pop("_confirming_schedule", None)
         return
     if not await schedule_rate_ok(update, context):
+        data.pop("_confirming_schedule", None)
         return
+    # Telegram caps: caption 1024, text 4096. Trim here so a
+    # template cannot create a post that always fails to publish.
+    if data["content"].get("type") == "text":
+        data["content"]["text"] = str(
+            data["content"].get("text") or "")[:4096]
+    caption = caption[:1024]
     post = make_post(ch, data["content"], when, caption,
                      data.get("buttons"), data.get("recurrence"),
                      data.get("template_id", ""),
@@ -10657,27 +10716,51 @@ async def advance_batch_cycles(app) -> int:
         ordered = batch_cycles.ordered_items(
             items, doc.get("order", "ordered"),
             avoid_first_key=doc.get("last_key") or None)
+        # Atomic claim: advance the cycle BEFORE creating posts,
+        # conditioned on the exact due state we read. A second
+        # leader/tick sees changed state and skips, so posts are
+        # never duplicated. Roll the claim back if creation fails.
+        _prev = dict(doc)
+        def _claim(cur, _doc=doc, _done=done, _due=doc.get("next_start")):
+            cur_doc = cur.get(("batch_cycles", _doc["id"]))
+            if not cur_doc or cur_doc.get("next_start") != _due \
+                    or core.safe_int(cur_doc.get("cycles_done"), 1) != _done:
+                return {}, False
+            nxt = dict(cur_doc)
+            nxt["cycles_done"] = _done + 1
+            nxt["last_key"] = batch_cycles.item_key(ordered[-1])
+            nxt["next_start"] = core.iso(start + timedelta(
+                days=interval * len(items)))
+            if total and nxt["cycles_done"] >= total:
+                return {("batch_cycles", _doc["id"]): None}, True
+            return {("batch_cycles", _doc["id"]): nxt}, True
+        if not store.transact_docs(
+                [("batch_cycles", doc["id"])], _claim):
+            _release("posts", uid, len(items))
+            continue
         try:
             posts, _times = _batch_posts(
                 uid, ch, ordered, start, interval,
                 doc.get("template", ""), doc.get("template_id", ""))
             await store.aput_many("posts", posts)
+        except Exception:
+            store.put("batch_cycles", doc["id"], _prev)
+            raise
         finally:
             _release("posts", uid, len(items))
-        doc["cycles_done"] = done + 1
-        doc["last_key"] = batch_cycles.item_key(ordered[-1])
-        doc["next_start"] = core.iso(start + timedelta(
-            days=interval * len(items)))
-        if total and doc["cycles_done"] >= total:
-            store.delete("batch_cycles", doc["id"])
-        else:
-            store.put("batch_cycles", doc["id"], doc)
         advanced += 1
     return advanced
 
 
 async def batch_create(update: Update, context, text: str = ""):
     data = context.user_data
+    if data.get("_confirming_batch"):
+        return
+    if not data.get("batch_items") or not data.get("channel"):
+        await render(update, context, "زر قديم؛ ابدأ الدفعة من جديد.",
+                     reply_markup=main_menu_for(update.effective_user.id))
+        return
+    data["_confirming_batch"] = True
     items, ch = data["batch_items"], data["channel"]
     interval = max(1, min(365, core.safe_int(
         data.get("batch_interval"), 1) or 1))
@@ -10724,13 +10807,16 @@ async def batch_create(update: Update, context, text: str = ""):
         await render(update, context, limit_overflow.overflow_text(
             "posts", len(items), capacity, lang),
             reply_markup=overflow_markup(lang, "overflow_batch"))
+        data.pop("_confirming_batch", None)
         return
     if not await schedule_rate_ok(update, context, adding=len(items)):
+        data.pop("_confirming_batch", None)
         return
     if not await _reserve("posts", uid, len(items),
                           posts_capacity_left(uid)):
         # A parallel request took the capacity first: re-show
         # the split instead of exceeding the limit.
+        data.pop("_confirming_batch", None)
         await batch_create(update, context)
         return
     try:
@@ -11936,6 +12022,7 @@ def ai_record_request(user_id: int, credits: int = 1,
         if month_limit is not None:
             overflow = (core.safe_int(month_doc.get("credits") or 0) + credits
                         - month_limit)
+            overflow = min(credits, overflow)
             if overflow > 0:
                 doc = cur[("addons", str(user_id))] or {
                     "id": str(user_id), "user_id": user_id}
@@ -19150,13 +19237,37 @@ async def restore_backup(update: Update, context):
     except ValueError as exc:
         await render(update, context, f"{exc}", reply_markup=BACK)
         return
+    # Never resurrect past-due pending posts into an instant
+    # flood: hold them a day out for owner review.
+    _hold_until = core.iso(datetime.now(timezone.utc)
+                           + timedelta(days=1))
+    for _item in clean.get("posts", []):
+        if isinstance(_item, dict) \
+                and _item.get("status") == "pending":
+            _when = core.parse_iso(_item.get("when") or "")
+            if _when and _when <= datetime.now(timezone.utc):
+                _item["when"] = _hold_until
+                _item["restore_held"] = True
     counts = {}
-    for name, items in clean.items():
-        valid = [item for item in items
-                 if item.get("id") or item.get("user_id")]
-        if valid:
-            await store.aput_many(name, valid)
-        counts[name] = len(items)
+    _written = []
+    try:
+        for name, items in clean.items():
+            valid = [item for item in items
+                     if isinstance(item, dict)
+                     and (item.get("id") or item.get("user_id"))]
+            if valid:
+                await store.aput_many(name, valid)
+                _written.append(name)
+            counts[name] = len(items)
+    except Exception as exc:
+        clear_state(context)
+        await render(update, context,
+                     f"الاستعادة وقفت عند خطأ: {exc}\n"
+                     f"اللي انكتب قبلها: {_written or 'لا شيء'}. "
+                     "راجع البيانات قبل إعادة المحاولة.",
+                     reply_markup=main_menu_for(
+                         update.effective_user.id))
+        return
     clear_state(context)
     await render(update, context, f"استعدت النسخة: {counts}",
                  reply_markup=main_menu_for(update.effective_user.id))
@@ -19757,8 +19868,13 @@ async def notify_creator(app: Application, post: dict, text: str,
 async def alert_admins(app: Application, text: str):
     targets = set(OWNER_IDS)
     for r in store.list("roles"):
-        if r.get("role") in ("owner", "admin"):
-            targets.add(int(r["user_id"]))
+        # Stored "owner" never grants ownership anywhere else;
+        # only env owners + stored admins get admin alerts.
+        if r.get("role") == "admin":
+            try:
+                targets.add(int(r["user_id"]))
+            except (TypeError, ValueError, KeyError):
+                continue
     for uid in targets:
         if not get_user_settings(uid).get("owner_alerts", True):
             continue
@@ -21363,9 +21479,10 @@ async def _on_callback_inner(update: Update,
         await confirm_owner_grant(update, context, int(_uid), _plan,
                                   int(_days))
     elif data.startswith("owner_grant_do:"):
-        _h, _uid, _plan, _days = data.split(":")
-        await do_owner_grant(update, context, int(_uid), _plan,
-                             int(_days))
+        _parts = data.split(":")
+        await do_owner_grant(update, context, int(_parts[1]), _parts[2],
+                             int(_parts[3]),
+                             _parts[4] if len(_parts) > 4 else "")
     elif data.startswith("owner_grant:"):
         await show_owner_grant(update, context, int(data.split(":")[1]))
     elif data.startswith("owner_cancel_do:"):
@@ -22399,16 +22516,41 @@ async def _on_callback_inner(update: Update,
             ch["paused"] = not ch.get("paused")
             store.put("channels", ch["id"], ch)
             await channel_detail(update, context, ch["id"])
-    elif data.startswith("ch_del:"):
-        if not allowed(uid, "manage_channels"):
-            return await deny(update, context)
+    elif data.startswith("ch_del_do:"):
         ch = jabal_actions.canonical_channel(
             bot_module(), data.split(":", 1)[1])
+        # Deleting the channel record is owner-only, never staff.
+        if not ch or (str(ch.get("added_by")) != str(uid)
+                      and uid not in OWNER_IDS):
+            return await deny(update, context)
         ok, ch = await jabal_actions.ensure_channel_access(
             bot_module(), context.bot, ch, uid, "manage_channels")
         if ok and ch:
             store.delete("channels", ch["id"])
+            try:
+                await notify_owners(
+                    context.bot,
+                    f"حذف سجل قناة {ch.get('title')} بواسطة {uid}",
+                    "owner_alerts")
+            except Exception:
+                pass
         await show_channels(update, context)
+    elif data.startswith("ch_del:"):
+        ch = jabal_actions.canonical_channel(
+            bot_module(), data.split(":", 1)[1])
+        if not ch or (str(ch.get("added_by")) != str(uid)
+                      and uid not in OWNER_IDS):
+            return await deny(update, context)
+        await render(update, context,
+                     f"تأكيد حذف سجل {ch.get('title')}؟ يضيع الطاقم "
+                     "وإعدادات الحماية والربط، والمنشورات المجدولة "
+                     "تبقى بلا قناة.",
+                     reply_markup=InlineKeyboardMarkup([
+                         [InlineKeyboardButton(
+                             "تأكيد الحذف",
+                             callback_data=f"ch_del_do:{ch['id']}")],
+                         [InlineKeyboardButton(
+                             "الرجوع", callback_data=f"ch:{ch['id']}")]]))
     elif data.startswith("ch:"):
         await channel_detail(update, context, data.split(":", 1)[1])
     elif data == "schedule":
@@ -24309,7 +24451,14 @@ async def verify_ad_deals(bot):
                 ch = store.get("channels",
                                deal.get("channel_doc") or "")
                 if not ch or not deal.get("message_id"):
-                    continue  # unknown, never punish on missing data
+                    if ends and now > ends + timedelta(days=7):
+                        # Stuck forever otherwise: after a week past
+                        # the end with no channel/message to verify,
+                        # settle as not-visible (proportional refund).
+                        deal, action = ads_market.verify_outcome(
+                            deal, False, at=now)
+                    else:
+                        continue  # unknown, never punish on missing data
                 try:
                     forwarded = await bot.forward_message(
                         deal["channel_owner"], ch.get("chat_id"),
@@ -24577,6 +24726,11 @@ async def scheduler_loop(app: Application):
                     bot_module(), app)),
                 ("lifecycle", lambda: post_lifecycle_check(app)),
             ]
+        async def _renew_lease():
+            while True:
+                await asyncio.sleep(30)
+                await asyncio.to_thread(_scheduler_lease)
+        _renew_task = asyncio.create_task(_renew_lease())
         for name, step in steps:
             try:
                 await step()
@@ -24599,6 +24753,7 @@ async def scheduler_loop(app: Application):
                             "owner_alerts")
                 except Exception:
                     pass
+        _renew_task.cancel()
         if tick % 120 == 0:
             try:
                 purge_expired_trash()

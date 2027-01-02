@@ -25,6 +25,7 @@ Callbacks all start with ``bd:``; text input state is
 """
 from __future__ import annotations
 
+import asyncio
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -178,8 +179,136 @@ def _fresh_pending(B, posts):
     return out, skipped
 
 
+async def _conditional_posts(B, posts, mutate,
+                             expected_status="pending"):
+    """Write posts only if each is still exactly as previewed.
+
+    The scheduler claims a due post pending -> publishing ->
+    published atomically; an unconditional batch write of a stale
+    copy would revive it as pending.  So every write here is
+    conditional: one atomic transact_docs over all posts when the
+    store offers it (Cached/Json/Firestore all do), otherwise a
+    re-read + verify immediately before each single write.  A post
+    whose status or scheduled_at moved since the preview is
+    skipped, never written.  ``mutate(current_copy)`` returns the
+    new doc, or None to skip.  Returns (written_docs, skipped).
+    """
+    expected = {}
+    unique = []
+    for post in posts:
+        pid = str(post.get("id") or "")
+        if pid and pid not in expected:
+            expected[pid] = post.get("scheduled_at")
+            unique.append(post)
+    if not unique:
+        return [], len(posts)
+
+    def _apply(current):
+        updates, written = {}, []
+        for post in unique:
+            pid = str(post["id"])
+            doc = current.get(("posts", pid))
+            if not isinstance(doc, dict) \
+                    or doc.get("status") != expected_status \
+                    or doc.get("scheduled_at") != expected[pid]:
+                continue
+            new_doc = mutate(dict(doc))
+            if not isinstance(new_doc, dict):
+                continue
+            updates[("posts", pid)] = new_doc
+            written.append(new_doc)
+        return updates, written
+
+    store = B.store
+    atransact = getattr(store, "atransact_docs", None)
+    transact = getattr(store, "transact_docs", None)
+    if callable(atransact) or callable(transact):
+        keys = [("posts", str(post["id"])) for post in unique]
+        if callable(atransact):
+            written = await atransact(keys, _apply)
+        else:
+            written = await asyncio.to_thread(transact, keys, _apply)
+        return list(written or []), len(unique) - len(written or [])
+    written = []
+    for post in unique:
+        pid = str(post["id"])
+        fresh = store.get("posts", pid)
+        if not isinstance(fresh, dict) \
+                or fresh.get("status") != expected_status \
+                or fresh.get("scheduled_at") != expected[pid]:
+            continue
+        new_doc = mutate(dict(fresh))
+        if not isinstance(new_doc, dict):
+            continue
+        # Re-read once more right before this single write: the
+        # check above and the write are as close as a store
+        # without transactions allows.
+        again = store.get("posts", pid)
+        if not isinstance(again, dict) \
+                or again.get("status") != expected_status \
+                or again.get("scheduled_at") != expected[pid]:
+            continue
+        if callable(getattr(store, "aput_many", None)):
+            await store.aput_many("posts", [new_doc])
+        else:
+            store.put("posts", pid, new_doc)
+        written.append(new_doc)
+    return written, len(unique) - len(written)
+
+
+async def _trash_conditional(B, posts, uid):
+    """Claim pending -> deleting conditionally, then trash only
+    the claimed posts.  A post published meanwhile is skipped
+    instead of being deleted out from under the scheduler.
+    Returns (trashed_count, skipped)."""
+    claimed, skipped = await _conditional_posts(
+        B, posts,
+        lambda doc: {**doc, "status": "deleting"})
+    if not claimed:
+        return 0, skipped
+    try:
+        B.trash_posts(claimed, uid)
+    except Exception:
+        # Roll the claim back so nothing is stuck invisible.
+        await _conditional_posts(
+            B, claimed,
+            lambda doc: {**doc, "status": "pending"},
+            expected_status="deleting")
+        raise
+    return len(claimed), skipped
+
+
+def _clear_stale_input(context):
+    """Opening a bd menu abandons any half-typed guided form:
+    the next plain message must not be consumed as that form's
+    answer.  Drafts that live outside the input state (compound
+    steps, filter criteria) are kept."""
+    if context.user_data.get("state") in ("bd_input",
+                                          "ai_photo_wait"):
+        context.user_data.pop("state", None)
+        context.user_data.pop("bd_media_request", None)
+    context.user_data.pop("bd", None)
+
+
+_PANEL_LIMITER = core.RateLimiter()
+
+
+def _panel_rate_ok(B, chat_id, uid, limit, kind="open"):
+    """Rate limit for group action panels, every rank alike: a
+    viewer who can open a panel must not spam the group with
+    panel/duration messages or tap whole-group toggles freely."""
+    limiter = getattr(B, "RATE_LIMITER", None) or _PANEL_LIMITER
+    try:
+        return bool(limiter.allow(
+            f"bdpanel_{kind}:{chat_id}:{uid}", limit,
+            window_seconds=60))
+    except Exception:
+        return True
+
+
 # ------------------------------------------------------------ home doors
 async def show_home(B, update, context, notice=""):
+    _clear_stale_input(context)
     uid = update.effective_user.id
     lang = _lang(B, uid)
     rows = [
@@ -239,6 +368,7 @@ def _menu_rows(B, lang, items, back):
 
 
 async def show_content(B, update, context):
+    _clear_stale_input(context)
     lang = _lang(B, update.effective_user.id)
     items = [
         ("اكتب منشورًا من موضوع", "Write a post", "bd:flow:write_post"),
@@ -297,6 +427,7 @@ async def show_content(B, update, context):
 
 
 async def show_publish(B, update, context):
+    _clear_stale_input(context)
     lang = _lang(B, update.effective_user.id)
     items = [
         ("منشور لعدة قنوات بوصف ووقت مختلفين",
@@ -339,6 +470,7 @@ async def show_publish(B, update, context):
 
 
 async def show_audience(B, update, context):
+    _clear_stale_input(context)
     lang = _lang(B, update.effective_user.id)
     items = [
         ("مسابقة تعليقات", "Comment contest", "bd:flow:contest"),
@@ -1107,6 +1239,7 @@ async def on_state(B, update, context, text):
 
 # ------------------------------------------------------ guided media
 async def show_media(B, update, context):
+    _clear_stale_input(context)
     lang = _lang(B, update.effective_user.id)
     rows = [
         [_btn(_t(B, lang, "وسائط واحدة بوصف موجه",
@@ -1194,6 +1327,7 @@ async def media_ask(B, update, context):
 
 # --------------------------------------------------------- last post
 async def show_lastpost(B, update, context):
+    _clear_stale_input(context)
     lang = _lang(B, update.effective_user.id)
     items = [
         ("تعديل وصف آخر منشور", "Edit last caption",
@@ -1308,6 +1442,7 @@ async def last_chosen(B, update, context, ch_id):
 
 # ------------------------------------------------ scheduled tools
 async def show_sched(B, update, context, notice=""):
+    _clear_stale_input(context)
     uid = update.effective_user.id
     lang = _lang(B, uid)
     items = [
@@ -1434,6 +1569,7 @@ _DAY_LABELS = [("", "كل الأيام", "All days"),
 
 
 async def show_filter(B, update, context, notice=""):
+    _clear_stale_input(context)
     uid = update.effective_user.id
     lang = _lang(B, uid)
     crit = _filter_criteria(context)
@@ -1614,7 +1750,8 @@ async def sel_execute(B, update, context, token):
                            f"You are deleting {len(posts)} scheduled "
                            "posts. Trash keeps them 7 days."), rows)
             return
-        B.trash_posts(posts, uid)
+        done, raced = await _trash_conditional(B, posts, uid)
+        skipped += raced
         if skipped:
             notice_extra = _t(
                 B, lang,
@@ -1624,9 +1761,9 @@ async def sel_execute(B, update, context, token):
         else:
             notice_extra = ""
         notice = _t(B, lang,
-                    f"حذفت {len(posts)} منشور مجدول، تلقاها في "
+                    f"حذفت {done} منشور مجدول، تلقاها في "
                     "سلة المحذوفات 7 أيام.",
-                    f"Deleted {len(posts)} scheduled posts; Trash "
+                    f"Deleted {done} scheduled posts; Trash "
                     "keeps them 7 days.")
     elif action == "shift":
         hours = sel.get("hours")
@@ -1643,28 +1780,32 @@ async def sel_execute(B, update, context, token):
                 "That shift lands a post in the past; nothing "
                 "ran. Pick a smaller shift."))
             return
-        for post in posts:
-            when = core.parse_iso(post.get("scheduled_at"))
-            if when:
-                post["scheduled_at"] = core.iso(
-                    when + timedelta(hours=hours))
-                post["next_retry_at"] = None
-                post["status"] = "pending"
-        await B.store.aput_many("posts", posts)
+        def _shift(doc):
+            when = core.parse_iso(doc.get("scheduled_at"))
+            if not when or when + timedelta(hours=hours) <= \
+                    datetime.now(timezone.utc):
+                return None
+            return {**doc, "status": "pending",
+                    "next_retry_at": None,
+                    "scheduled_at": core.iso(
+                        when + timedelta(hours=hours))}
+        written, raced = await _conditional_posts(B, posts, _shift)
+        skipped += raced
         notice = _t(B, lang,
-                    f"أزحت {len(posts)} منشور {hours:+} ساعة مع "
+                    f"أزحت {len(written)} منشور {hours:+} ساعة مع "
                     "حفظ الفواصل.",
-                    f"Shifted {len(posts)} posts {hours:+} hours, "
+                    f"Shifted {len(written)} posts {hours:+} hours, "
                     "gaps kept.")
     elif action == "publish":
         now = datetime.now(timezone.utc)
-        for post in posts:
-            post["scheduled_at"] = core.iso(now)
-            post["next_retry_at"] = None
-            post["status"] = "pending"
-        await B.store.aput_many("posts", posts)
+        written, raced = await _conditional_posts(
+            B, posts,
+            lambda doc: {**doc, "status": "pending",
+                         "next_retry_at": None,
+                         "scheduled_at": core.iso(now)})
+        skipped += raced
         done = 0
-        for post in posts:
+        for post in written:
             if await B.publish_post(context.application, post):
                 done += 1
         notice = _t(B, lang, f"نشرت {done} من {len(posts)} منشور الآن.",
@@ -1681,17 +1822,20 @@ async def sel_execute(B, update, context, token):
             hour=hour, minute=0, second=0, microsecond=0)
         if start <= datetime.now(timezone.utc).astimezone(tz):
             start += timedelta(days=1)
-        for i, post in enumerate(posts):
-            post["scheduled_at"] = core.iso(
-                (start + timedelta(days=i * days)).astimezone(
-                    timezone.utc))
-            post["next_retry_at"] = None
-            post["status"] = "pending"
-        await B.store.aput_many("posts", posts)
+        slots = {str(post["id"]): core.iso(
+            (start + timedelta(days=i * days)).astimezone(
+                timezone.utc))
+            for i, post in enumerate(posts)}
+        written, raced = await _conditional_posts(
+            B, posts,
+            lambda doc: {**doc, "status": "pending",
+                         "next_retry_at": None,
+                         "scheduled_at": slots[str(doc["id"])]})
+        skipped += raced
         notice = _t(B, lang,
-                    f"أعدت توزيع {len(posts)} منشور، واحد كل "
+                    f"أعدت توزيع {len(written)} منشور، واحد كل "
                     f"{days} أيام الساعة {hour}:00.",
-                    f"Redistributed {len(posts)} posts, one every "
+                    f"Redistributed {len(written)} posts, one every "
                     f"{days} days at {hour}:00.")
     else:
         notice = ""
@@ -1707,6 +1851,7 @@ async def sel_execute(B, update, context, token):
 
 
 async def show_shift(B, update, context):
+    _clear_stale_input(context)
     lang = _lang(B, update.effective_user.id)
     rows = [
         [_btn(_t(B, lang, "كل المجدولة", "All scheduled"),
@@ -1726,6 +1871,7 @@ async def show_shift(B, update, context):
 
 
 async def show_redist(B, update, context):
+    _clear_stale_input(context)
     lang = _lang(B, update.effective_user.id)
     rows, row = [], []
     for days in (1, 2, 3, 7):
@@ -1780,10 +1926,15 @@ def _step_label(B, lang, step):
         extra = f" {_safe_int(step.get('hours')) or 0:+} ساعة"
     if kind == "pause":
         extra = f" {_safe_int(step.get('days')) or 0} أيام"
+    if kind == "schedule":
+        text = _clean(step.get("text"), 60)
+        when = _clean(step.get("when"), 60) or "بكرة 8 مساءً"
+        extra = (f" • {text}" if text else "") + f" • الموعد: {when}"
     return f"{name}: {detail}{extra}".strip()
 
 
 async def show_compound(B, update, context, notice=""):
+    _clear_stale_input(context)
     lang = _lang(B, update.effective_user.id)
     comp = _cmp(context)
     steps = comp["steps"][:MAX_STEPS]
@@ -1945,9 +2096,40 @@ async def compound_chan(B, update, context, ch_id):
 
 
 async def _compound_commit(B, update, context):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
     comp = _cmp(context)
     draft = dict(comp.get("draft") or {})
     draft.pop("purpose", None)
+    if draft.get("kind") == "schedule" \
+            and not _clean(draft.get("text")):
+        comp["draft"] = {}
+        context.user_data["bd_comp"] = comp
+        context.user_data.pop("bd", None)
+        context.user_data.pop("state", None)
+        await show_compound(B, update, context, notice=_t(
+            B, lang, "نص المنشور فارغ، فما أضفت الخطوة.",
+            "Empty post text; step not added."))
+        return
+    if draft.get("kind") == "shift":
+        post = next((q for q in B.pending_posts(uid)
+                     if q["id"] == draft.get("post_id")), None)
+        when = core.parse_iso((post or {}).get("scheduled_at"))
+        hours = draft.get("hours")
+        hours = hours if isinstance(hours, int) \
+            and not isinstance(hours, bool) else 0
+        if when and when + timedelta(hours=hours) <= \
+                datetime.now(timezone.utc):
+            comp["draft"] = {}
+            context.user_data["bd_comp"] = comp
+            context.user_data.pop("bd", None)
+            context.user_data.pop("state", None)
+            await show_compound(B, update, context, notice=_t(
+                B, lang,
+                "الإزاحة توصل المنشور للماضي فينشر فورًا، "
+                "فما أضفت الخطوة. اختر إزاحة أصغر.",
+                "That shift lands in the past; step not added."))
+            return
     if draft.get("kind") and len(comp["steps"]) < MAX_STEPS:
         comp["steps"].append(draft)
     comp["draft"] = {}
@@ -1970,8 +2152,26 @@ async def compound_preview(B, update, context):
     lines = [_t(B, lang, f"طلب مركب من {len(steps)} خطوات، "
                 "تأكيد واحد:", f"{len(steps)} steps, one "
                 "confirmation:"), ""]
-    lines += [f"{i}. {_step_label(B, lang, s)}"
-              for i, s in enumerate(steps, 1)]
+    uid = update.effective_user.id
+    for i, step in enumerate(steps, 1):
+        line = f"{i}. {_step_label(B, lang, step)}"
+        if step.get("kind") == "schedule":
+            when = _preset_when(B, uid, step.get("when") or "")
+            line += " (" + core.format_dt(
+                when, B.user_timezone(uid)) + ")"
+        elif step.get("kind") == "shift":
+            post = next((q for q in B.pending_posts(uid)
+                         if q["id"] == step.get("post_id")), None)
+            base = core.parse_iso((post or {}).get("scheduled_at"))
+            hours = step.get("hours")
+            hours = hours if isinstance(hours, int) \
+                and not isinstance(hours, bool) else 0
+            if base:
+                line += " (" + _t(B, lang, "الموعد الجديد: ",
+                                  "new time: ") + core.format_dt(
+                    base + timedelta(hours=hours),
+                    B.user_timezone(uid)) + ")"
+        lines.append(line)
     lines += ["", _t(B, lang, "ما نفذت شيئًا بعد.",
                      "Nothing has run yet.")]
     rows = [[_btn(_t(B, lang, "تأكيد تنفيذ الكل", "Confirm all"),
@@ -2025,40 +2225,66 @@ async def _compound_step(B, update, context, step):
             return False, "المنشور تغير أو نُشر"
         post = fresh[0]
         if kind == "delete":
-            B.trash_posts([post], uid)
+            done, _raced = await _trash_conditional(B, [post], uid)
+            if not done:
+                return False, "المنشور تغير أو نُشر"
             return True, "في سلة المحذوفات 7 أيام"
         if kind == "shift":
             hours = step.get("hours")
-            hours = hours if isinstance(hours, int) else 0
+            hours = hours if isinstance(hours, int) \
+                and not isinstance(hours, bool) else 0
+            hours = max(-8760, min(8760, hours))
             when = core.parse_iso(post.get("scheduled_at"))
             if not when:
                 return False, ""
-            post["scheduled_at"] = core.iso(when + timedelta(
-                hours=max(-8760, min(8760, hours))))
-            post["next_retry_at"] = None
-            await B.store.aput_many("posts", [post])
+            if when + timedelta(hours=hours) <= \
+                    datetime.now(timezone.utc):
+                return False, ("الإزاحة توصل المنشور للماضي، "
+                               "فما نفذتها")
+            def _shift(doc):
+                base = core.parse_iso(doc.get("scheduled_at"))
+                if not base or base + timedelta(hours=hours) <= \
+                        datetime.now(timezone.utc):
+                    return None
+                return {**doc, "status": "pending",
+                        "next_retry_at": None,
+                        "scheduled_at": core.iso(
+                            base + timedelta(hours=hours))}
+            written, _raced = await _conditional_posts(
+                B, [post], _shift)
+            if not written:
+                return False, "المنشور تغير أو نُشر"
             return True, ""
         if kind == "publish":
-            post["scheduled_at"] = core.iso(datetime.now(timezone.utc))
-            post["next_retry_at"] = None
-            post["status"] = "pending"
-            await B.store.aput_many("posts", [post])
+            now = datetime.now(timezone.utc)
+            written, _raced = await _conditional_posts(
+                B, [post],
+                lambda doc: {**doc, "status": "pending",
+                             "next_retry_at": None,
+                             "scheduled_at": core.iso(now)})
+            if not written:
+                return False, "المنشور تغير أو نُشر"
             return bool(await B.publish_post(
-                context.application, post)), ""
+                context.application, written[0])), ""
         if kind == "caption":
             text = _clean(step.get("caption"), 3500)
-            content = dict(post.get("content") or {})
-            if content.get("type") == "text":
-                content["text"] = text
-                post["content"] = content
-                post["caption"] = ""
-            else:
-                post["caption"] = text[:1024]
-            c = post.get("content") or {}
-            post["content_hash"] = core.content_hash(
-                c.get("type", ""), c.get("file_unique_id", ""),
-                c.get("text", ""), post.get("caption", ""))
-            await B.store.aput_many("posts", [post])
+            def _caption(doc):
+                content = dict(doc.get("content") or {})
+                if content.get("type") == "text":
+                    content["text"] = text
+                    caption = ""
+                else:
+                    caption = text[:1024]
+                return {**doc, "content": content,
+                        "caption": caption,
+                        "content_hash": core.content_hash(
+                            content.get("type", ""),
+                            content.get("file_unique_id", ""),
+                            content.get("text", ""), caption)}
+            written, _raced = await _conditional_posts(
+                B, [post], _caption)
+            if not written:
+                return False, "المنشور تغير أو نُشر"
             return True, ""
     if kind in ("pause", "resume", "schedule"):
         ch = _channel_by_id(B, uid, step.get("channel_doc"))
@@ -2089,6 +2315,8 @@ async def _compound_step(B, update, context, step):
             B.store.put("channels", ch["id"], ch)
             return True, ""
         if kind == "schedule":
+            if not _clean(step.get("text")):
+                return False, "نص المنشور فارغ، فما جدولت شيئًا"
             if ch.get("paused") or B.channel_frozen(ch):
                 return False, "القناة موقوفة أو مجمدة"
             if await B.limit_hit(update, context, "posts", adding=1):
@@ -2133,6 +2361,7 @@ def _multi(context):
 
 
 async def show_multi(B, update, context, notice=""):
+    _clear_stale_input(context)
     uid = update.effective_user.id
     lang = _lang(B, uid)
     multi = _multi(context)
@@ -2330,6 +2559,7 @@ _WEEKDAYS = [(5, "السبت", "Saturday"), (6, "الأحد", "Sunday"),
 
 
 async def show_recur(B, update, context, notice=""):
+    _clear_stale_input(context)
     uid = update.effective_user.id
     lang = _lang(B, uid)
     recur = _recur(context)
@@ -2601,6 +2831,7 @@ def _num_state(context):
 
 
 async def show_numbers(B, update, context, notice=""):
+    _clear_stale_input(context)
     uid = update.effective_user.id
     lang = _lang(B, uid)
     if not B._stats_allowed(uid):
@@ -2792,6 +3023,7 @@ def _user_doc(B, uid):
 
 
 async def show_shortcuts(B, update, context, notice=""):
+    _clear_stale_input(context)
     uid = update.effective_user.id
     lang = _lang(B, uid)
     doc = _user_doc(B, uid)
@@ -2853,6 +3085,7 @@ async def _shortcut_prompt(B, update, context, purpose, ar, en,
 
 # ---------------------------------------------------------------- owner
 async def show_owner(B, update, context, notice=""):
+    _clear_stale_input(context)
     uid = update.effective_user.id
     lang = _lang(B, uid)
     if B.user_role(uid) != "owner":
@@ -2959,11 +3192,19 @@ _GROUP_WHOLE_ACTIONS = ("lock", "unlock", "slow", "rules",
 
 
 def _group_doc_for_chat(B, chat_id):
+    """The group's own standalone record wins over a channel that
+    merely links the same chat as its discussion, exactly as
+    protection resolves it, so the panel runs under the group's
+    own ranks/settings instead of the channel's."""
+    fallback = None
     for ch in jabal_actions.canonical_channels(B):
-        if ch.get("chat_id") == chat_id \
-                or ch.get("discussion_group_id") == chat_id:
+        if jabal_actions.is_group_doc(ch) \
+                and ch.get("chat_id") == chat_id:
             return ch
-    return None
+        if fallback is None and \
+                ch.get("discussion_group_id") == chat_id:
+            fallback = ch
+    return fallback
 
 
 def _synthetic_group_update(actor_id, chat_id, text, target_id=None,
@@ -3040,6 +3281,8 @@ async def group_reply_panel(B, update, context):
         return False
     if not group_commands.commands_enabled(ch):
         return False
+    if not _panel_rate_ok(B, msg.chat.id, uid, 5, "open"):
+        return True  # handled silently; no panel spam
     token = secrets.token_hex(8)
     B.store.put("group_cmd_pending", token, {
         "id": token, "kind": "bd_panel", "channel_doc": ch["id"],
@@ -3100,6 +3343,9 @@ async def group_callback(B, update, context, data):
         return True  # someone else's panel: silent, nothing runs
     if action not in group_commands.ACTIONS:
         return True
+    if not _panel_rate_ok(B, pending.get("chat_id"), uid, 20,
+                          "tap"):
+        return True
     if head == "gact" and action in ("ban", "restrict", "mute",
                                      "slow"):
         lang = _lang(B, uid)
@@ -3146,6 +3392,7 @@ async def group_callback(B, update, context, data):
 
 
 async def show_group(B, update, context, notice=""):
+    _clear_stale_input(context)
     uid = update.effective_user.id
     lang = _lang(B, uid)
     groups = [c for c in _own_channels(B, uid)
@@ -3182,6 +3429,10 @@ async def group_pick_action(B, update, context, ch_id):
         return
     chat_id = ch.get("chat_id") if jabal_actions.is_group_doc(ch) \
         else ch.get("discussion_group_id")
+    if chat_id and not jabal_actions.is_group_doc(ch):
+        own = _group_doc_for_chat(B, chat_id)
+        if own and _channel_by_id(B, uid, own.get("id")):
+            ch = own
     context.user_data["bd_group"] = {"channel": ch["id"],
                                      "chat_id": chat_id,
                                      "token": secrets.token_hex(4)}
@@ -3227,6 +3478,12 @@ async def _special_state(B, update, context, text):
             context.user_data["bd_comp"] = comp
             await _compound_commit(B, update, context)
         elif purpose == "schedule_text":
+            if not raw:
+                await _compound_text_prompt(
+                    B, update, context, "schedule_text",
+                    "النص فارغ. اكتب نص المنشور الجديد:",
+                    "Empty text. Type the new post text:")
+                return True
             draft["text"] = raw
             draft["purpose"] = "schedule_when"
             context.user_data["bd_comp"] = comp
@@ -3549,16 +3806,36 @@ def _wizard_tag_ok(context, parts):
 
 
 def _flow_back(key):
-    content={"write_post","several_posts","month_plan","seasonal","series","daily_rephrase","two_versions","weekly_digest","welcome_msg","stronger_title","stronger_last","shorten","rewrite_scheduled","merge_posts","reorder","quote_image","style_caption","analyze_channel","ideas","daily_suggestion","comment_reply","translate_text","classify_library","review_post","recycle_post","repeat_published","set_caption","reschedule_one"}
-    publish={"conditional","two_options","celebration","vacation","event_posts","poll","reminder","signature","pause","resume","pause_duration","resume_publishing","announce_all","copy_settings_req","custom_alerts","low_alert","silence_alert","story"}
-    audience={"comment_contest","pick_winner","ad_price","advertiser_profile","compare_channels","best_time"}
-    numbers={"stats_export","stats_format","stats_section"}
-    sched={"review_all","hashtags_all","copy_schedule","translate_scheduled"}
-    if key in content: return "bd:content"
-    if key in publish: return "bd:publish"
-    if key in audience: return "bd:audience"
-    if key in numbers: return "bd:numbers"
-    if key in sched: return "bd:sched"
+    """Parent menu of each guided flow, matching the menu whose
+    button starts it (content / publish / audience / sched)."""
+    content = {"write_post", "many_posts", "month_plan",
+               "seasonal", "series", "daily_rephrase",
+               "two_versions", "weekly_digest", "welcome",
+               "stronger_title", "shorten", "rewrite_pending",
+               "merge", "reorder", "quote_image", "style_caption",
+               "analyze", "ideas", "daily_suggestion",
+               "comment_reply", "translate_text",
+               "classify_library", "review_post", "recycle",
+               "repeat_published", "set_caption",
+               "reschedule_one", "stronger_last"}
+    publish = {"conditional", "two_options", "celebration",
+               "vacation", "event", "poll", "reminder",
+               "signature", "pause", "resume", "announce_all",
+               "copy_settings", "alerts", "low_alert",
+               "silence_alert", "story"}
+    audience = {"contest", "contest_winner", "ad_price",
+                "ad_profile", "compare", "best_time",
+                "stats_export", "stats_format", "stats_section"}
+    sched = {"review_all", "hashtags_all", "copy_schedule",
+             "translate_scheduled"}
+    if key in content:
+        return "bd:content"
+    if key in publish:
+        return "bd:publish"
+    if key in audience:
+        return "bd:audience"
+    if key in sched:
+        return "bd:sched"
     return "bd:home"
 
 
@@ -3666,7 +3943,8 @@ async def on_callback(B, update, context, data):
             bd = _bd(context); bd["custom"] = True
             context.user_data["bd"] = bd
             context.user_data["state"] = "bd_input"
-            await _show(B, update, context, _t(B, lang, "أدوات بالأزرار", "Button tools"), _t(B, lang, "اكتب القيمة بنفسك:", "Type the value:"), [[_btn(_t(B, lang, "إلغاء", "Cancel"), "bd:cancel:bd:home")], _back_row(B, lang, "bd:home")])
+            _back = bd.get("back") or "bd:home"
+            await _show(B, update, context, _t(B, lang, "أدوات بالأزرار", "Button tools"), _t(B, lang, "اكتب القيمة بنفسك:", "Type the value:"), [[_btn(_t(B, lang, "إلغاء", "Cancel"), f"bd:cancel:{_back}")], _back_row(B, lang, _back)])
         else:
             bd = _bd(context); step = bd.get("step")
             bd["step"] = max(0, (step if isinstance(step,int) else 1)-1)
@@ -3695,6 +3973,20 @@ async def on_callback(B, update, context, data):
             await show_media(B, update, context)
         elif target == "bd:lastpost":
             await show_lastpost(B, update, context)
+        elif target == "bd:content":
+            await show_content(B, update, context)
+        elif target == "bd:publish":
+            await show_publish(B, update, context)
+        elif target == "bd:audience":
+            await show_audience(B, update, context)
+        elif target == "bd:sched":
+            await show_sched(B, update, context)
+        elif target == "bd:filter":
+            await show_filter(B, update, context)
+        elif target == "bd:multi":
+            await show_multi(B, update, context)
+        elif target == "bd:recur":
+            await show_recur(B, update, context)
         else:
             await show_home(B, update, context)
     elif head == "media":

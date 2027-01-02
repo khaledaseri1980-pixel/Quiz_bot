@@ -806,6 +806,8 @@ DYNAMIC_TEMPLATES = (
     ('Blocked links', 'jb:list:{}:link_block'),
     ('Bot name here:', 'jb:botname:{}'),
     ('Browse channels to advertise', 'jb:ads_browse:{}'),
+    ('Previous', 'jb:ads_browse:{}:{}'),
+    ('Next', 'jb:ads_browse:{}:{}'),
     ('Buy now - {} Stars', 'addon_buy:{}'),
     ('Buy: {} - {} Stars', 'addon_detail:{}'),
     ('Cancel', ''),
@@ -1117,7 +1119,8 @@ DYNAMIC_TEMPLATES = (
     ('تأجيل ساعة', 'pre_postpone:{}'),
     ('تأكيد', 'bd:seldo:{}'),
     ('تأكيد', 'owner_cancel_do:{}'),
-    ('تأكيد', 'owner_grant_do:{}:{}:{}'),
+    ('تأكيد', 'owner_grant_do:{}:{}:{}:{}'),
+    ('تأكيد الحذف', 'ch_del_do:{}'),
     ('تأكيد', 'owner_{}_do:{}'),
     ('تأكيد', 'smart_reply_act:{}'),
     ('تأكيد الترقية - {} نجمة', 'plan_upgrade_pay:{}'),
@@ -1150,6 +1153,8 @@ DYNAMIC_TEMPLATES = (
     ('تشغيل', 'ch_pause:{}'),
     ('تصدير السجل ملفًا', 'jb:prot_export:{}'),
     ('تصفح قنوات للإعلان', 'jb:ads_browse:{}'),
+    ('السابق', 'jb:ads_browse:{}:{}'),
+    ('التالي', 'jb:ads_browse:{}:{}'),
     ('تطبيق {}:00 وقتًا افتراضيًا', 'ai_best_apply:{}'),
     ('تعديل الكود', 'owner_code_edit:{}'),
     ('تعديل النص', 'jb:archive_edit:{}'),
@@ -1350,15 +1355,81 @@ _INDEX = {}
 for _label, _targets in STATIC.items():
     _INDEX.setdefault(normalize(_label), set()).update(_targets)
 
-# Destructive confirm buttons: pressable by words only when the
-# confirmation screen is actually visible (match_visible), never
-# globally by name from anywhere -- the user must have seen the
-# warning screen first. STATIC keeps them for coverage; only the
+# Destructive / executive confirm buttons: pressable by words
+# only when the confirmation screen is actually visible
+# (match_visible), never globally by name from anywhere -- the
+# user must have seen the warning/cost screen first (audit fix:
+# «تأكيد» typed anywhere used to be able to execute a pending
+# AI plan, announce to everyone, emergency-stop, run a bulk
+# action on all channels, send a winback blast, or cancel every
+# scheduled post). STATIC keeps them for coverage; only the
 # global route is closed.
 CONFIRM_ONLY = frozenset({
     "settings:delete_confirm", "settings:reset_confirm",
     "smart_bulk_cancel", "jb:bulk_delete_do", "jb:ban_do",
+    "ai_confirm", "ai_photo_confirm", "ai_cap_confirm",
+    "ai_media_cost_confirm", "jb:announce_do",
+    "jb:emergency_do", "jb:multi_do", "ownl:winback_do",
+    "pending_action:cancel:all", "owner_grant_do", "ch_del_do",
 })
+
+
+def _is_confirm_only(target) -> bool:
+    # Tokenised variants («jb:emergency_do:<token>») are the
+    # same executive button, never a global word route.
+    return isinstance(target, str) and any(
+        target == base or target.startswith(base + ":")
+        for base in CONFIRM_ONLY)
+
+
+# Directional on/off speech («طفي قفل الروابط», "disable link
+# lock") names a desired state, not just a button: pressing a
+# toggle blindly would turn an already-off feature ON. Such
+# speech matches a toggle only when the visible label shows
+# the opposite state; unknown state never auto-matches.
+_ON_VERBS = ("شغل", "turn on", "enable")
+_OFF_VERBS = ("طفي", "turn off", "disable")
+_STATE_WORDS = {
+    "مفعل": True, "مفعله": True, "on": True, "enabled": True,
+    "معطل": False, "معطله": False, "off": False,
+    "disabled": False,
+}
+_ON_MARKS = ("✅", "✔", "☑", "🟢", "[x]")
+_OFF_MARKS = ("❌", "✖", "🔴", "[ ]")
+
+
+def _desired_state(text):
+    """True/False for leading شغل/طفي/enable/disable, else None."""
+    norm = normalize(text)
+    for verbs, state in ((_ON_VERBS, True), (_OFF_VERBS, False)):
+        for verb in verbs:
+            v = normalize(verb)
+            if norm == v or norm.startswith(v + " "):
+                return state
+    return None
+
+
+def _label_state(label):
+    """(base_name, state|None) from a visible button label.
+
+    «قفل الروابط: مفعّل» -> («قفل الروابط», True); a ✅/❌ mark
+    counts too. No state word/mark -> state None (unknown)."""
+    norm = normalize(label)
+    words = norm.split()
+    if len(words) >= 3 and words[-2:] == ["غير", "مفعل"]:
+        return " ".join(words[:-2]), False
+    if len(words) >= 2 and words[-1] in _STATE_WORDS:
+        return " ".join(words[:-1]), _STATE_WORDS[words[-1]]
+    raw = str(label or "").lower()
+    if any(mark in raw for mark in _ON_MARKS):
+        return norm, True
+    if any(mark in raw for mark in _OFF_MARKS):
+        return norm, False
+    return norm, None
+
+
+def _is_toggle_callback(callback) -> bool:
+    return isinstance(callback, str) and "toggle" in callback
 
 
 def match_global(text):
@@ -1374,12 +1445,19 @@ def match_global(text):
     name = strip_verb(raw)
     if not name:
         return ()
+    desired = _desired_state(raw)
     for cand in (name, "ال" + name,
                  name[2:] if name.startswith("ال") else name):
         targets = _INDEX.get(cand)
         if targets:
             targets = tuple(sorted(
-                t for t in targets if t not in CONFIRM_ONLY))
+                t for t in targets
+                if not _is_confirm_only(t)
+                # Directional on/off speech with no visible
+                # state: a toggle's current state is unknown
+                # globally, so it never auto-matches.
+                and not (desired is not None
+                         and _is_toggle_callback(t))))
             if targets:
                 return targets
     return ()
@@ -1406,15 +1484,34 @@ def match_visible(text, buttons):
         iterator = iter(buttons)
     except TypeError:
         return []
+    desired = _desired_state(raw)
     out, seen = [], set()
     for btn in iterator:
         if not isinstance(btn, dict):
             continue
         label = btn.get("text")
-        if not isinstance(label, str) or \
-                normalize(label) not in names:
+        if not isinstance(label, str):
             continue
         callback = btn.get("callback_data")
+        if desired is None:
+            if normalize(label) not in names:
+                continue
+        else:
+            # «طفي قفل الروابط» against «قفل الروابط: مفعّل»:
+            # match the base name, and press the toggle only
+            # when its shown state differs from the desired
+            # one. Already in the desired state, or state
+            # unknown on a toggle: no auto-match (pressing
+            # would flip it the wrong way). A plain non-toggle
+            # button keeps the exact-label route.
+            base, state = _label_state(label)
+            if base not in names and normalize(label) not in names:
+                continue
+            if state is not None or _is_toggle_callback(callback):
+                if state is None or state == desired:
+                    continue
+            elif normalize(label) not in names:
+                continue
         url = btn.get("url")
         key = (callback if isinstance(callback, str) else None,
                url if isinstance(url, str) else None)

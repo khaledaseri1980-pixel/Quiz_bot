@@ -52,6 +52,17 @@ AI_DAILY_LIMITS = {"free": 5, "basic": 50, "pro": 100,
 ALLOWED_ACTIONS = ("list_pending", "set_caption", "reschedule_post",
                    "reschedule_batch", "delete_posts", "clarify")
 
+# Prompt post caps (audit fix): a large account can hold
+# thousands of pending posts; listing every one blew the
+# prompt (cost/latency, and the model losing the request in
+# the noise). Pending posts arrive nearest-first, published
+# newest-first, so the cap keeps the most relevant slice and
+# the prompt states the true total. Whole-set actions
+# (all:true, last_n, select filters) still run over every
+# post at validation time, not just the listed slice.
+PROMPT_PENDING_LIMIT = 100
+PROMPT_PUBLISHED_LIMIT = 20
+
 
 # Requests aimed at other people's data or owner/admin powers are
 # refused deterministically, before Gemini is even called. The
@@ -544,8 +555,10 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
     type, batch position, current caption) -- never file ids or other
     users' data.
     """
+    posts = list(posts or [])
+    published = list(published or [])
     lines = []
-    for i, p in enumerate(posts, start=1):
+    for i, p in enumerate(posts[:PROMPT_PENDING_LIMIT], start=1):
         kind = (p.get("content") or {}).get("type", "text")
         batch = ""
         if p.get("batch_id"):
@@ -559,8 +572,18 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
             f"{scrub_secrets(str(p.get('channel_title') or '-'))[:80]!r},"
             f" type: {kind}{batch}, caption: {caption[:120]!r}")
     listing = "\n".join(lines) if lines else "(no pending posts)"
+    if len(posts) > PROMPT_PENDING_LIMIT:
+        listing += (
+            f"\n(Showing the nearest {PROMPT_PENDING_LIMIT} of "
+            f"{len(posts)} pending posts in total; positions "
+            f"above {PROMPT_PENDING_LIMIT} exist but are not "
+            "listed -- never invent their contents. Whole-set "
+            "actions such as all:true, last_n and select_posts "
+            "filters still cover every post; for a specific "
+            "unlisted post use clarify.)")
     pub_lines = []
-    for i, p in enumerate(published or [], start=1):
+    for i, p in enumerate(published[:PROMPT_PUBLISHED_LIMIT],
+                          start=1):
         # Published captions get the same scrub as pending ones
         # (sim1000): a secret-shaped string in an old post must
         # not ride into the Gemini prompt.
@@ -573,6 +596,10 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
             f"{scrub_secrets(str(p.get('channel_title') or '-'))[:80]!r}, "
             f"type: {kind}, caption/text: {text[:160]!r}")
     published_listing = "\n".join(pub_lines) or "(none)"
+    if len(published) > PROMPT_PUBLISHED_LIMIT:
+        published_listing += (
+            f"\n(Showing the newest {PROMPT_PUBLISHED_LIMIT} of "
+            f"{len(published)} published posts in total.)")
     return (
         "You convert a Telegram channel-automation user's free-text "
         "request (Arabic in any dialect, or English, possibly with "
@@ -951,6 +978,15 @@ def _guarded_action(action, request_text, posts, tz_name,
     return understanding.expand_selection(action, posts, tz_name)
 
 
+def _second_layer_action(prompt, opener, request_text, posts,
+                         tz_name, previous=None):
+    """Same prompt to the optional second layer, same guards."""
+    return _guarded_action(
+        parse_action(_request_second_text(
+            prompt, opener=opener, timeout=30)),
+        request_text, posts, tz_name, previous)
+
+
 def call_gemini(request_text: str, posts: list[dict], tz_name: str,
                 now: datetime | None = None,
                 opener=None, published: list[dict] | None = None,
@@ -971,10 +1007,9 @@ def call_gemini(request_text: str, posts: list[dict], tz_name: str,
                           previous)
     if not api_key():
         if second_enabled():
-            return _guarded_action(
-                parse_action(_request_second_text(
-                    prompt, opener=opener, timeout=30)),
-                request_text, posts, tz_name, previous)
+            return _second_layer_action(
+                prompt, opener, request_text, posts, tz_name,
+                previous)
         raise ValueError("not_enabled")
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
@@ -1024,19 +1059,29 @@ def call_gemini(request_text: str, posts: list[dict], tz_name: str,
     except ValueError as exc:
         if second_enabled() and str(exc) in (
                 "gemini_unavailable", "strong_quota"):
-            return _guarded_action(
-                parse_action(_request_second_text(
-                    prompt, opener=opener, timeout=30)),
-                request_text, posts, tz_name, previous)
+            return _second_layer_action(
+                prompt, opener, request_text, posts, tz_name,
+                previous)
         raise
     if not isinstance(text, str):
         if second_enabled():
-            return _guarded_action(
-                parse_action(_request_second_text(
-                    prompt, opener=opener, timeout=30)),
-                request_text, posts, tz_name, previous)
+            return _second_layer_action(
+                prompt, opener, request_text, posts, tz_name,
+                previous)
         raise ValueError("gemini_unavailable")
-    action = parse_action(text)
+    try:
+        action = parse_action(text)
+    except ValueError:
+        # A malformed/empty-shaped reply (not JSON, wrong
+        # shape, disallowed action) goes to the second layer
+        # when one is configured, exactly like an unavailable
+        # Gemini (audit fix: it used to fail the request even
+        # with a healthy second layer standing by).
+        if second_enabled():
+            return _second_layer_action(
+                prompt, opener, request_text, posts, tz_name,
+                previous)
+        raise
     problem = understanding.problem_with(action, posts, now, tz_name) \
         or understanding.intent_problem(request_text, action)
     if problem:  # one more look, never more
@@ -1046,6 +1091,10 @@ def call_gemini(request_text: str, posts: list[dict], tz_name: str,
             action = parse_action(_response_text(_request_gemini(
                 payload, opener=opener, timeout=20)))
         except (ValueError, KeyError, IndexError, TypeError):
+            if second_enabled():
+                return _second_layer_action(
+                    prompt, opener, request_text, posts, tz_name,
+                    previous)
             pass  # the first reply goes on to validation
     return _guarded_action(action, request_text, posts,
                            tz_name, previous)
@@ -1734,7 +1783,16 @@ def _gemini_json(parts: list, opener=None,
             raise
         _record_error(model_name(), "-", "رد بدون محتوى من Gemini")
         raise ValueError("gemini_unavailable") from exc
-    return _parse_json_dict(text)
+    try:
+        return _parse_json_dict(text)
+    except ValueError:
+        # Malformed JSON from Gemini: text-only requests fall
+        # back to the second layer with the same prompt (media
+        # parts cannot, it does not read media).
+        if text_only and second_enabled():
+            return _parse_json_dict(_request_second_text(
+                prompt, opener=opener, timeout=60))
+        raise
 
 
 def _image_part(mime: str, data: bytes) -> dict:

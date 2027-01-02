@@ -1442,19 +1442,131 @@ PLAN_RANK = {"free": 0, "basic": 1, "pro": 2, "teams": 3,
              "agency": 4}
 
 
+def _segment_keys(index: int) -> tuple[str, str]:
+    """Storage keys for segment `index` (0 = running plan).
+
+    A subscription is a chain of non-overlapping segments:
+    plan/expires_at, then queued_plan/queued_expires_at, then
+    queued2_*, queued3_* ... Each segment starts where the
+    previous one ends, so a renewal/purchase made while a plan
+    is queued can be appended after it instead of overlapping
+    (and silently eating) the queued time."""
+    if index == 0:
+        return "plan", "expires_at"
+    prefix = "queued" if index == 1 else f"queued{index}"
+    return f"{prefix}_plan", f"{prefix}_expires_at"
+
+
+def _raw_segments(sub) -> list:
+    """[(plan, expiry)] as stored, junk/expired entries included."""
+    out = []
+    if not isinstance(sub, dict):
+        return out
+    for index in range(21):
+        plan_key, expiry_key = _segment_keys(index)
+        if plan_key not in sub and expiry_key not in sub:
+            if index > 1:
+                break
+            continue
+        out.append((sub.get(plan_key), parse_iso(sub.get(expiry_key))))
+    return out
+
+
+def _live_segments(sub, base: datetime) -> list:
+    """Future segments in order: [[plan, expiry], ...].
+
+    A segment whose expiry is not after the previous kept
+    segment's expiry is already fully overlapped (legacy data
+    from before queued time was preserved); it carries no
+    recoverable duration and is dropped rather than widened."""
+    kept = []
+    for plan, expiry in _raw_segments(sub):
+        if plan not in PLANS or plan == "free" \
+                or not expiry or expiry <= base:
+            continue
+        if kept and expiry <= kept[-1][1]:
+            continue
+        kept.append([plan, expiry])
+    return kept
+
+
+def _store_segments(sub, segments: list) -> dict:
+    """Write segments back, preserving unrelated stored fields."""
+    result = dict(sub) if isinstance(sub, dict) else {}
+    for index in range(21):
+        for key in _segment_keys(index):
+            result.pop(key, None)
+    for index, (plan, expiry) in enumerate(segments):
+        plan_key, expiry_key = _segment_keys(index)
+        result[plan_key] = plan
+        result[expiry_key] = iso(expiry)
+    return result
+
+
+def _merge_adjacent(segments: list) -> list:
+    merged = []
+    for plan, expiry in segments:
+        if merged and merged[-1][0] == plan:
+            merged[-1][1] = max(merged[-1][1], expiry)
+        else:
+            merged.append([plan, expiry])
+    return merged
+
+
+def _place_paid_segment(segments: list, plan_key: str, days: int,
+                        base: datetime, replace_first: bool,
+                        insert_before_queued: bool = False) -> list:
+    """Add `days` of `plan_key` without eating queued time.
+
+    - Renewing the running plan extends it and shifts every
+      queued segment later by the same amount (durations kept).
+    - Buying a higher plan upgrades the running segment now:
+      a payment stacks the bought days on its remaining time,
+      an owner grant replaces its remaining time with the
+      granted days; queued segments shift by the same delta.
+    - Buying more of the last (queued) plan extends that queue.
+    - Any other (lower) plan is appended after the last queued
+      segment, never overlapping it."""
+    span = timedelta(days=days)
+    if not segments:
+        return [[plan_key, base + span]]
+    first_plan, first_expiry = segments[0]
+    if insert_before_queued \
+            and PLAN_RANK[plan_key] > PLAN_RANK[first_plan]:
+        # The running segment is itself a queued plan that has
+        # come due; a higher owner grant runs first and shifts
+        # it later instead of replacing (eating) its remainder.
+        for segment in segments:
+            segment[1] += span
+        segments.insert(0, [plan_key, base + span])
+    elif plan_key == first_plan:
+        segments[0][1] = first_expiry + span
+        for segment in segments[1:]:
+            segment[1] += span
+    elif PLAN_RANK[plan_key] > PLAN_RANK[first_plan]:
+        new_expiry = (base + span if replace_first
+                      else first_expiry + span)
+        delta = new_expiry - first_expiry
+        segments[0] = [plan_key, new_expiry]
+        for segment in segments[1:]:
+            segment[1] += delta
+    elif plan_key == segments[-1][0]:
+        segments[-1][1] += span
+    else:
+        segments.append([plan_key, segments[-1][1] + span])
+    return _merge_adjacent(segments)
+
+
 def effective_plan(sub: dict | None,
                    base: datetime | None = None) -> str:
     """Paid plan key while unexpired, otherwise free."""
     if not sub:
         return "free"
     base = base or datetime.now(timezone.utc)
-    expiry = parse_iso(sub.get("expires_at"))
-    if sub.get("plan") in PLANS and sub.get("plan") != "free" \
-            and expiry and expiry > base:
-        return sub["plan"]
-    queued, q_expiry = sub.get("queued_plan"), parse_iso(sub.get("queued_expires_at"))
-    if queued in PLANS and queued != "free" and q_expiry and q_expiry > base:
-        return queued
+    for plan, expiry in _raw_segments(sub):
+        if plan in PLANS and plan != "free" \
+                and expiry and expiry > base:
+            return plan
     return "free"
 
 
@@ -1489,20 +1601,17 @@ def apply_payment(sub: dict | None, plan_key: str, charge_id: str,
         raise ValueError("المدة لازم تكون موجبة")
     days = min(int(days), 4000)
     base = base or datetime.now(timezone.utc)
-    current = effective_plan(sub, base)
-    if PLAN_RANK.get(current, 0) > PLAN_RANK[plan_key]:
-        expiry = parse_iso((sub or {}).get("expires_at")) or base
-        q = parse_iso((sub or {}).get("queued_expires_at"))
-        q_start = q if q and q > expiry else expiry
-        return {**(sub or {}), "plan": current, "expires_at": iso(expiry),
-                "queued_plan": plan_key,
-                "queued_expires_at": iso(q_start + timedelta(days=days)),
-                "last_charge_id": charge_id, "updated_at": iso(base)}
-    result = {"plan": plan_key, "expires_at": iso(renewed_expiry(sub, base, days)),
-              "last_charge_id": charge_id, "updated_at": iso(base)}
-    if (sub or {}).get("queued_plan") and PLAN_RANK.get(sub["queued_plan"], 0) < PLAN_RANK[plan_key]:
-        result["queued_plan"] = sub["queued_plan"]
-        result["queued_expires_at"] = sub.get("queued_expires_at")
+    # Never eat a queued plan: renewal/upgrade shifts the queue
+    # later with its duration intact, a lower purchase queues
+    # after it (audit fix: renewing the running plan used to
+    # overlap the queued segment until it vanished).
+    segments = _place_paid_segment(
+        _live_segments(sub, base), plan_key, days, base,
+        replace_first=False)
+    result = _store_segments(sub, segments)
+    result.pop("manual", None)
+    result["last_charge_id"] = charge_id
+    result["updated_at"] = iso(base)
     return result
 
 
@@ -1732,11 +1841,15 @@ def owner_dashboard(users, subscriptions, payments, channels, posts,
     by_plan["free"] = max(0, len(user_ids) - active_paid)
     total = len(user_ids)
     payments = _dicts(payments)
+    # Refunded / refund-pending money is not revenue and not a
+    # payment (audit fix); manual grants never were either.
     revenue_total = sum(safe_int(p.get("stars")) for p in payments
-                        if not safe_bool(p.get("manual")))
+                        if not safe_bool(p.get("manual"))
+                        and not is_refund_payment(p))
     revenue_30d = sum(
         safe_int(p.get("stars")) for p in payments
         if not safe_bool(p.get("manual"))
+        and not is_refund_payment(p)
         and parse_iso(p.get("paid_at"))
         and parse_iso(p.get("paid_at")) >= base - timedelta(days=30))
 
@@ -1772,7 +1885,8 @@ def owner_dashboard(users, subscriptions, payments, channels, posts,
         "revenue_stars_total": revenue_total,
         "revenue_stars_30d": revenue_30d,
         "payments_count": sum(1 for p in payments
-                                  if not safe_bool(p.get("manual"))),
+                                  if not safe_bool(p.get("manual"))
+                                  and not is_refund_payment(p)),
         "channels": len(_dicts(channels)),
         "posts": status_counts,
         "published_logs": sum(1 for log in _dicts(logs)
@@ -1849,7 +1963,7 @@ def plan_category_stats(user_rows, payments, ai_usage, month: str,
         cap = max(0, safe_int(caps.get(key))) * c["users"]
         c["ai_left"] = max(0, cap - c["ai_month"])
     for pay in _dicts(payments):
-        if safe_bool(pay.get("manual")):
+        if safe_bool(pay.get("manual")) or is_refund_payment(pay):
             continue
         plan = str(pay.get("plan") or "").strip().lower()
         if plan not in PLANS:
@@ -2014,20 +2128,21 @@ def grant_subscription(sub: dict | None, plan_key: str, days: int,
     if days <= 0:
         raise ValueError("المدة لازم تكون موجبة")
     base = base or datetime.now(timezone.utc)
-    expiry = parse_iso((sub or {}).get("expires_at"))
-    current = effective_plan(sub, base)
-    if PLAN_RANK.get(current, 0) > PLAN_RANK[plan_key] and expiry:
-        q = parse_iso((sub or {}).get("queued_expires_at"))
-        q_start = q if q and q > expiry else expiry
-        return {**(sub or {}), "plan": current, "expires_at": iso(expiry),
-                "queued_plan": plan_key,
-                "queued_expires_at": iso(q_start + timedelta(days=days)),
-                "manual": True, "updated_at": iso(base)}
-    start = expiry if (sub and sub.get("plan") == plan_key
-                       and expiry and expiry > base) else base
-    return {"plan": plan_key,
-            "expires_at": iso(start + timedelta(days=days)),
-            "manual": True, "updated_at": iso(base)}
+    # Same queue preservation as a payment; only the upgrade
+    # rule differs (a grant replaces the running segment's
+    # remaining time instead of stacking on it, as before).
+    running_expiry = parse_iso((sub or {}).get("expires_at"))
+    running_live = (sub or {}).get("plan") in PLANS \
+        and (sub or {}).get("plan") != "free" \
+        and running_expiry and running_expiry > base
+    segments = _place_paid_segment(
+        _live_segments(sub, base), plan_key, days, base,
+        replace_first=True,
+        insert_before_queued=not running_live)
+    result = _store_segments(sub, segments)
+    result["manual"] = True
+    result["updated_at"] = iso(base)
+    return result
 
 
 def cancel_subscription(base: datetime | None = None) -> dict:
@@ -2051,12 +2166,15 @@ def period_stats(users, payments, posts, logs,
                 and parse_iso(u.get("first_seen"))),
             "revenue_stars": sum(
                 safe_int(p.get("stars")) for p in _dicts(payments)
-                if not p.get("manual")
+                if not safe_bool(p.get("manual"))
+                and not is_refund_payment(p)
                 and parse_iso(p.get("paid_at"))
                 and parse_iso(p.get("paid_at")) >= cutoff),
             "payments": sum(
                 1 for p in _dicts(payments)
-                if not safe_bool(p.get("manual")) and parse_iso(p.get("paid_at"))
+                if not safe_bool(p.get("manual"))
+                and not is_refund_payment(p)
+                and parse_iso(p.get("paid_at"))
                 and parse_iso(p.get("paid_at")) >= cutoff),
             "posts_created": sum(
                 1 for p in _dicts(posts)
@@ -2118,10 +2236,16 @@ def subscription_expiry_lists(subscriptions, rows,
 
 
 def is_refund_payment(payment) -> bool:
+    """Money that did not stay: refunded, or refund on its way.
+
+    Owner revenue/statistics exclude both (audit fix); a
+    refund_pending charge was never granted, so counting it
+    overstated revenue until the sweep settled it."""
     if not isinstance(payment, dict):
         return False
-    return (str(payment.get("type") or "").lower() == "refund"
-            or str(payment.get("status") or "").lower() == "refunded"
+    return (str(payment.get("type") or "").strip().lower() == "refund"
+            or str(payment.get("status") or "").strip().lower()
+            in ("refunded", "refund_pending")
             or safe_int(payment.get("stars")) < 0)
 
 
@@ -2326,8 +2450,10 @@ def record_referral_sale(code: dict, user_id: int, username: str,
 def referral_stats(code) -> dict:
     if not isinstance(code, dict):
         code = {}
-    sales = _dicts(code.get("referral_sales")
-                   if isinstance(code.get("referral_sales"), list) else [])
+    sales = [s for s in _dicts(
+        code.get("referral_sales")
+        if isinstance(code.get("referral_sales"), list) else [])
+        if not is_refund_payment(s)]
     payouts = _dicts(code.get("commission_payouts")
                      if isinstance(code.get("commission_payouts"), list)
                      else [])
@@ -2371,16 +2497,30 @@ def auto_backup_due(last_sent_date: str | None, today: str) -> bool:
 
 
 def prorated_upgrade(sub, target_plan, base=None):
-    """Instant upgrade price: only the difference for remaining days."""
+    """Instant upgrade price: only the difference for remaining days.
+
+    Only the running segment is upgraded and charged for. A
+    queued segment after it is neither charged for nor touched
+    (upgrading into the queued plan itself simply makes the
+    running segment that plan, then the queue continues it).
+    When the running segment is itself a queued plan that has
+    come due (expires_at already past), no prorated offer is
+    made: the upgrade handler only renames the running plan,
+    so it could not honour the queued remainder -- a full
+    purchase through apply_payment preserves it instead."""
     import math
     base = base or datetime.now(timezone.utc)
+    if not isinstance(sub, dict):
+        return None
     current = effective_plan(sub, base)
     if target_plan not in PLANS or current == "free" \
             or PLAN_RANK.get(target_plan, 0) <= PLAN_RANK.get(current, 0):
         return None
-    expiry = parse_iso((sub or {}).get("expires_at"))
-    if not expiry or expiry <= base:
+    expiry = parse_iso(sub.get("expires_at"))
+    if not expiry or expiry <= base or sub.get("plan") != current:
         return None
+    segments = _live_segments(sub, base)
+    queued_plan = segments[1][0] if len(segments) > 1 else None
     remaining_days = max(1, math.ceil(
         (expiry - base).total_seconds() / 86400))
     diff = PLANS[target_plan]["stars"] - PLANS[current]["stars"]
@@ -2395,4 +2535,4 @@ def prorated_upgrade(sub, target_plan, base=None):
     amount = max(1, min(amount, yearly_diff))
     return {"from": current, "to": target_plan,
             "remaining_days": remaining_days, "amount": amount,
-            "expiry": iso(expiry)}
+            "expiry": iso(expiry), "queued_plan": queued_plan}

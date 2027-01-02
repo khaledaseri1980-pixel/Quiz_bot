@@ -492,6 +492,57 @@ async def _member_status(bot, chat_id, user_id):
         return ""
 
 
+_PERMISSION_FIELDS = (
+    "can_send_messages", "can_send_audios", "can_send_documents",
+    "can_send_photos", "can_send_videos", "can_send_video_notes",
+    "can_send_voice_notes", "can_send_polls",
+    "can_send_other_messages", "can_add_web_page_previews",
+    "can_invite_users", "can_change_info", "can_pin_messages",
+    "can_manage_topics")
+# Never handed back by an unban/unrestrict, whatever the group
+# default says: these are admin-flavoured, not member rights.
+_NEVER_GRANT = {"can_invite_users", "can_change_info",
+                "can_pin_messages", "can_manage_topics"}
+
+
+def _safe_permissions():
+    """Plain member rights: talk and send media, nothing else."""
+    return ChatPermissions(
+        can_send_messages=True, can_send_audios=True,
+        can_send_documents=True, can_send_photos=True,
+        can_send_videos=True, can_send_video_notes=True,
+        can_send_voice_notes=True, can_send_polls=False,
+        can_send_other_messages=False,
+        can_add_web_page_previews=False, can_invite_users=False,
+        can_change_info=False, can_pin_messages=False,
+        can_manage_topics=False)
+
+
+async def _member_permissions(bot, chat_id):
+    """Permissions an unban/unrestrict restores: the group's own
+    defaults (so a locked or media-off group stays that way for
+    this member too), capped so invite/info/pin/topics are never
+    granted.  Falls back to plain safe member rights when the
+    chat defaults cannot be read.  Never the full bundle."""
+    try:
+        chat = await bot.get_chat(chat_id)
+        defaults = getattr(chat, "permissions", None)
+    except Exception:
+        defaults = None
+    if defaults is None:
+        return _safe_permissions()
+    values = {}
+    for field in _PERMISSION_FIELDS:
+        if field in _NEVER_GRANT:
+            values[field] = False
+            continue
+        value = getattr(defaults, field, None)
+        # Unknown default: messages on, everything else off.
+        values[field] = bool(value) if value is not None \
+            else field == "can_send_messages"
+    return ChatPermissions(**values)
+
+
 async def _guard(B, ch, actor_id, action, target_id, bot, chat_id):
     """(allowed, refusal). Strict rank + Telegram-admin shield."""
     jb = _jb()
@@ -591,14 +642,7 @@ async def _run_undo(B, context, ch, pending):
         await bot.unban_chat_member(chat_id, target,
                                     only_if_banned=True)
         await bot.restrict_chat_member(
-            chat_id, target, permissions=ChatPermissions(
-                can_send_messages=True, can_send_audios=True,
-                can_send_documents=True, can_send_photos=True,
-                can_send_videos=True, can_send_video_notes=True,
-                can_send_voice_notes=True, can_send_polls=True,
-                can_send_other_messages=True,
-                can_add_web_page_previews=True,
-                can_invite_users=True))
+            chat_id, target, permissions=await _member_permissions(bot, chat_id))
         return f"تراجعت: فك الحظر والتقييد عن {target}."
     if inverse == "warn_remove":
         doc_id = f"{ch['id']}_{target}"
@@ -620,18 +664,8 @@ async def _run_undo(B, context, ch, pending):
     if inverse in ("lock", "unlock"):
         locked = inverse == "lock"
         await bot.set_chat_permissions(
-            chat_id, ChatPermissions(
-                can_send_messages=not locked,
-                can_send_audios=not locked,
-                can_send_documents=not locked,
-                can_send_photos=not locked,
-                can_send_videos=not locked,
-                can_send_video_notes=not locked,
-                can_send_voice_notes=not locked,
-                can_send_polls=not locked,
-                can_send_other_messages=not locked,
-                can_add_web_page_previews=not locked,
-                can_invite_users=True))
+            chat_id, ChatPermissions(can_send_messages=False)
+            if locked else _safe_permissions())
         return "تراجعت: " + ("قفلت الكلام." if locked
                               else "فتحت الكلام.")
     if inverse == "slow_off":
@@ -789,14 +823,8 @@ async def handle(B, update, context, ch):
                                         only_if_banned=True)
             await bot.restrict_chat_member(
                 chat_id, target_id,
-                permissions=ChatPermissions(
-                    can_send_messages=True, can_send_audios=True,
-                    can_send_documents=True, can_send_photos=True,
-                    can_send_videos=True, can_send_video_notes=True,
-                    can_send_voice_notes=True, can_send_polls=True,
-                    can_send_other_messages=True,
-                    can_add_web_page_previews=True,
-                    can_invite_users=True))
+                permissions=await _member_permissions(
+                    bot, chat_id))
             note = f"فك الحظر والتقييد عن {name} ({target_id})."
         elif action == "pin":
             await bot.pin_chat_message(chat_id, reply.message_id)
@@ -811,14 +839,7 @@ async def handle(B, update, context, ch):
             note = "قفلت كلام الأعضاء. الفتح بأمر /فتح."
         elif action == "unlock":
             await bot.set_chat_permissions(
-                chat_id, ChatPermissions(
-                    can_send_messages=True, can_send_audios=True,
-                    can_send_documents=True, can_send_photos=True,
-                    can_send_videos=True, can_send_video_notes=True,
-                    can_send_voice_notes=True, can_send_polls=True,
-                    can_send_other_messages=True,
-                    can_add_web_page_previews=True,
-                    can_invite_users=True))
+                chat_id, _safe_permissions())
             note = "فتحت كلام الأعضاء."
         elif action == "slow":
             # Slow-mode values are plain seconds (10/30/60...),

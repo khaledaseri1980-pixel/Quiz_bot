@@ -358,6 +358,90 @@ def ambiguous_target(request_text, posts) -> bool:
             return True
     return False
 
+def _is_delete_all_step(step) -> bool:
+    """A step that deletes every pending post, un-narrowed."""
+    if not isinstance(step, dict):
+        return False
+    if step.get("action") == "delete_posts":
+        return step.get("all") is True
+    if step.get("action") == "select_posts" \
+            and step.get("operation") == "delete":
+        rule = step.get("filter")
+        if not isinstance(rule, dict) or rule.get("all") is not True:
+            return False
+        if any(k in rule for k in
+               ("channel", "weekday", "type", "keyword")):
+            return False
+        excepted = step.get("except_positions")
+        return not (isinstance(excepted, (list, tuple))
+                    and len(excepted) > 0)
+    return False
+
+
+_EXCEPTION_RE = re.compile(
+    r"(?:^|\s)(?:الا|ما عدا|باستثناء|غير|except(?:\s+for)?|"
+    r"but\s+not)\s+(?:the\s+)?"
+    r"(?:ال)?(?:اول|اولى|ثاني|ثانية|ثالث|رابع|خامس|سادس|سابع|"
+    r"ثامن|تاسع|عاشر|اخير|منشور|رقم|first|second|third|last|"
+    r"post|\d)")
+_EXCEPTION_NAMED_RE = re.compile(
+    r"(?:^|\s)(?:الا|ما عدا|باستثناء|except(?:\s+for)?)\s+"
+    r"ال(?!كل\b|كلها\b|لي\b)[\w]+")
+
+
+def _has_exception(low: str) -> bool:
+    """«احذف الكل إلا الأول/إلا المباراة» names a kept post."""
+    return bool(_EXCEPTION_RE.search(low)
+                or _EXCEPTION_NAMED_RE.search(low))
+
+
+_QUOTED_RE = re.compile(r"«[^»]*»|“[^”]*”|\"[^\"]*\"|'[^']*'")
+_LITERAL_RE = re.compile(
+    r"حرفيا|حرفيًا|كما هو|verbatim|literally|"
+    r"exactly as (?:written|is)")
+_CONTENT_VERB_RE = re.compile(
+    r"انشر|اكتب|جدول|جهز|نزل|حط|رسل|ابعث|publish|write|"
+    r"post|schedule|send")
+
+
+def _literal_quote_delete(text: str, low: str) -> bool:
+    """Delete words that are quoted content, not a command.
+
+    «انشر هذا النص حرفيًا: احذف كل المنشورات» and «اكتب
+    منشورًا: "احذف الكل"» ask to publish that text; the delete
+    inside it must never become a delete plan."""
+    if _LITERAL_RE.search(low):
+        head = _LITERAL_RE.split(low, maxsplit=1)[0]
+        if _CONTENT_VERB_RE.search(head):
+            return True
+    outside = _QUOTED_RE.sub(" ", text)
+    if outside != text and _CONTENT_VERB_RE.search(_norm(outside)):
+        quoted_delete, _ = _delete_intent(low)
+        outside_delete, _ = _delete_intent(_norm(outside))
+        if quoted_delete and not outside_delete:
+            return True
+    return False
+
+
+_QUESTION_DELETE_RE = re.compile(
+    r"(?:^|\s)(?:هل|وش رايك|ايش رايك|ما رايك|تنصحني|ينبغي|"
+    r"should i|what happens if|can i|may i)\b[^؟?]*"
+    r"(?:احذف|أحذف|امسح|أمسح|اشيل|أشيل|delete|remove)"
+    r"|(?:وش|ايش|ماذا|ما الذي)\s+(?:يصير|يحدث|يحصل)\b[^؟?]*"
+    r"(?:حذفت|احذف|أحذف|مسحت|delete)"
+    r"|(?:^|\s)(?:كيف|متى|ليش|لماذا|how|when|why)\s+"
+    r"(?:احذف|أحذف|امسح|أمسح|delete|remove)\b")
+
+
+def _question_delete(text: str, low: str) -> bool:
+    """A pure question about deleting («هل أحذف الكل؟», «وش
+    يصير إذا حذفت الكل؟», "should I delete all?") is not a
+    delete command. A request in question form («تقدر تحذف
+    الكل؟») and a bare imperative («احذف الكل») still are."""
+    return bool(_QUESTION_DELETE_RE.search(low)
+                or _QUESTION_DELETE_RE.search(text.lower()))
+
+
 def intent_problem(request_text: str, action: dict) -> str:
     """A destructive plan the user's own words never asked for.
 
@@ -381,6 +465,27 @@ def intent_problem(request_text: str, action: dict) -> str:
     kept = smart_words.corrected_command(text)
     judged = kept if kept else text
     low = _norm(judged)
+    # Audit fix: three shapes used to sail through on the
+    # positive delete word alone -- an exception the plan
+    # ignored («احذف الكل إلا الأول» answered delete-all), a
+    # literal quote whose text sounds like a delete order, and
+    # a pure question about deleting. None may pass a delete.
+    step_list = [s for s in steps if isinstance(s, dict)] \
+        if isinstance(steps, (list, tuple)) else []
+    if any(_is_delete_all_step(s) for s in step_list) \
+            and _has_exception(low):
+        return ("the user excepted a post («إلا ...»); never "
+                "delete all -- use select_posts with "
+                "except_positions or explicit positions that "
+                "keep the excepted post")
+    if _literal_quote_delete(judged, low):
+        return ("the delete words are quoted/literal content "
+                "to publish, not a command; use create_post "
+                "with the text verbatim, never delete_posts")
+    if _question_delete(judged, low):
+        return ("the user asked a question about deleting, "
+                "not a delete command; answer or clarify, "
+                "never delete")
     positive, negated = _delete_intent(low)
     if positive:
         return ""
