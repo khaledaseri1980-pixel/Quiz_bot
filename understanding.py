@@ -60,13 +60,21 @@ def post_text(post: dict) -> str:
     if not isinstance(post, dict):
         return ""
     content = post.get("content")
-    text = post.get("caption") or (
+    caption = post.get("caption")
+    # A restored non-text caption (dict/list) is junk, not post text:
+    # repr-ing it leaked its contents into matching/summaries.
+    text = caption if isinstance(caption, str) and caption else (
         content.get("text") if isinstance(content, dict) else content)
-    return " ".join(str(text or "").split())
+    return " ".join(str(text or "").split()) if isinstance(
+        text, (str, int, float)) else ""
 
 
 def _norm(text) -> str:
-    return re.sub("[أإآ]", "ا", str(text or "").strip().lower())
+    # Diacritics/tatweel are decoration: «قَهْوَة»/«قهــوة» must match
+    # a post saying «قهوة», not silently match nothing.
+    text = re.sub("[\u064b-\u0652\u0670\u0640]", "",
+                  str(text or "").strip().lower())
+    return re.sub("[أإآ]", "ا", text)
 
 
 def _loose(text) -> str:
@@ -100,7 +108,8 @@ def _shift_value(value):
         return None
     if isinstance(value, str):
         text = value.strip().translate(
-            str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+            str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")).replace(
+                ",", "")
         if len(text) > 12 or not re.fullmatch(
                 r"[+-]?\d+(?:\.\d+)?", text):
             return None
@@ -114,9 +123,12 @@ def _shift_value(value):
     return int(value) if float(value).is_integer() else value
 
 
-_ORDINALS = {"الأول": 1, "الاول": 1, "الثاني": 2, "الثالث": 3,
-             "الرابع": 4, "الخامس": 5, "السادس": 6, "السابع": 7,
-             "الثامن": 8, "التاسع": 9, "العاشر": 10}
+_ORDINALS = {"الأول": 1, "الاول": 1, "الأولى": 1, "الاولى": 1,
+             "الثاني": 2, "الثانية": 2, "الثالث": 3, "الثالثة": 3,
+             "الرابع": 4, "الرابعة": 4, "الخامس": 5, "الخامسة": 5,
+             "السادس": 6, "السادسة": 6, "السابع": 7, "السابعة": 7,
+             "الثامن": 8, "الثامنة": 8, "التاسع": 9, "التاسعة": 9,
+             "العاشر": 10, "العاشرة": 10}
 
 
 def _except_positions(raw, total: int):
@@ -161,6 +173,30 @@ _LIST_WORDS = ("ورني", "ورّني", "اعرض", "أعرض", "شوف", "قا
                "display")
 _DELETE_WORDS = ("احذف", "امسح", "اشيل", "شيل", "الغ", "ألغ",
                  "delete", "remove", "cancel all")
+# Every delete verb/noun shape, pronoun suffixes included
+# («لا تشيلها»): a negated one must never authorise a delete plan,
+# and a noun («حذف كل المجدولة») is a real delete request, not a
+# list request (sim 2027-01-02 08:58).
+_DELETE_RE = re.compile(
+    r"(?:تحذف|يحذف|نحذف|احذف|تمسح|يمسح|نمسح|امسح|تشيل|يشيل|نشيل|"
+    r"اشيل|شيل|تلغي|يلغي|الغي|الغاء|حذف|مسح|delete|deletion|"
+    r"remove|removal)(?:ها|هم|هن|ه|ني|نا)?(?![\w])")
+_NEG_BEFORE = re.compile(
+    r"(?:^|\s)(?:لا|ولا|ما|مش|مو|never|not|no|don'?t|do not|"
+    r"doesn'?t)\s+(?:\w+\s+)?$")
+
+
+def _delete_intent(low: str) -> tuple[bool, bool]:
+    """(positive delete asked, negated delete mentioned)."""
+    positive = negated = False
+    for match in _DELETE_RE.finditer(low):
+        before = low[max(0, match.start() - 24):match.start()]
+        after = low[match.end():match.end() + 6]
+        if _NEG_BEFORE.search(before) or after.startswith((" لا", " مو")):
+            negated = True
+        else:
+            positive = True
+    return positive, negated
 
 
 def intent_problem(request_text: str, action: dict) -> str:
@@ -179,18 +215,20 @@ def intent_problem(request_text: str, action: dict) -> str:
             step.get("action") in _DESTRUCTIVE
             or (step.get("action") == "select_posts"
                 and step.get("operation") == "delete"))
-        for step in steps or [])
+        for step in steps if isinstance(steps, (list, tuple)))
     if not destructive:
         return ""
     text = str(request_text or "")
     kept = smart_words.corrected_command(text)
     judged = kept if kept else text
     low = _norm(judged)
-    if smart_words.is_negated_publish(judged):
+    positive, negated = _delete_intent(low)
+    if positive:
+        return ""
+    if negated or smart_words.is_negated_publish(judged):
         return ("the user said not to do this; never delete on a "
                 "negated request, use clarify")
-    if any(w in low for w in _LIST_WORDS) and not any(
-            w in low for w in _DELETE_WORDS):
+    if any(w in low for w in _LIST_WORDS):
         return ("the user asked to see/list posts, not to delete "
                 "them; use list_pending or clarify")
     return ""
@@ -220,12 +258,29 @@ def _select_filter_problem(rule) -> str:
         return guide
     if any(k in rule and not isinstance(rule[k], str)
            for k in ("channel", "keyword", "type")) \
-            or rule.get("type") not in (
+            or _filter_type(rule) not in (
                 None, "text", "photo", "video", "audio", "document") \
-            or ("weekday" in rule and str(rule["weekday"])
-                not in {str(d) for d in range(7)}):
+            or ("weekday" in rule
+                and _filter_weekday(rule) is None):
         return guide
     return ""
+
+
+def _filter_type(rule):
+    value = rule.get("type") if isinstance(rule, dict) else None
+    return value.strip().lower() if isinstance(value, str) else value
+
+
+def _filter_weekday(rule):
+    """Weekday 0-6 from 4, 4.0 or «4»; bool/junk stays junk."""
+    value = rule.get("weekday") if isinstance(rule, dict) else None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, str) and value.strip().isdigit():
+        value = int(value.strip())
+    return value if isinstance(value, int) and 0 <= value <= 6 else None
 
 
 def expand_selection(action: dict, posts: list[dict],
@@ -238,9 +293,10 @@ def expand_selection(action: dict, posts: list[dict],
         return {"action": "clarify",
                 "message": "ما فهمت الطلب، وضّح أكثر. / Please clarify."}
     if action.get("action") == "compound":
+        steps = action.get("steps")
         return {**action, "steps": [
             expand_selection(s, posts, tz_name)
-            for s in action.get("steps") or []]}
+            for s in steps] if isinstance(steps, (list, tuple)) else []}
     if action.get("action") != "select_posts":
         return action
     ask = {"action": "clarify",
@@ -256,7 +312,7 @@ def expand_selection(action: dict, posts: list[dict],
     # delete goes through the same confirmation as any delete --
     # it never executes from here.
     skip = _except_positions(action.get("except_positions"),
-                             len(posts or []))
+                             len(posts))
     if skip is None:
         return ask
     chosen = []
@@ -270,13 +326,13 @@ def expand_selection(action: dict, posts: list[dict],
             continue
         if "weekday" in rule:
             when = core.parse_iso(post.get("scheduled_at"))
-            if not when or str(when.astimezone(core.tz(tz_name))
-                               .weekday()) != str(rule["weekday"]):
+            if not when or when.astimezone(
+                    core.tz(tz_name)).weekday() != _filter_weekday(rule):
                 continue
         content = post.get("content")
         if "type" in rule and (content.get("type", "text")
                                if isinstance(content, dict)
-                               else "text") != rule["type"]:
+                               else "text") != _filter_type(rule):
             continue
         if "keyword" in rule and not _matches(
                 rule["keyword"], post_text(post)):
@@ -301,9 +357,14 @@ def expand_selection(action: dict, posts: list[dict],
 def problem_with(action: dict, posts: list[dict], now: datetime,
                  tz_name: str) -> str:
     """A mistake worth asking Gemini to look at once more."""
+    if not isinstance(action, dict):
+        return "action is not an object"
+    posts = posts if isinstance(posts, (list, tuple)) else []
     steps = action.get("steps") if action.get("action") == "compound" \
         else [action]
-    for step in steps or []:
+    if not isinstance(steps, (list, tuple)):
+        return "steps is not a list"
+    for step in steps:
         if not isinstance(step, dict):
             return "a step is not an object"
         kind = step.get("action")
@@ -313,9 +374,11 @@ def problem_with(action: dict, posts: list[dict], now: datetime,
             numbers = [step.get("position")]
         elif kind == "delete_posts" and not step.get("all") \
                 and step.get("last_n") is None:
-            numbers = step.get("positions") or [None]
+            positions = step.get("positions")
+            numbers = positions if isinstance(
+                positions, (list, tuple)) and positions else [None]
         if any(not isinstance(n, int) or isinstance(n, bool)
-               or not 1 <= n <= len(posts or []) for n in numbers):
+               or not 1 <= n <= len(posts) for n in numbers):
             return (f"{kind} used a position that is not in the list "
                     f"(there are {len(posts)} posts)")
         if kind == "reschedule_post" and step.get("new_time"):
@@ -340,7 +403,7 @@ def problem_with(action: dict, posts: list[dict], now: datetime,
             if filter_problem:
                 return filter_problem
             if _except_positions(step.get("except_positions"),
-                                 len(posts or [])) is None:
+                                 len(posts)) is None:
                 return ("except_positions must be post numbers "
                         "from the list")
         # A shift that is missing, textual junk, zero or absurd
@@ -364,7 +427,8 @@ def problem_with(action: dict, posts: list[dict], now: datetime,
 
 
 def correction_note(previous_reply: str, problem: str) -> str:
-    return ("\nYour previous reply was: " + previous_reply[:600]
+    return ("\nYour previous reply was: "
+            + str(previous_reply or "")[:600]
             + f"\nProblem: {problem}. Reply again with one correct JSON. "
             "If the user meant a post or time that does not exist, use "
             "clarify; never swap in a different post.")
@@ -380,8 +444,17 @@ def parse_alias(text: str):
     if not match:
         return None
     title, alias = [g for g in match.groups() if g is not None]
-    title, alias = title.strip(" «»\"'"), alias.strip(" «»\"'.")
-    return (title[:100], alias[:30]) if title and alias else None
+    title = " ".join(title.strip(" «»\"'").split())
+    alias = " ".join(alias.strip(" «»\"'.").split())
+    # An alias is a short nickname, never a command phrase:
+    # «الرئيسي واحذف الكل» stored as an alias would smuggle the
+    # command into every later «قناة <alias>» request.
+    if not title or not alias or len(alias.split()) > 3 or any(
+            w in _norm(alias) for w in (
+                "احذف", "امسح", "انشر", "شيل", "delete", "remove",
+                "publish")):
+        return None
+    return (title[:100], alias[:30])
 
 
 def apply_aliases(text: str, aliases: dict, titles: dict) -> str:
@@ -399,8 +472,13 @@ def apply_aliases(text: str, aliases: dict, titles: dict) -> str:
             title = titles.get(channel_id)
         except TypeError:
             continue
-        if title:
-            pairs.append((alias.strip(), str(title)))
+        if title and not any(ord(c) < 32 for c in alias):
+            # Channel titles are user-controlled: a newline/quote in
+            # one must not break out into the request sent onward.
+            clean = " ".join(re.sub(
+                r"[«»\"']", "", str(title)).split())[:100]
+            if clean:
+                pairs.append((alias.strip(), clean))
     if not pairs:
         return str(text or "")
     pairs.sort(key=lambda p: -len(p[0]))
@@ -419,7 +497,8 @@ def is_harder(text: str) -> bool:
     if any(w in low for w in ("مو كل", "مش كل", "لا كل", "ما كل",
                               "not all", "never all")):
         return False
-    every = any(w in low for w in ("كل ", "جميع", "all ", "every"))
+    every = any(w in low for w in (
+        "كل ", "كلها", "كلهم", "الكل", "جميع", "all ", "every"))
     condition = any(w in low for w in (
         "الا ", "ما عدا", "except", "اللي ", "قناة", "الجمعة", "السبت",
         "الاحد", "الاثنين", "الثلاثاء", "الاربعاء", "الخميس"))
@@ -431,8 +510,11 @@ def summary_line(plan: dict, posts: list[dict], tz_name: str,
     """One short sentence naming the posts about to be touched."""
     if not isinstance(plan, dict):
         return ""
-    by_id = {p["id"]: p for p in posts or []
-             if isinstance(p, dict) and p.get("id")}
+    by_id = {}
+    for p in posts if isinstance(posts, (list, tuple)) else []:
+        if isinstance(p, dict) and isinstance(
+                p.get("id"), (str, int)) and p["id"]:
+            by_id[p["id"]] = p
     verbs = {"delete_posts": ("تحذف", "delete"),
              "delete_matching": ("تحذف", "delete"),
              "reschedule_post": ("تغيّر موعد", "move"),
@@ -443,7 +525,10 @@ def summary_line(plan: dict, posts: list[dict], tz_name: str,
         if not isinstance(step, dict):
             continue
         verb = verbs.get(step.get("action"))
-        ids = [i for i in step.get("post_ids") or [] if i in by_id]
+        raw_ids = step.get("post_ids")
+        ids = [i for i in raw_ids if isinstance(i, (str, int))
+               and i in by_id] if isinstance(
+                   raw_ids, (list, tuple)) else []
         if not verb or not ids:
             continue
         first = by_id[ids[0]]
