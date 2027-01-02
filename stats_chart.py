@@ -132,18 +132,22 @@ class _Chart:
             if value:
                 bar_h = max(14, int((height - 56) * value / top))
                 fill = color if value == peak else color_dim
+                # Pillow rejects a radius wider than half the bar
+                # (24 hour bars are narrow); keep it inside.
                 self.draw.rounded_rectangle(
                     [cx - bar_w / 2, baseline - bar_h,
                      cx + bar_w / 2, baseline],
-                    radius=min(12, bar_w // 2), fill=fill)
+                    radius=max(0, min(12, (bar_w - 2) // 2)),
+                    fill=fill)
                 # Square off the rounded bottom corners.
                 self.draw.rectangle(
                     [cx - bar_w / 2, baseline - 12,
                      cx + bar_w / 2, baseline], fill=fill)
                 self.text(cx, baseline - bar_h - 48, str(value), 34,
                           align="center")
-            if labels and (len(values) - 1 - i) % label_every == 0:
-                self.text(cx, baseline + 14, str(labels[i]), 28,
+            if labels and i < len(labels) and \
+                    (len(values) - 1 - i) % label_every == 0:
+                self.text(cx, baseline + 14, str(labels[i])[:12], 28,
                           MUTED, align="center")
         return baseline + 64
 
@@ -194,12 +198,32 @@ def channel_chart(posts_per_day, day_labels, posts_per_hour,
     """posts_per_day: last 14 days counts; day_labels: short labels;
     posts_per_hour: 24 counts; subscribers_history: daily counts."""
     ar = not str(lang).lower().startswith("en")
-    history = [int(v) for v in (subscribers_history or [])
-               if isinstance(v, (int, float))]
-    days = [int(v or 0) for v in (posts_per_day or [])]
-    hours = [int(posts_per_hour[h] or 0)
-             if h < len(posts_per_hour or []) else 0
+
+    def safe(v):
+        if isinstance(v, bool):
+            return 0
+        try:
+            f = float(v)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        if f != f or f in (float("inf"), float("-inf")):
+            return 0
+        return min(10 ** 12, max(0, int(f)))
+
+    def seq(v):
+        return list(v) if isinstance(v, (list, tuple)) else []
+
+    history = [safe(v) for v in seq(subscribers_history)][:60]
+    days = [safe(v) for v in seq(posts_per_day)][:31]
+    raw_hours = seq(posts_per_hour)
+    hours = [safe(raw_hours[h]) if h < len(raw_hours) else 0
              for h in range(24)]
+    labels = [str(v)[:12] for v in seq(day_labels)][:len(days)]
+    labels += [""] * (len(days) - len(labels))
+    if not isinstance(title, str) or not title.strip():
+        title = None
+    else:
+        title = title.strip()[:60]
 
     height = 204 + 168 + 40                     # header + KPI cards
     if len(history) >= 2:
@@ -247,7 +271,7 @@ def channel_chart(posts_per_day, day_labels, posts_per_hour,
         y, "المنشورات كل يوم" if ar else "Posts per day",
         "الرقم فوق العمود هو عدد منشورات ذلك اليوم" if ar
         else "The number above a bar is that day's post count")
-    y = chart.bars(y, days, list(day_labels or []), BLUE, BLUE_DIM,
+    y = chart.bars(y, days, labels, BLUE, BLUE_DIM,
                    label_every=2) + 40
 
     y = chart.section_title(
