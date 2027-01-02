@@ -121,6 +121,90 @@ def _channel_by_id(B, uid, ch_id):
     return None
 
 
+PAGE_SIZE = 10
+
+
+def _fold_name(value):
+    return re.sub(r"\s+", " ", _clean(value, 200).lower()).strip()
+
+
+def _channel_label(ch, channels=None):
+    """Button label for a channel.  When two of the user's own
+    channels share a title, the label carries the @username (or
+    chat/doc id) so the tapper can tell them apart; the callback
+    always carried the doc id, never the name."""
+    if not isinstance(ch, dict):
+        return "قناة"
+    title = _clean(ch.get("title"), 80) or "قناة"
+    peers = channels if isinstance(channels, (list, tuple)) else []
+    dup = sum(1 for c in peers if isinstance(c, dict)
+              and _fold_name(c.get("title")) == _fold_name(title)) > 1
+    if not dup:
+        return title
+    username = _clean(ch.get("username"), 60)
+    if username:
+        suffix = username if username.startswith("@") \
+            else "@" + username
+    else:
+        suffix = str(ch.get("chat_id") or ch.get("id") or "")
+    return f"{title} ({suffix})" if suffix else title
+
+
+def _channel_ref(B, uid, ch):
+    """Channel reference inside a composed written request: the
+    plain title when it is unique among the user's channels, else
+    title + @username/chat id so the request itself names which
+    one.  Downstream resolution by id/username is documented as
+    required integration; the id is also kept in the form values
+    and revalidated before the request is sent."""
+    return _channel_label(ch, _own_channels(B, uid))
+
+
+def _page_of(context, screen):
+    raw = context.user_data.get("bd_pg")
+    page = raw.get(screen) if isinstance(raw, dict) else 0
+    return page if isinstance(page, int) \
+        and not isinstance(page, bool) and page > 0 else 0
+
+
+def _set_page(context, screen, page):
+    raw = context.user_data.get("bd_pg")
+    if not isinstance(raw, dict):
+        raw = {}
+    raw[screen] = max(0, page if isinstance(page, int)
+                      and not isinstance(page, bool) else 0)
+    context.user_data["bd_pg"] = raw
+
+
+def _paginate(items, page, size=PAGE_SIZE):
+    items = list(items or [])
+    pages = max(1, (len(items) + size - 1) // size)
+    page = min(max(0, page or 0), pages - 1)
+    return items[page * size:(page + 1) * size], page, pages
+
+
+def _page_nav(B, lang, page, pages, prefix):
+    """Previous/next row for a paged picker, or [] on one page.
+    ``prefix`` is the callback head; the page number is appended."""
+    if pages <= 1:
+        return []
+    row = []
+    if page > 0:
+        row.append(_btn(_t(B, lang, "السابق", "Previous"),
+                        f"{prefix}:{page - 1}"))
+    if page < pages - 1:
+        row.append(_btn(_t(B, lang, "التالي", "Next"),
+                        f"{prefix}:{page + 1}"))
+    return [row] if row else []
+
+
+def _matches(query, *texts):
+    q = _fold(query)
+    if not q:
+        return True
+    return any(q in _fold(t) for t in texts)
+
+
 def _post_text(post):
     if not isinstance(post, dict):
         return ""
@@ -439,6 +523,8 @@ async def show_publish(B, update, context):
          "bd:flow:two_options"),
         ("احتفال بعدد مشتركين", "Subscriber celebration",
          "bd:flow:celebration"),
+        ("المشروط والاحتفال عندي: إلغاء أو انتهاء",
+         "My conditional and celebration posts", "bd:waiting"),
         ("وضع إجازة", "Vacation mode", "bd:flow:vacation"),
         ("جدول حول حدث", "Schedule around an event",
          "bd:flow:event"),
@@ -812,12 +898,14 @@ FLOWS = {
                     if v.get("text") else "")),
     "vacation": ("وضع إجازة", "Vacation mode", [
         _f("channel", "channel", "لأي قناة؟", "Which channel?"),
+        _f("time", "start", "تبدأ الإجازة متى؟", "Vacation starts?"),
         _f("number", "days", "كم يوم إجازة؟", "How many days?",
            options=[3, 7, 14, 30], lo=1, hi=90),
         _f("number", "gap", "منشور خفيف كل كم يوم؟",
            "A light post every how many days?",
            options=[1, 2, 3, 7], lo=1, hi=30),
-    ], lambda v: f"فعل وضع الإجازة في قناة «{_quote(_ch(v))}» لمدة "
+    ], lambda v: f"فعل وضع الإجازة في قناة «{_quote(_ch(v))}» "
+                 f"تبدأ {_when(v, 'start')} لمدة "
                  f"{v['days']} أيام بمنشور خفيف كل {v['gap']} أيام "
                  "وأجل المجدولات العادية داخل الفترة"),
     "event": ("جدول حول حدث", "Schedule around an event", [
@@ -1012,7 +1100,41 @@ _TIME_PRESETS = [("الآن", "الآن", "Now"),
                   "Next week")]
 
 
+async def show_story(B, update, context):
+    """Story stays an honest explanation, never a form implying
+    the bot can post one: Bot API has no story method for bots.
+    The alternative (publish + pin) is a guided request with the
+    usual preview/confirmation and charging."""
+    _clear_stale_input(context)
+    lang = _lang(B, update.effective_user.id)
+    rows = [
+        [_btn(_t(B, lang, "البديل: منشور في القناة يثبت فوق",
+                 "Alternative: a pinned channel post"),
+              "bd:story_alt")],
+        _back_row(B, lang, "bd:publish"),
+    ]
+    await _show(B, update, context,
+                _t(B, lang, "قصة (ستوري)", "Story"),
+                _t(B, lang,
+                   "الستوري ما يقدر البوت ينشره: تلجرام ما يعطي "
+                   "البوتات طريقة نشر ستوري، الستوري لحسابات "
+                   "الأشخاص فقط، فما أقدر أنشرها لك ستوري ولا "
+                   "أوعدك بها.\n\nالبديل الصادق: أنشر النص "
+                   "منشورًا في قناتك وأثبته فوق، أو جدولته "
+                   "منشورًا عاديًا. الشرح ذا بلا خصم، والبديل "
+                   "بمعاينة وتأكيد قبل التنفيذ.",
+                   "A bot cannot post Stories: Telegram gives "
+                   "bots no story method; stories are for "
+                   "personal accounts only. The honest "
+                   "alternative is a pinned channel post, with "
+                   "preview and confirmation first."),
+                rows)
+
+
 async def start_flow(B, update, context, key, back="bd:home"):
+    if key == "story":
+        await show_story(B, update, context)
+        return
     if key not in FLOWS:
         await show_home(B, update, context)
         return
@@ -1113,9 +1235,33 @@ async def ask_step(B, update, context):
                            "You have no channel or group yet. Add "
                            "one first, then come back."), rows)
             return
-        for ch in channels[:30]:
-            rows.append([_btn(ch.get("title") or "قناة",
+        query = _clean(bd.get("query"), 100)
+        shown = [ch for ch in channels if _matches(
+            query, ch.get("title"), ch.get("username"),
+            ch.get("chat_id"))]
+        page_items, page, pages = _paginate(
+            shown, bd.get("page") if isinstance(
+                bd.get("page"), int) else 0)
+        for ch in page_items:
+            rows.append([_btn(_channel_label(ch, channels),
                               f"bd:chan:{_tag}:{ch['id']}")])
+        if not shown:
+            body += "\n" + _t(B, lang, "ما لقيت قناة بهذا البحث.",
+                              "No channel matches that search.")
+        if len(channels) > PAGE_SIZE:
+            rows.append([_btn(_t(B, lang, "بحث عن قناة",
+                                 "Search channels"),
+                              f"bd:wsearch:{_tag}")])
+            rows += _page_nav(B, lang, page, pages,
+                              f"bd:wpage:{_tag}")
+            body += _t(B, lang,
+                       f"\nصفحة {page + 1} من {pages} "
+                       f"({len(shown)} قناة)",
+                       f"\nPage {page + 1} of {pages}")
+        if query:
+            rows.append([_btn(_t(B, lang, "إلغاء البحث",
+                                 "Clear search"),
+                              f"bd:wclear:{_tag}")])
         if field.get("allow_all") and len(channels) > 1:
             rows.append([_btn(_t(B, lang, "كل قنواتي",
                                  "All my channels"), f"bd:chan:{_tag}:all")])
@@ -1124,7 +1270,7 @@ async def ask_step(B, update, context):
                               f"bd:skip:{_tag}")])
     elif kind in ("post", "published"):
         context.user_data.pop("state", None)
-        posts = B.ai_own_published(uid, limit=20) \
+        posts = B.ai_own_published(uid, limit=200) \
             if kind == "published" else B.ai_own_pending(uid)
         if not posts:
             rows.append(_back_row(B, lang, bd.get("back") or "bd:home"))
@@ -1132,10 +1278,39 @@ async def ask_step(B, update, context):
                         _t(B, lang, "ما عندك منشورات بعد.",
                            "You have no posts yet."), rows)
             return
-        for i, post in enumerate(posts[:20], start=1):
+        query = _clean(bd.get("query"), 100)
+        # Positions stay the global 1-based positions the written
+        # request uses, even when searching/paging past the first
+        # page; the post id is stored too and revalidated at the
+        # end so a shifted list cannot retarget the request.
+        indexed = [(i, post) for i, post in enumerate(posts, 1)
+                   if _matches(query, _post_text(post),
+                               post.get("channel_title"),
+                               _post_kind(post))]
+        page_items, page, pages = _paginate(
+            indexed, bd.get("page") if isinstance(
+                bd.get("page"), int) else 0)
+        for i, post in page_items:
             label = f"{i}. " + (_post_text(post)[:40]
                                 or _post_kind(post))
             rows.append([_btn(label, f"bd:val:{_tag}:{i}")])
+        if not indexed:
+            body += "\n" + _t(B, lang, "ما لقيت منشورًا بهذا البحث.",
+                              "No post matches that search.")
+        if len(posts) > PAGE_SIZE:
+            rows.append([_btn(_t(B, lang, "بحث في المنشورات",
+                                 "Search posts"),
+                              f"bd:wsearch:{_tag}")])
+            rows += _page_nav(B, lang, page, pages,
+                              f"bd:wpage:{_tag}")
+            body += _t(B, lang,
+                       f"\nصفحة {page + 1} من {pages} "
+                       f"({len(indexed)} منشور)",
+                       f"\nPage {page + 1} of {pages}")
+        if query:
+            rows.append([_btn(_t(B, lang, "إلغاء البحث",
+                                 "Clear search"),
+                              f"bd:wclear:{_tag}")])
     nav = []
     if step > 0:
         nav.append(_btn(_t(B, lang, "الخطوة السابقة", "Previous step"),
@@ -1159,6 +1334,9 @@ async def _advance(B, update, context, value):
         bd["vals"] = vals
     vals[field["key"]] = value
     bd["step"] = step + 1
+    bd.pop("page", None)
+    bd.pop("query", None)
+    bd.pop("searching", None)
     context.user_data["bd"] = bd
     context.user_data.pop("state", None)
     await ask_step(B, update, context)
@@ -1175,12 +1353,47 @@ async def finish_flow(B, update, context):
         return
     if bd.get("flow") == "classify_library":
         try:
-            library = B.media_library(uid) if hasattr(B, "media_library") else [1]
+            library = B.media_library(
+                update.effective_user.id) \
+                if hasattr(B, "media_library") else [1]
         except Exception:
             library = []
         if not library:
             await show_content(B, update, context)
             return
+    uid = update.effective_user.id
+    # Revalidate id-backed choices: a channel/post picked by id
+    # must still be the user's, and a post position is recomputed
+    # from its id so list shifts cannot retarget the request.
+    for field in flow[2]:
+        key = field["key"]
+        picked_id = vals.get(key + "_id")
+        if not picked_id:
+            continue
+        if field["kind"] == "channel":
+            ch = _channel_by_id(B, uid, picked_id)
+            if not ch:
+                await show_home(B, update, context, notice=_t(
+                    B, _lang(B, uid),
+                    "القناة المختارة لم تعد عندك، فما نفذت شيئًا.",
+                    "The chosen channel is no longer yours; "
+                    "nothing ran."))
+                return
+            vals[key] = _channel_ref(B, uid, ch)
+        elif field["kind"] in ("post", "published"):
+            posts = B.ai_own_published(uid, limit=200) \
+                if field["kind"] == "published" \
+                else B.ai_own_pending(uid)
+            pos = next((i for i, post in enumerate(posts, 1)
+                        if str(post.get("id")) == str(picked_id)),
+                       None)
+            if pos is None:
+                await show_home(B, update, context, notice=_t(
+                    B, _lang(B, uid),
+                    "المنشور المختار لم يعد موجودًا، فما نفذت شيئًا.",
+                    "The chosen post is gone; nothing ran."))
+                return
+            vals[key] = pos
     try:
         request = flow[3](vals)
     except Exception:
@@ -1209,6 +1422,14 @@ async def on_state(B, update, context, text):
         context.user_data.pop("bd", None)
         context.user_data.pop("state", None)
         await show_home(B, update, context)
+        return True
+    if bd.get("searching"):
+        bd.pop("searching", None)
+        bd["query"] = "" if raw in ("الكل", "all") else raw[:100]
+        bd["page"] = 0
+        context.user_data["bd"] = bd
+        context.user_data.pop("state", None)
+        await ask_step(B, update, context)
         return True
     kind = field["kind"]
     if bd.get("custom"):
@@ -1276,9 +1497,13 @@ async def media_ask(B, update, context):
     title = _t(B, lang, "وصف وسائط موجه", "Guided media caption")
     rows = []
     if step == 0:
-        for ch in _own_channels(B, uid)[:30]:
-            rows.append([_btn(ch.get("title") or "قناة",
+        channels = _own_channels(B, uid)
+        page_items, page, pages = _paginate(
+            channels, _page_of(context, "media"))
+        for ch in page_items:
+            rows.append([_btn(_channel_label(ch, channels),
                               f"bd:mchan:{ch['id']}")])
+        rows += _page_nav(B, lang, page, pages, "bd:pg:media")
         body = _t(B, lang, "لأي قناة تنشر الوسائط؟",
                   "Publish to which channel?")
     elif step == 1:
@@ -1356,9 +1581,13 @@ async def last_pick(B, update, context, action):
     context.user_data["bd"] = {"flow": "__last", "action": action,
                                "vals": {}, "back": "bd:lastpost"}
     rows = []
-    for ch in _own_channels(B, uid)[:30]:
-        rows.append([_btn(ch.get("title") or "قناة",
+    channels = _own_channels(B, uid)
+    page_items, page, pages = _paginate(
+        channels, _page_of(context, "last"))
+    for ch in page_items:
+        rows.append([_btn(_channel_label(ch, channels),
                           f"bd:lastchan:{ch['id']}")])
+    rows += _page_nav(B, lang, page, pages, "bd:pg:last")
     if action in ("delete", "pin", "unpin") \
             and len(_own_channels(B, uid)) > 1:
         rows.append([_btn(_t(B, lang, "كل قنواتي",
@@ -1381,7 +1610,7 @@ async def last_chosen(B, update, context, ch_id):
         if not ch:
             await show_lastpost(B, update, context)
             return
-        title = ch.get("title") or ""
+        title = _channel_ref(B, uid, ch)
     context.user_data.pop("bd", None)
     if action == "edit":
         # Reuse the guided form for the new caption text.
@@ -1626,7 +1855,10 @@ async def show_filter(B, update, context, notice=""):
                  "bd:selact:shift")])
         rows.append([
             _btn(_t(B, lang, "نشر المطابق الآن", "Publish matching"),
-                 "bd:selact:publish")])
+                 "bd:selact:publish"),
+            _btn(_t(B, lang, "إعادة توزيع المطابق",
+                    "Redistribute matching"),
+                 "bd:selact:redist")])
     rows.append([_btn(_t(B, lang, "تصفير الشرط", "Clear condition"),
                       "bd:fclear")])
     rows.append(_back_row(B, lang, "bd:sched"))
@@ -1639,13 +1871,14 @@ async def show_filter(B, update, context, notice=""):
 
 
 async def _sel_preview(B, update, context, action, posts,
-                       hours=None):
+                       hours=None, days=None, hour=None):
     uid = update.effective_user.id
     lang = _lang(B, uid)
     token = secrets.token_hex(8)
     context.user_data["bd_sel"] = {
         "token": token, "action": action,
-        "ids": [p["id"] for p in posts], "hours": hours}
+        "ids": [p["id"] for p in posts], "hours": hours,
+        "days": days, "hour": hour}
     titles = {"delete": ("حذف المطابق", "Delete matching"),
               "shift": ("إزاحة المطابق", "Shift matching"),
               "publish": ("نشر المطابق الآن", "Publish matching"),
@@ -1653,6 +1886,13 @@ async def _sel_preview(B, update, context, action, posts,
     title = _t(B, lang, *titles[action])
     lines = [_t(B, lang, f"العدد: {len(posts)} منشور",
                 f"Count: {len(posts)} posts")]
+    if action == "redist" and days is not None:
+        lines.append(_t(B, lang,
+                        f"واحد كل {days} أيام الساعة {hour}:00، "
+                        "بدءًا من أول منشور مطابق، وغير المطابق "
+                        "لا يتحرك.",
+                        f"One every {days} days at {hour}:00; "
+                        "non-matching posts do not move."))
     if action == "shift" and hours is not None:
         lines.append(_t(B, lang,
                         f"الإزاحة: {hours:+} ساعة مع حفظ الفواصل",
@@ -1706,6 +1946,24 @@ async def sel_action(B, update, context, action):
                        "بينها تبقى كما هي.",
                        f"Shift {len(posts)} posts by how many "
                        "hours? Gaps stay as they are."), rows)
+        return
+    if action == "redist":
+        context.user_data["bd_sel_ids"] = [p["id"] for p in posts]
+        rows = [[_btn(_t(B, lang, f"كل {d} أيام",
+                         f"Every {d} days"),
+                      f"bd:selredist:{d}") for d in (1, 2, 3, 7)],
+                [_btn(_t(B, lang, "مدة أكتبها بنفسي",
+                         "Type the interval"),
+                      "bd:selredist:custom")],
+                _back_row(B, lang, "bd:filter")]
+        await _show(B, update, context,
+                    _t(B, lang, "إعادة توزيع المطابق",
+                       "Redistribute matching"),
+                    _t(B, lang,
+                       f"أعيد توزيع {len(posts)} منشور مطابق "
+                       "للشرط فقط. كل كم يوم؟",
+                       f"Redistribute {len(posts)} matching "
+                       "posts only. Every how many days?"), rows)
         return
     await _sel_preview(B, update, context, action, posts)
 
@@ -1872,6 +2130,34 @@ async def show_shift(B, update, context):
 
 async def show_redist(B, update, context):
     _clear_stale_input(context)
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    matched = _allowed_posts(
+        B, uid, filter_posts(B, uid, _filter_criteria(context)),
+        "redist")
+    rows = [
+        [_btn(_t(B, lang, "كل المجدولة", "All scheduled"),
+              "bd:redistscope:all")],
+        [_btn(_t(B, lang,
+                 f"المطابق لشرط التصفية الحالي ({len(matched)})",
+                 f"Matching the current filter ({len(matched)})"),
+              "bd:redistscope:filter")],
+        [_btn(_t(B, lang, "تعديل شرط التصفية أولًا",
+                 "Edit the filter first"), "bd:filter")],
+        _back_row(B, lang, "bd:sched"),
+    ]
+    await _show(B, update, context,
+                _t(B, lang, "إعادة توزيع كل مدة", "Redistribute"),
+                _t(B, lang,
+                   "أعيد توزيع أي منشورات؟ بشرط التصفية تقدر "
+                   "تختار قناة أو نوعًا أو يومًا أو كلمة، وغير "
+                   "المطابق لا يتحرك.",
+                   "Redistribute which posts? The filter can "
+                   "pick a channel, type, day or word; "
+                   "non-matching posts do not move."), rows)
+
+
+async def show_redist_days(B, update, context):
     lang = _lang(B, update.effective_user.id)
     rows, row = [], []
     for days in (1, 2, 3, 7):
@@ -1879,14 +2165,17 @@ async def show_redist(B, update, context):
                            f"Every {days} days"),
                         f"bd:redist:{days}"))
     rows.append(row)
-    rows.append(_back_row(B, lang, "bd:sched"))
+    rows.append([_btn(_t(B, lang, "مدة أكتبها بنفسي",
+                         "Type the interval"),
+                      "bd:redist:custom")])
+    rows.append(_back_row(B, lang, "bd:redist"))
     await _show(B, update, context,
                 _t(B, lang, "إعادة توزيع كل مدة", "Redistribute"),
                 _t(B, lang,
-                   "أعيد توزيع كل المجدولة واحدًا كل مدة، بدءًا من "
-                   "أول منشور. اختر المدة ثم الساعة.",
-                   "Redistribute all scheduled posts, one per "
-                   "interval, from the first post."), rows)
+                   "واحد كل كم يوم، بدءًا من أول منشور في "
+                   "النطاق المختار؟ ثم اختر الساعة.",
+                   "One every how many days, from the first "
+                   "post in the chosen scope?"), rows)
 
 
 # ------------------------------------------- compound steps builder
@@ -1984,8 +2273,14 @@ async def compound_type(B, update, context, kind):
     uid = update.effective_user.id
     lang = _lang(B, uid)
     comp = _cmp(context)
-    comp["draft"] = {"kind": kind}
-    context.user_data["bd_comp"] = comp
+    draft = comp.get("draft") or {}
+    if draft.get("kind") != kind:
+        draft = {"kind": kind}
+        comp["draft"] = draft
+        context.user_data["bd_comp"] = comp
+    query = _clean(draft.get("query"), 100)
+    page_no = draft.get("page") if isinstance(
+        draft.get("page"), int) else 0
     rows = []
     if kind in ("delete", "shift", "publish", "caption"):
         posts = B.pending_posts(uid)
@@ -1994,20 +2289,58 @@ async def compound_type(B, update, context, kind):
                 B, lang, "ما عندك منشورات مجدولة.",
                 "No scheduled posts."))
             return
-        for post in posts[:20]:
+        shown = [post for post in posts if _matches(
+            query, _post_text(post), post.get("channel_title"),
+            _post_kind(post))]
+        page_items, page, pages = _paginate(shown, page_no)
+        for post in page_items:
             rows.append([_btn(
                 (_post_text(post)[:40] or _post_kind(post))
                 + " • " + str(post.get("channel_title") or ""),
                 f"bd:cmppost:{post['id']}")])
         body = _t(B, lang, "اختر المنشور:", "Pick the post:")
+        if not shown:
+            body += "\n" + _t(B, lang,
+                              "ما لقيت منشورًا بهذا البحث.",
+                              "No post matches that search.")
+        if len(posts) > PAGE_SIZE:
+            rows.append([_btn(_t(B, lang, "بحث في المنشورات",
+                                 "Search posts"), "bd:cmpsearch")])
+            rows += _page_nav(B, lang, page, pages,
+                              f"bd:cmppage:{kind}")
+            body += _t(B, lang,
+                       f"\nصفحة {page + 1} من {pages} "
+                       f"({len(shown)} منشور)",
+                       f"\nPage {page + 1} of {pages}")
     elif kind in ("pause", "resume", "schedule"):
-        for ch in _own_channels(B, uid)[:30]:
-            rows.append([_btn(ch.get("title") or "قناة",
+        channels = _own_channels(B, uid)
+        shown = [ch for ch in channels if _matches(
+            query, ch.get("title"), ch.get("username"),
+            ch.get("chat_id"))]
+        page_items, page, pages = _paginate(shown, page_no)
+        for ch in page_items:
+            rows.append([_btn(_channel_label(ch, channels),
                               f"bd:cmpchan:{ch['id']}")])
         body = _t(B, lang, "اختر القناة:", "Pick the channel:")
+        if not shown:
+            body += "\n" + _t(B, lang, "ما لقيت قناة بهذا البحث.",
+                              "No channel matches that search.")
+        if len(channels) > PAGE_SIZE:
+            rows.append([_btn(_t(B, lang, "بحث عن قناة",
+                                 "Search channels"),
+                              "bd:cmpsearch")])
+            rows += _page_nav(B, lang, page, pages,
+                              f"bd:cmppage:{kind}")
+            body += _t(B, lang,
+                       f"\nصفحة {page + 1} من {pages} "
+                       f"({len(shown)} قناة)",
+                       f"\nPage {page + 1} of {pages}")
     else:
         await show_compound(B, update, context)
         return
+    if query:
+        rows.append([_btn(_t(B, lang, "إلغاء البحث",
+                             "Clear search"), "bd:cmpclearq")])
     rows.append(_back_row(B, lang, "bd:cmpadd"))
     await _show(B, update, context,
                 _t(B, lang, "إضافة خطوة", "Add a step"), body, rows)
@@ -2038,6 +2371,8 @@ async def compound_post(B, update, context, post_id):
     if not post:
         await show_compound(B, update, context)
         return
+    draft.pop("query", None)
+    draft.pop("page", None)
     draft["post_id"] = post_id
     draft["label"] = (_post_text(post)[:60] or _post_kind(post)) \
         + " • " + str(post.get("channel_title") or "")
@@ -2074,9 +2409,11 @@ async def compound_chan(B, update, context, ch_id):
     if not ch:
         await show_compound(B, update, context)
         return
+    draft.pop("query", None)
+    draft.pop("page", None)
     draft["channel_doc"] = ch["id"]
     draft["channel_title"] = ch.get("title") or ""
-    draft["label"] = ch.get("title") or ""
+    draft["label"] = _channel_label(ch, _own_channels(B, uid))
     context.user_data["bd_comp"] = comp
     kind = draft.get("kind")
     if kind == "pause":
@@ -2366,20 +2703,45 @@ async def show_multi(B, update, context, notice=""):
     lang = _lang(B, uid)
     multi = _multi(context)
     rows = []
-    if not multi.get("text"):
-        rows.append([_btn(_t(B, lang, "اكتب نص المنشور",
-                             "Type the post text"), "bd:multitext")])
+    if not multi.get("text") and not multi.get("mode"):
+        rows.append([_btn(_t(B, lang, "منشور نصي لعدة قنوات",
+                             "Text post to several channels"),
+                          "bd:multitext")])
+        rows.append([_btn(_t(B, lang,
+                             "وسائط واحدة لعدة قنوات بوصف ووقت مختلفين",
+                             "One media to several channels"),
+                          "bd:multimedia")])
         body = _t(B, lang,
-                  "منشور واحد لعدة قنوات، ولكل قناة نص ووقت "
-                  "مختلفان إن أردت. ابدأ بالنص الأساسي.",
+                  "منشور واحد لعدة قنوات، ولكل قناة نص أو وصف "
+                  "ووقت مختلفان إن أردت، والوقت يقبل كتابة حرة "
+                  "لكل قناة. ابدأ بالنص الأساسي أو الوسائط.",
                   "One post to several channels, each with its "
-                  "own text and time if you want. Start with the "
-                  "base text.")
+                  "own text/caption and time; times can be typed "
+                  "freely per channel.")
+    elif not multi.get("text"):
+        rows.append([_btn(_t(B, lang, "اكتب الوصف الأساسي",
+                             "Type the base caption"),
+                          "bd:multitext")])
+        body = _t(B, lang,
+                  "وسائط واحدة ترسلها بعد اختيار القنوات "
+                  "والأوصاف والأوقات، ثم تظهر معاينة الوسائط "
+                  "والتكلفة قبل النشر. ابدأ بالوصف الأساسي.",
+                  "One media item, sent after picking channels, "
+                  "captions and times; media preview and cost "
+                  "show before publishing.")
     else:
         selected = set(multi.get("channels") or [])
-        for ch in _own_channels(B, uid)[:30]:
+        channels = _own_channels(B, uid)
+        query = _clean(multi.get("query"), 100)
+        shown = [ch for ch in channels if _matches(
+            query, ch.get("title"), ch.get("username"),
+            ch.get("chat_id"))]
+        page_items, page, pages = _paginate(
+            shown, multi.get("page") if isinstance(
+                multi.get("page"), int) else 0)
+        for ch in page_items:
             mark = "[x] " if ch["id"] in selected else "[ ] "
-            rows.append([_btn(mark + (ch.get("title") or "قناة"),
+            rows.append([_btn(mark + _channel_label(ch, channels),
                               f"bd:multichan:{ch['id']}")])
         body = _t(B, lang,
                   f"النص: {multi['text'][:120]}\n\nاختر القنوات "
@@ -2387,6 +2749,19 @@ async def show_multi(B, update, context, notice=""):
                   "نصها ووقتها.",
                   f"Text: {multi['text'][:120]}\n\nPick channels "
                   f"({len(selected)} chosen).")
+        if len(channels) > PAGE_SIZE:
+            rows.append([_btn(_t(B, lang, "بحث عن قناة",
+                                 "Search channels"),
+                              "bd:multisearch")])
+            rows += _page_nav(B, lang, page, pages, "bd:multipage")
+            body += _t(B, lang,
+                       f"\nصفحة {page + 1} من {pages} "
+                       f"({len(shown)} قناة)",
+                       f"\nPage {page + 1} of {pages}")
+        if query:
+            rows.append([_btn(_t(B, lang, "إلغاء البحث",
+                                 "Clear search"),
+                              "bd:multiclearq")])
         if selected:
             rows.append([_btn(_t(B, lang, "إكمال لكل قناة",
                                  "Continue per channel"),
@@ -2428,9 +2803,11 @@ async def multi_variant_ask(B, update, context):
                 _t(B, lang, "منشور لعدة قنوات", "Several channels"),
                 _t(B, lang,
                    f"قناة {index + 1} من {len(channels)}: "
-                   f"{ch.get('title')}\nنصها؟",
+                   f"{_channel_label(ch, _own_channels(B, uid))}"
+                   "\nنصها أو وصفها؟",
                    f"Channel {index + 1} of {len(channels)}: "
-                   f"{ch.get('title')}\nIts text?"), rows)
+                   f"{_channel_label(ch, _own_channels(B, uid))}"
+                   "\nIts text or caption?"), rows)
 
 
 async def multi_time_ask(B, update, context):
@@ -2449,12 +2826,18 @@ async def multi_time_ask(B, update, context):
             row = []
     if row:
         rows.append(row)
+    rows.append([_btn(_t(B, lang, "وقت أكتبه بنفسي لهذه القناة",
+                         "Type a time for this channel"),
+                      "bd:multitimecustom")])
     rows.append(_back_row(B, lang, "bd:multi"))
     await _show(B, update, context,
                 _t(B, lang, "منشور لعدة قنوات", "Several channels"),
                 _t(B, lang,
-                   f"متى ينشر في {(ch or {}).get('title')}؟",
-                   f"When in {(ch or {}).get('title')}?"), rows)
+                   "متى ينشر في "
+                   f"{_channel_label(ch, _own_channels(B, uid)) if ch else ''}؟",
+                   "When in "
+                   f"{_channel_label(ch, _own_channels(B, uid)) if ch else ''}?"),
+                rows)
 
 
 async def multi_preview(B, update, context):
@@ -2466,12 +2849,23 @@ async def multi_preview(B, update, context):
     context.user_data["bd_multi"] = multi
     lines = [_t(B, lang, "معاينة النشر لعدة قنوات:",
                 "Several-channel preview:"), ""]
+    if multi.get("mode") == "media":
+        lines.append(_t(B, lang,
+                        "وسائط واحدة ترسلها بعد التأكيد، ثم "
+                        "معاينة الوسائط وتكلفتها قبل النشر.",
+                        "One media item, sent after confirming; "
+                        "media preview and cost come next."))
     for ch_id in multi.get("channels") or []:
         ch = _channel_by_id(B, uid, ch_id)
         variant = (multi.get("variants") or {}).get(ch_id) or {}
-        lines.append(f"- {(ch or {}).get('title')}: "
-                     f"{variant.get('when') or 'بكرة 8 مساءً'} • "
-                     f"{(variant.get('text') or multi['text'])[:60]}")
+        when_label = variant.get("when") or "بكرة 8 مساءً"
+        if variant.get("when_iso"):
+            when_label = core.format_dt(
+                variant["when_iso"], B.user_timezone(uid))
+        lines.append(
+            f"- {_channel_label(ch, _own_channels(B, uid)) if ch else ch_id}: "
+            f"{when_label} • "
+            f"{(variant.get('text') or multi['text'])[:60]}")
     lines += ["", _t(B, lang, "ما نشرت شيئًا بعد.",
                      "Nothing published yet.")]
     rows = [[_btn(_t(B, lang, "تأكيد الجدولة", "Confirm scheduling"),
@@ -2506,6 +2900,47 @@ async def multi_execute(B, update, context, token):
             B, lang, "القنوات المختارة غير متاحة للجدولة الآن.",
             "Chosen channels are not available for scheduling."))
         return
+    if multi.get("mode") == "media":
+        # Hand the exact per-channel plan to the existing media
+        # path (ai_photo_wait + bd_media_request): caption cost,
+        # preview, confirmation, permissions and refunds stay
+        # that path's, never a parallel weaker one.  The token is
+        # consumed first so an old confirm cannot re-arm it.
+        multi.pop("token", None)
+        context.user_data.pop("bd_multi", None)
+        parts = []
+        for ch in channels:
+            variant = (multi.get("variants") or {}).get(
+                ch["id"]) or {}
+            when_label = variant.get("when") or "بكرة 8 مساءً"
+            if variant.get("when_iso"):
+                when_label = core.format_dt(
+                    variant["when_iso"], B.user_timezone(uid))
+            caption = _clean(variant.get("text")
+                             or multi.get("text"), 1024)
+            parts.append(
+                f"في قناة «{_quote(_channel_ref(B, uid, ch))}» "
+                f"{when_label} بالوصف التالي حرفيًا: "
+                f"«{_quote(caption)}»")
+        context.user_data["state"] = "ai_photo_wait"
+        context.user_data["bd_media_request"] = (
+            "انشر الوسائط نفسها " + "، و".join(parts)
+            + ". لا تغير الأوصاف ولا الأوقات ولا القنوات.")
+        await _show(B, update, context,
+                    _t(B, lang, "وسائط لعدة قنوات",
+                       "Media to several channels"),
+                    _t(B, lang,
+                       "تمام. أرسل الصورة أو الفيديو أو الصوت أو "
+                       "الملف الآن، وأعرض التكلفة والمعاينة قبل "
+                       "النشر في القنوات المختارة بأوصافها "
+                       "وأوقاتها."
+                       + (f" وتخطيت غير المتاحة: "
+                          f"{', '.join(skipped_names)}."
+                          if skipped_names else ""),
+                       "Now send the media; cost and preview "
+                       "show before publishing."),
+                    [_back_row(B, lang, "bd:publish")])
+        return
     if await B.limit_hit(update, context, "posts",
                          adding=len(channels)):
         multi.pop("token", None)
@@ -2515,7 +2950,8 @@ async def multi_execute(B, update, context, token):
     posts = []
     for ch in channels:
         variant = (multi.get("variants") or {}).get(ch["id"]) or {}
-        when = _preset_when(B, uid, variant.get("when") or "")
+        when = core.parse_iso(variant.get("when_iso")) or \
+            _preset_when(B, uid, variant.get("when") or "")
         posts.append(B.make_post(
             ch, {"type": "text",
                  "text": _clean(variant.get("text")
@@ -2574,9 +3010,13 @@ async def show_recur(B, update, context, notice=""):
                   "day, a count, a random minute, or an interval "
                   "in seconds/minutes.")
     elif not recur.get("channel"):
-        for ch in _own_channels(B, uid)[:30]:
-            rows.append([_btn(ch.get("title") or "قناة",
+        channels = _own_channels(B, uid)
+        page_items, page, pages = _paginate(
+            channels, _page_of(context, "recur"))
+        for ch in page_items:
+            rows.append([_btn(_channel_label(ch, channels),
                               f"bd:recurchan:{ch['id']}")])
+        rows += _page_nav(B, lang, page, pages, "bd:pg:recur")
         body = _t(B, lang, "لأي قناة؟", "Which channel?")
     elif not recur.get("mode"):
         rows = [
@@ -2824,6 +3264,218 @@ async def show_support(B, update, context):
                      back="bd:home")
 
 
+
+# --------------------------------- conditional / celebration door
+def _waiting_items(B, uid, expired_out=None):
+    """The tapper's own waiting conditional posts (threshold and
+    two-outcome) and active/paused celebrations.  Creator only:
+    another user's waiting post is never listed or touched here,
+    and expired conditionals are closed lazily on sight (exact
+    expiry enforcement in the scheduler is documented
+    integration for milestone_actions/pack5_actions)."""
+    now = datetime.now(timezone.utc)
+    items = []
+    for doc in B.store.list("conditional_posts"):
+        if not isinstance(doc, dict) \
+                or core.safe_int(doc.get("user_id")) != core.safe_int(uid) \
+                or not doc.get("id") \
+                or doc.get("status") != "waiting":
+            continue
+        expires = core.parse_iso(doc.get("expires_at"))
+        if expires and expires <= now:
+            if expired_out is not None:
+                expired_out.append(("cond", doc["id"]))
+            continue
+        kind = "two" if isinstance(doc.get("options"), list) \
+            else "cond"
+        items.append((kind, doc))
+    for doc in B.store.list("milestones"):
+        if not isinstance(doc, dict) \
+                or core.safe_int(doc.get("user_id")) != core.safe_int(uid) \
+                or not doc.get("id") \
+                or doc.get("status") not in ("active", "paused"):
+            continue
+        expires = core.parse_iso(doc.get("expires_at"))
+        if expires and expires <= now:
+            if expired_out is not None:
+                expired_out.append(("mile", doc["id"]))
+            continue
+        items.append(("mile", doc))
+    items.sort(key=lambda kv: str(kv[1].get("created_at") or ""))
+    return items
+
+
+def _waiting_label(B, lang, kind, doc):
+    title = _clean(doc.get("channel_title"), 40) or "قناة"
+    if kind == "cond":
+        head = _t(B, lang, "مشروط", "Conditional")
+        detail = _t(B, lang,
+                    f"عند {doc.get('threshold')} مشترك",
+                    f"at {doc.get('threshold')} subscribers")
+        text = _clean(doc.get("text"), 40)
+    elif kind == "two":
+        head = _t(B, lang, "احتمالان", "Two outcomes")
+        labels = [str(o.get("label") or "")[:20]
+                  for o in doc.get("options") or []
+                  if isinstance(o, dict)]
+        detail = " / ".join(labels)
+        text = ""
+    else:
+        head = _t(B, lang, "احتفال", "Celebration")
+        detail = _t(B, lang, f"كل {doc.get('step')} مشترك",
+                    f"every {doc.get('step')} subscribers")
+        if doc.get("status") == "paused":
+            detail += _t(B, lang, " (موقوف)", " (paused)")
+        text = _clean(doc.get("text"), 40)
+    return f"{head} • {title} • {detail}" + (f" • {text}" if text else "")
+
+
+async def show_waiting(B, update, context, notice=""):
+    _clear_stale_input(context)
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    expired = []
+    items = _waiting_items(B, uid, expired)
+    for kind, doc_id in expired:
+        # Conditional: never overwrite a doc the scheduler just
+        # published/used with "expired".
+        await _transition_doc(
+            B, "milestones" if kind == "mile"
+            else "conditional_posts", doc_id,
+            ("active", "paused") if kind == "mile"
+            else ("waiting",),
+            lambda fresh: {**fresh, "status": "expired",
+                           "expired_at": core.iso(
+                               datetime.now(timezone.utc))})
+    page_items, page, pages = _paginate(
+        items, _page_of(context, "waiting"))
+    rows = [[_btn(_waiting_label(B, lang, kind, doc),
+                  f"bd:waititem:{kind}:{doc['id']}")]
+            for kind, doc in page_items]
+    rows += _page_nav(B, lang, page, pages, "bd:pg:waiting")
+    rows.append(_back_row(B, lang, "bd:publish"))
+    body = _t(B, lang,
+              "منشوراتك المشروطة والاحتمالين والاحتفال القائمة. "
+              "اختر واحدًا لإلغائه أو وضع موعد انتهاء له أو "
+              "إيقاف الاحتفال واستئنافه. ما يظهر هنا إلا ما "
+              "أنشأته أنت.",
+              "Your waiting conditional, two-outcome and "
+              "celebration posts. Pick one to cancel it, set an "
+              "expiry, or pause/resume a celebration.")
+    if not items:
+        body += "\n\n" + _t(B, lang, "ما عندك شيء قائم الحين.",
+                              "Nothing is waiting right now.")
+    elif pages > 1:
+        body += _t(B, lang, f"\nصفحة {page + 1} من {pages}",
+                   f"\nPage {page + 1} of {pages}")
+    if notice:
+        body = notice + "\n\n" + body
+    await _show(B, update, context,
+                _t(B, lang, "المشروط والاحتفال عندي",
+                   "My conditional posts"), body, rows)
+
+
+def _waiting_doc(B, uid, kind, doc_id):
+    collection = "milestones" if kind == "mile" \
+        else "conditional_posts"
+    doc = B.store.get(collection, doc_id)
+    if not isinstance(doc, dict) \
+            or core.safe_int(doc.get("user_id")) != core.safe_int(uid):
+        return None
+    if kind == "mile":
+        return doc if doc.get("status") in ("active", "paused") else None
+    if doc.get("status") != "waiting":
+        return None
+    if kind == "two" and not isinstance(doc.get("options"), list):
+        return None
+    if kind == "cond" and isinstance(doc.get("options"), list):
+        return None
+    return doc
+
+
+async def _transition_doc(B, collection, doc_id, expected,
+                          mutate):
+    """Conditional status transition: a doc the scheduler just
+    published/used is never overwritten back.  Returns True when
+    this call performed the transition."""
+    def _apply(current):
+        doc = current.get((collection, str(doc_id)))
+        if not isinstance(doc, dict) \
+                or doc.get("status") not in expected:
+            return {}, False
+        return {(collection, str(doc_id)): mutate(dict(doc))}, True
+    store = B.store
+    atransact = getattr(store, "atransact_docs", None)
+    transact = getattr(store, "transact_docs", None)
+    if callable(atransact):
+        return bool(await atransact([(collection, str(doc_id))],
+                                     _apply))
+    if callable(transact):
+        return bool(await asyncio.to_thread(
+            transact, [(collection, str(doc_id))], _apply))
+    doc = store.get(collection, doc_id)
+    if not isinstance(doc, dict) or doc.get("status") not in expected:
+        return False
+    again = store.get(collection, doc_id)
+    if not isinstance(again, dict) \
+            or again.get("status") not in expected:
+        return False
+    store.put(collection, str(doc_id), mutate(dict(again)))
+    return True
+
+
+async def show_waiting_item(B, update, context, kind, doc_id,
+                            notice=""):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    doc = _waiting_doc(B, uid, kind, doc_id)
+    if not doc:
+        await show_waiting(B, update, context, notice=_t(
+            B, lang, "هذا الزر قديم أو لم يعد قائمًا، فما نفذت شيئًا.",
+            "That item is no longer waiting; nothing ran."))
+        return
+    lines = [_waiting_label(B, lang, kind, doc), ""]
+    if kind == "cond":
+        lines.append(_clean(doc.get("text"), 500))
+    elif kind == "two":
+        for option in doc.get("options") or []:
+            if isinstance(option, dict):
+                lines.append(f"{option.get('label')}: "
+                             f"{_clean(option.get('text'), 300)}")
+    else:
+        lines.append(_clean(doc.get("text"), 500))
+    expires = core.parse_iso(doc.get("expires_at"))
+    if expires:
+        lines += ["", _t(B, lang, "ينتهي: ", "Expires: ")
+                  + core.format_dt(expires, B.user_timezone(uid))]
+    rows = [[_btn(_t(B, lang, "موعد انتهاء", "Set expiry"),
+                  f"bd:waitexp:{kind}:{doc_id}")]]
+    if kind == "mile":
+        if doc.get("status") == "active":
+            rows.append([_btn(_t(B, lang, "إيقاف الاحتفال مؤقتًا",
+                                 "Pause celebration"),
+                              f"bd:waitpause:{doc_id}")])
+        else:
+            rows.append([_btn(_t(B, lang, "استئناف الاحتفال",
+                                 "Resume celebration"),
+                              f"bd:waitresume:{doc_id}")])
+    token = secrets.token_hex(4)
+    context.user_data["bd_wait"] = {"token": token, "kind": kind,
+                                    "id": str(doc_id)}
+    rows.append([_btn(_t(B, lang,
+                         "إلغاء الاحتفال نهائيًا" if kind == "mile"
+                         else "إلغاؤه نهائيًا",
+                         "Cancel it for good"),
+                      f"bd:waitcancel:{token}")])
+    rows.append(_back_row(B, lang, "bd:waiting"))
+    body = "\n".join(lines)
+    if notice:
+        body = notice + "\n\n" + body
+    await _show(B, update, context,
+                _t(B, lang, "المشروط والاحتفال عندي",
+                   "My conditional posts"), body, rows)
+
+
 # ------------------------------------------------------------- numbers
 def _num_state(context):
     raw = context.user_data.get("bd_numbers")
@@ -2875,9 +3527,13 @@ async def numbers_pick_channel(B, update, context, action):
         await show_numbers(B, update, context)
         return
     context.user_data["bd_numbers"] = {"action": action}
-    rows = [[_btn(ch.get("title") or "قناة",
+    channels = _own_channels(B, uid)
+    page_items, page, pages = _paginate(
+        channels, _page_of(context, "numbers"))
+    rows = [[_btn(_channel_label(ch, channels),
                   f"bd:numchan:{ch['id']}")]
-            for ch in _own_channels(B, uid)[:30]]
+            for ch in page_items]
+    rows += _page_nav(B, lang, page, pages, "bd:pg:numbers")
     if not rows:
         await show_numbers(B, update, context, notice=_t(
             B, lang, "ما عندك قناة مضافة بعد.",
@@ -3130,30 +3786,70 @@ async def _owner_prompt(B, update, context, purpose, ar, en,
                  _back_row(B, lang, "bd:owner")])
 
 
-async def owner_misses(B, update, context, page=0):
+async def owner_misses(B, update, context, page=0, notice=""):
     uid = update.effective_user.id
     lang = _lang(B, uid)
     if B.user_role(uid) != "owner":
         await B.deny(update, context); return
-    rows_all = sorted(B.store.list("ai_misses"), key=lambda d: d.get("at") or "", reverse=True)
-    page = max(0, min(page, max(0,(len(rows_all)-1)//10)))
-    rows = rows_all[page*10:page*10+10]
-    lines=[]
+    query = _clean(context.user_data.get("bd_miss_q"), 100)
+    rows_all = sorted(
+        [d for d in B.store.list("ai_misses")
+         if isinstance(d, dict)],
+        key=lambda d: str(d.get("at") or ""), reverse=True)
+    if query:
+        rows_all = [d for d in rows_all if _matches(
+            query, d.get("text"), d.get("user_id"),
+            d.get("taught_meaning"))]
+    per_page = 5
+    page = max(0, min(page, max(0, (len(rows_all) - 1) // per_page)))
+    rows = rows_all[page * per_page:page * per_page + per_page]
+    lines = []
     for d in rows:
         who = d.get("user_id") or d.get("uid") or ""
         when = str(d.get("at") or "")[:16]
-        lines.append(f"- {_clean(d.get('text'),300)}" + (f" | {who} {when}" if who or when else ""))
-    body = "\n".join(lines) or _t(B, lang, "ما فيه شيء مسجل.", "Nothing recorded.")
-    btns=[]
-    for d in rows[:5]:
+        line = f"- {_clean(d.get('text'), 300)}" + (
+            f" | {who} {when}" if who or when else "")
+        if d.get("taught_meaning"):
+            line += _t(B, lang, "\n  عُلّمت: ", "\n  Taught: ") \
+                + _clean(d.get("taught_meaning"), 200)
+        lines.append(line)
+    body = "\n".join(lines) or _t(
+        B, lang,
+        "ما فيه شيء مطابق." if query else "ما فيه شيء مسجل.",
+        "Nothing matches." if query else "Nothing recorded.")
+    if query:
+        body = _t(B, lang, f"بحث: «{query}» ({len(rows_all)})\n\n",
+                  f"Search: {query} ({len(rows_all)})\n\n") + body
+    if notice:
+        body = notice + "\n\n" + body
+    btns = [[_btn(_t(B, lang, "بحث في الجمل", "Search sentences"),
+                  "bd:owner_miss_search")]]
+    if query:
+        btns.append([_btn(_t(B, lang, "إلغاء البحث",
+                             "Clear search"),
+                          "bd:owner_miss_clearq")])
+    for d in rows:
         if d.get("id"):
-            btns.append([_btn(_t(B, lang, "حذف: ", "Delete: ")+_clean(d.get("text"),30), f"bd:owner_miss_del:{d['id']}")])
-    nav=[]
-    if page>0: nav.append(_btn(_t(B, lang,"السابق","Previous"), f"bd:owner_misses:{page-1}"))
-    if (page+1)*10 < len(rows_all): nav.append(_btn(_t(B, lang,"التالي","Next"), f"bd:owner_misses:{page+1}"))
-    if nav: btns.append(nav)
+            btns.append([
+                _btn(_t(B, lang, "تعليم: ", "Teach: ")
+                     + _clean(d.get("text"), 24),
+                     f"bd:owner_miss_teach:{d['id']}"),
+                _btn(_t(B, lang, "حذف", "Delete"),
+                     f"bd:owner_miss_del:{d['id']}")])
+    nav = []
+    if page > 0:
+        nav.append(_btn(_t(B, lang, "السابق", "Previous"),
+                        f"bd:owner_misses:{page - 1}"))
+    if (page + 1) * per_page < len(rows_all):
+        nav.append(_btn(_t(B, lang, "التالي", "Next"),
+                        f"bd:owner_misses:{page + 1}"))
+    if nav:
+        btns.append(nav)
     btns.append(_back_row(B, lang, "bd:owner"))
-    await _show(B, update, context, _t(B, lang, "جمل ما فهمتها", "Misunderstood sentences"), body[:3500], btns)
+    await _show(B, update, context,
+                _t(B, lang, "جمل ما فهمتها",
+                   "Misunderstood sentences"),
+                body[:3500], btns)
 
 
 async def owner_resume_menu(B, update, context):
@@ -3181,9 +3877,15 @@ async def owner_resume_menu(B, update, context):
 
 
 # --------------------------------------------------------- group actions
-_GROUP_DURATIONS = [(3600, "ساعة", "1 hour"), (86400, "يوم", "1 day"),
+_GROUP_DURATIONS = [(600, "10 دقائق", "10 minutes"),
+                    (3600, "ساعة", "1 hour"),
+                    (21600, "6 ساعات", "6 hours"),
+                    (86400, "يوم", "1 day"),
+                    (259200, "3 أيام", "3 days"),
                     (604800, "أسبوع", "1 week"),
+                    (1209600, "أسبوعان", "2 weeks"),
                     (2592000, "شهر", "1 month"),
+                    (7776000, "3 أشهر", "3 months"),
                     (0, "دائم", "Permanent")]
 _GROUP_MEMBER_ACTIONS = ("ban", "kick", "restrict", "mute", "warn",
                          "delete", "unban", "pin", "unpin", "info")
@@ -3230,10 +3932,30 @@ def _synthetic_group_update(actor_id, chat_id, text, target_id=None,
         callback_query=None)
 
 
+def _clean_group_reason(reason):
+    """Reason text appended to a synthetic group command: data,
+    never a second command or a second duration.  Duration words
+    and numbers are stripped so a reason like «سبام 3 أيام»
+    cannot lengthen the chosen duration."""
+    text = re.sub(r"\s+", " ", _clean(reason, 200)).strip(" /")
+    if group_commands.has_explicit_duration(text):
+        text = re.sub(
+            r"\d+\s*(?:دقيقة|دقائق|ساعة|ساعات|يوم|أيام|ايام|"
+            r"أسبوع|اسبوع|أسابيع|شهر|أشهر|minute|minutes|hour|"
+            r"hours|day|days|week|weeks|m|h|d|w)\b", " ",
+            text, flags=re.IGNORECASE)
+        text = re.sub(
+            r"\b(?:دائم|دائما|دائمًا|للأبد|permanent|forever|"
+            r"ساعة|يوم|أسبوع|اسبوع|دقيقة)\b", " ", text,
+            flags=re.IGNORECASE)
+        text = re.sub(r"\s+", " ", text).strip(" ،,-")
+    return text[:200]
+
+
 async def _run_group_action(B, update, context, ch, chat_id,
                             actor_id, action, target_id=None,
                             target_name="", message_id=1,
-                            seconds=None):
+                            seconds=None, reason=""):
     """Run one group action through group_commands.handle itself:
     same rank guard, shield, rate limit, confirmations, undo and
     protection/staff log as the typed command."""
@@ -3254,6 +3976,10 @@ async def _run_group_action(B, update, context, ch, chat_id,
         word += f" {seconds if seconds is not None else 60}"
     if action == "clean":
         word += " 20"
+    reason = _clean_group_reason(reason)
+    if reason and action in ("ban", "kick", "restrict", "mute",
+                             "warn"):
+        word += " " + reason
     synthetic = _synthetic_group_update(
         actor_id, chat_id, word, target_id, target_name, message_id)
     return await group_commands.handle(B, synthetic, context, ch)
@@ -3391,6 +4117,173 @@ async def group_callback(B, update, context, data):
     return True
 
 
+
+def _group_candidates(B, ch):
+    """People already connected to this group (staff, warned,
+    protection-logged), enriched with known name/username.
+    Name search never scans every bot user; an exact public
+    @username may also match the users store."""
+    found = {}
+
+    def _add(user_id, name="", username=""):
+        uid = core.safe_int(user_id)
+        if not uid:
+            return
+        entry = found.setdefault(uid, {"id": uid, "name": "",
+                                       "username": ""})
+        if name and not entry["name"]:
+            entry["name"] = _clean(name, 80)
+        if username and not entry["username"]:
+            entry["username"] = _clean(username, 60).lstrip("@")
+
+    for entry in ch.get("staff") or []:
+        if isinstance(entry, dict):
+            _add(entry.get("user_id") or entry.get("id"),
+                 entry.get("name") or entry.get("first_name"),
+                 entry.get("username"))
+    for collection in ("group_warnings", "protection_log"):
+        try:
+            docs = B.store.list(collection)
+        except Exception:
+            docs = []
+        for doc in docs:
+            if isinstance(doc, dict) \
+                    and doc.get("channel_doc") == ch.get("id"):
+                _add(doc.get("user_id"), doc.get("name")
+                     or doc.get("first_name"),
+                     doc.get("username"))
+    for uid, entry in found.items():
+        doc = B.store.get("users", str(uid))
+        if isinstance(doc, dict):
+            _add(uid, doc.get("first_name") or doc.get("name"),
+                 doc.get("username"))
+    return found
+
+
+def _resolve_group_member(B, ch, raw):
+    """(candidates, error_kind): resolve an ID, @username or name
+    to group-connected candidates.  Never guesses between
+    same-name members; the caller shows a picker."""
+    text = _clean(raw, 100)
+    digits = text.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩",
+                                          "0123456789"))
+    if digits.isdigit():
+        return [{"id": int(digits), "name": "", "username": ""}], ""
+    candidates = _group_candidates(B, ch)
+    if text.startswith("@") or re.fullmatch(
+            r"[A-Za-z][A-Za-z0-9_]{4,31}", text):
+        wanted = text.lstrip("@").lower()
+        hits = [e for e in candidates.values()
+                if e["username"].lower() == wanted]
+        if not hits:
+            for doc in B.store.list("users"):
+                if isinstance(doc, dict) and _clean(
+                        doc.get("username"), 60).lstrip("@").lower() \
+                        == wanted:
+                    uid = core.safe_int(doc.get("user_id")
+                                        or doc.get("id"))
+                    if uid:
+                        hits.append({
+                            "id": uid,
+                            "name": _clean(doc.get("first_name")
+                                           or doc.get("name"), 80),
+                            "username": wanted})
+        return hits, "username"
+    wanted = _fold(text)
+    hits = [e for e in candidates.values()
+            if e["name"] and wanted in _fold(e["name"])]
+    exact = [e for e in hits if _fold(e["name"]) == wanted]
+    return (exact or hits), "name"
+
+
+async def _group_next(B, update, context):
+    """Duration -> optional reason -> one confirmation, for the
+    private member-action door.  State is token-bound; the
+    confirm button carries only the token."""
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    state = context.user_data.get("bd_group") or {}
+    ch = _channel_by_id(B, uid, state.get("channel"))
+    action = state.get("action") or ""
+    if not ch or action not in group_commands.ACTIONS \
+            or not state.get("target_id"):
+        await show_group(B, update, context)
+        return
+    token = state.get("token") or ""
+    ar = group_commands.ACTIONS[action][0]
+    target_label = state.get("target_name") or str(
+        state["target_id"])
+    if state.get("target_name"):
+        target_label += f" ({state['target_id']})"
+    if action in ("ban", "restrict", "mute") \
+            and not state.get("seconds_set"):
+        rows, row = [], []
+        for seconds, dar, den in _GROUP_DURATIONS:
+            if action != "ban" and not seconds:
+                continue
+            row.append(_btn(_t(B, lang, dar, den),
+                            f"bd:groupdur:{token}:{action}:"
+                            f"{state['target_id']}:{seconds}"))
+            if len(row) == 3:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+        rows.append([_btn(_t(B, lang, "مدة أكتبها بنفسي",
+                             "Type a duration"),
+                          f"bd:groupdurcustom:{token}")])
+        rows.append(_back_row(B, lang, "bd:group"))
+        await _show(B, update, context,
+                    _t(B, lang, "إجراءات على عضو",
+                       "Member actions"),
+                    _t(B, lang,
+                       f"{ar} على {target_label} في "
+                       f"{ch.get('title')}. المدة؟",
+                       f"{action} on {target_label}. Duration?"),
+                    rows)
+        return
+    if state.get("reason") is None and action in (
+            "ban", "kick", "restrict", "mute", "warn"):
+        rows = [[_btn(_t(B, lang, "بدون سبب", "No reason"),
+                      f"bd:groupreason:{token}:skip")],
+                [_btn(_t(B, lang, "اكتب سببًا", "Type a reason"),
+                      f"bd:groupreason:{token}:type")],
+                _back_row(B, lang, "bd:group")]
+        await _show(B, update, context,
+                    _t(B, lang, "إجراءات على عضو",
+                       "Member actions"),
+                    _t(B, lang,
+                       f"سبب {ar} على {target_label}؟ يظهر في "
+                       "السجل ورسالة الإجراء.",
+                       "Reason? It shows in the log."),
+                    rows)
+        return
+    seconds = state.get("seconds")
+    duration = ""
+    if action in ("ban", "restrict", "mute"):
+        duration = _t(B, lang, "دائم", "permanent") \
+            if not seconds else next(
+                (dar for value, dar, den in _GROUP_DURATIONS
+                 if value == seconds), f"{seconds // 60} دقيقة")
+    lines = [_t(B, lang,
+                f"تأكيد: {ar} على {target_label} في "
+                f"{ch.get('title')}"
+                + (f" مدة {duration}" if duration else "")
+                + (f"\nالسبب: {state.get('reason')}"
+                   if state.get("reason") else "")
+                + "\nما نفذت شيئًا بعد. الصلاحيات والرتب "
+                  "والسجل كما هي في أوامر المجموعة.",
+                f"Confirm {action} on {target_label}? "
+                "Nothing ran yet.")]
+    rows = [[_btn(_t(B, lang, "تأكيد التنفيذ", "Confirm"),
+                  f"bd:groupdo:{token}"),
+             _btn(_t(B, lang, "إلغاء", "Cancel"), "bd:group")],
+            _back_row(B, lang, "bd:group")]
+    await _show(B, update, context,
+                _t(B, lang, "إجراءات على عضو", "Member actions"),
+                "\n".join(lines), rows)
+
+
 async def show_group(B, update, context, notice=""):
     _clear_stale_input(context)
     uid = update.effective_user.id
@@ -3398,11 +4291,15 @@ async def show_group(B, update, context, notice=""):
     groups = [c for c in _own_channels(B, uid)
               if jabal_actions.is_group_doc(c)
               or c.get("discussion_group_id")]
-    rows = [[_btn(c.get("title") or "مجموعة",
-                  f"bd:groupch:{c['id']}")] for c in groups[:30]]
+    page_items, page, pages = _paginate(
+        groups, _page_of(context, "group"))
+    rows = [[_btn(_channel_label(c, groups),
+                  f"bd:groupch:{c['id']}")] for c in page_items]
+    rows += _page_nav(B, lang, page, pages, "bd:pg:group")
     body = _t(B, lang,
               "إجراءات على عضو بالأزرار: اختر المجموعة ثم العضو "
-              "برقمه، أو رد على رسالة العضو في المجموعة بكلمة "
+              "برقمه أو يوزره أو اسمه، مع مدة وسبب اختياري، أو "
+              "رد على رسالة العضو في المجموعة بكلمة "
               "«إجراءات» فتفتح لوحة الإجراءات. الحذف والتثبيت "
               "من لوحة الرد لأنها تحتاج الرسالة نفسها.",
               "Member actions by buttons: pick the group then the "
@@ -3469,6 +4366,17 @@ async def _special_state(B, update, context, text):
         context.user_data.pop("state", None)
         await show_home(B, update, context)
         return True
+    if flow == "__compound_search":
+        comp = _cmp(context)
+        comp["draft"]["query"] = "" if raw in ("الكل", "all") \
+            else raw[:100]
+        comp["draft"]["page"] = 0
+        context.user_data["bd_comp"] = comp
+        context.user_data.pop("bd", None)
+        context.user_data.pop("state", None)
+        await compound_type(B, update, context,
+                            comp["draft"].get("kind") or "")
+        return True
     if flow == "__compound_text":
         comp = _cmp(context)
         draft = comp["draft"]
@@ -3505,6 +4413,12 @@ async def _special_state(B, update, context, text):
         else:
             await show_compound(B, update, context)
         return True
+    if flow == "__story_alt":
+        context.user_data["bd"] = {
+            "flow": "__story_alt", "vals": {"text": raw[:3000]}}
+        context.user_data.pop("state", None)
+        await show_story_channels(B, update, context)
+        return True
     if flow == "__last_edit":
         channel = (bd.get("vals") or {}).get("channel") or ""
         context.user_data.pop("bd", None)
@@ -3513,6 +4427,48 @@ async def _special_state(B, update, context, text):
             update, context,
             f"عدل وصف آخر منشور في قناة «{_quote(channel)}» إلى: "
             f"«{_quote(raw)}»")
+        return True
+    if flow == "__multi_search":
+        multi = _multi(context)
+        multi["query"] = "" if raw in ("الكل", "all") else raw[:100]
+        multi["page"] = 0
+        context.user_data["bd_multi"] = multi
+        context.user_data.pop("bd", None)
+        context.user_data.pop("state", None)
+        await show_multi(B, update, context)
+        return True
+    if flow == "__multi_time":
+        multi = _multi(context)
+        channels = multi.get("channels") or []
+        index = multi.get("index") or 0
+        try:
+            when = core.parse_when(raw, B.user_timezone(uid))
+        except Exception:
+            await _show(B, update, context,
+                        _t(B, lang, "وقت أكتبه بنفسي",
+                           "Type a time"),
+                        _t(B, lang,
+                           "ما فهمت الوقت أو إنه في الماضي. "
+                           "اكتبه مثل: بكرة 8:30 مساءً أو "
+                           "2027-01-05 20:00:",
+                           "I could not read that time, or it is "
+                           "in the past. Try: tomorrow 8:30 PM."),
+                        [[_btn(_t(B, lang, "إلغاء", "Cancel"),
+                               "bd:cancel:bd:multi")],
+                         _back_row(B, lang, "bd:multi")])
+            return True
+        if index < len(channels):
+            variants = multi.get("variants") or {}
+            variant = variants.get(channels[index]) or {}
+            variant["when"] = raw[:60]
+            variant["when_iso"] = core.iso(when)
+            variants[channels[index]] = variant
+            multi["variants"] = variants
+        multi["index"] = index + 1
+        context.user_data["bd_multi"] = multi
+        context.user_data.pop("bd", None)
+        context.user_data.pop("state", None)
+        await multi_variant_ask(B, update, context)
         return True
     if flow == "__multi_text":
         multi = _multi(context)
@@ -3577,6 +4533,29 @@ async def _special_state(B, update, context, text):
                                hours=sign * min(value, 8760))
         else:
             await show_filter(B, update, context)
+        return True
+    if flow in ("__redist_days", "__selredist_days"):
+        value = _parse_number(raw)
+        context.user_data.pop("bd", None)
+        context.user_data.pop("state", None)
+        days = max(1, min(365, value)) if value else 0
+        if not days:
+            await show_redist(B, update, context) \
+                if flow == "__redist_days" else \
+                await show_filter(B, update, context)
+            return True
+        head = "redisthour" if flow == "__redist_days" \
+            else "selredisthour"
+        back = "bd:redist" if flow == "__redist_days" else "bd:filter"
+        rows = [[_btn(f"{hour}:00", f"bd:{head}:{days}:{hour}")
+                 for hour in (8, 12, 16, 20, 22)],
+                _back_row(B, lang, back)]
+        await _show(B, update, context,
+                    _t(B, lang, "إعادة توزيع", "Redistribute"),
+                    _t(B, lang,
+                       f"واحد كل {days} أيام. في أي ساعة؟",
+                       f"One every {days} days. At what hour?"),
+                    rows)
         return True
     if flow == "__numbers":
         state = _num_state(context)
@@ -3696,6 +4675,17 @@ async def _special_state(B, update, context, text):
             return True
         await show_shortcuts(B, update, context)
         return True
+    if flow == "__owner_miss_search":
+        if B.user_role(uid) != "owner":
+            context.user_data.pop("bd", None)
+            context.user_data.pop("state", None)
+            await B.deny(update, context)
+            return True
+        context.user_data["bd_miss_q"] = raw[:100]
+        context.user_data.pop("bd", None)
+        context.user_data.pop("state", None)
+        await owner_misses(B, update, context)
+        return True
     if flow == "__owner":
         if B.user_role(uid) != "owner":
             context.user_data.pop("bd", None)
@@ -3707,6 +4697,43 @@ async def _special_state(B, update, context, text):
         context.user_data.pop("bd", None)
         context.user_data.pop("state", None)
         value = _parse_number(raw)
+        if purpose == "miss_teach":
+            doc = B.store.get("ai_misses",
+                              state.get("miss_id") or "")
+            sentence = _clean((doc or {}).get("text"), 300) \
+                if isinstance(doc, dict) else ""
+            meaning = _clean(raw, 200)
+            if not sentence or not meaning:
+                await owner_misses(B, update, context, notice=_t(
+                    B, lang, "ما علمت شيئًا: الجملة أو المعنى فارغ.",
+                    "Nothing taught: empty sentence or meaning."))
+                return True
+            target_uid = core.safe_int(doc.get("user_id")) or uid
+            user_doc = B.store.get("users", str(target_uid)) or {
+                "id": str(target_uid)}
+            if not isinstance(user_doc, dict):
+                user_doc = {"id": str(target_uid)}
+            shortcuts = dict(user_doc.get("ai_shortcuts") or {}) \
+                if isinstance(user_doc.get("ai_shortcuts"), dict) \
+                else {}
+            shortcuts[sentence[:300]] = meaning
+            dropped = max(0, len(shortcuts) - 20)
+            user_doc["ai_shortcuts"] = dict(
+                list(shortcuts.items())[-20:])
+            B.store.put("users", str(target_uid), user_doc)
+            doc["taught_meaning"] = meaning
+            doc["taught_by"] = uid
+            doc["taught_at"] = core.iso(datetime.now(timezone.utc))
+            B.store.put("ai_misses", doc["id"], doc)
+            context.user_data.pop("bd_owner", None)
+            await owner_misses(B, update, context, notice=_t(
+                B, lang,
+                f"علمتها: «{sentence[:80]}» تعني «{meaning}»، "
+                f"محفوظة اختصارًا لصاحبها ({target_uid}) وحده."
+                + (f" وحذفت {dropped} اختصارًا أقدم لبلوغ حد 20."
+                   if dropped else ""),
+                "Taught and saved for that user only."))
+            return True
         if purpose == "bulk_person":
             if not value:
                 await show_owner(B, update, context, notice=_t(
@@ -3767,33 +4794,84 @@ async def _special_state(B, update, context, text):
         context.user_data.pop("state", None)
         ch = _channel_by_id(B, uid, state.get("channel"))
         action = state.get("action") or ""
-        value = _parse_number(raw)
-        if not ch or not value or action not in group_commands.ACTIONS:
-            await show_group(B, update, context, notice=_t(
-                B, lang, "اكتب رقم العضو فقط.",
-                "Write the member ID only."))
+        if not ch or action not in group_commands.ACTIONS:
+            await show_group(B, update, context)
             return True
-        if action in ("ban", "restrict", "mute"):
-            rows, row = [], []
-            for seconds, ar, en in _GROUP_DURATIONS:
-                if action != "ban" and not seconds:
-                    continue
-                row.append(_btn(_t(B, lang, ar, en),
-                                f"bd:groupdur:{state.get('token')}:{action}:{value}:{seconds}"))
-                if len(row) == 3:
-                    rows.append(row)
-                    row = []
-            if row:
-                rows.append(row)
+        rank = jabal_actions.channel_rank(B, ch, uid)
+        if not group_commands.rank_at_least(
+                rank, group_commands.min_rank(ch, action)):
+            await show_group(B, update, context, notice=_t(
+                B, lang, "رتبتك لا تسمح بهذا الإجراء، فما بحثت "
+                "عن العضو ولا نفذت شيئًا.",
+                "Your rank does not allow this action."))
+            return True
+        hits, _kind = _resolve_group_member(B, ch, raw)
+        hits = [h for h in hits if h["id"] != uid][:10]
+        if not hits:
+            await show_group(B, update, context, notice=_t(
+                B, lang,
+                "ما عرفت العضو من الاسم أو اليوزر: البوت ما "
+                "يقدر يجيب قائمة أعضاء المجموعة من تلجرام، "
+                "ويعرف فقط من له سجل عند المجموعة أو حساب "
+                "معروف عنده. اكتب رقم العضو، أو رد على رسالته "
+                "في المجموعة بكلمة «إجراءات». ما نفذت شيئًا.",
+                "I could not resolve that name/username: bots "
+                "cannot list group members. Use the member ID "
+                "or reply «actions» to their message."))
+            return True
+        if len(hits) > 1:
+            rows = [[_btn(
+                (h["name"] or "عضو")
+                + (f" (@{h['username']})" if h["username"] else "")
+                + f" • {h['id']}",
+                f"bd:grouptarget:{state.get('token')}:{h['id']}")]
+                for h in hits]
             rows.append(_back_row(B, lang, "bd:group"))
             await _show(B, update, context,
                         _t(B, lang, "إجراءات على عضو",
                            "Member actions"),
-                        _t(B, lang, "المدة؟", "Duration?"), rows)
+                        _t(B, lang,
+                           "فيه أكثر من عضو يطابق، اختر المقصود "
+                           "برقمه أو يوزره:",
+                           "Several members match; pick by ID "
+                           "or username:"), rows)
             return True
-        ar = group_commands.ACTIONS[action][0]
-        rows = [[_btn(_t(B, lang, "تأكيد التنفيذ", "Confirm"), f"bd:groupconfirm:{state.get('token')}:{action}:{value}"), _btn(_t(B, lang, "إلغاء", "Cancel"), "bd:group")], _back_row(B, lang, "bd:group")]
-        await _show(B, update, context, _t(B, lang, "إجراءات على عضو", "Member actions"), _t(B, lang, f"تأكيد: {ar} على العضو {value} في {ch.get('title')}؟ ما نفذت شيئًا بعد.", f"Confirm {action} on member {value}? Nothing ran yet."), rows)
+        state["target_id"] = hits[0]["id"]
+        state["target_name"] = hits[0]["name"] or (
+            "@" + hits[0]["username"] if hits[0]["username"]
+            else "")
+        state["seconds_set"] = False
+        state["reason"] = None
+        context.user_data["bd_group"] = state
+        await _group_next(B, update, context)
+        return True
+    if flow == "__group_reason":
+        state = context.user_data.get("bd_group") or {}
+        context.user_data.pop("bd", None)
+        context.user_data.pop("state", None)
+        state["reason"] = _clean_group_reason(raw)
+        context.user_data["bd_group"] = state
+        await _group_next(B, update, context)
+        return True
+    if flow == "__group_duration":
+        state = context.user_data.get("bd_group") or {}
+        context.user_data.pop("bd", None)
+        context.user_data.pop("state", None)
+        action = state.get("action") or ""
+        seconds, _reason = group_commands.parse_duration(raw, 0)
+        if not group_commands.has_explicit_duration(raw) or (
+                seconds is None and action != "ban"):
+            await show_group(B, update, context, notice=_t(
+                B, lang,
+                "ما فهمت المدة. اكتبها مثل: 45 دقيقة أو "
+                "3 أيام أو أسبوعين. ما نفذت شيئًا.",
+                "Type a duration like 45 minutes or 3 days."))
+            return True
+        state["seconds"] = 0 if seconds is None else max(
+            60, min(365 * 86400, seconds))
+        state["seconds_set"] = True
+        context.user_data["bd_group"] = state
+        await _group_next(B, update, context)
         return True
     return False
 
@@ -3839,6 +4917,83 @@ def _flow_back(key):
     return "bd:home"
 
 
+
+async def show_last_target(B, update, context):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    channels = _own_channels(B, uid)
+    page_items, page, pages = _paginate(
+        channels, _page_of(context, "lasttarget"))
+    rows = [[_btn(_channel_label(ch, channels),
+                  f"bd:lasttarget:{ch['id']}")]
+            for ch in page_items]
+    rows += _page_nav(B, lang, page, pages, "bd:pg:lasttarget")
+    rows.append(_back_row(B, lang, "bd:lastpost"))
+    await _show(B, update, context,
+                _t(B, lang, "ترجمة آخر منشور",
+                   "Translate last post"),
+                _t(B, lang, "ينشر المترجم في أي قناة؟",
+                   "Publish the translation where?"), rows)
+
+
+async def show_filter_channels(B, update, context):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    channels = _own_channels(B, uid)
+    page_items, page, pages = _paginate(
+        channels, _page_of(context, "filter"))
+    rows = [[_btn(_t(B, lang, "كل القنوات", "All channels"),
+                  "bd:fset:channel:")]]
+    rows += [[_btn(_channel_label(ch, channels),
+                   f"bd:fset:channel:{ch['id']}")]
+             for ch in page_items]
+    rows += _page_nav(B, lang, page, pages, "bd:pg:filter")
+    rows.append(_back_row(B, lang, "bd:filter"))
+    await _show(B, update, context,
+                _t(B, lang, "تصفية وتحديد بشرط",
+                   "Filter by condition"),
+                _t(B, lang, "اختر القناة:", "Pick the channel:"),
+                rows)
+
+
+async def show_alias_pick(B, update, context):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    channels = _own_channels(B, uid)
+    page_items, page, pages = _paginate(
+        channels, _page_of(context, "alias"))
+    rows = [[_btn(_channel_label(ch, channels),
+                  f"bd:aliaschan:{ch['id']}")]
+            for ch in page_items]
+    rows += _page_nav(B, lang, page, pages, "bd:pg:alias")
+    rows.append(_back_row(B, lang, "bd:shortcuts"))
+    await _show(B, update, context,
+                _t(B, lang, "اسم مختصر لقناة",
+                   "Channel nickname"),
+                _t(B, lang, "لأي قناة؟", "Which channel?"), rows)
+
+
+async def show_story_channels(B, update, context):
+    uid = update.effective_user.id
+    lang = _lang(B, uid)
+    channels = _own_channels(B, uid)
+    page_items, page, pages = _paginate(
+        channels, _page_of(context, "story"))
+    rows = [[_btn(_channel_label(ch, channels),
+                  f"bd:storychan:{ch['id']}")]
+            for ch in page_items]
+    rows += _page_nav(B, lang, page, pages, "bd:pg:story")
+    rows.append(_back_row(B, lang, "bd:publish"))
+    await _show(B, update, context,
+                _t(B, lang, "منشور مثبت بدل الستوري",
+                   "Pinned post instead of a story"),
+                _t(B, lang, "ينشر ويثبت في أي قناة؟"
+                   if channels else
+                   "ما عندك قناة مضافة بعد، أضف قناة أولًا.",
+                   "Publish and pin in which channel?"
+                   if channels else "No channel added yet."), rows)
+
+
 # ------------------------------------------------------------ dispatch
 async def on_callback(B, update, context, data):
     """All bd: taps in private chat. Returns True when handled."""
@@ -3867,7 +5022,9 @@ async def on_callback(B, update, context, data):
         await show_group(B, update, context)
     elif head == "groupch":
         await group_pick_action(B, update, context, arg)
-    elif head in ("groupact","groupslow","groupdur","groupconfirm"):
+    elif head in ("groupact","groupslow","groupdur","groupconfirm",
+                  "grouptarget","groupreason","groupdurcustom",
+                  "groupdo"):
         state = context.user_data.get("bd_group") or {}
         token = arg
         action = arg2 if head != "groupslow" else "slow"
@@ -3893,25 +5050,105 @@ async def on_callback(B, update, context, data):
             ok = await _run_group_action(B, update, context, ch, state.get("chat_id"), uid, "slow", seconds=seconds)
             context.user_data.pop("bd_group", None)
             await show_group(B, update, context, notice=_t(B, lang, "نفذت الوضع البطيء." if ok else "ما تنفذ؛ شيّك رتبتك وإعدادات الأوامر.", "Slow mode set." if ok else "Did not run."))
+        elif head == "grouptarget":
+            target = int(arg2) if arg2.isdigit() else 0
+            hits, _k = _resolve_group_member(B, ch, str(target))
+            if not target:
+                await show_group(B, update, context)
+            else:
+                cand = _group_candidates(B, ch).get(target) or {}
+                state["target_id"] = target
+                state["target_name"] = cand.get("name") or (
+                    "@" + cand["username"]
+                    if cand.get("username") else "")
+                state["seconds_set"] = False
+                state["reason"] = None
+                context.user_data["bd_group"] = state
+                await _group_next(B, update, context)
         elif head == "groupdur":
             target = int(parts[4]) if len(parts)>4 and parts[4].isdigit() else 0
             seconds = int(parts[5]) if len(parts)>5 and parts[5].isdigit() else None
-            ok = bool(target and seconds is not None and await _run_group_action(B, update, context, ch, state.get("chat_id"), uid, action, target_id=target, seconds=seconds))
+            if not target or seconds is None or \
+                    target != state.get("target_id"):
+                await show_group(B, update, context, notice=_t(B, lang, "هذا الزر قديم، اختر العضو من جديد.", "Old button; pick the member again."))
+            else:
+                state["seconds"] = seconds
+                state["seconds_set"] = True
+                context.user_data["bd_group"] = state
+                await _group_next(B, update, context)
+        elif head == "groupdurcustom":
+            context.user_data["bd"] = {"flow": "__group_duration"}
+            context.user_data["state"] = "bd_input"
+            await _show(B, update, context, _t(B, lang, "إجراءات على عضو", "Member actions"), _t(B, lang, "اكتب المدة، مثل: 45 دقيقة أو 3 أيام أو أسبوعين:", "Type the duration, e.g. 45 minutes or 3 days:"), [[_btn(_t(B, lang, "إلغاء", "Cancel"), "bd:cancel:bd:group")], _back_row(B, lang, "bd:group")])
+        elif head == "groupreason":
+            if arg2 == "type":
+                context.user_data["bd"] = {"flow": "__group_reason"}
+                context.user_data["state"] = "bd_input"
+                await _show(B, update, context, _t(B, lang, "إجراءات على عضو", "Member actions"), _t(B, lang, "اكتب السبب باختصار:", "Type the reason briefly:"), [[_btn(_t(B, lang, "إلغاء", "Cancel"), "bd:cancel:bd:group")], _back_row(B, lang, "bd:group")])
+            else:
+                state["reason"] = ""
+                context.user_data["bd_group"] = state
+                await _group_next(B, update, context)
+        elif head in ("groupconfirm", "groupdo"):
+            # One-shot: state consumed before running; a double
+            # tap or old confirm cannot execute twice.  Old
+            # groupconfirm buttons only reach here with the
+            # token-bound state still present.
+            pending = dict(state)
             context.user_data.pop("bd_group", None)
-            await show_group(B, update, context, notice=_t(B, lang, "نفذت الإجراء في المجموعة وسجلته." if ok else "ما تنفذ الإجراء؛ شيّك الرقم ورتبتك.", "Action ran and was logged." if ok else "Action did not run."))
-        elif head == "groupconfirm":
-            target = int(parts[4]) if len(parts)>4 and parts[4].isdigit() else 0
-            ok = bool(target and await _run_group_action(B, update, context, ch, state.get("chat_id"), uid, action, target_id=target))
-            context.user_data.pop("bd_group", None)
+            act = pending.get("action") or ""
+            target = pending.get("target_id") or 0
+            ok = bool(target and act in group_commands.ACTIONS
+                      and await _run_group_action(
+                          B, update, context, ch,
+                          pending.get("chat_id"), uid, act,
+                          target_id=target,
+                          target_name=pending.get(
+                              "target_name") or "",
+                          seconds=pending.get("seconds"),
+                          reason=pending.get("reason") or ""))
             await show_group(B, update, context, notice=_t(B, lang, "نفذت الإجراء في المجموعة وسجلته." if ok else "ما تنفذ الإجراء؛ شيّك الرقم ورتبتك.", "Action ran and was logged." if ok else "Action did not run."))
         elif action in group_commands.ACTIONS:
             state["action"] = action
+            state.pop("target_id", None)
+            state.pop("target_name", None)
+            state["seconds_set"] = False
+            state["reason"] = None
             context.user_data["bd_group"] = state
             context.user_data["bd"] = {"flow": "__group_member"}
             context.user_data["state"] = "bd_input"
-            await _show(B, update, context, _t(B, lang, "إجراءات على عضو", "Member actions"), _t(B, lang, "اكتب رقم العضو (معرفه في تلجرام). أو رد على رسالته في المجموعة بكلمة «إجراءات» فتفتح لوحة جاهزة باسمه.", "Write the member ID, or reply «actions» to their message."), [[_btn(_t(B, lang, "إلغاء", "Cancel"), "bd:cancel:bd:group")], _back_row(B, lang, "bd:group")])
+            await _show(B, update, context, _t(B, lang, "إجراءات على عضو", "Member actions"), _t(B, lang, "اكتب رقم العضو أو يوزره @username أو اسمه إن كان له سجل عند المجموعة. أو رد على رسالته في المجموعة بكلمة «إجراءات» فتفتح لوحة جاهزة باسمه.", "Write the member ID, @username, or name if known to the group, or reply «actions» to their message."), [[_btn(_t(B, lang, "إلغاء", "Cancel"), "bd:cancel:bd:group")], _back_row(B, lang, "bd:group")])
         else:
             await show_group(B, update, context)
+    elif head == "pg":
+        screen = arg
+        _set_page(context, screen,
+                  int(arg2) if arg2.isdigit() else 0)
+        if screen == "waiting":
+            await show_waiting(B, update, context)
+        elif screen == "story":
+            await show_story_channels(B, update, context)
+        elif screen == "media":
+            await media_ask(B, update, context)
+        elif screen == "last":
+            await last_pick(B, update, context,
+                            _bd(context).get("action") or "")
+        elif screen == "lasttarget":
+            await show_last_target(B, update, context)
+        elif screen == "filter":
+            await show_filter_channels(B, update, context)
+        elif screen == "recur":
+            await show_recur(B, update, context)
+        elif screen == "numbers":
+            await numbers_pick_channel(
+                B, update, context,
+                _num_state(context).get("action") or "")
+        elif screen == "group":
+            await show_group(B, update, context)
+        elif screen == "alias":
+            await show_alias_pick(B, update, context)
+        else:
+            await show_home(B, update, context)
     elif head == "flow":
         await start_flow(B, update, context, arg, back=_flow_back(arg))
     elif head == "req":
@@ -3922,10 +5159,57 @@ async def on_callback(B, update, context, data):
     elif head == "transched":
         await start_flow(B, update, context, "translate_scheduled",
                          back="bd:sched")
-    elif head in ("val","chan","skip","custom","backstep"):
+    elif head in ("val","chan","skip","custom","backstep",
+                  "wpage","wsearch","wclear"):
         if not _wizard_tag_ok(context, parts):
             await ask_step(B, update, context)
+        elif head == "wpage":
+            bd = _bd(context)
+            bd["page"] = int(parts[4]) if len(parts) > 4 \
+                and parts[4].isdigit() else 0
+            context.user_data["bd"] = bd
+            await ask_step(B, update, context)
+        elif head == "wclear":
+            bd = _bd(context)
+            bd.pop("query", None)
+            bd.pop("searching", None)
+            bd["page"] = 0
+            context.user_data["bd"] = bd
+            await ask_step(B, update, context)
+        elif head == "wsearch":
+            bd = _bd(context)
+            bd["searching"] = True
+            context.user_data["bd"] = bd
+            context.user_data["state"] = "bd_input"
+            await _show(B, update, context,
+                        _t(B, lang, "بحث", "Search"),
+                        _t(B, lang,
+                           "اكتب كلمة من الاسم أو النص أو اليوزر، "
+                           "أو اكتب: الكل لعرض الكل:",
+                           "Type part of the name, text or "
+                           "username, or: all"),
+                        [[_btn(_t(B, lang, "إلغاء", "Cancel"),
+                               f"bd:wclear:{parts[2]}:{parts[3]}")],
+                         _back_row(B, lang,
+                                   bd.get("back") or "bd:home")])
         elif head == "val":
+            _flow, _field, _step = _flow_field(context)
+            if _field and _field["kind"] in ("post", "published"):
+                _pos = int(parts[4]) if len(parts) > 4 \
+                    and parts[4].isdigit() else 0
+                _posts = B.ai_own_published(uid, limit=200) \
+                    if _field["kind"] == "published" \
+                    else B.ai_own_pending(uid)
+                if not 1 <= _pos <= len(_posts):
+                    await ask_step(B, update, context)
+                    return True
+                bd = _bd(context)
+                _vals = bd.get("vals") if isinstance(
+                    bd.get("vals"), dict) else {}
+                _vals[_field["key"] + "_id"] = \
+                    _posts[_pos - 1].get("id")
+                bd["vals"] = _vals
+                context.user_data["bd"] = bd
             await _advance(B, update, context, ":".join(parts[4:]))
         elif head == "chan":
             target = parts[4] if len(parts)>4 else ""
@@ -3936,7 +5220,16 @@ async def on_callback(B, update, context, data):
                 if not ch:
                     await ask_step(B, update, context)
                 else:
-                    await _advance(B, update, context, ch.get("title") or "")
+                    _flow, _field, _step = _flow_field(context)
+                    if _field:
+                        bd = _bd(context)
+                        _vals = bd.get("vals") if isinstance(
+                            bd.get("vals"), dict) else {}
+                        _vals[_field["key"] + "_id"] = ch["id"]
+                        bd["vals"] = _vals
+                        context.user_data["bd"] = bd
+                    await _advance(B, update, context,
+                                   _channel_ref(B, uid, ch))
         elif head == "skip":
             await _advance(B, update, context, "")
         elif head == "custom":
@@ -3997,7 +5290,8 @@ async def on_callback(B, update, context, data):
         bd = _bd(context)
         vals = bd.get("vals") or {}
         ch = _channel_by_id(B, uid, arg)
-        vals["channel"] = (ch or {}).get("title") or ""
+        vals["channel"] = _channel_ref(B, uid, ch) if ch else ""
+        vals["channel_id"] = ch["id"] if ch else ""
         bd["vals"] = vals
         bd["step"] = 1
         context.user_data["bd"] = bd
@@ -4024,15 +5318,7 @@ async def on_callback(B, update, context, data):
         context.user_data["bd"] = {"flow": "__last_translate",
                                    "step": 1, "vals": vals,
                                    "back": "bd:lastpost"}
-        rows = [[_btn(ch.get("title") or "قناة",
-                      f"bd:lasttarget:{ch['id']}")]
-                for ch in _own_channels(B, uid)[:30]]
-        rows.append(_back_row(B, lang, "bd:lastpost"))
-        await _show(B, update, context,
-                    _t(B, lang, "ترجمة آخر منشور",
-                       "Translate last post"),
-                    _t(B, lang, "ينشر المترجم في أي قناة؟",
-                       "Publish the translation where?"), rows)
+        await show_last_target(B, update, context)
     elif head == "lasttarget":
         bd = _bd(context)
         vals = bd.get("vals") or {}
@@ -4046,7 +5332,7 @@ async def on_callback(B, update, context, data):
                 f"ترجم آخر منشور في قناة "
                 f"«{_quote(vals.get('channel'))}» إلى "
                 f"{vals.get('language') or 'الإنجليزية'} وانشره في "
-                f"قناة «{_quote(target.get('title'))}»")
+                f"قناة «{_quote(_channel_ref(B, uid, target))}»")
     elif head == "filter":
         await show_filter(B, update, context)
     elif head == "fclear":
@@ -4060,11 +5346,8 @@ async def on_callback(B, update, context, data):
     elif head in ("fchan", "fkind", "fday"):
         rows = []
         if head == "fchan":
-            rows.append([_btn(_t(B, lang, "كل القنوات",
-                                 "All channels"), "bd:fset:channel:")])
-            for ch in _own_channels(B, uid)[:30]:
-                rows.append([_btn(ch.get("title") or "قناة",
-                                  f"bd:fset:channel:{ch['id']}")])
+            await show_filter_channels(B, update, context)
+            return True
         elif head == "fkind":
             for value, ar, en in _KIND_LABELS:
                 rows.append([_btn(_t(B, lang, ar, en),
@@ -4141,55 +5424,131 @@ async def on_callback(B, update, context, data):
                 "except_word": ""}
         context.user_data["bd_filter"] = crit
         await sel_action(B, update, context, "shift")
+    elif head == "redistscope":
+        context.user_data["bd_redist_scope"] = \
+            "filter" if arg == "filter" else "all"
+        await show_redist_days(B, update, context)
     elif head == "redist":
         if not arg:
             await show_redist(B, update, context)
+        elif arg == "custom":
+            context.user_data["bd"] = {"flow": "__redist_days"}
+            context.user_data["state"] = "bd_input"
+            await _show(B, update, context,
+                        _t(B, lang, "إعادة توزيع كل مدة",
+                           "Redistribute"),
+                        _t(B, lang, "اكتب عدد الأيام بين كل منشور:",
+                           "Days between posts:"),
+                        [[_btn(_t(B, lang, "إلغاء", "Cancel"),
+                               "bd:cancel:bd:sched")],
+                         _back_row(B, lang, "bd:redist")])
         else:
-            days = int(arg) if arg.isdigit() else 1
+            days = max(1, min(365, int(arg))) if arg.isdigit() else 1
             rows = [[_btn(f"{hour}:00",
                           f"bd:redisthour:{days}:{hour}")
                      for hour in (8, 12, 16, 20, 22)],
-                    _back_row(B, lang, "bd:sched")]
+                    _back_row(B, lang, "bd:redist")]
             await _show(B, update, context,
                         _t(B, lang, "إعادة توزيع كل مدة",
                            "Redistribute"),
                         _t(B, lang, "في أي ساعة؟", "At what hour?"),
                         rows)
     elif head == "redisthour":
-        days = int(arg) if arg.isdigit() else 1
-        hour = int(arg2) if arg2.isdigit() else 20
-        posts = _allowed_posts(B, uid, B.pending_posts(uid),
-                               "redist")
+        days = max(1, min(365, int(arg))) if arg.isdigit() else 1
+        hour = max(0, min(23, int(arg2))) if arg2.isdigit() else 20
+        scope = context.user_data.get("bd_redist_scope")
+        source = filter_posts(B, uid, _filter_criteria(context)) \
+            if scope == "filter" else B.pending_posts(uid)
+        posts = _allowed_posts(B, uid, source, "redist")
         if not posts:
-            await show_sched(B, update, context)
+            await show_sched(B, update, context, notice=_t(
+                B, lang, "ما فيه منشورات في النطاق المختار.",
+                "No posts in the chosen scope."))
         else:
-            token = secrets.token_hex(8)
-            context.user_data["bd_sel"] = {
-                "token": token, "action": "redist",
-                "ids": [p["id"] for p in posts],
-                "days": max(1, min(365, days)),
-                "hour": max(0, min(23, hour))}
-            rows = [[_btn(_t(B, lang, "تأكيد", "Confirm"),
-                          f"bd:seldo:{token}"),
-                     _btn(_t(B, lang, "إلغاء", "Cancel"),
-                          "bd:sched")],
-                    _back_row(B, lang, "bd:sched")]
+            await _sel_preview(B, update, context, "redist", posts,
+                               days=days, hour=hour)
+    elif head == "selredist":
+        ids = context.user_data.get("bd_sel_ids") or []
+        posts = _allowed_posts(
+            B, uid, [p for p in B.pending_posts(uid)
+                     if p["id"] in ids], "redist")
+        if arg == "custom":
+            context.user_data["bd"] = {"flow": "__selredist_days"}
+            context.user_data["state"] = "bd_input"
             await _show(B, update, context,
-                        _t(B, lang, "إعادة توزيع المجدولة",
-                           "Redistribute"),
-                        _t(B, lang,
-                           f"أعيد توزيع {len(posts)} منشور، واحد "
-                           f"كل {days} أيام الساعة {hour}:00. "
-                           "ما نفذت شيئًا بعد.",
-                           f"Redistribute {len(posts)} posts, one "
-                           f"every {days} days at {hour}:00."),
+                        _t(B, lang, "إعادة توزيع المطابق",
+                           "Redistribute matching"),
+                        _t(B, lang, "اكتب عدد الأيام بين كل منشور:",
+                           "Days between posts:"),
+                        [[_btn(_t(B, lang, "إلغاء", "Cancel"),
+                               "bd:cancel:bd:filter")],
+                         _back_row(B, lang, "bd:filter")])
+        elif posts and arg.isdigit():
+            days = max(1, min(365, int(arg)))
+            rows = [[_btn(f"{hour}:00",
+                          f"bd:selredisthour:{days}:{hour}")
+                     for hour in (8, 12, 16, 20, 22)],
+                    _back_row(B, lang, "bd:filter")]
+            await _show(B, update, context,
+                        _t(B, lang, "إعادة توزيع المطابق",
+                           "Redistribute matching"),
+                        _t(B, lang, "في أي ساعة؟", "At what hour?"),
                         rows)
+        else:
+            await show_filter(B, update, context)
+    elif head == "selredisthour":
+        ids = context.user_data.get("bd_sel_ids") or []
+        posts = _allowed_posts(
+            B, uid, [p for p in B.pending_posts(uid)
+                     if p["id"] in ids], "redist")
+        days = max(1, min(365, int(arg))) if arg.isdigit() else 1
+        hour = max(0, min(23, int(arg2))) if arg2.isdigit() else 20
+        if posts:
+            await _sel_preview(B, update, context, "redist", posts,
+                               days=days, hour=hour)
+        else:
+            await show_filter(B, update, context)
     elif head == "compound":
         await show_compound(B, update, context)
     elif head == "cmpadd":
         await compound_add(B, update, context)
     elif head == "cmptype":
         await compound_type(B, update, context, arg)
+    elif head == "cmppage":
+        comp = _cmp(context)
+        comp["draft"]["page"] = int(arg2) if arg2.isdigit() else 0
+        context.user_data["bd_comp"] = comp
+        await compound_type(B, update, context, arg)
+    elif head == "cmpsearch":
+        comp = _cmp(context)
+        if not comp["draft"].get("kind"):
+            await show_compound(B, update, context)
+        else:
+            context.user_data["bd"] = {"flow": "__compound_search"}
+            context.user_data["state"] = "bd_input"
+            await _show(B, update, context,
+                        _t(B, lang, "بحث", "Search"),
+                        _t(B, lang,
+                           "اكتب كلمة من النص أو الاسم أو اليوزر، "
+                           "أو اكتب: الكل لعرض الكل:",
+                           "Type part of the text, name or "
+                           "username, or: all"),
+                        [[_btn(_t(B, lang, "إلغاء", "Cancel"),
+                               "bd:cmpclearq")],
+                         _back_row(B, lang, "bd:compound")])
+    elif head == "cmpclearq":
+        comp = _cmp(context)
+        kind = comp["draft"].get("kind") or ""
+        comp["draft"].pop("query", None)
+        comp["draft"]["page"] = 0
+        context.user_data["bd_comp"] = comp
+        context.user_data.pop("bd", None)
+        if context.user_data.get("state") == "bd_input":
+            context.user_data.pop("state", None)
+        if kind:
+            await compound_type(B, update, context, kind)
+        else:
+            await show_compound(B, update, context)
     elif head == "cmppost":
         await compound_post(B, update, context, arg)
     elif head == "cmpchan":
@@ -4225,6 +5584,50 @@ async def on_callback(B, update, context, data):
         await compound_execute(B, update, context, arg)
     elif head == "multi":
         await show_multi(B, update, context)
+    elif head == "multimedia":
+        multi = _multi(context)
+        multi["mode"] = "media"
+        context.user_data["bd_multi"] = multi
+        await show_multi(B, update, context)
+    elif head == "multipage":
+        multi = _multi(context)
+        multi["page"] = int(arg) if arg.isdigit() else 0
+        context.user_data["bd_multi"] = multi
+        await show_multi(B, update, context)
+    elif head == "multisearch":
+        context.user_data["bd"] = {"flow": "__multi_search"}
+        context.user_data["state"] = "bd_input"
+        await _show(B, update, context,
+                    _t(B, lang, "بحث عن قناة", "Search channels"),
+                    _t(B, lang,
+                       "اكتب كلمة من الاسم أو اليوزر، أو اكتب: "
+                       "الكل لعرض الكل:",
+                       "Type part of the name or username, or: all"),
+                    [[_btn(_t(B, lang, "إلغاء", "Cancel"),
+                           "bd:multiclearq")],
+                     _back_row(B, lang, "bd:multi")])
+    elif head == "multiclearq":
+        multi = _multi(context)
+        multi.pop("query", None)
+        multi["page"] = 0
+        context.user_data["bd_multi"] = multi
+        context.user_data.pop("bd", None)
+        if context.user_data.get("state") == "bd_input":
+            context.user_data.pop("state", None)
+        await show_multi(B, update, context)
+    elif head == "multitimecustom":
+        context.user_data["bd"] = {"flow": "__multi_time"}
+        context.user_data["state"] = "bd_input"
+        await _show(B, update, context,
+                    _t(B, lang, "وقت أكتبه بنفسي", "Type a time"),
+                    _t(B, lang,
+                       "اكتب الوقت لهذه القناة، مثل: بكرة 8:30 "
+                       "مساءً أو 2027-01-05 20:00 أو بعد 3 ساعات:",
+                       "Type this channel's time, e.g. tomorrow "
+                       "8:30 PM or 2027-01-05 20:00:"),
+                    [[_btn(_t(B, lang, "إلغاء", "Cancel"),
+                           "bd:cancel:bd:multi")],
+                     _back_row(B, lang, "bd:multi")])
     elif head == "multitext":
         context.user_data["bd"] = {"flow": "__multi_text"}
         context.user_data["state"] = "bd_input"
@@ -4274,6 +5677,7 @@ async def on_callback(B, update, context, data):
             variants = multi.get("variants") or {}
             variant = variants.get(channels[index]) or {}
             variant["when"] = rest
+            variant.pop("when_iso", None)
             variants[channels[index]] = variant
             multi["variants"] = variants
         multi["index"] = index + 1
@@ -4373,6 +5777,141 @@ async def on_callback(B, update, context, data):
         await show_recur(B, update, context)
     elif head == "recurdo":
         await recur_execute(B, update, context, arg)
+    elif head == "waiting":
+        await show_waiting(B, update, context)
+    elif head == "waititem":
+        await show_waiting_item(B, update, context, arg,
+                                ":".join(parts[3:]))
+    elif head == "waitexp":
+        doc = _waiting_doc(B, uid, arg, ":".join(parts[3:]))
+        if not doc:
+            await show_waiting(B, update, context)
+        else:
+            rows = [[_btn(_t(B, lang, f"ينتهي بعد {d} أيام",
+                             f"Expires in {d} days"),
+                          f"bd:waitexpdo:{arg}:{doc['id']}:{d}")
+                     for d in (1, 7, 30)],
+                    [_btn(_t(B, lang, "بدون موعد انتهاء",
+                             "No expiry"),
+                          f"bd:waitexpdo:{arg}:{doc['id']}:0")],
+                    _back_row(B, lang, "bd:waiting")]
+            await _show(B, update, context,
+                        _t(B, lang, "موعد انتهاء", "Expiry"),
+                        _t(B, lang,
+                           "إذا لم يتحقق الشرط أو لم تختر "
+                           "الاحتمال أو انتهى الاحتفال قبل الموعد "
+                           "ينتهي ولا ينشر بعده:",
+                           "If it has not happened by then, it "
+                           "expires unpublished:"), rows)
+    elif head == "waitexpdo":
+        kind = arg
+        doc_id = ":".join(parts[3:-1])
+        days = int(parts[-1]) if parts[-1].isdigit() else -1
+        doc = _waiting_doc(B, uid, kind, doc_id)
+        if not doc or days not in (0, 1, 7, 30):
+            await show_waiting(B, update, context)
+        else:
+            def _set_expiry(fresh, days=days):
+                if days:
+                    fresh["expires_at"] = core.iso(
+                        datetime.now(timezone.utc)
+                        + timedelta(days=days))
+                else:
+                    fresh.pop("expires_at", None)
+                return fresh
+            done = await _transition_doc(
+                B, "milestones" if kind == "mile"
+                else "conditional_posts", doc_id,
+                ("active", "paused") if kind == "mile"
+                else ("waiting",), _set_expiry)
+            await show_waiting_item(
+                B, update, context, kind, doc_id, notice=_t(
+                    B, lang,
+                    "حفظت موعد الانتهاء." if done and days else
+                    "شلت موعد الانتهاء." if done else
+                    "تغير حاله، فما نفذت شيئًا.",
+                    "Expiry saved." if done else "Nothing ran."))
+    elif head in ("waitpause", "waitresume"):
+        doc_id = ":".join(parts[2:])
+        doc = _waiting_doc(B, uid, "mile", doc_id)
+        expected = ("active",) if head == "waitpause" else ("paused",)
+        new_status = "paused" if head == "waitpause" else "active"
+        done = bool(doc) and await _transition_doc(
+            B, "milestones", doc_id, expected,
+            lambda fresh: {**fresh, "status": new_status})
+        await show_waiting(B, update, context, notice=_t(
+            B, lang,
+            "أوقفت الاحتفال مؤقتًا." if done and new_status == "paused"
+            else "استأنفت الاحتفال." if done else
+            "هذا الزر قديم، فما نفذت شيئًا.",
+            "Done." if done else "Old button; nothing ran."))
+    elif head == "waitcancel":
+        pending = context.user_data.get("bd_wait")
+        if not isinstance(pending, dict) \
+                or pending.get("token") != arg:
+            await show_waiting(B, update, context, notice=_t(
+                B, lang, "هذا الزر قديم أو نُفذ من قبل.",
+                "That button is old or already used."))
+        else:
+            kind, doc_id = pending.get("kind"), pending.get("id")
+            if not pending.get("confirmed"):
+                pending["confirmed"] = True
+                context.user_data["bd_wait"] = pending
+                rows = [[_btn(_t(B, lang, "نعم، ألغِه نهائيًا",
+                                 "Yes, cancel it"),
+                              f"bd:waitcancel:{arg}"),
+                         _btn(_t(B, lang, "إلغاء", "Cancel"),
+                              "bd:waiting")],
+                        _back_row(B, lang, "bd:waiting")]
+                await _show(B, update, context,
+                            _t(B, lang, "تأكيد الإلغاء",
+                               "Confirm cancellation"),
+                            _t(B, lang,
+                               "يلغى نهائيًا ولا ينشر. ما نفذت "
+                               "شيئًا بعد.",
+                               "It will be cancelled and never "
+                               "publish. Nothing ran yet."), rows)
+            else:
+                context.user_data.pop("bd_wait", None)
+                doc = _waiting_doc(B, uid, kind, doc_id)
+                collection = "milestones" if kind == "mile" \
+                    else "conditional_posts"
+                expected = ("active", "paused") if kind == "mile" \
+                    else ("waiting",)
+                done = bool(doc) and await _transition_doc(
+                    B, collection, doc_id, expected,
+                    lambda fresh: {**fresh, "status": "cancelled",
+                                   "cancelled_at": core.iso(
+                                       datetime.now(timezone.utc))})
+                await show_waiting(B, update, context, notice=_t(
+                    B, lang,
+                    "ألغيته نهائيًا، ولن ينشر." if done else
+                    "تغير حاله قبل الإلغاء، فما نفذت شيئًا.",
+                    "Cancelled; it will not publish." if done
+                    else "It changed first; nothing ran."))
+    elif head == "story_alt":
+        context.user_data["bd"] = {"flow": "__story_alt"}
+        context.user_data["state"] = "bd_input"
+        await _show(B, update, context,
+                    _t(B, lang, "منشور مثبت بدل الستوري",
+                       "Pinned post instead of a story"),
+                    _t(B, lang, "اكتب نص المنشور:",
+                       "Type the post text:"),
+                    [[_btn(_t(B, lang, "إلغاء", "Cancel"),
+                           "bd:cancel:bd:publish")],
+                     _back_row(B, lang, "bd:publish")])
+    elif head == "storychan":
+        bd = _bd(context)
+        text = _clean((bd.get("vals") or {}).get("text"), 3000)
+        ch = _channel_by_id(B, uid, arg)
+        context.user_data.pop("bd", None)
+        if not text or not ch:
+            await show_story(B, update, context)
+        else:
+            await B.ai_request_received(
+                update, context,
+                f"انشر الآن في قناة «{_quote(_channel_ref(B, uid, ch))}» "
+                f"وثبته فوق: «{_quote(text)}»")
     elif head == "numbers":
         await show_numbers(B, update, context)
     elif head == "num":
@@ -4429,14 +5968,7 @@ async def on_callback(B, update, context, data):
             B, update, context, "shortcut_key",
             "اكتب كلمة الاختصار، مثل: صباحي:", "Shortcut word:")
     elif head == "alias_new":
-        rows = [[_btn(ch.get("title") or "قناة",
-                      f"bd:aliaschan:{ch['id']}")]
-                for ch in _own_channels(B, uid)[:30]]
-        rows.append(_back_row(B, lang, "bd:shortcuts"))
-        await _show(B, update, context,
-                    _t(B, lang, "اسم مختصر لقناة",
-                       "Channel nickname"),
-                    _t(B, lang, "لأي قناة؟", "Which channel?"), rows)
+        await show_alias_pick(B, update, context)
     elif head == "aliaschan":
         if _channel_by_id(B, uid, arg):
             await _shortcut_prompt(
@@ -4484,6 +6016,54 @@ async def on_callback(B, update, context, data):
         await show_owner(B, update, context)
     elif head == "owner_misses":
         await owner_misses(B, update, context, int(arg) if arg.isdigit() else 0)
+    elif head == "owner_miss_search":
+        if B.user_role(uid) != "owner":
+            await B.deny(update, context)
+        else:
+            context.user_data["bd"] = {"flow": "__owner_miss_search"}
+            context.user_data["state"] = "bd_input"
+            await _show(B, update, context,
+                        _t(B, lang, "جمل ما فهمتها",
+                           "Misunderstood sentences"),
+                        _t(B, lang,
+                           "اكتب كلمة من الجملة أو رقم صاحبها:",
+                           "Type part of the sentence or the "
+                           "user ID:"),
+                        [[_btn(_t(B, lang, "إلغاء", "Cancel"),
+                               "bd:cancel:bd:owner")],
+                         _back_row(B, lang, "bd:owner")])
+    elif head == "owner_miss_clearq":
+        context.user_data.pop("bd_miss_q", None)
+        await owner_misses(B, update, context)
+    elif head == "owner_miss_teach":
+        if B.user_role(uid) != "owner":
+            await B.deny(update, context)
+        else:
+            doc = B.store.get("ai_misses", arg)
+            if not isinstance(doc, dict) or not _clean(
+                    doc.get("text"), 300):
+                await owner_misses(B, update, context, notice=_t(
+                    B, lang, "هذا الزر قديم، ما علمت شيئًا.",
+                    "Old button; nothing taught."))
+            else:
+                context.user_data["bd_owner"] = {
+                    "purpose": "miss_teach", "miss_id": arg}
+                context.user_data["bd"] = {"flow": "__owner"}
+                context.user_data["state"] = "bd_input"
+                await _show(B, update, context,
+                            _t(B, lang, "تعليم جملة",
+                               "Teach a sentence"),
+                            _t(B, lang,
+                               f"الجملة: «{_clean(doc.get('text'), 300)}»"
+                               "\nاكتب معناها كطلب واضح، وينحفظ "
+                               "اختصارًا لصاحب الجملة وحده فيفهمها "
+                               "إذا كررها:",
+                               "Type its meaning as a clear "
+                               "request; saved as a shortcut for "
+                               "that user only:"),
+                            [[_btn(_t(B, lang, "إلغاء", "Cancel"),
+                                   "bd:cancel:bd:owner")],
+                             _back_row(B, lang, "bd:owner")])
     elif head == "owner_miss_del":
         if B.user_role(uid) != "owner":
             await B.deny(update, context)

@@ -12,7 +12,21 @@ from test_jabal_actions import FakeBot, FakeStore, channel, make_B
 
 class Bot(FakeBot):
     def __init__(self, members=None):
-        super().__init__(members)
+        # Guard fixture, explicit: the staff actors (20 manager,
+        # 30 supervisor, 40 editor) are real Telegram admins
+        # with posting permission in the channel (-1001), which
+        # verify_actor_fresh now demands for sensitive actions;
+        # the reply target (99) is a plain member of the
+        # discussion group (-2002). Callers may override any
+        # entry (e.g. an administrator target for shield tests).
+        explicit = {
+            (-1001, 20): ("administrator", True),
+            (-1001, 30): ("administrator", True),
+            (-1001, 40): ("administrator", True),
+            (-2002, 99): ("member", None),
+        }
+        explicit.update(members or {})
+        super().__init__(explicit)
         self.restricted = []
         self.unbanned = []
         self.unpinned = []

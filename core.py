@@ -1987,7 +1987,10 @@ class _SafeCsvWriter:
 
 
 def stats_export_csv(dashboard: dict, payments, users=None,
-                     codes=None) -> str:
+                     codes=None, entries=None) -> str:
+    # entries: optional {code: {"sales": [...], "payouts": [...]}}
+    # split-ledger rows (list_code_entries); without it the legacy
+    # embedded lists are exported exactly as before.
     """Owner stats export: summary, plans, users, then payments."""
     out = io.StringIO()
     writer = _SafeCsvWriter(csv.writer(out, lineterminator="\n"))
@@ -2052,7 +2055,10 @@ def stats_export_csv(dashboard: dict, payments, users=None,
     for code in codes or []:
         if not is_referral_code(code):
             continue
-        for sale in code.get("referral_sales") or []:
+        split = (entries or {}).get(code.get("code")) or {}
+        for sale in split.get("sales") \
+                if split.get("sales") is not None \
+                else code.get("referral_sales") or []:
             if not isinstance(sale, dict):
                 continue
             writer.writerow([
@@ -2066,7 +2072,10 @@ def stats_export_csv(dashboard: dict, payments, users=None,
     for code in codes or []:
         if not is_referral_code(code):
             continue
-        for payout in code.get("commission_payouts") or []:
+        split = (entries or {}).get(code.get("code")) or {}
+        for payout in split.get("payouts") \
+                if split.get("payouts") is not None \
+                else code.get("commission_payouts") or []:
             if not isinstance(payout, dict):
                 continue
             writer.writerow([
@@ -2373,8 +2382,12 @@ def redeem_discount(code: dict, user_id: int, plan_key: str,
         "price_before": safe_int(price_before),
         "price_after": safe_int(price_after),
         "charge_id": charge_id, "at": iso(base)})
+    # used_count must never shrink when the embedded list was
+    # migrated out to split docs (len would reset the total
+    # limit); keep whichever count is larger.
     updated = {**code, "redemptions": redemptions,
-               "used_count": len(redemptions),
+               "used_count": max(len(redemptions),
+                                 safe_int(code.get("used_count")) + 1),
                "updated_at": iso(base)}
     return updated, True
 
@@ -2447,6 +2460,17 @@ def record_referral_sale(code: dict, user_id: int, username: str,
     return updated, sale
 
 
+def _ledger_agg(code) -> dict:
+    """Aggregates of split-out ledger entries (see split-ledger
+    section below).  Legacy embedded lists are counted on top by
+    referral_stats, so pre/post-migration docs both read right."""
+    agg = code.get("ledger_agg") if isinstance(code, dict) else None
+    agg = agg if isinstance(agg, dict) else {}
+    return {key: max(0, safe_int(agg.get(key))) for key in (
+        "redemptions_count", "sales_count", "gross_stars",
+        "commission_total", "paying_users", "commission_paid")}
+
+
 def referral_stats(code) -> dict:
     if not isinstance(code, dict):
         code = {}
@@ -2457,14 +2481,21 @@ def referral_stats(code) -> dict:
     payouts = _dicts(code.get("commission_payouts")
                      if isinstance(code.get("commission_payouts"), list)
                      else [])
-    total = sum(max(0, safe_int(s.get("commission"))) for s in sales)
-    paid = sum(max(0, safe_int(p.get("amount"))) for p in payouts)
+    agg = _ledger_agg(code)
+    total = agg["commission_total"] + sum(
+        max(0, safe_int(s.get("commission"))) for s in sales)
+    paid = agg["commission_paid"] + sum(
+        max(0, safe_int(p.get("amount"))) for p in payouts)
     return {
-        "paying_users": len({safe_int(s.get("user_id"))
-                             for s in sales if safe_int(s.get("user_id"))}),
-        "sales_count": len(sales),
-        "gross_stars": sum(max(0, safe_int(s.get("amount")))
-                           for s in sales),
+        # Split-entry buyers already in legacy sales are not
+        # counted in agg (apply_discount_tx rule), so adding the
+        # legacy distinct set never double-counts a buyer.
+        "paying_users": agg["paying_users"] + len(
+            {safe_int(s.get("user_id")) for s in sales
+             if safe_int(s.get("user_id"))}),
+        "sales_count": agg["sales_count"] + len(sales),
+        "gross_stars": agg["gross_stars"] + sum(
+            max(0, safe_int(s.get("amount"))) for s in sales),
         "commission_total": total,
         "commission_paid": paid,
         "commission_remaining": max(0, total - paid),
@@ -2489,6 +2520,455 @@ def record_commission_payout(code: dict, amount: int, payout_id: str,
     payouts.append(payout)
     return {**code, "commission_payouts": payouts,
             "updated_at": iso(base)}, payout
+
+
+# ------------------------------------------- split discount ledgers
+# redemptions / referral_sales / commission_payouts used to live as
+# lists inside the discount_codes doc: with thousands of uses that
+# one document approaches Firestore's 1 MiB cap and every payment
+# rewrites the whole history.  Split form: one doc per entry in
+# discount_redemptions / referral_sales / commission_payouts, a
+# per-(code,user) counter in discount_user_counts, a per-(code,
+# buyer) marker in referral_buyers, and running totals in the code
+# doc's ledger_agg.  Entry ids are deterministic hashes of
+# (kind, code, charge/payout id), so replays, double-taps and a
+# re-run migration all land on the same doc instead of duplicating.
+# Legacy embedded lists keep working: referral_stats adds them on
+# top of ledger_agg, apply_discount_tx dedupes against both, and
+# migrate_discount_code copies then strips them.  The old pure
+# functions above stay for compatibility but still append to the
+# embedded lists; new callers should use the tx functions here.
+LEDGER_COLLECTIONS = {"redemptions": "discount_redemptions",
+                      "sales": "referral_sales",
+                      "payouts": "commission_payouts"}
+
+
+def _ledger_key(value, label):
+    if not isinstance(value, str) or not value.strip() \
+            or len(value) > 200 \
+            or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ValueError(label)
+    return value.strip()
+
+
+def _checked_code_name(code_name):
+    name = normalize_discount_code(
+        code_name if isinstance(code_name, str) else "")
+    if not valid_discount_code(name):
+        raise ValueError("كود خصم غير صالح")
+    return name
+
+
+def _entry_id(kind, code_name, key):
+    digest = hashlib.sha256(
+        f"{kind}\x00{code_name}\x00{key}".encode()).hexdigest()
+    return f"{kind[:4]}_{digest}"
+
+
+def discount_entry_id(kind, code_name, key):
+    """Deterministic doc id for one ledger entry."""
+    if kind not in LEDGER_COLLECTIONS:
+        raise ValueError("نوع قيد غير معروف")
+    return _entry_id(kind, _checked_code_name(code_name),
+                     _ledger_key(key, "معرّف قيد غير صالح"))
+
+
+def discount_user_count_id(code_name, user_id):
+    return _entry_id("count", _checked_code_name(code_name),
+                     str(safe_int(user_id)))
+
+
+def referral_buyer_id(code_name, user_id):
+    return _entry_id("buyer", _checked_code_name(code_name),
+                     str(safe_int(user_id)))
+
+
+def discount_tx_keys(code_name, charge_id, user_id):
+    """Extra transact_docs keys for one discounted payment, to be
+    added to the caller's existing payment transaction keys."""
+    name = _checked_code_name(code_name)
+    charge = _ledger_key(charge_id, "معرّف دفع غير صالح")
+    if safe_int(user_id) <= 0:
+        raise ValueError("معرّف مستخدم غير صالح")
+    return [("discount_codes", name),
+            ("discount_redemptions",
+             _entry_id("redemptions", name, charge)),
+            ("referral_sales", _entry_id("sales", name, charge)),
+            ("discount_user_counts",
+             discount_user_count_id(name, user_id)),
+            ("referral_buyers", referral_buyer_id(name, user_id))]
+
+
+def discount_used_by_user_tx(current, code_name, user_id) -> int:
+    """Per-user use count inside a transaction snapshot: split
+    counter when present, else the legacy embedded list."""
+    name = _checked_code_name(code_name)
+    counter = current.get(
+        ("discount_user_counts", discount_user_count_id(name, user_id)))
+    if isinstance(counter, dict):
+        return (max(0, safe_int(counter.get("legacy_count")))
+                + max(0, safe_int(counter.get("new_count"))))
+    code = current.get(("discount_codes", name)) or {}
+    return discount_used_by_user(code, user_id)
+
+
+def _legacy_list(code, field):
+    value = code.get(field) if isinstance(code, dict) else None
+    return _dicts(value) if isinstance(value, list) else []
+
+
+def apply_discount_tx(current, code_name, user_id, username,
+                      plan_key, price_before, price_after, charge_id,
+                      base=None):
+    """Consume a discount (+ referral sale) inside the caller's
+    transaction.  Pure over the `current` snapshot: returns
+    (updates, result) to merge into the caller's own updates, so
+    payment + redemption + sale commit or roll back together.
+    Nothing is appended to the code doc's embedded lists."""
+    name = _checked_code_name(code_name)
+    charge = _ledger_key(charge_id, "معرّف دفع غير صالح")
+    uid = safe_int(user_id)
+    if uid <= 0 or isinstance(user_id, bool) \
+            or isinstance(price_before, (bool, float)) \
+            or isinstance(price_after, (bool, float)):
+        raise ValueError("معرّف مستخدم غير صالح")
+    username = username if isinstance(username, str) else ""
+    code = current.get(("discount_codes", name))
+    if not isinstance(code, dict):
+        return {}, {"consumed": False, "reason": "not_found",
+                    "sale": None}
+    red_key = ("discount_redemptions",
+               _entry_id("redemptions", name, charge))
+    legacy_red = _legacy_list(code, "redemptions")
+    if current.get(red_key) is not None or any(
+            r.get("charge_id") == charge for r in legacy_red):
+        return {}, {"consumed": False, "reason": "duplicate",
+                    "sale": None}
+    base = base or datetime.now(timezone.utc)
+    agg = _ledger_agg(code)
+    updates = {}
+    redemption = {"id": red_key[1], "code": name, "user_id": uid,
+                  "plan": str(plan_key)[:32],
+                  "price_before": max(0, safe_int(price_before)),
+                  "price_after": max(0, safe_int(price_after)),
+                  "charge_id": charge, "at": iso(base)}
+    updates[red_key] = redemption
+    agg["redemptions_count"] += 1
+    count_key = ("discount_user_counts",
+                 discount_user_count_id(name, uid))
+    counter = current.get(count_key)
+    if isinstance(counter, dict):
+        legacy_count = max(0, safe_int(counter.get("legacy_count")))
+        new_count = max(0, safe_int(counter.get("new_count"))) + 1
+    else:
+        # First split use before migration: seed the legacy part
+        # from the embedded list so per-user limits stay exact.
+        legacy_count = discount_used_by_user(code, uid)
+        new_count = 1
+    updates[count_key] = {"id": count_key[1], "code": name,
+                          "user_id": uid,
+                          "legacy_count": legacy_count,
+                          "new_count": new_count,
+                          "updated_at": iso(base)}
+    sale = None
+    legacy_sales = _legacy_list(code, "referral_sales")
+    identified = bool(str(code.get("affiliate_user_id") or "").strip()
+                      or str(code.get("affiliate_username")
+                             or "").strip())
+    if is_referral_code(code) and safe_int(price_after) > 0 \
+            and identified \
+            and not _same_affiliate(code, uid, username) \
+            and not any(s.get("charge_id") == charge
+                        for s in legacy_sales):
+        buyer_key = ("referral_buyers", referral_buyer_id(name, uid))
+        buyer = current.get(buyer_key)
+        buyer = buyer if isinstance(buyer, dict) else None
+        firsts = [parse_iso(s.get("at")) for s in legacy_sales
+                  if safe_int(s.get("user_id")) == uid]
+        if buyer and parse_iso(buyer.get("first_at")):
+            firsts.append(parse_iso(buyer.get("first_at")))
+        firsts = [f for f in firsts if f]
+        if not (firsts and base > min(firsts) + timedelta(days=90)):
+            commission = compute_commission(
+                code, safe_int(price_after))
+            sale_key = ("referral_sales",
+                        _entry_id("sales", name, charge))
+            if current.get(sale_key) is None:
+                sale = {"id": sale_key[1], "code": name,
+                        "charge_id": charge, "user_id": uid,
+                        "username": (username or "").lstrip("@")[:64],
+                        "plan": str(plan_key)[:32],
+                        "amount": safe_int(price_after),
+                        "commission": commission,
+                        "commission_type":
+                            code.get("commission_type") or "",
+                        "commission_value":
+                            safe_int(code.get("commission_value")),
+                        "affiliate_name":
+                            str(code.get("affiliate_name") or "")[:120],
+                        "at": iso(base)}
+                updates[sale_key] = sale
+                agg["sales_count"] += 1
+                agg["gross_stars"] += sale["amount"]
+                agg["commission_total"] += commission
+                in_legacy = any(
+                    safe_int(s.get("user_id")) == uid
+                    and not is_refund_payment(s)
+                    for s in legacy_sales)
+                if buyer is None and not in_legacy:
+                    agg["paying_users"] += 1
+                first_at = min(firsts) if firsts else base
+                updates[buyer_key] = {
+                    "id": buyer_key[1], "code": name, "user_id": uid,
+                    "first_at": iso(first_at),
+                    "legacy_sales": max(
+                        0, safe_int((buyer or {}).get("legacy_sales"))),
+                    "new_sales": max(
+                        0, safe_int((buyer or {}).get("new_sales"))) + 1,
+                    "updated_at": iso(base)}
+    updated = {**code, "ledger_agg": agg, "updated_at": iso(base),
+               "used_count": max(
+                   safe_int(code.get("used_count")) + 1,
+                   agg["redemptions_count"] + len(legacy_red))}
+    updates[("discount_codes", name)] = updated
+    return updates, {"consumed": True, "reason": "", "sale": sale,
+                     "redemption": redemption, "code": updated}
+
+
+def record_commission_payout_tx(store, code_name, amount, payout_id,
+                                base=None):
+    """Record a commission payout as its own doc, atomically with
+    the code totals.  Returns (payout_or_None, reason); a repeated
+    payout_id is a duplicate, never a second payment record."""
+    name = _checked_code_name(code_name)
+    pid = _ledger_key(payout_id, "معرّف دفع عمولة غير صالح")
+    if isinstance(amount, (bool, float)):
+        raise ValueError("مبلغ دفع عمولة غير صالح")
+    amount = safe_int(amount)
+    base = base or datetime.now(timezone.utc)
+    entry_key = ("commission_payouts", _entry_id("payouts", name, pid))
+
+    def fn(current):
+        code = current.get(("discount_codes", name))
+        if not isinstance(code, dict) or not is_referral_code(code):
+            return {}, (None, "not_found")
+        if current.get(entry_key) is not None or any(
+                p.get("id") == pid
+                for p in _legacy_list(code, "commission_payouts")):
+            return {}, (None, "duplicate")
+        if amount <= 0 or amount > referral_stats(
+                code)["commission_remaining"]:
+            return {}, (None, "amount")
+        payout = {"id": entry_key[1], "code": name,
+                  "payout_id": pid, "amount": amount, "at": iso(base)}
+        agg = _ledger_agg(code)
+        agg["commission_paid"] += amount
+        updated = {**code, "ledger_agg": agg, "updated_at": iso(base)}
+        return {entry_key: payout,
+                ("discount_codes", name): updated}, (payout, "")
+
+    return store.transact_docs(
+        [("discount_codes", name), entry_key], fn)
+
+
+def list_code_entries(store, code_name, kind, limit=15):
+    """Latest ledger entries for display/export: split docs merged
+    with any not-yet-migrated legacy list, deduped by charge /
+    payout id (split wins), newest first.  Isolation: only this
+    code's entries are read (filtered query, not a full scan)."""
+    name = _checked_code_name(code_name)
+    if kind not in LEDGER_COLLECTIONS:
+        raise ValueError("نوع قيد غير معروف")
+    limit = max(1, min(500, safe_int(limit, 15) or 15))
+    field = {"redemptions": "redemptions", "sales": "referral_sales",
+             "payouts": "commission_payouts"}[kind]
+    id_field = "id" if kind == "payouts" else "charge_id"
+    merged = {}
+    code = store.get("discount_codes", name) or {}
+    for entry in _legacy_list(code, field):
+        key = entry.get(id_field)
+        if key:
+            merged[str(key)] = dict(entry)
+    if hasattr(store, "list_where"):
+        split = store.list_where(LEDGER_COLLECTIONS[kind], "code", name)
+    else:
+        split = [d for d in store.list(LEDGER_COLLECTIONS[kind])
+                 if isinstance(d, dict) and d.get("code") == name]
+    for entry in _dicts(split):
+        key = entry.get("payout_id") if kind == "payouts" \
+            else entry.get("charge_id")
+        if key:
+            merged[str(key)] = dict(entry)
+    rows = sorted(merged.values(),
+                  key=lambda e: str(e.get("at") or ""), reverse=True)
+    return rows[:limit]
+
+
+def migrate_discount_code(store, code_name, chunk=400):
+    """Copy a code's embedded lists to split docs, then strip the
+    copied entries from the code doc.  Safe to re-run and safe
+    against concurrent payments: entry ids are deterministic
+    (copying twice overwrites the same doc), counters merge inside
+    transactions, and the final strip only removes entries that
+    were copied -- anything appended meanwhile stays embedded and
+    is picked up by the next run.  Malformed entries without a
+    charge/payout id are left embedded, never dropped."""
+    name = _checked_code_name(code_name)
+    chunk = max(10, min(400, safe_int(chunk, 400) or 400))
+    code = store.get("discount_codes", name)
+    if not isinstance(code, dict):
+        return {"ok": False, "reason": "not_found", "code": name}
+    report = {"ok": True, "code": name, "copied": {},
+              "skipped": 0, "stripped": {}}
+    copied_ids = {"redemptions": set(), "sales": set(),
+                  "payouts": set()}
+    legacy = {"redemptions": _legacy_list(code, "redemptions"),
+              "sales": _legacy_list(code, "referral_sales"),
+              "payouts": _legacy_list(code, "commission_payouts")}
+    for kind, entries in legacy.items():
+        docs = []
+        for entry in entries:
+            key = entry.get("id") if kind == "payouts" \
+                else entry.get("charge_id")
+            if not isinstance(key, str) or not key.strip() \
+                    or len(key) > 200:
+                report["skipped"] += 1
+                continue
+            key = key.strip()
+            doc = {**entry, "code": name,
+                   "id": _entry_id(kind, name, key)}
+            if kind == "payouts":
+                doc["payout_id"] = key
+            docs.append(doc)
+            copied_ids[kind].add(key)
+        for start in range(0, len(docs), chunk):
+            store.put_many(LEDGER_COLLECTIONS[kind],
+                           docs[start:start + chunk])
+        report["copied"][kind] = len(docs)
+    # Per-user counters / buyer markers, merged transactionally in
+    # batches so a concurrent payment's increment is never lost.
+    per_user = {}
+    for entry in legacy["redemptions"]:
+        uid = safe_int(entry.get("user_id"))
+        if uid > 0:
+            per_user.setdefault(uid, [0, 0, None])[0] += 1
+    for entry in legacy["sales"]:
+        uid = safe_int(entry.get("user_id"))
+        if uid > 0:
+            row = per_user.setdefault(uid, [0, 0, None])
+            row[1] += 1
+            at = parse_iso(entry.get("at"))
+            if at and (row[2] is None or at < row[2]):
+                row[2] = at
+    uids = sorted(per_user)
+    for start in range(0, len(uids), 200):
+        batch = uids[start:start + 200]
+        keys = []
+        for uid in batch:
+            keys.append(("discount_user_counts",
+                         discount_user_count_id(name, uid)))
+            keys.append(("referral_buyers",
+                         referral_buyer_id(name, uid)))
+
+        def merge(current, batch=batch):
+            updates = {}
+            for uid in batch:
+                legacy_count, legacy_sales, first_at = per_user[uid]
+                ckey = ("discount_user_counts",
+                        discount_user_count_id(name, uid))
+                counter = current.get(ckey)
+                counter = counter if isinstance(counter, dict) else {}
+                updates[ckey] = {
+                    "id": ckey[1], "code": name, "user_id": uid,
+                    "legacy_count": legacy_count,
+                    "new_count": max(
+                        0, safe_int(counter.get("new_count")))}
+                bkey = ("referral_buyers",
+                        referral_buyer_id(name, uid))
+                buyer = current.get(bkey)
+                buyer = buyer if isinstance(buyer, dict) else {}
+                firsts = [f for f in (first_at,
+                                      parse_iso(buyer.get("first_at")))
+                          if f]
+                updates[bkey] = {
+                    "id": bkey[1], "code": name, "user_id": uid,
+                    "first_at": iso(min(firsts)) if firsts else None,
+                    "legacy_sales": legacy_sales,
+                    "new_sales": max(
+                        0, safe_int(buyer.get("new_sales")))}
+            return updates, True
+
+        store.transact_docs(keys, merge)
+    # Final strip: only copied entries leave the code doc, and
+    # ledger_agg grows by exactly what was stripped from the
+    # fresh doc, so totals never double-count or drop.
+    def strip(current):
+        fresh = current.get(("discount_codes", name))
+        if not isinstance(fresh, dict):
+            return {}, {}
+        agg = _ledger_agg(fresh)
+        updated = dict(fresh)
+        stripped = {}
+        for kind, field in (("redemptions", "redemptions"),
+                            ("sales", "referral_sales"),
+                            ("payouts", "commission_payouts")):
+            entries = _legacy_list(fresh, field)
+            id_field = "id" if kind == "payouts" else "charge_id"
+            gone = [e for e in entries
+                    if str(e.get(id_field) or "").strip()
+                    in copied_ids[kind]]
+            gone_ids = {id(e) for e in gone}
+            kept = [e for e in entries if id(e) not in gone_ids]
+            updated[field] = kept
+            stripped[kind] = len(gone)
+            if kind == "redemptions":
+                agg["redemptions_count"] += len(gone)
+            elif kind == "sales":
+                live = [s for s in gone if not is_refund_payment(s)]
+                agg["sales_count"] += len(live)
+                agg["gross_stars"] += sum(
+                    max(0, safe_int(s.get("amount"))) for s in live)
+                agg["commission_total"] += sum(
+                    max(0, safe_int(s.get("commission")))
+                    for s in live)
+                agg["paying_users"] += len(
+                    {safe_int(s.get("user_id")) for s in live
+                     if safe_int(s.get("user_id"))})
+            else:
+                agg["commission_paid"] += sum(
+                    max(0, safe_int(p.get("amount"))) for p in gone)
+        updated["ledger_agg"] = agg
+        updated["ledger_migrated"] = True
+        updated["used_count"] = max(
+            safe_int(fresh.get("used_count")),
+            agg["redemptions_count"]
+            + len(updated.get("redemptions") or []))
+        updated["updated_at"] = iso(datetime.now(timezone.utc))
+        return {("discount_codes", name): updated}, stripped
+
+    report["stripped"] = store.transact_docs(
+        [("discount_codes", name)], strip)
+    return report
+
+
+def delete_code_ledger(store, code_name):
+    """Remove a code's split entries/counters/buyers.  Call when
+    the code itself is deleted, or a later code reusing the name
+    would resurrect the old entries (dedupe/stats/display)."""
+    name = _checked_code_name(code_name)
+    removed = {}
+    for collection in ("discount_redemptions", "referral_sales",
+                       "commission_payouts", "discount_user_counts",
+                       "referral_buyers"):
+        if hasattr(store, "list_where"):
+            rows = store.list_where(collection, "code", name)
+        else:
+            rows = [d for d in store.list(collection)
+                    if isinstance(d, dict) and d.get("code") == name]
+        ids = [str(d["id"]) for d in _dicts(rows) if d.get("id")]
+        removed[collection] = store.delete_many(collection, ids) \
+            if ids else 0
+    return removed
 
 
 def auto_backup_due(last_sent_date: str | None, today: str) -> bool:

@@ -23,7 +23,7 @@ import re
 
 import word_nav
 
-CONSTRUCTIONS = 1161
+CONSTRUCTIONS = 1242
 
 # label -> tuple of callbacks (or url:/wordcmd: pseudo targets)
 STATIC = {
@@ -55,10 +55,10 @@ STATIC = {
     'Administration': ('settings:sec:admin',),
     'All channels': ('bd:fset:channel:',),
     'All my channels': ('bd:chan:all', 'bd:lastchan:all'),
-    'All scheduled': ('bd:shiftall:all',),
+    'All scheduled': ('bd:shiftall:all', 'bd:redistscope:all'),
     'Appearance': ('appearance',),
     'Audience and ads': ('bd:audience',),
-    'Back': ('ai', 'back:batch', 'batch', 'channels', 'help', 'home', 'log', 'nav:back', 'pending', 'schedule', 'settings', 'templates'),
+    'Back': ('ai', 'back:batch', 'batch', 'channels', 'help', 'home', 'log', 'nav:back', 'pending', 'schedule', 'settings', 'templates', 'settings:sec:data', 'adwd:home'),
     'Back to categories': ('features',),
     'Back to packs': ('addons',),
     'Back to plan comparison': ('plans',),
@@ -70,7 +70,7 @@ STATIC = {
     'Blacklist': ('jb:blacklist',),
     'Button tools': ('bd:home',),
     'Buy a pack': ('addons',),
-    'Cancel': ('bd:group', 'bd:owner_resume', 'ai', 'ai_cancel', 'bd:cancel:bd:compound', 'bd:cancel:bd:group', 'bd:cancel:bd:home', 'bd:cancel:bd:lastpost', 'bd:cancel:bd:media', 'bd:cancel:bd:numbers', 'bd:cancel:bd:owner', 'bd:cancel:bd:shortcuts', 'bd:compound', 'bd:filter', 'bd:multi', 'bd:recur', 'bd:sched', 'ch_stats_cancel', 'overflow_cancel'),
+    'Cancel': ('bd:group', 'bd:owner_resume', 'ai', 'ai_cancel', 'bd:cancel:bd:compound', 'bd:cancel:bd:group', 'bd:cancel:bd:home', 'bd:cancel:bd:lastpost', 'bd:cancel:bd:media', 'bd:cancel:bd:numbers', 'bd:cancel:bd:owner', 'bd:cancel:bd:shortcuts', 'bd:compound', 'bd:filter', 'bd:multi', 'bd:recur', 'bd:sched', 'ch_stats_cancel', 'overflow_cancel', 'bd:cancel:bd:multi', 'bd:cancel:bd:sched', 'bd:cancel:bd:filter', 'bd:cmpclearq', 'bd:multiclearq', 'bd:waiting', 'bd:cancel:bd:publish'),
     'Cancel all': ('pending_action:cancel:all',),
     'Caption it from its content and publish': ('direct_media_describe',),
     'Change text': ('bd:multitext',),
@@ -309,7 +309,7 @@ STATIC = {
     'إعلان واحد': ('jb:multi_action:announce',),
     'إكمال': ('bd:recurtimesdone',),
     'إكمال لكل قناة': ('bd:multinext',),
-    'إلغاء': ('bd:group', 'bd:owner_resume', 'ai', 'ai_cancel', 'bd:cancel:bd:compound', 'bd:cancel:bd:group', 'bd:cancel:bd:home', 'bd:cancel:bd:lastpost', 'bd:cancel:bd:media', 'bd:cancel:bd:numbers', 'bd:cancel:bd:owner', 'bd:cancel:bd:shortcuts', 'bd:compound', 'bd:filter', 'bd:multi', 'bd:recur', 'bd:sched', 'ch_stats_cancel', 'overflow_cancel', 'ownc:menu', 'owner_broadcast', 'owner_codes', 'ownl:inactive:0'),
+    'إلغاء': ('bd:group', 'bd:owner_resume', 'ai', 'ai_cancel', 'bd:cancel:bd:compound', 'bd:cancel:bd:group', 'bd:cancel:bd:home', 'bd:cancel:bd:lastpost', 'bd:cancel:bd:media', 'bd:cancel:bd:numbers', 'bd:cancel:bd:owner', 'bd:cancel:bd:shortcuts', 'bd:compound', 'bd:filter', 'bd:multi', 'bd:recur', 'bd:sched', 'ch_stats_cancel', 'overflow_cancel', 'ownc:menu', 'owner_broadcast', 'owner_codes', 'ownl:inactive:0', 'bd:cancel:bd:multi', 'bd:cancel:bd:sched', 'bd:cancel:bd:filter', 'bd:cmpclearq', 'bd:multiclearq', 'bd:waiting', 'bd:cancel:bd:publish'),
     'إلغاء التحديد': ('pending_select_none',),
     'إلغاء الكل': ('pending_action:cancel:all',),
     'إلغاء ربط المجموعة': ('jb:control_unlink',),
@@ -359,7 +359,7 @@ STATIC = {
     'الخطط والمكافآت': ('features:plans',),
     'الخطوة السابقة': ('bd:backstep',),
     'الدعم والبلاغات': ('jb:support',),
-    'الرجوع': ('ai', 'back:batch', 'back:recurrence', 'back:when', 'batch', 'batch_done', 'btn:edit', 'channels', 'dtp:cancel', 'help', 'home', 'log', 'nav:back', 'owner_codes', 'owner_dash', 'owner_group:system', 'owner_users:0', 'pending', 'plans', 'roles', 'schedule', 'settings', 'templates', 'tpl_add'),
+    'الرجوع': ('ai', 'back:batch', 'back:recurrence', 'back:when', 'batch', 'batch_done', 'btn:edit', 'channels', 'dtp:cancel', 'help', 'home', 'log', 'nav:back', 'owner_codes', 'owner_dash', 'owner_group:system', 'owner_users:0', 'pending', 'plans', 'roles', 'schedule', 'settings', 'templates', 'tpl_add', 'settings:sec:data', 'adwd:home', 'owner_adwd'),
     'الرجوع لاختيار الأزرار': ('btn:edit',),
     'الرجوع لاختيار الرابط': ('btn:edit',),
     'الرجوع لاختيار الساعة': ('dtp:back_hour',),
@@ -560,7 +560,7 @@ STATIC = {
     'كل أسبوع': ('batch_interval:7', 'rec:weekly'),
     'كل الخطط': ('owner_code_plans_all',),
     'كل القنوات': ('bd:fset:channel:',),
-    'كل المجدولة': ('bd:shiftall:all',),
+    'كل المجدولة': ('bd:shiftall:all', 'bd:redistscope:all'),
     'كل المستخدمين': ('owner_code_aud:all',),
     'كل ساعة': ('rec:interval_s:3600',),
     'كل قنواتي': ('bd:chan:all', 'bd:lastchan:all'),
@@ -620,6 +620,39 @@ STATIC = {
     'وقت النشر الافتراضي': ('settings:default_time',),
     'وقتي الافتراضي': ('batch_start:default', 'copy_when:default', 'when:default'),
     'يبدأ الآن': ('owner_code_start:now',),
+    # New button doors, regenerated from the constructions
+    'البديل: منشور في القناة يثبت فوق': ('bd:story_alt',),
+    'Alternative: a pinned channel post': ('bd:story_alt',),
+    'تعديل شرط التصفية أولًا': ('bd:filter',),
+    'Edit the filter first': ('bd:filter',),
+    'مدة أكتبها بنفسي': ('bd:redist:custom', 'bd:selredist:custom'),
+    'Type the interval': ('bd:redist:custom', 'bd:selredist:custom'),
+    'وقت أكتبه بنفسي لهذه القناة': ('bd:multitimecustom',),
+    'Type a time for this channel': ('bd:multitimecustom',),
+    'بحث في الجمل': ('bd:owner_miss_search',),
+    'Search sentences': ('bd:owner_miss_search',),
+    'إعادة توزيع المطابق': ('bd:selact:redist',),
+    'Redistribute matching': ('bd:selact:redist',),
+    'إلغاء البحث': ('bd:cmpclearq', 'bd:owner_miss_clearq', 'bd:multiclearq'),
+    'Clear search': ('bd:cmpclearq', 'bd:owner_miss_clearq', 'bd:multiclearq'),
+    'منشور نصي لعدة قنوات': ('bd:multitext',),
+    'Text post to several channels': ('bd:multitext',),
+    'وسائط واحدة لعدة قنوات بوصف ووقت مختلفين': ('bd:multimedia',),
+    'One media to several channels': ('bd:multimedia',),
+    'بحث في المنشورات': ('bd:cmpsearch',),
+    'Search posts': ('bd:cmpsearch',),
+    'اكتب الوصف الأساسي': ('bd:multitext',),
+    'Type the base caption': ('bd:multitext',),
+    'بحث عن قناة': ('bd:cmpsearch', 'bd:multisearch'),
+    'Search channels': ('bd:cmpsearch', 'bd:multisearch'),
+    # New button doors, regenerated from the constructions
+    'طلبات سحب رصيد الإعلانات': ('owner_adwd',),
+    'طلب سحب': ('adwd:ask',),
+    'Request withdrawal': ('adwd:ask',),
+    'رصيد إعلاناتي وسحبه': ('adwd:home',),
+    'My ad balance': ('adwd:home',),
+    'تأكيد طلب السحب': ('adwd:do',),
+    'Confirm withdrawal request': ('adwd:do',),
 }
 
 # (label template, callback template) for item buttons whose
@@ -1306,6 +1339,55 @@ DYNAMIC_TEMPLATES = (
     ('وفوق', 'jb:gcmd_rank:{}:{}'),
     ('يوزرات منافسين', 'jb:words:{}:competitor_usernames'),
     ('•', 'bd:cmppost:{}'),
+    # New button doors, regenerated from the constructions
+    ('Previous', '{}:{}'),
+    ('Next', '{}:{}'),
+    ('المطابق لشرط التصفية الحالي ({})', 'bd:redistscope:filter'),
+    ('Matching the current filter ({})', 'bd:redistscope:filter'),
+    ('', 'bd:waititem:{}:{}'),
+    ('موعد انتهاء', 'bd:waitexp:{}:{}'),
+    ('Set expiry', 'bd:waitexp:{}:{}'),
+    ('Cancel it for good', 'bd:waitcancel:{}'),
+    ('تأكيد التنفيذ', 'bd:groupdo:{}'),
+    ('Confirm', 'bd:groupdo:{}'),
+    ('', 'bd:storychan:{}'),
+    ('كل {} أيام', 'bd:selredist:{}'),
+    ('Every {} days', 'bd:selredist:{}'),
+    ('مدة أكتبها بنفسي', 'bd:groupdurcustom:{}'),
+    ('Type a duration', 'bd:groupdurcustom:{}'),
+    ('بدون سبب', 'bd:groupreason:{}:skip'),
+    ('No reason', 'bd:groupreason:{}:skip'),
+    ('اكتب سببًا', 'bd:groupreason:{}:type'),
+    ('Type a reason', 'bd:groupreason:{}:type'),
+    ('{}:00', 'bd:{}:{}:{}'),
+    ('إيقاف الاحتفال مؤقتًا', 'bd:waitpause:{}'),
+    ('Pause celebration', 'bd:waitpause:{}'),
+    ('استئناف الاحتفال', 'bd:waitresume:{}'),
+    ('Resume celebration', 'bd:waitresume:{}'),
+    ('تعليم:', 'bd:owner_miss_teach:{}'),
+    ('Teach:', 'bd:owner_miss_teach:{}'),
+    ('حذف', 'bd:owner_miss_del:{}'),
+    ('Delete', 'bd:owner_miss_del:{}'),
+    ('(@{})', 'bd:grouptarget:{}:{}'),
+    ('• {}', 'bd:grouptarget:{}:{}'),
+    ('بحث عن قناة', 'bd:wsearch:{}'),
+    ('Search channels', 'bd:wsearch:{}'),
+    ('إلغاء البحث', 'bd:wclear:{}'),
+    ('Clear search', 'bd:wclear:{}'),
+    ('بحث في المنشورات', 'bd:wsearch:{}'),
+    ('Search posts', 'bd:wsearch:{}'),
+    ('إلغاء', 'bd:wclear:{}:{}'),
+    ('Cancel', 'bd:wclear:{}:{}'),
+    ('{}:00', 'bd:selredisthour:{}:{}'),
+    ('ينتهي بعد {} أيام', 'bd:waitexpdo:{}:{}:{}'),
+    ('Expires in {} days', 'bd:waitexpdo:{}:{}:{}'),
+    ('بدون موعد انتهاء', 'bd:waitexpdo:{}:{}:0'),
+    ('No expiry', 'bd:waitexpdo:{}:{}:0'),
+    ('نعم، ألغِه نهائيًا', 'bd:waitcancel:{}'),
+    ('Yes, cancel it', 'bd:waitcancel:{}'),
+    # New button doors, regenerated from the constructions
+    ('تسوية {}', 'owner_adwd_settle:{}'),
+    ('رفض وإرجاع', 'owner_adwd_reject:{}'),
 )
 
 
@@ -1363,14 +1445,44 @@ for _label, _targets in STATIC.items():
 # AI plan, announce to everyone, emergency-stop, run a bulk
 # action on all channels, send a winback blast, or cancel every
 # scheduled post). STATIC keeps them for coverage; only the
-# global route is closed.
+# global route is closed. match_visible is deliberately not
+# filtered: on its own screen the exact label still presses
+# the button, so in-context confirmation keeps working.
+# Bases match tokenised variants too («ownc:do:publishing»,
+# «jb:gcmd_do:<token>»); see _is_confirm_only. Dynamic-label
+# executors are listed as well so the classification is
+# complete even though they never had a global route.
 CONFIRM_ONLY = frozenset({
+    # Confirm/execute a prepared plan, deletion or reset.
     "settings:delete_confirm", "settings:reset_confirm",
-    "smart_bulk_cancel", "jb:bulk_delete_do", "jb:ban_do",
+    "smart_bulk_cancel", "smart_undo_confirm",
     "ai_confirm", "ai_photo_confirm", "ai_cap_confirm",
-    "ai_media_cost_confirm", "jb:announce_do",
-    "jb:emergency_do", "jb:multi_do", "ownl:winback_do",
-    "pending_action:cancel:all", "owner_grant_do", "ch_del_do",
+    "ai_media_cost_confirm", "ch_stats_confirm",
+    "copy_confirm", "batch_confirm", "btn:confirm",
+    "dtp:confirm", "smart_voice_confirm",
+    # Bulk / wide actions and sending to people.
+    "pending_action:publish:all",
+    "pending_action:publish:selected",
+    "pending_action:cancel:all", "pending_bulk_confirm",
+    "jb:bulk_delete_do", "jb:ban_do", "jb:announce_do",
+    "jb:emergency_do", "jb:multi_do", "jb:support_do",
+    "ownl:winback_do",
+    # Owner wide controls: the confirm screen and its executor.
+    "ownc:confirm", "ownc:do", "ownc:suspend_do",
+    # Wizard «done» advances: they act on whatever stale
+    # draft is in user_data, so only on their own screen.
+    "batch_done", "batch_media_done", "ai_cap_done",
+    "owner_code_plans_done", "bd:recurtimesdone",
+    "jb:task_done",
+    # Dynamic-label executors (visible-only by construction).
+    "owner_grant_do", "ch_del_do", "post_del_do",
+    "owner_cancel_do", "owner_code_delete_do",
+    "owner_ref_pay_do", "discount_free_do",
+    "jb:gcmd_do", "jb:copy_do", "jb:rep_ban_do",
+    "jb:index_publish_do", "jb:rules_do", "jb:botname_do",
+    "bd:groupdo", "bd:owner_resume_do",
+    # Ad-balance withdrawal: confirm + owner settle/reject.
+    "adwd:do", "owner_adwd_settle_do", "owner_adwd_reject_do",
 })
 
 

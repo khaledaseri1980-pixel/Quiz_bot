@@ -11,11 +11,13 @@ from types import SimpleNamespace
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import jabal_actions as jb
-from test_jabal_actions import FakeStore, channel, make_B
+from test_jabal_actions import FakeBot, FakeStore, channel, make_B
 
 
 def _ctx():
-    return SimpleNamespace(bot=SimpleNamespace(), user_data={})
+    return SimpleNamespace(
+        bot=FakeBot({(-1001, 10): ("administrator", True)}),
+        user_data={})
 
 
 def _upd(uid):

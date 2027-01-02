@@ -63,6 +63,86 @@ ALLOWED_ACTIONS = ("list_pending", "set_caption", "reschedule_post",
 PROMPT_PENDING_LIMIT = 100
 PROMPT_PUBLISHED_LIMIT = 20
 
+def channel_refs(entries) -> list[str]:
+    """Display references for the user's own channels, for prompts.
+
+    Entries may be plain titles (what bot.py passes today),
+    already-suffixed refs («Title (@username)»), or channel dicts
+    with title/username/chat_id/id. A title shared by two own
+    channels gets its @username (else chat_id, else document id)
+    appended so the model -- and the resolution after it -- can
+    name exactly one; a bare shared title is ambiguous and the
+    guards below clarify instead of guessing. Bot integration:
+    passing the channel dicts (or suffixed refs) instead of bare
+    titles is what lets same-title channels be told apart at all;
+    with bare duplicate titles this layer can only clarify."""
+    parsed = []
+    for entry in entries or []:
+        if isinstance(entry, dict):
+            title = str(entry.get("title") or "").strip()[:120]
+            username = str(entry.get("username") or "").strip()
+            username = username.lstrip("@")
+            ident = (("@" + username) if username else
+                     str(entry.get("chat_id") or
+                         entry.get("id") or "").strip())
+            parsed.append((title, ident))
+        else:
+            text = str(entry or "").strip()[:200]
+            m = re.fullmatch(r"(.+?)\s*\(([^()]*)\)\s*", text)
+            if m and m.group(2).strip():
+                parsed.append((m.group(1).strip(),
+                               m.group(2).strip()))
+            else:
+                parsed.append((text, ""))
+    counts = {}
+    for title, _ident in parsed:
+        counts[title.lower()] = counts.get(title.lower(), 0) + 1
+    refs = []
+    for title, ident in parsed:
+        if not title:
+            refs.append(ident)
+        elif counts.get(title.lower(), 0) > 1 and ident:
+            refs.append(f"{title} ({ident})")
+        else:
+            refs.append(title)
+    return refs
+
+
+def _channel_ref_map(entries) -> dict:
+    """Lowercased name/identifier -> canonical ref, for resolving
+    what the model returned. Ambiguous keys (a shared bare title,
+    a duplicated identifier) map to None: never guessed."""
+    refs = channel_refs(entries)
+    titles = {}
+    for ref in refs:
+        m = re.fullmatch(r"(.+?)\s*\(([^()]*)\)\s*", ref)
+        title = m.group(1).strip() if m else ref
+        titles.setdefault(title.lower(), []).append(ref)
+    mapping = {}
+    for ref in refs:
+        keys = [ref.lower()]
+        m = re.fullmatch(r"(.+?)\s*\(([^()]*)\)\s*", ref)
+        if m:
+            keys.append(m.group(2).strip().lower())
+            if len(titles.get(m.group(1).strip().lower(), [])) == 1:
+                keys.append(m.group(1).strip().lower())
+        elif len(titles.get(ref.lower(), [])) == 1:
+            keys.append(ref.lower())
+        for key in keys:
+            if not key:
+                continue
+            if key in mapping and mapping[key] != ref:
+                mapping[key] = None
+            else:
+                mapping.setdefault(key, ref)
+    # A bare title shared by several refs stays ambiguous even
+    # though each suffixed ref is unique.
+    for title, owners in titles.items():
+        if len(owners) > 1:
+            mapping[title] = None
+    return mapping
+
+
 
 # Requests aimed at other people's data or owner/admin powers are
 # refused deterministically, before Gemini is even called. The
@@ -616,9 +696,14 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         + (f"Own statistics: {scrub_secrets(stats_text)}\n\n"
            if stats_text else "")
         + ("The user's own channels: "
-           + (", ".join(repr(scrub_secrets(str(t))[:80])
-                        for t in (channel_titles or []))
-              or "(none)") + "\n\n")
+           + (", ".join(repr(scrub_secrets(ref)[:120])
+                        for ref in channel_refs(channel_titles))
+              or "(none)")
+           + ". When a channel is shown with a parenthetical "
+             "identifier (same title as another own channel), "
+             "return that exact reference including the "
+             "identifier in channel_name/channel_names; a bare "
+             "shared title names no single channel.\n\n")
         + "Allowed actions (return only these fields):\n"
         '- {"action":"list_pending"} show the scheduled posts.\n'
         '- {"action":"set_caption","position":N,"caption":"new text"} '
@@ -843,10 +928,20 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         "هجري) or «نهاية الشهر» / «أول الشهر الجاي» -- never "
         "invent a Gregorian conversion; clarify asking for "
         "the Gregorian date, unless the user gave both. "
-        "CONDITIONAL: «إذا وصلنا ألف مشترك انشر...» is a "
-        "future condition you cannot watch; clarify and offer "
-        "scheduling it for a chosen date instead, never "
-        "publish now as if the condition happened. "
+        "CONDITIONAL: «إذا وصلنا ألف مشترك انشر...» is "
+        "conditional_post (the bot watches the subscriber count "
+        "itself); two ready outcomes («إذا فاز... وإذا خسر...») "
+        "is conditional_posts; a celebration every N subscribers "
+        "is milestone_celebration. Never publish now as if the "
+        "condition already happened. When the user gives a "
+        "deadline («إذا ما تحقق قبل الجمعة لا تنشرها», «لين نهاية "
+        "الشهر بس») add expires_at to that action; after it the "
+        "post expires unpublished. "
+        "VACATION START: «إجازتي تبدأ الأسبوع القادم / من يوم "
+        "الخميس» is vacation_mode with start_at set to that "
+        "future start (the window is start_at..start_at+days, "
+        "light posts from the start); omit start_at only when "
+        "the vacation starts now. Never drop a stated start. "
         "ARABIZI: Franco-Arabic («jadwel el post bukra 8 w "
         "emsa7 el akheer») means the same Arabic request; "
         "understand it, reply in Arabic. "
@@ -1044,6 +1139,8 @@ def call_gemini(request_text: str, posts: list[dict], tz_name: str,
                 "caption": {"type": "string"},
                 "message": {"type": "string"},
                 "new_time": {"type": "string"},
+                "start_at": {"type": "string"},
+                "expires_at": {"type": "string"},
                 "time_of_day": {"type": "string"},
                 "options": {"type": "array",
                             "items": {"type": "string"}},
@@ -1124,13 +1221,22 @@ _BOOL_FIELDS = ("all", "delete_original", "enabled", "immediate",
                 "all_channels")
 
 
+_MAX_ACTION_DEPTH = 8
+_MAX_ACTION_NODES = 512
+
+
 def _coerce_numbers(action: dict) -> dict:
     """The light model often returns numbers as strings («3», «٣»,
     «3.0»), floats (2.0), ordinal words («الثالث»), a single int
     or comma string for positions, and booleans as strings
     («false» -- which bool() would invert to True). Coerce only
     unambiguous forms; anything else stays and validation
-    rejects it. No new action or value is invented here."""
+    rejects it. No new action or value is invented here.
+
+    Iterative with depth/node caps: a deeply nested compound
+    reply (steps inside steps inside ...) can neither exhaust
+    the stack nor loop on a cyclic restored structure; anything
+    past the caps is left untouched for validation to reject."""
     def num(value):
         if isinstance(value, bool):
             return value
@@ -1147,29 +1253,41 @@ def _coerce_numbers(action: dict) -> dict:
             return value
         return int(number) if number.is_integer() else number
 
-    for field in _NUMERIC_FIELDS:
-        if field in action:
-            action[field] = num(action[field])
-    for field in _BOOL_FIELDS:
-        if field in action and not isinstance(action[field], bool):
-            action[field] = core.safe_bool(action[field])
-    positions = action.get("positions")
-    if isinstance(positions, (int, float)) \
-            and not isinstance(positions, bool):
-        action["positions"] = [num(positions)]
-    elif isinstance(positions, str):
-        parts = [p for p in re.split(r"[,،\s]+", positions.strip())
-                 if p]
-        action["positions"] = [num(p) for p in parts]
-    elif isinstance(positions, list):
-        action["positions"] = [num(v) for v in positions]
-    for key in ("posts", "items", "translations", "steps",
-                "targets"):
-        rows = action.get(key)
-        if isinstance(rows, list):
-            for row in rows:
-                if isinstance(row, dict):
-                    _coerce_numbers(row)
+    stack = [(action, 0)]
+    seen, nodes = set(), 0
+    while stack:
+        node, depth = stack.pop()
+        if not isinstance(node, dict) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        nodes += 1
+        if nodes > _MAX_ACTION_NODES or depth > _MAX_ACTION_DEPTH:
+            continue
+        for field in _NUMERIC_FIELDS:
+            if field in node:
+                node[field] = num(node[field])
+        for field in _BOOL_FIELDS:
+            if field in node and not isinstance(node[field], bool):
+                node[field] = core.safe_bool(node[field])
+        positions = node.get("positions")
+        if isinstance(positions, (int, float)) \
+                and not isinstance(positions, bool):
+            node["positions"] = [num(positions)]
+        elif isinstance(positions, str):
+            parts = [p for p in re.split(r"[,،\s]+",
+                                         positions.strip()) if p]
+            node["positions"] = [num(p) for p in parts[:1000]]
+        elif isinstance(positions, list):
+            node["positions"] = [num(v) for v in positions[:1000]]
+        if depth == _MAX_ACTION_DEPTH:
+            continue
+        for key in ("posts", "items", "translations", "steps",
+                    "targets"):
+            rows = node.get(key)
+            if isinstance(rows, list):
+                for row in rows[:_MAX_ACTION_NODES]:
+                    if isinstance(row, dict):
+                        stack.append((row, depth + 1))
     return action
 
 
@@ -1220,11 +1338,30 @@ def _normalize_action_name(action: dict) -> None:
     if isinstance(name, str):
         key = re.sub(r"[\s\-]+", "_", name.strip().lower())
         action["action"] = _ACTION_SYNONYMS.get(key, key)
-    steps = action.get("steps")
-    if isinstance(steps, list):
-        for step in steps:
-            if isinstance(step, dict):
-                _normalize_action_name(step)
+    # Iterative, depth/node capped like _coerce_numbers.
+    stack = [(action, 0)]
+    seen, nodes = set(), 0
+    while stack:
+        node, depth = stack.pop()
+        if not isinstance(node, dict) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        nodes += 1
+        if nodes > _MAX_ACTION_NODES or depth > _MAX_ACTION_DEPTH:
+            continue
+        if node is not action:
+            name = node.get("action")
+            if isinstance(name, str):
+                key = re.sub(r"[\s\-]+", "_",
+                             name.strip().lower())
+                node["action"] = _ACTION_SYNONYMS.get(key, key)
+        if depth == _MAX_ACTION_DEPTH:
+            continue
+        steps = node.get("steps")
+        if isinstance(steps, list):
+            for step in steps[:_MAX_ACTION_NODES]:
+                if isinstance(step, dict):
+                    stack.append((step, depth + 1))
 
 
 def _loose_json(cleaned: str):
@@ -1266,7 +1403,9 @@ def parse_action(text: str) -> dict:
     cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
     try:
         action = json.loads(cleaned)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
+        # Deeply nested compound JSON is a malformed reply, not a
+        # crash: same safe rejection as any unparseable action.
         action = _loose_json(cleaned)
     if isinstance(action, dict):
         _normalize_action_name(action)
@@ -1528,14 +1667,52 @@ def model_name() -> str:
         or GEMINI_MODEL
 
 
+_PLAN_COST_CAP = 10_000
+
+
 def plan_cost(plan: dict) -> int:
-    if plan.get("action") == "create_posts":
-        return max(1, len(plan.get("posts") or []))
-    if plan.get("action") == "compound":
-        return max(1, sum(plan_cost(step)
-                          for step in plan.get("steps") or []
-                          if isinstance(step, dict)))
-    return 1
+    """Smart-credit cost, iterative and bounded: a nested or
+    cyclic compound plan (restored junk, a model slip past the
+    flat-steps check) can neither exhaust the stack nor loop,
+    and anything past the depth/node caps prices at the cap --
+    fail closed on cost, never cheap by truncation."""
+    if not isinstance(plan, dict):
+        return 1
+    total, nodes = 0, 0
+    stack = [(plan, 0)]
+    seen = set()
+    while stack:
+        node, depth = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        if id(node) in seen:
+            return _PLAN_COST_CAP  # cyclic/shared node: fail closed
+        seen.add(id(node))
+        nodes += 1
+        if nodes > _MAX_ACTION_NODES or depth > _MAX_ACTION_DEPTH:
+            return _PLAN_COST_CAP
+        kind = node.get("action")
+        if kind == "compound":
+            steps = node.get("steps")
+            if not isinstance(steps, list) or not steps:
+                total += 1
+                continue
+            if len(steps) > _MAX_ACTION_NODES:
+                return _PLAN_COST_CAP
+            for step in steps:
+                if isinstance(step, dict):
+                    stack.append((step, depth + 1))
+                else:
+                    total += 1
+        elif kind == "create_posts":
+            posts = node.get("posts")
+            total += max(1, min(len(posts), _PLAN_COST_CAP)
+                         if isinstance(posts, list) else 1)
+        else:
+            total += 1
+        if total >= _PLAN_COST_CAP:
+            return _PLAN_COST_CAP
+    return max(1, total)
 
 
 CONTENT_ACTIONS = ("create_post", "create_posts", "rewrite_post",
@@ -1979,10 +2156,16 @@ def call_gemini_media_publish(media, request_text: str,
     ``media`` is a validated dict from media_caption.validate_bytes
     ({"kind","mime","data"} or {"kind","text"}); a plain
     (mime, bytes) tuple is still accepted for photo callers.
-    Returns targets=[{channel_name, caption}, ...] plus
-    new_time/immediate, optional transcript for audio, or clarify
-    when ambiguous. caption and channel_name mirror the first
-    target for older callers."""
+    Returns targets=[{channel_name, caption, delay_hours,
+    new_time}, ...] plus new_time/immediate, optional transcript
+    for audio, or clarify when ambiguous. Each target keeps its
+    OWN caption and its OWN time: a per-target new_time is
+    honoured and also expressed as delay_hours from the earliest
+    target (the shape bot.py executes: base time + delay per
+    channel, caption per channel). caption and channel_name
+    mirror the first target for older callers. channel_titles
+    may be titles, suffixed refs, or channel dicts (see
+    channel_refs); same-title channels need the identifier."""
     if isinstance(media, dict):
         kind = media.get("kind") or "photo"
         media_text = media.get("text")
@@ -2017,11 +2200,20 @@ def call_gemini_media_publish(media, request_text: str,
            "heard across the whole video, not only the first "
            "frame.\n" if kind == "video" else "")
         + f"Current time: {now.isoformat()} ({tz_name}).\n"
-        "Their channels: " + (", ".join(channel_titles) or "(none)")
-        + "\nReply JSON only, one of:\n"
-        '{"targets":[{"channel_name":"exact channel name from '
-        'the list","caption":"caption for THIS channel, based on '
-        'what the photo shows"}],'
+        "Their channels: "
+        + (", ".join(scrub_secrets(ref)
+                     for ref in channel_refs(channel_titles))
+           or "(none)")
+        + ". Return channel_name exactly as shown, including a "
+          "parenthetical @username/chat id when shown (same "
+          "title as another channel); a bare shared title is "
+          "ambiguous and must clarify, never guess.\n"
+        "Reply JSON only, one of:\n"
+        '{"targets":[{"channel_name":"exact channel reference '
+        'from the list","caption":"caption for THIS channel, '
+        'based on what the photo shows",'
+        '"new_time":"YYYY-MM-DD HH:MM local time for THIS '
+        'channel, optional"}],'
         '"new_time":"YYYY-MM-DD HH:MM local time",'
         '"immediate":false}\n'
         '{"clarify":"question in the user language"} when the '
@@ -2041,10 +2233,12 @@ def call_gemini_media_publish(media, request_text: str,
         "القناة»), tailored to that channel's name/audience. "
         "Keep each caption concise (under 300 characters) when "
         "there are several channels.\n"
-        "Different times per channel: keep new_time as the "
-        "FIRST channel time and give each later target "
-        '"delay_hours": hours after the first (e.g. first at 8, '
-        "second at 9 -> delay_hours 1; next day -> 24).\n"
+        "Different times per channel: give EACH target its own "
+        '"new_time" (e.g. first channel today 20:00, second '
+        "tomorrow 09:00), or keep the top new_time as the first "
+        'channel time and give later targets "delay_hours" '
+        "after it. Never collapse different stated times into "
+        "one time.\n"
         '"انشرها الحين" / publish now means immediate:true and '
         "new_time empty; a publish request with no time at all "
         "also means immediate:true. اليوم/بكرة with a clock "
@@ -2079,52 +2273,85 @@ def call_gemini_media_publish(media, request_text: str,
         # Older single-channel shape, still accepted.
         raw_targets = [{"channel_name": result.get("channel_name"),
                         "caption": result.get("caption")}]
-    if len(raw_targets) > max(1, len(channel_titles)):
+    refs = channel_refs(channel_titles)
+    if len(raw_targets) > max(1, len(refs)):
         return {"clarify": "عدد القنوات اللي فهمته أكبر من "
                            "قنواتك. اكتب أسماء القنوات بالضبط."}
-    targets, seen = [], set()
+    ref_map = _channel_ref_map(channel_titles)
+    targets, seen = [], {}
     for item in raw_targets:
         if not isinstance(item, dict):
             raise ValueError("gemini_unavailable")
-        name = str(item.get("channel_name") or "").strip()[:200]
+        raw_name = item.get("channel_name")
+        if isinstance(raw_name, bool) \
+                or isinstance(raw_name, (dict, list)):
+            raise ValueError("gemini_unavailable")
+        name = str(raw_name or "").strip()[:200]
         caption = scrub_secrets(_clean_text(item.get("caption"), 1024))
-        key = name.lower()
-        if key in seen:
-            continue
-        seen.add(key)
         delay = item.get("delay_hours", 0)
         if not isinstance(delay, (int, float)) \
                 or isinstance(delay, bool) \
                 or not 0 <= delay <= 24 * 30:
             raise ValueError("gemini_unavailable")
-        targets.append({"channel_name": name, "caption": caption,
-                        "delay_hours": float(delay)})
+        when = None
+        if item.get("new_time") not in (None, ""):
+            try:
+                when = _parse_model_time(item["new_time"], tz_name)
+            except ValueError:
+                return {"clarify": "وقت إحدى القنوات اللي فهمته "
+                                   "غير واضح أو صار في الماضي. "
+                                   "اكتب وقت كل قناة بوضوح."}
+        # Resolve to the canonical own-channel reference: an exact
+        # ref, a unique title, or its @username/chat_id/document
+        # id. A bare title shared by two own channels, or an
+        # invented name, clarifies -- never guesses.
+        canonical = name
+        if name and refs:
+            canonical = ref_map.get(name.lower())
+            if canonical is None:
+                if name.lower() in ref_map:
+                    return {"clarify": "عندك أكثر من قناة بنفس "
+                                       f"الاسم «{name}». حددها "
+                                       "بـ@username أو رقمها."}
+                return {"clarify": "القناة اللي فهمتها مو من "
+                                   "قنواتك. اكتب اسم القناة "
+                                   "بالضبط."}
+        target = {"channel_name": canonical, "caption": caption,
+                  "delay_hours": float(delay), "_when": when}
+        key = canonical.lower()
+        if key in seen:
+            previous = seen[key]
+            if previous["caption"] != caption \
+                    or previous["delay_hours"] != float(delay) \
+                    or previous["_when"] != when:
+                return {"clarify": "فهمت نفس القناة مرتين بوصف "
+                                   "أو وقت مختلف. حدد لكل قناة "
+                                   "وصفها ووقتها مرة وحدة."}
+            continue
+        seen[key] = target
+        targets.append(target)
     if wants_all_channels(request_text) \
             and not _has_exclusion(request_text):
-        wanted = {t.strip().lower() for t in channel_titles if t}
-        got = {t["channel_name"].lower() for t in targets}
-        if got != wanted:
+        from collections import Counter
+        if Counter(t["channel_name"] for t in targets) \
+                != Counter(refs):
             return {"clarify": "طلبت كل قنواتك، بس ما قدرت "
                                "أجهز وصفًا لكل قناة. جرّب مرة "
                                "ثانية أو سمِّ القنوات."}
-    # Round 2 local guards, whatever the model returned:
-    # an invented channel name, a channel the user explicitly
-    # negated, or identical captions when different ones were
-    # asked for -- clarify instead of publishing wrong.
-    own = {t.strip().lower() for t in channel_titles if t}
     for target in targets:
         name = target["channel_name"]
-        if name and own and name.lower() not in own:
-            return {"clarify": "القناة اللي فهمتها مو من قنواتك. "
-                               "اكتب اسم القناة بالضبط."}
-        if name and _channel_negated(request_text, name):
-            return {"clarify": f"طلبت ما أنشرها في {name}، "
+        title = re.sub(r"\s*\([^()]*\)\s*$", "", name)
+        if name and (_channel_negated(request_text, name)
+                     or _channel_negated(request_text, title)):
+            return {"clarify": f"طلبت ما أنشرها في {title}، "
                                "فما نشرت شيئًا. سمِّ القناة "
                                "اللي تبغاها."}
     if len(targets) > 1 and len({t["caption"] for t in targets}) == 1 \
             and any(w in (request_text or "") for w in
                     ("مختلف", "حسب القناة", "بالإنجليزي",
-                     "بالانجليزي", "different")):
+                     "بالانجليزي", "وصف خاص", "وصف لكل",
+                     "لكل قناة وصف", "different caption",
+                     "each channel")):
         return {"clarify": "طلبت وصفًا مختلفًا لكل قناة، بس "
                            "طلع الوصف نفسه. جرّب مرة ثانية أو "
                            "اكتب الوصف بنفسك."}
@@ -2132,28 +2359,69 @@ def call_gemini_media_publish(media, request_text: str,
     # publish now against a scheduled request (round 2).
     immediate = core.safe_bool(result.get("immediate"))
     new_time = ""
-    if not immediate:
+    global_when = None
+    if result.get("new_time") not in (None, ""):
         raw_value = result.get("new_time")
         raw = raw_value.strip() if isinstance(raw_value, str) else ""
-        if raw_value not in (None, "") and not raw:
+        if not raw:
             return {"clarify": "الوقت اللي فهمته غير واضح. "
                                "اكتب وقتًا قادمًا بوضوح."}
-        if not raw:
-            return {"clarify": "متى أنشرها بالضبط؟ اكتب اليوم "
-                               "والساعة، أو قل انشرها الحين."}
         try:
-            when = _parse_model_time(raw, tz_name)
+            global_when = _parse_model_time(raw, tz_name)
         except ValueError:
             return {"clarify": "الوقت اللي فهمته صار في الماضي. "
                                "اكتب وقتًا قادمًا بوضوح."}
-        if when <= datetime.now(timezone.utc):
+    target_whens = [t["_when"] for t in targets if t["_when"]]
+    if target_whens:
+        # Per-channel absolute times win; the base is the earliest
+        # and every other target keeps its own moment as a delay
+        # from it (bot.py executes base + delay per channel).
+        base = min(target_whens + ([global_when] if global_when
+                                   else []))
+        if base <= datetime.now(timezone.utc):
+            return {"clarify": "وقت إحدى القنوات صار في الماضي. "
+                               "اكتب وقتًا قادمًا لكل قناة."}
+        for target in targets:
+            when = target["_when"] or (
+                base + timedelta(hours=target["delay_hours"]))
+            delay = (when - base).total_seconds() / 3600
+            if not 0 <= delay <= 24 * 30:
+                return {"clarify": "الفارق بين أوقات القنوات "
+                                   "كبير جدًا. اكتب وقت كل "
+                                   "قناة بوضوح."}
+            target["delay_hours"] = float(delay)
+            target["new_time"] = core.iso(when)
+        immediate = False
+        new_time = core.iso(base)
+    elif not immediate:
+        if global_when is None:
+            return {"clarify": "متى أنشرها بالضبط؟ اكتب اليوم "
+                               "والساعة، أو قل انشرها الحين."}
+        if global_when <= datetime.now(timezone.utc):
             return {"clarify": "الوقت اللي فهمته صار في الماضي. "
                                "اكتب وقتًا قادمًا بوضوح."}
-        new_time = core.iso(when)
+        new_time = core.iso(global_when)
+        for target in targets:
+            target["new_time"] = core.iso(
+                global_when
+                + timedelta(hours=target["delay_hours"]))
+    else:
+        for target in targets:
+            target["new_time"] = ""
+    if len(targets) > 1 \
+            and len({t["delay_hours"] for t in targets}) == 1 \
+            and any(w in (request_text or "") for w in
+                    ("وقت مختلف", "أوقات مختلفة", "اوقات مختلفة",
+                     "كل قناة بوقت", "different times",
+                     "different time for each")):
+        return {"clarify": "طلبت وقتًا مختلفًا لكل قناة، بس "
+                           "طلع الوقت نفسه. اكتب وقت كل قناة."}
+    for target in targets:
+        target.pop("_when", None)
     weekday = result.get("weekday")
     recurrence = None
     if isinstance(weekday, int) and not isinstance(weekday, bool) \
-            and 0 <= weekday <= 6:
+            and 0 <= weekday <= 6 and not target_whens:
         recurrence = {"kind": "weekdays", "weekdays": [weekday]}
         immediate = False
         if not new_time:
@@ -2947,6 +3215,8 @@ def validate_growth_action(action: dict, posts: list[dict],
 
 
 def growth_plan_cost(plan: dict) -> int:
+    if plan.get("action") == "compound":
+        return plan_cost(plan)
     if plan.get("action") in ("daily_rephrase", "seasonal_pack",
                               "month_plan"):
         return max(1, len(plan.get("posts") or []))

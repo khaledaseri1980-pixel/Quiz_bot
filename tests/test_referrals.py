@@ -191,8 +191,9 @@ def test_referral_paid_payment_records_commission_once_and_alerts(
         update.message = SimpleNamespace(successful_payment=payment)
         asyncio.run(bot.on_successful_payment(update, ctx(fake)))
     code = bot.get_discount_code("AHMED20")
-    assert len(code["referral_sales"]) == 1
-    assert code["referral_sales"][0]["commission"] == 96
+    sales = core.list_code_entries(bot.store, code["code"], "sales", 15)
+    assert len(sales) == 1
+    assert sales[0]["commission"] == 96
     payment_doc = bot.store.get("payments", "chargeRef")
     assert payment_doc["referral_code"] == "AHMED20"
     assert payment_doc["commission_stars"] == 96

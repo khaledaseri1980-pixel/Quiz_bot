@@ -483,8 +483,19 @@ def test_group_reply_panel_actor_bound_and_rank_checked():
     bot = AsyncMock()
     bot.send_message = AsyncMock(
         return_value=SimpleNamespace(message_id=1))
-    bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(
-        status="member", can_post_messages=None))
+
+    async def get_chat_member(chat_id, user_id):
+        # Guard fixture, explicit: actor 20 (manager) is a real
+        # Telegram admin with posting permission in the channel
+        # (-1001); target 99 is a plain member of the group
+        # (-2002); everyone else (e.g. tapper 77) is a member.
+        if (chat_id, user_id) == (-1001, 20):
+            return SimpleNamespace(
+                status="administrator", can_post_messages=True)
+        return SimpleNamespace(
+            status="member", can_post_messages=None)
+
+    bot.get_chat_member = AsyncMock(side_effect=get_chat_member)
     bot.ban_chat_member = AsyncMock()
     c = ctx(bot=bot)
     reply = SimpleNamespace(

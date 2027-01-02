@@ -71,6 +71,14 @@ NEEDS_REPLY = {"ban", "kick", "restrict", "mute", "warn",
                "delete", "unban", "pin", "unpin", "info"}
 RANK_ORDER = ("viewer", "vip", "editor", "supervisor", "manager",
               "admin", "owner")
+# State-changing moderation: the actor's real Telegram adminship
+# is proven at execution time (short proof cache in
+# jabal_actions), so a guardian/deputy/owner removed since the
+# last hourly recheck cannot delete, ban or restrict.  Reading
+# rules/info/welcome never pays for that call.
+SENSITIVE_ACTIONS = frozenset({
+    "ban", "kick", "restrict", "mute", "warn", "delete",
+    "unban", "pin", "unpin", "lock", "unlock", "slow", "clean"})
 SLOW_ALLOWED = (0, 10, 30, 60, 300, 900, 3600)
 CONFIRM_TTL = 300  # seconds
 
@@ -543,7 +551,8 @@ async def _member_permissions(bot, chat_id):
     return ChatPermissions(**values)
 
 
-async def _guard(B, ch, actor_id, action, target_id, bot, chat_id):
+async def _guard(B, ch, actor_id, action, target_id, bot, chat_id,
+                 force_fresh=False):
     """(allowed, refusal). Strict rank + Telegram-admin shield."""
     jb = _jb()
     if getattr(B, "is_banned", lambda _uid: False)(actor_id):
@@ -564,6 +573,14 @@ async def _guard(B, ch, actor_id, action, target_id, bot, chat_id):
             actor_rank, min_rank(ch, action)):
         return False, (f"أمر «{ACTIONS[action][0]}» يحتاج رتبة "
                        f"{jb.rank_label(min_rank(ch, action))} وفوق.")
+    if action in SENSITIVE_ACTIONS:
+        # Fail closed on doubt: unverifiable adminship refuses.
+        fresh, _ch = await jb.verify_actor_fresh(
+            B, bot, ch, actor_id, force=force_fresh)
+        if not fresh:
+            return False, ("ما قدرت أؤكد إشرافيتك الفعلية في "
+                           "القناة/المجموعة، فما نفذت الأمر. إذا "
+                           "رجعت مشرفًا بصلاحية نشر أعد المحاولة.")
     if target_id and action not in ("pin", "unpin", "info",
                                     "welcome", "rules"):
         if target_id == actor_id:
@@ -955,6 +972,22 @@ async def on_callback(B, update, context, data):
             if expires and expires < datetime.now(timezone.utc):
                 B.store.delete("group_cmd_pending", arg)
             return True
+        if head != "gcmd_no" and uid != pending.get("actor_id"):
+            # The owner confirming/undoing someone else's pending
+            # action is themselves acting: prove their adminship
+            # live too.  The pending record stays for a retry
+            # inside its TTL; _guard below re-proves the original
+            # actor, so a revoked requester still blocks it.
+            if not ch:
+                return True
+            fresh, _ch = await jb.verify_actor_fresh(
+                B, context.bot, ch, uid, force=True)
+            if not fresh:
+                await jb._send(
+                    B, context.bot, pending["chat_id"],
+                    "ما قدرت أؤكد إشرافيتك الفعلية، فما نفذت "
+                    "التأكيد.")
+                return True
         B.store.delete("group_cmd_pending", arg)
         if head == "gcmd_undo":
             if pending.get("kind") != "undo" or not ch:
@@ -963,7 +996,7 @@ async def on_callback(B, update, context, data):
                 B, ch, pending["actor_id"],
                 pending.get("action") or "warn",
                 pending.get("target_id"), context.bot,
-                pending["chat_id"])
+                pending["chat_id"], force_fresh=True)
             if not ok:
                 await jb._send(B, context.bot, pending["chat_id"],
                                refusal)
@@ -990,7 +1023,7 @@ async def on_callback(B, update, context, data):
         ok, refusal = await _guard(
             B, ch, pending["actor_id"], action,
             pending.get("target_id"), context.bot,
-            pending["chat_id"])
+            pending["chat_id"], force_fresh=True)
         if not ok:
             await jb._send(B, context.bot, pending["chat_id"],
                            refusal)
@@ -1042,6 +1075,13 @@ async def on_callback(B, update, context, data):
         await jb.show_hub(B, update, context)
         return True
     if head == "gcmd_toggle":
+        fresh, ch = await jb.verify_actor_fresh(
+            B, context.bot, ch, uid)
+        if not fresh:
+            await show_settings(B, update, context, ch["id"],
+                                notice="ما قدرت أؤكد إشرافيتك "
+                                       "الفعلية، فما غيرت الوضع.")
+            return True
         if jb.channel_rank(B, ch, uid) != "owner":
             await show_settings(B, update, context, ch["id"],
                                 notice=jb._t(
@@ -1062,6 +1102,13 @@ async def on_callback(B, update, context, data):
              "both": "الشرطة والكلام العادي",
              "off": "مطفأة كلها"}[mode])
     elif head == "gcmd_rank" and arg2 in ACTIONS:
+        fresh, ch = await jb.verify_actor_fresh(
+            B, context.bot, ch, uid)
+        if not fresh:
+            await show_settings(B, update, context, ch["id"],
+                                notice="ما قدرت أؤكد إشرافيتك "
+                                       "الفعلية، فما غيرت الرتبة.")
+            return True
         # Only the owner re-tunes who may run which command.
         if jb.channel_rank(B, ch, uid) != "owner":
             await show_settings(B, update, context, ch["id"],

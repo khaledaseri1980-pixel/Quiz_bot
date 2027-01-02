@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
+import time
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
@@ -122,12 +123,55 @@ def canonical_channel(B, ch_id):
 
 
 def staff_of(ch):
-    # Malformed entries (old/restored data) must not crash every
-    # channel access check (sim 2027-01-01 12:58).
+    """Staff entries, one per user, duplicates resolved safely.
+
+    Malformed entries (old/restored data) must not crash every
+    channel access check (sim 2027-01-01 12:58).  A duplicated
+    user (legacy data, a settings copy, a concurrent write) used
+    to resolve as "first record wins", so a stale first entry
+    could keep a demoted/revoked person at the old rank.  Now the
+    most restrictive reading wins deterministically: lowest rank
+    (an invalid rank anywhere voids the entry), suspended if any
+    copy is suspended, earliest expiry, latest restriction.  The
+    owner repairs a duplicate by re-adding the person, which
+    writes one fresh entry.  Entries without a usable user id
+    are kept as-is; they grant nothing."""
     raw = (ch or {}).get("staff") or []
     if not isinstance(raw, list):
         return []
-    return [e for e in raw if isinstance(e, dict)]
+    out, by_user = [], {}
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        uid = core.safe_int(entry.get("user_id"))
+        if not uid:
+            out.append(entry)
+            continue
+        if uid not in by_user:
+            merged = dict(entry)
+            by_user[uid] = merged
+            out.append(merged)
+            continue
+        merged = by_user[uid]
+        ranks = [merged.get("rank") or "viewer",
+                 entry.get("rank") or "viewer"]
+        if any(r not in RANKS for r in ranks):
+            merged["rank"] = ""  # ambiguous copy: grants nothing
+        else:
+            merged["rank"] = max(ranks, key=RANKS.index)
+        if not core.safe_bool(entry.get("access_ok", True), True):
+            merged["access_ok"] = False
+        for field, pick in (("expires_at", min),
+                            ("restricted_until", max)):
+            stamps = [core.parse_iso(merged.get(field)),
+                      core.parse_iso(entry.get(field))]
+            stamps = [s for s in stamps if s is not None]
+            if stamps:
+                merged[field] = core.iso(pick(stamps))
+        for field in ("name", "username", "added_at"):
+            if not merged.get(field) and entry.get(field):
+                merged[field] = entry[field]
+    return out
 
 
 def staff_rank(ch, uid):
@@ -139,7 +183,10 @@ def staff_rank(ch, uid):
             expires = core.parse_iso(entry.get("expires_at"))
             if expires and expires <= datetime.now(timezone.utc):
                 return None  # temporary permission ended
-            rank = entry.get("rank") or "viewer"
+            # Missing rank is a legacy viewer; an explicitly
+            # empty/invalid rank (ambiguous duplicate) grants
+            # nothing.
+            rank = entry.get("rank", "viewer")
             return rank if rank in RANKS else None
     return None
 
@@ -179,14 +226,15 @@ def channel_can(B, ch, uid, action):
 
 
 async def ensure_channel_access(B, bot, ch, uid, action):
-    """Sensitive actions re-verify Telegram adminship live."""
+    """Sensitive actions re-verify Telegram adminship live.
+
+    Targeted at the actor only (short cache, fail closed), not a
+    full channel recheck of owner, bot and every staff member:
+    that stays hourly / on the recheck button."""
     if not ch or not channel_can(B, ch, uid, action):
         return False, ch
-    rank = channel_rank(B, ch, uid)
-    if rank in TELEGRAM_ADMIN_RANKS and B.user_role(uid) not in ("owner", "admin"):
-        fresh = await recheck_channel_access(B, bot, ch)
-        return channel_can(B, fresh, uid, action), fresh
-    return True, ch
+    ok, fresh = await verify_actor_fresh(B, bot, ch, uid)
+    return ok and channel_can(B, fresh, uid, action), fresh
 
 
 def accessible_channels(B, uid):
@@ -239,6 +287,152 @@ async def verify_bot_member(bot, chat_id, chat_type=None):
                                chat_type=chat_type)
 
 
+# Short-lived proof that a Telegram-admin-rank actor (owner,
+# publishing deputy, discussion guardian) still is one.  The
+# hourly recheck alone left a removed guardian able to delete,
+# ban, restrict, publish rules or announce for up to an hour;
+# sensitive actions now verify at the moment they run.  Only the
+# actor is checked (never every message, never view screens),
+# a positive proof is reused for a minute so a burst of actions
+# costs one Telegram call, and doubt fails closed.
+_ADMIN_PROOF = {}   # (channel_doc, chat_id, uid) -> (expiry, ok)
+_ADMIN_LOCKS = {}   # same key -> asyncio.Lock (one live check)
+ADMIN_PROOF_TTL = 60.0        # seconds a positive proof is reused
+ADMIN_PROOF_NEG_TTL = 15.0    # shorter: recovery is not delayed
+
+
+def _proof_key(ch, uid, bot=None):
+    # Bot identity included: a proof is only reused through the
+    # same bot connection that earned it.
+    return (id(bot), str((ch or {}).get("id") or ""),
+            (ch or {}).get("chat_id"),
+            core.safe_int(uid))
+
+
+def _proof_store(ch, uid, ok, bot=None):
+    ttl = ADMIN_PROOF_TTL if ok else ADMIN_PROOF_NEG_TTL
+    if len(_ADMIN_PROOF) > 4096:
+        now = time.monotonic()
+        for key in [k for k, (exp, _ok) in _ADMIN_PROOF.items()
+                    if exp <= now]:
+            _ADMIN_PROOF.pop(key, None)
+    _ADMIN_PROOF[_proof_key(ch, uid, bot)] = (time.monotonic() + ttl, ok)
+
+
+def _proof_clear_channel(ch):
+    doc = str((ch or {}).get("id") or "")
+    for key in [k for k in _ADMIN_PROOF if k[1] == doc]:
+        _ADMIN_PROOF.pop(key, None)
+
+
+def _mark_actor_revoked(B, ch, uid):
+    """Persist a fresh "no longer admin" for this actor only.
+
+    Reloads the stored doc first so a stale in-memory copy cannot
+    overwrite concurrent changes; returns the freshest doc."""
+    doc = None
+    try:
+        doc = B.store.get("channels", ch.get("id"))
+    except Exception:
+        doc = None
+    if not isinstance(doc, dict) or not doc:
+        return ch
+    changed = False
+    if core.safe_int(doc.get("added_by")) == core.safe_int(uid) \
+            and core.safe_int(uid):
+        if doc.get("owner_access_ok", True):
+            doc["owner_access_ok"] = False
+            changed = True
+    else:
+        staff = staff_of(doc)
+        for entry in staff:
+            if core.safe_int(entry.get("user_id")) \
+                    == core.safe_int(uid) \
+                    and entry.get("access_ok", True):
+                entry["access_ok"] = False
+                changed = True
+        if changed:
+            doc["staff"] = staff
+    if changed:
+        try:
+            B.store.put("channels", doc["id"], doc)
+        except Exception:
+            pass
+        try:
+            log_staff(B, doc, uid, "تعليق صلاحية",
+                      "ما عاد مشرفًا فعليًا عند فحص فعل حساس")
+        except Exception:
+            pass
+    return doc
+
+
+async def verify_actor_fresh(B, bot, ch, uid, force=False):
+    """(ok, ch): may this actor run a sensitive action right now?
+
+    Bot owner/operator and bot-internal ranks (editor and below,
+    whose grant the channel owner revokes inside the bot) need
+    no Telegram proof.  Owner/deputy/guardian must still be real
+    Telegram admins with posting permission in the channel (or
+    admins of the standalone group), proven live or by a proof
+    under a minute old.  Any doubt -- not an admin, no posting
+    permission, Telegram unreachable, malformed record -- is a
+    refusal, and a proven loss is persisted at once instead of
+    waiting for the hourly recheck."""
+    if not ch or not core.safe_int(uid):
+        return False, ch
+    try:
+        if B.user_role(uid) in ("owner", "admin"):
+            return True, ch
+    except Exception:
+        pass
+    rank = channel_rank(B, ch, uid)
+    if rank is None:
+        return False, ch
+    if rank not in TELEGRAM_ADMIN_RANKS:
+        return True, ch
+    if not ch.get("chat_id"):
+        return False, ch
+    key = _proof_key(ch, uid, bot)
+    if not force:
+        proof = _ADMIN_PROOF.get(key)
+        if proof and proof[0] > time.monotonic():
+            return proof[1], ch
+    lock = _ADMIN_LOCKS.get(key)
+    if lock is None:
+        if len(_ADMIN_LOCKS) > 4096:
+            for k in [k for k, v in _ADMIN_LOCKS.items()
+                      if not v.locked()]:
+                _ADMIN_LOCKS.pop(k, None)
+        lock = _ADMIN_LOCKS[key] = asyncio.Lock()
+    async with lock:
+        if not force:
+            proof = _ADMIN_PROOF.get(key)
+            if proof and proof[0] > time.monotonic():
+                return proof[1], ch
+        try:
+            ok, _reason = await verify_member(
+                bot, ch["chat_id"], core.safe_int(uid),
+                chat_type=ch.get("chat_type"))
+        except Exception:
+            ok = False  # unverifiable is refused, never assumed
+        _proof_store(ch, uid, ok, bot)
+        if not ok:
+            return False, _mark_actor_revoked(B, ch, uid)
+        return True, ch
+
+
+async def _fresh_channels(B, bot, channels, uid, force=False):
+    """(verified, skipped): channels where the actor's adminship
+    is proven right now, and the rest.  Multi-channel sensitive
+    actions run only on the verified set."""
+    verified, skipped = [], []
+    for ch in channels or []:
+        ok, fresh = await verify_actor_fresh(
+            B, bot, ch, uid, force=force)
+        (verified if ok else skipped).append(fresh if ok else ch)
+    return verified, skipped
+
+
 async def recheck_channel_access(B, bot, ch, notify=True):
     """Re-verify owner (and manager/supervisor staff) still admins.
 
@@ -269,6 +463,13 @@ async def recheck_channel_access(B, bot, ch, notify=True):
     if staff:
         ch["staff"] = staff
     B.store.put("channels", ch["id"], ch)
+    # This full check supersedes any short proof for the channel.
+    _proof_clear_channel(ch)
+    _proof_store(ch, ch.get("added_by"), ok, bot)
+    for entry in staff:
+        if entry.get("rank") in TELEGRAM_ADMIN_RANKS:
+            _proof_store(ch, entry.get("user_id"),
+                         bool(entry.get("access_ok")), bot)
     if notify and was_ok and not ok:
         await _send(B, bot, ch.get("added_by"),
                     f"فقدت التحكم في قناة {ch.get('title')} في البوت: "
@@ -1175,18 +1376,24 @@ async def show_ranks(B, update, context, ch_id=None, notice=""):
     if not ch or channel_rank(B, ch, uid) is None:
         await show_hub(B, update, context)
         return
+    # A follower is view-only: their own rank and the channel
+    # name, not the owner's ID, the staff roster, or pending
+    # join requests.
+    viewer_only = channel_rank(B, ch, uid) == "viewer"
     lines = [ranks_explanation(lang), "",
              _t(B, lang, f"قناة: {ch.get('title')}",
-                f"Channel: {ch.get('title')}"),
-             _t(B, lang,
-                f"المالك في البوت: {ch.get('added_by')}",
-                f"Owner in the bot: {ch.get('added_by')}"),
-             _t(B, lang,
-                f"رتبتك: {rank_label(channel_rank(B, ch, uid), lang)}",
-                f"Your rank: "
-                f"{rank_label(channel_rank(B, ch, uid), lang)}")]
+                f"Channel: {ch.get('title')}")]
+    if not viewer_only:
+        lines.append(_t(
+            B, lang, f"المالك في البوت: {ch.get('added_by')}",
+            f"Owner in the bot: {ch.get('added_by')}"))
+    lines.append(_t(
+        B, lang,
+        f"رتبتك: {rank_label(channel_rank(B, ch, uid), lang)}",
+        f"Your rank: "
+        f"{rank_label(channel_rank(B, ch, uid), lang)}"))
     rows = []
-    for entry in staff_of(ch):
+    for entry in ([] if viewer_only else staff_of(ch)):
         state = "" if entry.get("access_ok", True) else _t(
             B, lang, " (معلّقة: ما عاد مشرفًا)",
             " (suspended: no longer an admin)")
@@ -1202,7 +1409,8 @@ async def show_ranks(B, update, context, ch_id=None, notice=""):
                    f"Remove {entry.get('user_id')} from staff"),
                 f"jb:staff_del:{ch['id']}:{entry.get('user_id')}")])
     # Pending join requests for the owner to approve with a rank.
-    for req in B.store.list("channel_join_requests"):
+    for req in ([] if viewer_only
+                else B.store.list("channel_join_requests")):
         if req.get("channel_doc") == ch["id"] \
                 and req.get("status") == "pending":
             lines.append(_t(
@@ -1299,6 +1507,10 @@ async def staff_person_shared(B, update, context, shared):
     if target == uid:
         await show_ranks(B, update, context, ch["id"], notice=_t(
             B, lang, "أنت المالك أصلًا.", "You are already the owner."))
+        return
+    fresh, ch = await verify_actor_fresh(B, context.bot, ch, uid)
+    if not fresh:
+        await show_hub(B, update, context)
         return
     if rank in TELEGRAM_ADMIN_RANKS:
         ok, reason = await verify_member(context.bot, ch["chat_id"],
@@ -1412,6 +1624,10 @@ async def approve_join(B, update, context, req_id, rank):
     if not target:
         await show_hub(B, update, context)
         return
+    fresh, ch = await verify_actor_fresh(B, context.bot, ch, uid)
+    if not fresh:
+        await B.deny(update, context)
+        return
     if rank in TELEGRAM_ADMIN_RANKS:
         ok, reason = await verify_member(context.bot, ch["chat_id"],
                                          target)
@@ -1484,6 +1700,11 @@ async def publish_rules(B, update, context, ch_id):
     lang = _lang(B, uid)
     ch = canonical_channel(B, ch_id)
     if not ch or not channel_can(B, ch, uid, "manage_rules"):
+        await show_hub(B, update, context)
+        return
+    ok, ch = await verify_actor_fresh(
+        B, context.bot, ch, uid, force=True)
+    if not ok:
         await show_hub(B, update, context)
         return
     blocked = publish_block_reason(B, ch, lang)
@@ -1692,13 +1913,27 @@ async def do_global_ban(B, update, context, target_id=None,
     if shield:
         await show_blacklist(B, update, context, notice=shield)
         return []
+    # Only channels where the owner is still a real admin: a
+    # removed owner must not ban (or blacklist, which deletes
+    # comments) through a channel that is no longer theirs.
+    mine, skipped = await _fresh_channels(
+        B, context.bot, own_channels(B, uid), uid, force=True)
+    if not mine:
+        await show_blacklist(B, update, context, notice=_t(
+            B, lang,
+            "ما قدرت أؤكد إشرافيتك الفعلية في أي قناة من قنواتك، "
+            "فما حظرت ولا أضفت للقائمة السوداء.",
+            "Your real adminship could not be confirmed on any "
+            "of your channels, so nothing was banned or "
+            "blacklisted."))
+        return []
     entry_id = f"{uid}_{target_id or username.lstrip('@').lower()}"
     B.store.put("blacklist", entry_id, {
         "id": entry_id, "owner_id": uid, "target_id": target_id,
         "username": username, "at": _now()})
     results = []
     if target_id:
-        for ch in own_channels(B, uid):
+        for ch in mine:
             chats = [ch["chat_id"]]
             if ch.get("discussion_group_id"):
                 chats.append(ch["discussion_group_id"])
@@ -1716,6 +1951,13 @@ async def do_global_ban(B, update, context, target_id=None,
     lines = [_t(B, lang, f"أضفت {username or target_id} للقائمة "
                 "السوداء.", f"Added {username or target_id} to the "
                 "blacklist.")]
+    for ch in skipped:
+        lines.append(_t(
+            B, lang,
+            f"- {ch.get('title')}: تخطيتها، إشرافيتك فيها غير "
+            "مؤكدة حاليًا.",
+            f"- {ch.get('title')}: skipped, your adminship "
+            "there is not confirmed right now."))
     for title, chat_id, ok, err in results:
         lines.append(f"- {title} ({chat_id}): "
                      + (_t(B, lang, "انحظر", "banned") if ok
@@ -1739,9 +1981,22 @@ async def do_unban(B, update, context, entry_id):
     if not entry or entry.get("owner_id") != uid:
         await show_blacklist(B, update, context)
         return
-    B.store.delete("blacklist", entry_id)
+    mine, skipped = await _fresh_channels(
+        B, context.bot, own_channels(B, uid), uid, force=True)
+    if skipped and not mine:
+        # Keep the entry: unbanning nowhere while deleting it
+        # would silently lose the record.
+        await show_blacklist(B, update, context, notice=_t(
+            B, lang,
+            "ما قدرت أؤكد إشرافيتك الفعلية في قنواتك، فما رفعت "
+            "الحظر وبقي في القائمة.",
+            "Your real adminship could not be confirmed, so "
+            "the ban stays listed."))
+        return
+    if not skipped:
+        B.store.delete("blacklist", entry_id)
     if _cb_int(entry.get("target_id")):
-        for ch in own_channels(B, uid):
+        for ch in mine:
             chats = [ch["chat_id"]]
             if ch.get("discussion_group_id"):
                 chats.append(ch["discussion_group_id"])
@@ -1753,8 +2008,16 @@ async def do_unban(B, update, context, entry_id):
                 except TelegramError:
                     pass
     await show_blacklist(B, update, context, notice=_t(
-        B, lang, "رفعت الحظر وحذفته من القائمة السوداء.",
-        "Unbanned and removed from the blacklist."))
+        B, lang,
+        "رفعت الحظر وحذفته من القائمة السوداء." if not skipped
+        else "رفعت الحظر من القنوات المؤكدة إشرافيتك فيها، "
+             "وبقي في القائمة لبقية قنواتك حتى تؤكد إشرافيتك "
+             "فيها ثم ترفعه.",
+        "Unbanned and removed from the blacklist."
+        if not skipped else
+        "Unbanned where your adminship is confirmed; the entry "
+        "stays for your other channels until you confirm "
+        "adminship there and lift it again."))
 
 
 # ------------------------------------------------- discussion protect
@@ -2827,7 +3090,9 @@ async def show_staff_log(B, update, context, ch_id=None):
             return
         ch_id = ch["id"]
     ch = canonical_channel(B, ch_id)
-    if not ch or channel_rank(B, ch, uid) is None:
+    # Staff log carries actor IDs and action details: guardian
+    # rank and above, not view-only followers (or editors).
+    if not ch or not channel_can(B, ch, uid, "moderate"):
         await show_hub(B, update, context)
         return
     logs = [d for d in B.store.list("staff_log")
@@ -3228,6 +3493,18 @@ async def multi_execute(B, update, context):
             or not channels:
         await show_multi(B, update, context)
         return
+    # Announce/ban/pause/resume only where adminship is proven
+    # at execution time, not when the preview was shown.
+    channels, skipped = await _fresh_channels(
+        B, context.bot, channels, uid, force=True)
+    if not channels:
+        await show_multi(B, update, context, notice=_t(
+            B, lang,
+            "ما قدرت أؤكد إشرافيتك الفعلية في القنوات المختارة، "
+            "فما نفذت شيئًا.",
+            "Your real adminship could not be confirmed on the "
+            "selected channels, so nothing ran."))
+        return
     ban_target = _cb_int(pending.get("target_id"))
     if action == "ban":
         # Re-check at execution; one shielded channel blocks the
@@ -3291,10 +3568,73 @@ async def multi_execute(B, update, context):
                      + (_t(B, lang, "تم", "done") if ok
                         else _t(B, lang, f"فشل: {err}",
                                 f"failed: {err}")))
+    for ch in skipped:
+        lines.append(_t(
+            B, lang,
+            f"- {ch.get('title')}: تخطيتها، إشرافيتك فيها غير "
+            "مؤكدة حاليًا.",
+            f"- {ch.get('title')}: skipped, your adminship "
+            "there is not confirmed right now."))
     await show_multi(B, update, context, notice="\n".join(lines))
 
 
 # ------------------------------------------------------------ callback
+# Buttons that change protection, publish, delete, ban, restrict
+# or export: a stale button in an old message must not let a
+# guardian/deputy/owner whose Telegram adminship was removed act
+# until the hourly recheck.  These heads verify the actor live
+# (short proof cache) before their handler runs; view heads and
+# ordinary messages never pay for a Telegram call.
+_SENSITIVE_HEADS = frozenset({
+    "rules_do", "index_publish_do", "protect_toggle", "list_del",
+    "words_del", "word_pack_toggle", "raid_on", "quarantine_cycle",
+    "media_lock_cycle", "sticker_cycle", "trusted_del",
+    "penalty_toggle", "penalty_cycle", "penalty_set",
+    "adjust_cycle", "image_ad_set", "prot_export", "copy_do",
+    "export_channel", "smart_alerts_toggle", "weekly_backup_toggle",
+    "silence_toggle", "pub_toggle", "pub_cycle", "approval_default",
+    "stagger_copy", "auto_translate_set", "seasonal_add",
+    "staff_del", "botname_do", "botname_clear", "restrict",
+    "competitor_set", "satisfaction_toggle", "satisfaction_send",
+    "public_page", "giveaway_draw"})
+
+
+async def _sensitive_callback_ok(B, bot, uid, head, arg):
+    """Fresh-adminship gate for sensitive buttons.  True also
+    when the target record is gone: the handler then refuses on
+    its own and nothing runs."""
+    ch = None
+    if head in ("rep_del", "rep_ban_do"):
+        chat_id = _cb_int(arg)
+        ch = _channel_by_discussion(B, chat_id) if chat_id else None
+    elif head in ("img_del", "img_exempt"):
+        doc = B.store.get("image_decisions", arg) or {}
+        ch = canonical_channel(B, doc.get("channel_doc"))
+    elif head in ("draft_approve", "draft_reject"):
+        doc = B.store.get("shared_drafts", arg) or {}
+        ch = canonical_channel(B, doc.get("channel_doc"))
+    elif head in ("approve_post", "hold_post"):
+        doc = B.store.get("posts", arg) or {}
+        ch = canonical_channel(B, doc.get("channel_doc"))
+    elif head == "join_ok":
+        doc = B.store.get("channel_join_requests", arg) or {}
+        ch = canonical_channel(B, doc.get("channel_doc"))
+    elif head in _SENSITIVE_HEADS:
+        ch = canonical_channel(B, arg)
+    else:
+        return True
+    if not ch:
+        return True
+    # Final publish/delete/ban buttons bypass the proof cache;
+    # configuration toggles may reuse a proof under a minute old.
+    force = head in ("rules_do", "index_publish_do", "rep_del",
+                     "rep_ban_do", "img_del", "export_channel",
+                     "copy_do", "draft_approve")
+    ok, _fresh = await verify_actor_fresh(
+        B, bot, ch, uid, force=force)
+    return ok
+
+
 async def on_callback(B, update, context, data):
     uid = update.effective_user.id
     lang = _lang(B, uid)
@@ -3302,6 +3642,16 @@ async def on_callback(B, update, context, data):
     head = parts[1] if len(parts) > 1 else ""
     arg = parts[2] if len(parts) > 2 else ""
     arg2 = parts[3] if len(parts) > 3 else ""
+    if not await _sensitive_callback_ok(
+            B, getattr(context, "bot", None), uid, head, arg):
+        await show_hub(B, update, context, notice=_t(
+            B, lang,
+            "ما قدرت أؤكد إشرافيتك الفعلية في القناة، فما نفذت "
+            "الإجراء. إذا رجعت مشرفًا بصلاحية نشر أعد المحاولة.",
+            "Your real adminship could not be confirmed, so "
+            "nothing ran. Retry once you are an admin with "
+            "posting permission again."))
+        return
     if head == "hub":
         await show_hub(B, update, context)
     elif head == "ranks":
@@ -3844,10 +4194,44 @@ def _channel_by_discussion(B, group_id):
 
 
 # --------------------------------------------------------------- state
+# Typed-input states that change protection/rules/channel
+# settings: the prompt may sit open while adminship is removed,
+# so the answer is gated on a fresh proof like a sensitive
+# button.  The channel id rides in user_data["jb_channel"].
+_SENSITIVE_STATES = frozenset({
+    "jb_rules_text", "jb_bot_name", "jb_welcome_text",
+    "jb_list_add", "jb_trusted_add", "jb_sticker_packs",
+    "jb_temp_exempt", "jb_readonly", "jb_monthly_goal",
+    "jb_event_trigger", "jb_ads_offer", "jb_words_add",
+    "jb_rate_limit", "jb_auto_reply", "jb_periodic_welcome"})
+
+
+async def _sensitive_state_ok(B, update, context, state):
+    if state not in _SENSITIVE_STATES:
+        return True
+    ch = canonical_channel(
+        B, context.user_data.get("jb_channel") or "")
+    if not ch:
+        return True  # handler refuses on the missing record
+    ok, _fresh = await verify_actor_fresh(
+        B, context.bot, ch, update.effective_user.id)
+    return ok
+
+
 async def on_state(B, update, context, state, text):
     uid = update.effective_user.id
     lang = _lang(B, uid)
     text = (text or "").strip()
+    if not await _sensitive_state_ok(B, update, context, state):
+        context.user_data.pop("state", None)
+        context.user_data.pop("jb_channel", None)
+        await show_hub(B, update, context, notice=_t(
+            B, lang,
+            "ما قدرت أؤكد إشرافيتك الفعلية في القناة، فما حفظت "
+            "التغيير.",
+            "Your real adminship could not be confirmed, so "
+            "the change was not saved."))
+        return
     if state == "jb_rules_text":
         ch_id = context.user_data.pop("jb_channel", "")
         context.user_data.pop("state", None)
@@ -3996,7 +4380,8 @@ async def on_state(B, update, context, state, text):
                            ch["id"] if ch else "")
     elif state == "jb_draft_add":
         context.user_data.pop("state", None)
-        mine = accessible_channels(B, uid)
+        mine = [c for c in accessible_channels(B, uid)
+                if channel_can(B, c, uid, "schedule")]
         if mine and text:
             import uuid as _uuid
             ch = mine[0]
@@ -4408,6 +4793,10 @@ async def _apply_list_entry(B, update, context, ch, field, entry):
             B, lang, "تحتاج رتبة حارس نقاش وفوق.",
             "Discussion guardian rank or above is needed."))
         return
+    ok, ch = await verify_actor_fresh(B, context.bot, ch, uid)
+    if not ok:
+        await show_hub(B, update, context)
+        return
     value = _norm_entry(entry) if field.startswith("link") \
         else entry.strip()
     entries = list(_entries(ch.get(field)))
@@ -4525,8 +4914,18 @@ async def on_group_message(B, update, context):
             changed, already, skipped = [], [], []
             for c in own_channels(B, uid):
                 title = c.get("title") or c["id"]
+                # Rank changes only on channels where the owner
+                # is still a real admin right now.
+                fresh, c = await verify_actor_fresh(
+                    B, context.bot, c, uid, force=True)
+                if not fresh:
+                    skipped.append(
+                        f"{title}: إشرافيتك فيها غير مؤكدة "
+                        "حاليًا، ما غيرت رتبة فيها")
+                    continue
                 touched = False
-                for entry in staff_of(c):
+                staff = staff_of(c)
+                for entry in staff:
                     if core.safe_int(entry.get("user_id")) \
                             != target:
                         continue
@@ -4583,6 +4982,7 @@ async def on_group_message(B, update, context):
                         f"{rank_label(new_rank)}")
                     touched = True
                 if touched:
+                    c["staff"] = staff
                     B.store.put("channels", c["id"], c)
                     await log_staff_notify(
                         B, context.bot, c, uid, "تغيير رتبة",
@@ -5401,6 +5801,14 @@ async def handle_image_decision(B, update, context, head, arg):
     if not _moderate_ok(B, ch, uid):
         await show_hub(B, update, context)
         return
+    if head in ("img_del", "img_exempt"):
+        # Deleting/exempting is sensitive; merely keeping the
+        # photo needs no fresh proof.
+        ok, ch = await verify_actor_fresh(
+            B, context.bot, ch, uid, force=head == "img_del")
+        if not ok:
+            await show_hub(B, update, context)
+            return
     chat_id, message_id = doc.get("chat_id"), doc.get("message_id")
     if head == "img_del":
         try:
@@ -6010,6 +6418,28 @@ async def show_dashboard(B, update, context, ch_id=None, notice=""):
               if d.get("channel_doc") == ch["id"]
               and d.get("status") == "pending"]
     _grp = is_group_doc(ch)
+    if channel_rank(B, ch, uid) == "viewer":
+        # View-only means view-only: headline counts, no
+        # protection state, staff size, goals, draft queue, or
+        # doors into publishing/protection/management.
+        await B.render(update, context,
+                       (notice + "\n\n" if notice else "")
+                       + "\n".join([
+                           _t(B, lang,
+                              f"لوحة {'مجموعة' if _grp else 'قناة'} "
+                              f"{ch.get('title')}",
+                              f"{'Group' if _grp else 'Channel'} "
+                              f"dashboard: {ch.get('title')}"),
+                           _t(B, lang,
+                              f"منشورات مجدولة: {pending} | "
+                              f"منشورة: {published}",
+                              f"Scheduled: {pending} | "
+                              f"Published: {published}"),
+                           _t(B, lang, "رتبتك: متابع (عرض فقط).",
+                              "Your rank: follower (view only).")]),
+                       reply_markup=InlineKeyboardMarkup(
+                           [_back(B, lang, "jb:hub")]))
+        return
     lines = [
         _t(B, lang,
            f"لوحة {'مجموعة' if _grp else 'قناة'} {ch.get('title')}",
@@ -6074,7 +6504,7 @@ async def show_door(B, update, context, door, ch_id):
     uid = update.effective_user.id
     lang = _lang(B, uid)
     ch = canonical_channel(B, ch_id)
-    if not ch or channel_rank(B, ch, uid) is None:
+    if not ch or not channel_can(B, ch, uid, "schedule"):
         await show_hub(B, update, context)
         return
     cid = ch["id"]
@@ -6183,7 +6613,9 @@ async def show_archive(B, update, context, ch_id, query=""):
     uid = update.effective_user.id
     lang = _lang(B, uid)
     ch = canonical_channel(B, ch_id)
-    if not ch or channel_rank(B, ch, uid) is None:
+    # Archive shows pending post texts: scheduling ranks only,
+    # a view-only follower does not read unpublished content.
+    if not ch or not channel_can(B, ch, uid, "schedule"):
         await show_hub(B, update, context)
         return
     posts = [p for p in channel_posts(B, ch)
@@ -6221,7 +6653,10 @@ async def show_archive(B, update, context, ch_id, query=""):
 async def show_drafts(B, update, context, notice=""):
     uid = update.effective_user.id
     lang = _lang(B, uid)
-    mine = {c["id"] for c in accessible_channels(B, uid)}
+    # Drafts are unpublished content and proposing one is beyond
+    # view-only: scheduling ranks only.
+    mine = {c["id"] for c in accessible_channels(B, uid)
+            if channel_can(B, c, uid, "schedule")}
     drafts = [d for d in B.store.list("shared_drafts")
               if d.get("channel_doc") in mine
               and d.get("status") == "pending"]
@@ -6472,7 +6907,8 @@ async def show_inspect(B, update, context, ch_id=None):
             return
         ch_id = ch["id"]
     ch = canonical_channel(B, ch_id)
-    if not ch or channel_rank(B, ch, uid) is None:
+    # Inspection exposes owner/staff/discussion IDs: guardian+.
+    if not ch or not channel_can(B, ch, uid, "moderate"):
         await show_hub(B, update, context)
         return
     pending = sum(1 for p in B.store.list("posts")
@@ -6530,13 +6966,19 @@ async def restrict_staff(B, update, context, ch_id, target, hours):
             or not channel_can(B, ch, uid, "manage_roles"):
         await show_hub(B, update, context)
         return
+    ok, ch = await verify_actor_fresh(B, context.bot, ch, uid)
+    if not ok:
+        await show_hub(B, update, context)
+        return
     hours = max(1, min(core.safe_int(hours, 24) or 24, 24 * 30))
     until = datetime.now(timezone.utc) + timedelta(hours=hours)
-    for entry in staff_of(ch):
+    staff = staff_of(ch)
+    for entry in staff:
         if core.safe_int(entry.get("user_id")) \
                 and core.safe_int(entry.get("user_id")) \
                 == core.safe_int(target):
             entry["restricted_until"] = core.iso(until)
+    ch["staff"] = staff
     B.store.put("channels", ch["id"], ch)
     await log_staff_notify(B, context.bot, ch, uid, "تقييد طاقم",
                            f"{target} مقيد {hours} ساعة")
@@ -6741,7 +7183,9 @@ async def protection_restore(B, update, context):
     doc = B.store.get("protection_backups", f"prot_{uid}") or {}
     snapshot = doc.get("snapshot") or {}
     restored = 0
-    for ch in own_channels(B, uid):
+    mine, _skipped = await _fresh_channels(
+        B, context.bot, own_channels(B, uid), uid, force=True)
+    for ch in mine:
         saved = snapshot.get(str(ch["chat_id"]))
         if saved:
             for field in PROTECTION_FIELDS:
@@ -6758,7 +7202,8 @@ async def protection_restore(B, update, context):
 async def show_unified(B, update, context):
     uid = update.effective_user.id
     lang = _lang(B, uid)
-    docs = {c["id"] for c in accessible_channels(B, uid)}
+    docs = {c["id"] for c in accessible_channels(B, uid)
+            if channel_can(B, c, uid, "schedule")}
     posts = [p for p in B.store.list("posts")
              if p.get("channel_doc") in docs
              and p.get("status") == "pending"]
@@ -6844,6 +7289,16 @@ async def on_callback_extra(B, update, context, data):
     head = parts[1] if len(parts) > 1 else ""
     arg = parts[2] if len(parts) > 2 else ""
     arg2 = parts[3] if len(parts) > 3 else ""
+    if not await _sensitive_callback_ok(
+            B, getattr(context, "bot", None), uid, head, arg):
+        await show_hub(B, update, context, notice=_t(
+            B, lang,
+            "ما قدرت أؤكد إشرافيتك الفعلية في القناة، فما نفذت "
+            "الإجراء. إذا رجعت مشرفًا بصلاحية نشر أعد المحاولة.",
+            "Your real adminship could not be confirmed, so "
+            "nothing ran. Retry once you are an admin with "
+            "posting permission again."))
+        return True
     if head in CHANNEL_ONLY_HEADS:
         _target = canonical_channel(B, arg)
         if _target is not None and is_group_doc(_target):
@@ -7176,6 +7631,10 @@ async def on_callback_extra(B, update, context, data):
     elif head == "drafts":
         await show_drafts(B, update, context)
     elif head == "draft_add":
+        if not any(channel_can(B, c, uid, "schedule")
+                   for c in accessible_channels(B, uid)):
+            await show_hub(B, update, context)
+            return True
         context.user_data["state"] = "jb_draft_add"
         await B.render(update, context, _t(
             B, lang,
@@ -7498,7 +7957,7 @@ async def on_callback_extra(B, update, context, data):
                            [_back(B, lang)]))
     elif head == "preview_post":
         ch = canonical_channel(B, arg)
-        if not ch or channel_rank(B, ch, uid) is None:
+        if not ch or not channel_can(B, ch, uid, "schedule"):
             await show_hub(B, update, context)
             return
         pending = [p for p in channel_posts(B, ch)
@@ -8389,6 +8848,16 @@ async def on_state_extra(B, update, context, state, text):
     uid = update.effective_user.id
     lang = _lang(B, uid)
     text = (text or "").strip()
+    if not await _sensitive_state_ok(B, update, context, state):
+        context.user_data.pop("state", None)
+        context.user_data.pop("jb_channel", None)
+        await show_hub(B, update, context, notice=_t(
+            B, lang,
+            "ما قدرت أؤكد إشرافيتك الفعلية في القناة، فما حفظت "
+            "التغيير.",
+            "Your real adminship could not be confirmed, so "
+            "the change was not saved."))
+        return True
     if state == "jb_words_add":
         ch_id = context.user_data.pop("jb_channel", "")
         field = context.user_data.pop("jb_field", "")
@@ -8543,6 +9012,11 @@ async def word_request_extra(B, update, context, text):
                 "Discussion guardian rank or above is needed."))
             return True
         if ch is not None:
+            ok, ch = await verify_actor_fresh(
+                B, context.bot, ch, uid)
+            if not ok:
+                await show_hub(B, update, context)
+                return True
             words = list(ch.get("banned_words") or [])
             if match.group(2) not in words:
                 words.append(match.group(2))

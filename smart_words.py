@@ -203,7 +203,8 @@ def resolve_references(text: str, memory: dict | None,
             if titles and -len(titles) <= index < len(titles):
                 # A title is data inside quotes: its own «»/newlines
                 # can never break out into an injected clause.
-                safe = re.sub(r"[«»\r\n]+", " ",
+                safe = re.sub(r"[«»\x00-\x1f\x7f\u2028\u2029"
+                              r"\u202a-\u202e\u2066-\u2069]+", " ",
                               titles[index]).strip()
                 out = out.replace(f"القناة {word}",
                                   f"قناة «{safe}»")
@@ -220,7 +221,8 @@ def resolve_references(text: str, memory: dict | None,
     last_channel = str(memory.get("last_channel") or "").strip()
     if last_channel and last_channel in channel_titles \
             and "نفس القناة" in out:
-        safe = re.sub(r"[«»\r\n]+", " ", last_channel).strip()
+        safe = re.sub(r"[«»\x00-\x1f\x7f\u2028\u2029"
+                              r"\u202a-\u202e\u2066-\u2069]+", " ", last_channel).strip()
         out = out.replace("نفس القناة", f"قناة «{safe}»")
     return out
 
@@ -257,7 +259,8 @@ def clean_options(raw, channel_titles: list[str]) -> list[str]:
     for item in raw[:4]:
         if not isinstance(item, str):
             continue
-        text = " ".join(re.sub(r"[\x00-\x1f\x7f]+", " ",
+        text = " ".join(re.sub(r"[\x00-\x1f\x7f\u2028\u2029"
+                               r"\u202a-\u202e\u2066-\u2069]+", " ",
                                item).split())[:60]
         if text and text not in options:
             options.append(text)
@@ -368,8 +371,9 @@ def numbers_in_words(text: str) -> str:
 _COMMAND_START = re.compile(
     r"^(?:و|بس |لكن |بل )?(احذف|امسح|اشيل|شيل|انشر|نزّل|نزل|جدول|قدم|"
     r"قدّم|أخر|اخر|أجل|اجل|ارسل|أرسل|عدل|عدّل|غير|غيّر|ثبت|ثبّت|"
-    r"خل|اعرض|(?:delete|remove|publish|post|schedule|send|edit)"
-    r"(?=\s|$))",
+    r"أوقف|اوقف|وقف|استأنف|استانف|شغّل|شغل|خل|اعرض|"
+    r"(?:delete|remove|publish|post|schedule|send|edit|stop|pause|"
+    r"resume)(?=\s|$))",
     re.I)
 
 
@@ -381,22 +385,32 @@ def corrected_command(text: str) -> str | None:
     # after the comma directly.
     english = re.match(
         r"(?:don'?t|do not|never)\s+"
-        r"(?:delete|remove|publish|post|send|schedule|edit|pin)"
+        r"(?:delete|remove|publish|post|send|schedule|edit|pin|stop|"
+        r"pause|resume|cancel)"
         r"\b[^,،;]*[,،;]\s*(.+)$", str(text or "").strip(), re.I)
     if english and _COMMAND_START.match(english.group(1).strip()):
         return english.group(1).strip()
-    parts = [p.strip() for p in re.split(
-        r"[،,.؛;\n]|\s(?=(?:بس|لكن|بل)\s)"
-        r"|\s(?=(?:انشر|احذف|جدول|امسح|شيل|نزّل|نزل|post|delete|schedule)\s)",
-        str(text or "")) if p.strip()]
-    if len(parts) < 2 or not _is_negation(parts[0]):
-        return None
-    for index, part in enumerate(parts[1:], 1):
-        if _COMMAND_START.match(part):
-            kept = "، ".join(parts[index:])
-            # «بس/لكن احذف الثاني» -> «احذف الثاني»: the correction
-            # marker itself is not part of the kept command.
-            return re.sub(r"^(?:بس|لكن|بل)\s+", "", kept)
+    # Punctuation clauses first: «مو قصدي أوقف النشر، انشر
+    # الحين» must keep the whole negated clause; the verb
+    # splitter below would cut it at «أوقف» and lose the
+    # negation. Without punctuation («لا تحذف الأول احذف
+    # الثاني») the verb splitter is the fallback.
+    for pattern in (
+            r"[،,.؛;\n]",
+            r"[،,.؛;\n]|\s(?=(?:بس|لكن|بل)\s)"
+            r"|\s(?=(?:انشر|احذف|جدول|امسح|شيل|نزّل|نزل|أوقف|اوقف|"
+            r"وقف|استأنف|استانف|post|delete|schedule|stop|pause|"
+            r"resume)\s)"):
+        parts = [p.strip() for p in re.split(
+            pattern, str(text or "")) if p.strip()]
+        if len(parts) < 2 or not _is_negation(parts[0]):
+            continue
+        for index, part in enumerate(parts[1:], 1):
+            if _COMMAND_START.match(part):
+                kept = "، ".join(parts[index:])
+                # «بس/لكن احذف الثاني» -> «احذف الثاني»: the
+                # correction marker is not part of the command.
+                return re.sub(r"^(?:بس|لكن|بل)\s+", "", kept)
     return None
 
 
@@ -405,25 +419,51 @@ def is_negated_publish(text: str) -> bool:
 
 
 _NEG_VERBS = (r"تنشر|تجدول|تحذف|ترسل|تمسح|تشيل|تنزل|تكتب|تثبت|"
-              r"تعدل|تكرر")
+              r"تعدل|تكرر|توقف|تستانف|تستأنف|تلغي|تكنسل")
+# First-person shapes after a negated wanting/intent («ما أبغى
+# أوقف», «مو قصدي اوقف», «مش عايز احذف»): the action the user
+# says they do NOT want, in either person.
+_NEG_WANT_VERBS = (
+    r"توقف|أوقف|اوقف|وقف|تنشر|انشر|تحذف|احذف|ترسل|ارسل|تجدول|"
+    r"جدول|تمسح|امسح|تشيل|شيل|تثبت|اثبت|تعدل|اعدل|تكرر|اكرر|"
+    r"تلغي|الغي|تكتب|اكتب|تستانف|تستأنف|استأنف|استانف")
 
 
 def _is_negation(text: str) -> bool:
-    value = (text or "").strip()
+    # Diacritics/tatweel are decoration: «لا توقِّف»/«ما أبغى
+    # أوــقف» must not slip past the local stop.
+    value = re.sub(r"[\u064b-\u0652\u0670\u0640]", "",
+                   (text or "").strip())
     value = re.sub(r"^(أبدًا|ابدا|أبدا)\s+", "", value)
     # «خلاص لا تنشر» / «ما أبغى تنشر ذا»: a stop marker or a
     # negated wanting in front of the action verb (sim1000).
     value = re.sub(r"^(خلاص|خلص|صافي)[،,]?\s+", "", value)
     if value in ("لا", "مو", "مش", "no"):
         return True
-    if re.match(r"ما\s+(?:أبغى|ابغى|أبغي|ابغي|أريد|اريد|بدي|عايز|"
-                r"بغيت)\s+(?:" + _NEG_VERBS + r")", value):
+    # Negated wanting in any dialect, stop verbs included:
+    # «ما أبغى توقف/أوقف النشر», «مو أبغى توقف», «مش عايز توقف»,
+    # «ما بدي أوقف», «ما ودي توقف», «ماني بغيت نوقف»-style
+    # shapes. «ما أبغى أنسى أوقف النشر» still does not match:
+    # أنسى is not an action verb here.
+    if re.match(r"(?:ما|مو|مش|ماني|مانا)\s+"
+                r"(?:أبغى|ابغى|أبغي|ابغي|أبي|ابي|أريد|اريد|بدي|"
+                r"عايز|عاوز|بغيت|ودي|نبي|نريد)\s+"
+                r"(?:أن\s+|ان\s+)?(?:" + _NEG_WANT_VERBS + r")"
+                r"(?=\s|$|[.!؟?،,])", value):
+        return True
+    # Negated intent: «مو قصدي أوقف», «مش قصدي اوقف النشر»,
+    # «ما كان قصدي احذف», «ماني قصدي أنشر».
+    if re.match(r"(?:مو|مش|ما|ماني|مانا)\s+(?:كان\s+)?"
+                r"(?:قصدي|قصدنا|نيتي)\s+"
+                r"(?:أن\s+|ان\s+)?(?:" + _NEG_WANT_VERBS + r")"
+                r"(?=\s|$|[.!؟?،,])", value):
         return True
     # English: "don't delete this", "never publish this".
     # "don't forget to publish" / "never mind" do not match: the
     # verb right after the negator must be the action itself.
     if re.match(r"(?:don'?t|do not|never)\s+"
-                r"(?:delete|remove|publish|post|send|schedule|edit|pin)"
+                r"(?:delete|remove|publish|post|send|schedule|edit|pin|"
+                r"stop|pause|resume|cancel)"
                 r"(?=\s|$|[.!؟?،,])", value, re.I):
         return True
     # Egyptian «لا تنشرش» / «ما تنشرهاش» carry the trailing ش

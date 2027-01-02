@@ -312,7 +312,9 @@ def test_group_flood_set_from_existing_rate_limit_screen():
     update = SimpleNamespace(
         effective_user=SimpleNamespace(id=10))
     context = SimpleNamespace(
-        bot=FakeBot(),
+        # Guard fixture, explicit: actor 10 is a Telegram admin
+        # with posting permission in the channel (-1001).
+        bot=FakeBot({(-1001, 10): ("administrator", True)}),
         user_data={"state": "jb_rate_limit", "jb_channel": "ch1"})
     asyncio.run(jb.on_state_extra(
         B, update, context, "jb_rate_limit", "5 30"))

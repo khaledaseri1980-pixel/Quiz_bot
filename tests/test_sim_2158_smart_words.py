@@ -1,7 +1,14 @@
 """Hourly simulation 2027-01-01 21:58 regressions: smart words +
 limit overflow must survive hostile/restored inputs."""
+import os
+import sys
 from datetime import datetime
 from zoneinfo import ZoneInfo
+
+# Independent of run order: this file used to rely on an earlier
+# test file inserting the bot directory into sys.path, so it
+# failed collection when run alone or first (full-audit-1).
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import limit_overflow as lo
 import smart_words as sw

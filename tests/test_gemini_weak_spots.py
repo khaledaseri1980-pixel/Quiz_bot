@@ -5,8 +5,11 @@ the light model. Prompt rules + local tolerance; no extra
 smart-credit cost and no model names shown to users."""
 import datetime
 import json
+import os
+import sys
 
-import ai_assistant as ai
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import ai_assistant as ai  # noqa: E402
 
 
 def _prompt():

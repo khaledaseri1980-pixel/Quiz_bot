@@ -83,6 +83,19 @@ PROMPT_LINES = (
 )
 
 
+def _one_line(value, limit=120):
+    """Channel titles/names are user-controlled: one line only,
+    so a crafted title cannot forge extra preview/result lines
+    (line injection) or reorder them with bidi controls."""
+    if not isinstance(value, (str, int, float)) \
+            or isinstance(value, bool):
+        return "-"
+    text = " ".join(re.sub(
+        r"[\x00-\x1f\x7f\u2028\u2029\u202a-\u202e\u2066-\u2069"
+        r"\u200b-\u200f\ufeff]+", " ", str(value)).split())
+    return text[:limit].strip() or "-"
+
+
 def _clean(value, limit=3500):
     text = str(value or "").strip()
     if not text or len(text) > limit:
@@ -238,14 +251,14 @@ def _when_text(plan, lang, tz_name):
 
 
 def _targets_text(plan, lang):
-    titles = [t.get("channel_title") or "-"
+    titles = [_one_line(t.get("channel_title"))
               for t in plan.get("targets") or []]
     if titles:
         return "، ".join(titles) if lang != "en" else ", ".join(titles)
     names = plan.get("channel_names") or []
     if plan.get("all_channels"):
         return "all your channels" if lang == "en" else "كل قنواتك"
-    return "، ".join(names) if names else (
+    return "، ".join(_one_line(n) for n in names) if names else (
         "your channel" if lang == "en" else "قناتك")
 
 
@@ -259,7 +272,7 @@ def summarize(plan, lang="ar", tz_name="Asia/Riyadh"):
                  plan["text"], ""]
         for t in plan.get("targets") or []:
             when = t.get("new_time")
-            lines.append("- " + str(t.get("channel_title")) + ": "
+            lines.append("- " + _one_line(t.get("channel_title")) + ": "
                          + (core.format_dt(when, tz_name, lang)
                             if when else _when_text(plan, lang,
                                                     tz_name)))
@@ -274,7 +287,7 @@ def summarize(plan, lang="ar", tz_name="Asia/Riyadh"):
         for t in plan.get("targets") or []:
             cap = t.get("caption") or plan.get("caption") or ""
             known = t.get("known", True)
-            lines.append("- " + str(t.get("channel_title")) + ": "
+            lines.append("- " + _one_line(t.get("channel_title")) + ": "
                          + (cap if known else (
                              "I do not know its last bot-published "
                              "post; skipped." if en else
@@ -289,7 +302,7 @@ def summarize(plan, lang="ar", tz_name="Asia/Riyadh"):
         lines = [verb + (" the last published post in: " if en
                          else " آخر منشور منشور في: ") + where, ""]
         for t in plan.get("targets") or []:
-            lines.append("- " + str(t.get("channel_title")) + ": "
+            lines.append("- " + _one_line(t.get("channel_title")) + ": "
                          + (str(t.get("caption") or "")[:120]
                             if t.get("known", True) else (
                                 "unknown last post; skipped."
@@ -313,7 +326,8 @@ def summarize(plan, lang="ar", tz_name="Asia/Riyadh"):
     if kind == "repeat_post":
         return (("Repeat this published post as is in " if en
                  else "تكرار هذا المنشور المنشور كما هو في ")
-                + str(plan.get("channel_title") or where)
+                + (_one_line(plan.get("channel_title"))
+                   if plan.get("channel_title") else where)
                 + ":\n\n" + str(plan.get("preview_text") or "")[:500]
                 + "\n\n" + ("Time: " if en else "الوقت: ")
                 + _when_text(plan, lang, tz_name))
@@ -481,7 +495,9 @@ def call_gemini_link_summary(page, request_text, channel_titles,
         "channel with a fitting summary. Write the post in the "
         "user's language, concise, with the source link at the "
         "end. Use only facts in the page text; never invent.\n"
-        "Their channels: " + (", ".join(channel_titles) or "(none)")
+        "Their channels: " + (", ".join(
+            _one_line(t) for t in channel_titles
+            if isinstance(t, str) and t.strip()) or "(none)")
         + "\nReply JSON only: "
         '{"text":"full post text including the link",'
         '"channel_name":"exact own channel name or empty",'
@@ -693,20 +709,20 @@ async def execute(bot, update, context, plan):
             fresh = store.get("posts", post["id"]) or {}
             notice = tr(
                 lang,
-                f"كررت المنشور في {channel.get('title')}."
+                f"كررت المنشور في {_one_line(channel.get('title'))}."
                 if fresh.get("status") == "published" else
                 "ما اكتمل التكرار الحين، وبيعاد تلقائيًا. "
                 "شيّك سجل النشر.",
-                f"Repeated the post in {channel.get('title')}."
+                f"Repeated the post in {_one_line(channel.get('title'))}."
                 if fresh.get("status") == "published" else
                 "Repeat did not complete yet; it will retry.")
         else:
             notice = tr(
                 lang,
                 "جدولت تكرار المنشور في "
-                f"{channel.get('title')} "
+                f"{_one_line(channel.get('title'))} "
                 + core.format_dt(when, bot.user_timezone(uid)) + ".",
-                f"Scheduled the repeat in {channel.get('title')} "
+                f"Scheduled the repeat in {_one_line(channel.get('title'))} "
                 "for " + core.format_dt(
                     when, bot.user_timezone(uid), lang) + ".")
         await bot.show_pending(update, context, notice=notice)
@@ -756,20 +772,20 @@ async def execute(bot, update, context, plan):
                 post["scheduled_at"], bot.user_timezone(uid), lang)
             if fresh.get("status") == "published":
                 lines.append(tr(
-                    lang, f"- {channel.get('title')}: نُشر.",
-                    f"- {channel.get('title')}: published."))
+                    lang, f"- {_one_line(channel.get('title'))}: نُشر.",
+                    f"- {_one_line(channel.get('title'))}: published."))
             elif fresh.get("status") == "pending":
                 lines.append(tr(
                     lang,
-                    f"- {channel.get('title')}: مجدول {when_text}.",
-                    f"- {channel.get('title')}: scheduled "
+                    f"- {_one_line(channel.get('title'))}: مجدول {when_text}.",
+                    f"- {_one_line(channel.get('title'))}: scheduled "
                     f"{when_text}."))
             else:
                 lines.append(tr(
                     lang,
-                    f"- {channel.get('title')}: ما نُشر "
+                    f"- {_one_line(channel.get('title'))}: ما نُشر "
                     f"({fresh.get('status')}). شيّك سجل النشر.",
-                    f"- {channel.get('title')}: not published "
+                    f"- {_one_line(channel.get('title'))}: not published "
                     f"({fresh.get('status')})."))
         await bot.show_pending(update, context,
                                notice="\n".join(lines))
@@ -780,7 +796,7 @@ async def execute(bot, update, context, plan):
                      for x in bot.ai_own_published(uid, limit=200)}
         lines = [tr(lang, "النتيجة:", "Results:"), ""]
         for target in targets:
-            title = target.get("channel_title")
+            title = _one_line(target.get("channel_title"))
             post = published.get(target.get("post_id") or "")
             if not target.get("known") or post is None:
                 lines.append(tr(
@@ -838,7 +854,7 @@ async def execute(bot, update, context, plan):
         lines = [tr(lang, "النتيجة:", "Results:"), ""]
         for target in targets:
             channel = own[target["channel_id"]]
-            title = channel.get("title")
+            title = _one_line(channel.get("title"))
             if kind == "pause_publishing":
                 until = datetime.now(timezone.utc) + timedelta(
                     days=plan["days"])
@@ -927,10 +943,10 @@ async def resume_expired_pauses(bot, app, now=None):
             try:
                 await app.bot.send_message(owner, bot.tr(
                     lang,
-                    f"رجع النشر تلقائيًا في {channel.get('title')} "
+                    f"رجع النشر تلقائيًا في {_one_line(channel.get('title'))} "
                     "بعد انتهاء الإيقاف المؤقت.",
                     "Publishing resumed automatically in "
-                    f"{channel.get('title')}."))
+                    f"{_one_line(channel.get('title'))}."))
             except bot.TelegramError:
                 pass
     if resumed:

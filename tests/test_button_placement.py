@@ -148,7 +148,8 @@ def test_owner_dashboard_only_owner_export(tmp_path, monkeypatch):
     assert callbacks(captured["markup"]) == [
         "owner_group:today", "owner_group:users",
         "owner_group:channels", "owner_group:money",
-        "owner_group:system", "bd:owner", "owner_dash", "settings"]
+        "owner_group:system", "owner_adwd", "bd:owner",
+        "owner_dash", "settings"]
     for forbidden in ("نسخة احتياطية الآن", "المسؤولون والرتب"):
         assert forbidden not in labels(captured["markup"])
     assert_no_emoji(captured["markup"])

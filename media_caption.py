@@ -358,6 +358,28 @@ def validate_bytes(content: dict, data: bytes) -> dict:
     return {"kind": kind, "mime": mime, "data": data}
 
 
+_KNOWN_KINDS = frozenset(
+    {"photo", "video", "audio", "pdf", "text", "docx"})
+
+
+def success_record_kwargs(cost: int, kind: str) -> dict:
+    """How the caller records a successful caption charge.
+
+    The daily Gemini slot is already taken atomically by the
+    caller's daily reservation before the model call, so the
+    success record must NOT count the day again: recording with
+    the default count_daily=True charged one media request
+    against the daily cap twice (reservation + success), while
+    clarify/failure paths correctly counted once.  Credits are
+    still recorded in full; only the duplicate daily count is
+    suppressed.  The kind is whitelisted because it lands in a
+    usage-feature key and may come from restored pending data."""
+    safe_kind = kind if kind in _KNOWN_KINDS else "media"
+    return {"credits": max(0, _safe_int(cost, 12)),
+            "feature": f"media_caption_{safe_kind}",
+            "count_daily": False}
+
+
 def actual_cost(content: dict, validated: dict) -> int:
     """Cost after seeing the real bytes (PDF pages, extracted
     text length).  The caller compares it with the approved

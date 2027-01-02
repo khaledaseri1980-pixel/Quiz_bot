@@ -54,6 +54,7 @@ import button_doors
 import limit_overflow
 import batch_cycles
 import pending_state
+import ads_market
 import understanding
 import plan_freeze
 import media_caption
@@ -124,11 +125,21 @@ def _owner_alert_excluded(uid, doc=None) -> bool:
 def _alert_label(value, fallback="بدون اسم") -> str:
     """One-line, length-capped label for owner alert text.
 
-    A crafted first name must not forge extra alert lines.
+    Delegates to understanding.safe_alert_label: a crafted first
+    name / handle / code / reason / charge id must not forge extra
+    alert lines or reorder the alert with bidi controls, and junk
+    (dict/list from a restored record) is the fallback, never repr.
     """
-    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(value or ""))
-    text = " ".join(text.split())[:64].strip()
-    return text or fallback
+    return understanding.safe_alert_label(value, fallback)
+
+
+def _alert_handle(username) -> str:
+    label = _alert_label(username, "")
+    # A Telegram handle is [A-Za-z0-9_]; anything else is crafted
+    # text and is never shown as (or containing) a handle.
+    if label and re.fullmatch(r"[A-Za-z0-9_]{1,64}", label):
+        return f" @{label}"
+    return ""
 TZ_NAME = os.environ.get("AUTOMATION_TZ", core.DEFAULT_TZ)
 LOW_THRESHOLD = int(os.environ.get("AUTOMATION_LOW_THRESHOLD", "3"))
 DEDUP_WINDOW_HOURS = float(os.environ.get("AUTOMATION_DEDUP_HOURS", "720"))
@@ -190,7 +201,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-02-full-audit-1"
+BUILD_ID = "2027-01-02-fix-all-1"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -214,29 +225,37 @@ def _store_version(collection: str) -> int:
     return versions.get(collection, 0)
 
 
+def _copy_doc(doc):
+    """Shallow copy at a cache boundary: callers mutate docs before
+    deciding to save, and that must not pollute the cached/store
+    object for the next reader in the same tap."""
+    return dict(doc) if isinstance(doc, dict) else doc
+
+
 def _tap_get(collection: str, doc_id) -> dict | None:
     cache = _TAP_CACHE.get()
     if cache is None:
-        return store.get(collection, str(doc_id))
+        return _copy_doc(store.get(collection, str(doc_id)))
     key = (collection, str(doc_id))
     entry = cache["docs"].get(key)
     if entry is not None and entry[0] == _store_version(collection):
-        return entry[1]
+        return _copy_doc(entry[1])
     doc = store.get(collection, str(doc_id))
-    cache["docs"][key] = (_store_version(collection), doc)
-    return doc
+    cache["docs"][key] = (_store_version(collection), _copy_doc(doc))
+    return _copy_doc(doc)
 
 
 def _tap_list(collection: str) -> list[dict]:
     cache = _TAP_CACHE.get()
     if cache is None:
-        return store.list(collection)
+        return [_copy_doc(d) for d in store.list(collection)]
     entry = cache["lists"].get(collection)
     if entry is not None and entry[0] == _store_version(collection):
-        return entry[1]
+        return [_copy_doc(d) for d in entry[1]]
     docs = store.list(collection)
-    cache["lists"][collection] = (_store_version(collection), docs)
-    return docs
+    cache["lists"][collection] = (
+        _store_version(collection), [_copy_doc(d) for d in docs])
+    return [_copy_doc(d) for d in docs]
 
 
 def _new_tap_cache() -> dict:
@@ -287,14 +306,14 @@ async def _prefetch_tap(uid: int, head: str):
             found, doc = peek(collection, str(doc_id))
             if found:
                 cache["docs"][(collection, str(doc_id))] = (
-                    _store_version(collection), doc)
+                    _store_version(collection), _copy_doc(doc))
                 return
         aget = getattr(store, "aget", None)
         doc = await (aget(collection, str(doc_id)) if aget
                      else asyncio.to_thread(store.get, collection,
                                             str(doc_id)))
         cache["docs"][(collection, str(doc_id))] = (
-            _store_version(collection), doc)
+            _store_version(collection), _copy_doc(doc))
 
     async def load_list(collection):
         peek = getattr(store, "peek_list", None)
@@ -302,12 +321,14 @@ async def _prefetch_tap(uid: int, head: str):
             found, docs = peek(collection)
             if found:
                 cache["lists"][collection] = (
-                    _store_version(collection), docs)
+                    _store_version(collection),
+                    [_copy_doc(d) for d in docs])
                 return
         alist = getattr(store, "alist", None)
         docs = await (alist(collection) if alist
                       else asyncio.to_thread(store.list, collection))
-        cache["lists"][collection] = (_store_version(collection), docs)
+        cache["lists"][collection] = (
+            _store_version(collection), [_copy_doc(d) for d in docs])
 
     jobs.append(load_doc("users", uid))
     if uid not in OWNER_IDS:
@@ -1176,7 +1197,14 @@ def clear_if_command(update, context):
 
 
 def clear_state(context):
-    """Clear flow state but keep the panel message identity."""
+    """Clear flow state but keep the panel message identity.
+
+    A charge receipt survives as an orphan: clear_state has no uid
+    to refund to, so the next request refunds it (see
+    _refund_orphan_receipt). Success paths pop the receipt before
+    clearing, so a completed schedule is never refunded. Plan cost
+    keys are dropped with the plan, never charged on the next one.
+    """
     _cancel_panel_task(context)
     panel = {k: context.user_data.get(k)
              for k in ("_panel_chat_id", "_panel_message_id", "_language",
@@ -1184,9 +1212,60 @@ def clear_state(context):
                        "_tracked_user", "_tracked_at", "_ui_update_id",
                        "_word_buttons", "_word_buttons_at",
                        "_forced_ok_until", "ai_turn", "_nav_stack",
-                       "_nav_at")}
+                       "_nav_at", "ai_charge_receipt")}
     context.user_data.clear()
     context.user_data.update({k: v for k, v in panel.items() if v})
+
+
+_AI_DEFERRED_STATES = frozenset({
+    "ai_when", "sched_when", "sched_recurrence", "sched_buttons",
+    "sched_buttons_custom", "sched_buttons_preview",
+    "sched_button_link", "sched_understood"})
+
+
+def _ai_deferred(context) -> bool:
+    """A charged plan is waiting on channel/time picking.
+
+    sched_when is the real when-screen state (show_when), so a
+    receipt must not settle while it, or any later schedule
+    step, is still open."""
+    data = context.user_data
+    return bool(data.get("ai_plan") or data.get("ai_photo_plan")
+                or data.get("state") in _AI_DEFERRED_STATES
+                or data.get("dtp"))
+
+
+def _refund_orphan_receipt(context, uid) -> int:
+    """Refund a receipt whose plan is gone (clear_state, cancel
+    by navigation, a replaced plan). Deferred receipts stay."""
+    if _ai_deferred(context):
+        return 0
+    pending_state.sanitize_plan_cost(context.user_data)
+    receipt = pending_state.orphan_receipt(context.user_data)
+    if receipt:
+        return ai_refund_request(uid, receipt) or 0
+    return 0
+
+
+def _arm_ai_plan(context, plan, cost=0, feature=None):
+    return pending_state.arm_plan(
+        context.user_data, plan, cost=cost, feature=feature)
+
+
+def _replace_waiting_plan(context, uid, plan, cost=0, feature=None):
+    """Arm a NEW waiting plan: any receipt of the plan it replaces
+    is refunded first, and the old cost can never ride along.
+    cost=0 means already charged or free."""
+    if context.user_data.get("ai_plan") is not plan:
+        receipt = context.user_data.pop("ai_charge_receipt", None)
+        if receipt:
+            ai_refund_request(uid, receipt)
+        for key in ("ai_compound_remaining",
+                    "ai_compound_outcomes",
+                    "ai_compound_prior_outcomes",
+                    "ai_compound_deferred_step"):
+            context.user_data.pop(key, None)
+    return _arm_ai_plan(context, plan, cost=cost, feature=feature)
 
 
 def _remember_panel(context, message):
@@ -2555,7 +2634,9 @@ async def show_plan_detail(update: Update, context, plan_key: str):
         rows = []
         if plan != "owner" and plan_key != "free":
             verb = "Renew now" if plan_key == plan else "Subscribe now"
-            applied = applied_discount(context, uid, plan_key)
+            applied = applied_discount(
+                context, uid, plan_key,
+                getattr(update.effective_user, "username", "") or "")
             if applied:
                 lines += ["", f"Discount code {applied[0]['code']}: "
                           f"{info['stars']} -> {applied[1]} Stars"]
@@ -2616,7 +2697,9 @@ async def show_plan_detail(update: Update, context, plan_key: str):
     rows = []
     if plan != "owner" and plan_key != "free":
         verb = "جدد الآن" if plan_key == plan else "اشترك الآن"
-        applied = applied_discount(context, uid, plan_key)
+        applied = applied_discount(
+                context, uid, plan_key,
+                getattr(update.effective_user, "username", "") or "")
         if applied:
             lines += ["", f"رمز الخصم {applied[0]['code']}: "
                       f"السعر قبل {info['stars']} نجمة، "
@@ -2658,7 +2741,9 @@ async def buy_plan(update: Update, context, plan_key: str):
     if not info or plan_key == "free" or is_unlimited(uid):
         await show_plans(update, context)
         return
-    applied = applied_discount(context, uid, plan_key)
+    applied = applied_discount(
+                context, uid, plan_key,
+                getattr(update.effective_user, "username", "") or "")
     if applied and applied[1] == 0:
         return await confirm_free_discount(update, context, plan_key)
     lang = user_language(uid)
@@ -2774,7 +2859,28 @@ def _claim_payment_refund(uid, charge, amount, reason):
 
 def _finalize_payment_refund(charge, claim_id, refunded) -> bool:
     """Record a refund outcome only for the claim owner; a
-    concurrent refunded record is never overwritten."""
+    concurrent refunded record is never overwritten.
+
+    A refunded referral sale reverses its commission in the same
+    transaction (split sale marked refunded, ledger totals wound
+    back), so a partner is never owed commission on money that
+    went back. Already-paid commission is flagged on the code
+    for the owner to recover outside the bot, never silently
+    re-charged."""
+    existing = store.get("payments", charge) or {}
+    code_name = core.normalize_discount_code(
+        str(existing.get("referral_code") or ""))
+    keys = [("payments", charge)]
+    sale_key = None
+    if refunded and code_name and core.valid_discount_code(code_name) \
+            and isinstance(charge, str) and charge.strip():
+        try:
+            sale_key = ("referral_sales", core.discount_entry_id(
+                "sales", code_name, charge))
+            keys += [("discount_codes", code_name), sale_key]
+        except ValueError:
+            code_name, sale_key = "", None
+
     def fn(current):
         doc = current.get(("payments", charge))
         if not doc:
@@ -2787,12 +2893,71 @@ def _finalize_payment_refund(charge, claim_id, refunded) -> bool:
         doc["status"] = "refunded" if refunded else "refund_failed"
         doc.pop("refund_claim_id", None)
         doc.pop("refund_claimed_at", None)
+        updates = {}
         if refunded:
             doc["refunded_at"] = core.iso(
                 datetime.now(timezone.utc))
-        return {("payments", charge): doc}, refunded
+            if code_name and sale_key \
+                    and not doc.get("commission_reversed"):
+                code = current.get(("discount_codes", code_name))
+                sale = current.get(sale_key)
+                if isinstance(code, dict):
+                    code = dict(code)
+                    agg = dict(code.get("ledger_agg") or {})
+                    reversed_commission = 0
+                    if isinstance(sale, dict) and sale.get(
+                            "status") != "refunded":
+                        sale = dict(sale)
+                        sale["status"] = "refunded"
+                        updates[sale_key] = sale
+                        reversed_commission = max(
+                            0, core.safe_int(sale.get("commission")))
+                        for field, amount in (
+                                ("sales_count", 1),
+                                ("gross_stars", max(0, core.safe_int(
+                                    sale.get("amount")))),
+                                ("commission_total",
+                                 reversed_commission)):
+                            agg[field] = max(
+                                0, core.safe_int(agg.get(field))
+                                - amount)
+                        code["ledger_agg"] = agg
+                    legacy = code.get("referral_sales")
+                    if isinstance(legacy, list):
+                        changed = False
+                        rows = []
+                        for row in legacy:
+                            if isinstance(row, dict) and row.get(
+                                    "charge_id") == charge and row.get(
+                                    "status") != "refunded":
+                                row = {**row, "status": "refunded"}
+                                reversed_commission = max(
+                                    reversed_commission, max(
+                                        0, core.safe_int(
+                                            row.get("commission"))))
+                                changed = True
+                            rows.append(row)
+                        if changed:
+                            code["referral_sales"] = rows
+                    if reversed_commission:
+                        stats = core.referral_stats(code)
+                        if stats["commission_paid"] > \
+                                stats["commission_total"]:
+                            code["commission_reversal_due"] = max(
+                                0, core.safe_int(code.get(
+                                    "commission_reversal_due"))) + min(
+                                reversed_commission,
+                                stats["commission_paid"]
+                                - stats["commission_total"])
+                        code["updated_at"] = core.iso(
+                            datetime.now(timezone.utc))
+                        updates[("discount_codes", code_name)] = code
+                        doc["commission_reversed"] = \
+                            reversed_commission
+        updates[("payments", charge)] = doc
+        return updates, refunded
 
-    return bool(_store_transact([("payments", charge)], fn))
+    return bool(_store_transact(keys, fn))
 
 
 
@@ -2831,11 +2996,20 @@ def _process_payment(uid, username, charge, amount, code_name,
     days = max(1, min(4000, core.safe_int(
         days, core.SUBSCRIPTION_DAYS)))
     ctx = discount_context(uid, username)
+    # Both grant docs ride in the transaction even for one grant
+    # kind: first_paid is re-decided inside the transaction from
+    # them, so two parallel first purchases cannot both pass.
     keys = [("payments", charge), ("users", str(uid)),
-            ("subscriptions" if grant_kind == "plan" else "addons",
-             str(uid))]
+            ("subscriptions", str(uid)), ("addons", str(uid))]
+    expected_discount_plan = grant_key if grant_kind == "plan" \
+        else f"addon:{grant_key}"
     if code_name:
-        keys.append(("discount_codes", code_name))
+        code_name = core.normalize_discount_code(str(code_name))
+        try:
+            keys += core.discount_tx_keys(code_name, charge, uid)
+        except ValueError:
+            return {"status": "refund_pending",
+                    "reason": "discount_invalid"}
 
     def fn(current):
         if current[("payments", charge)]:
@@ -2872,14 +3046,40 @@ def _process_payment(uid, username, charge, amount, code_name,
         referral_sale = None
         code_doc = None
         if code_name:
-            code_doc = current[("discount_codes", code_name)]
-            used = core.discount_used_by_user(code_doc, uid) \
-                if code_doc else 0
+            if discount_plan != expected_discount_plan:
+                # A code validated for one plan/pack must never
+                # discount a different grant.
+                payment_doc["status"] = "refund_pending"
+                payment_doc["reason"] = "discount_plan_mismatch"
+                payment_doc["discount_code"] = code_name
+                return {("payments", charge): payment_doc}, \
+                    {"status": "refund_pending",
+                     "reason": "discount_plan_mismatch"}
+            code_doc = current.get(("discount_codes", code_name))
+            used = core.discount_used_by_user_tx(
+                current, code_name, uid) if code_doc else 0
+            # first_paid / new re-decided from the transaction
+            # snapshot, not the pre-transaction scan: a parallel
+            # first purchase that committed first is visible here
+            # on retry, and its grant docs are in our keys.
+            _sub_now = current.get(("subscriptions", str(uid))) or {}
+            _addons_now = current.get(("addons", str(uid))) or {}
+            _had_grant = bool(
+                _sub_now.get("last_charge_id")
+                or (_sub_now.get("plan") not in (None, "", "free"))
+                or any(isinstance(x, dict) and x.get("charge_id")
+                       for x in (_addons_now.get("purchases")
+                                 or [])))
+            _first_seen = core.parse_iso(user.get("first_seen"))
+            _is_new = bool(_first_seen and _first_seen >=
+                           datetime.now(timezone.utc)
+                           - timedelta(days=30))
             ok, _err, final = core.validate_discount(
                 code_doc, discount_plan, uid,
-                username=ctx["username"], used_by_user=used,
-                is_new=ctx["is_new"],
-                is_first_paid=ctx["is_first_paid"],
+                username=username or "", used_by_user=used,
+                is_new=_is_new,
+                is_first_paid=bool(ctx["is_first_paid"]
+                                   and not _had_grant),
                 base_price=base_price)
             if not ok or final != amount:
                 payment_doc["status"] = "refund_pending"
@@ -2888,21 +3088,20 @@ def _process_payment(uid, username, charge, amount, code_name,
                 return {("payments", charge): payment_doc}, \
                     {"status": "refund_pending",
                      "reason": "discount_invalid"}
-            updated, consumed = core.redeem_discount(
-                code_doc, uid, discount_plan, base_price, amount,
-                charge)
-            if not consumed:
+            _tx_updates, _tx_result = core.apply_discount_tx(
+                current, code_name, uid, username or "",
+                discount_plan, base_price, amount, charge)
+            if not _tx_result.get("consumed"):
                 return {}, {"status": "duplicate"}
-            updated, referral_sale = core.record_referral_sale(
-                updated, uid, username, discount_plan, amount, charge)
-            code_doc = updated
-            updates[("discount_codes", code_name)] = updated
+            updates.update(_tx_updates)
+            referral_sale = _tx_result.get("sale")
+            code_doc = _tx_result.get("code") or code_doc
             payment_doc["discount_code"] = code_name
             payment_doc["price_before"] = base_price
             if referral_sale:
                 payment_doc["referral_code"] = code_name
                 payment_doc["affiliate_name"] = \
-                    updated.get("affiliate_name") or ""
+                    code_doc.get("affiliate_name") or ""
                 payment_doc["commission_stars"] = \
                     referral_sale["commission"]
         if grant_kind == "plan":
@@ -3028,7 +3227,7 @@ async def _auto_refund(context, uid, charge, amount, reason):
     try:
         await notify_owners(
             context.bot,
-            f"دفع بلا منح ({reason}): {uid} | {amount} نجمة | "
+            f"دفع بلا منح ({_alert_label(reason, '-')}): {uid} | {amount} نجمة | "
             f"{'تم الاسترداد تلقائيًا' if refunded else 'الاسترداد فشل ويحتاج مراجعة'}",
             "owner_notify_payment", exclude_uid=uid)
     except Exception:
@@ -3147,7 +3346,7 @@ async def on_successful_payment(update: Update, context):
             context.bot,
             "دفعة نجوم تعذر تسجيلها بعد محاولات: "
             f"مستخدم {update.effective_user.id}، "
-            f"charge {update.message.successful_payment.telegram_payment_charge_id}، "
+            f"charge {_alert_label(update.message.successful_payment.telegram_payment_charge_id, '-')}، "
             f"مبلغ {update.message.successful_payment.total_amount}. "
             "راجعها يدويًا من معاملات النجوم.",
             "owner_alerts")
@@ -3244,8 +3443,7 @@ async def _on_successful_payment_once(update: Update, context):
                          reply_markup=BACK, fresh=True)
             return
         tg = update.effective_user
-        handle = (f" @{_alert_label(tg.username, '')}"
-                  if getattr(tg, "username", "") else "")
+        handle = _alert_handle(getattr(tg, "username", ""))
         await notify_owners(
             context.bot,
             f"ترقية اشتراك: "
@@ -3353,8 +3551,7 @@ async def _on_successful_payment_once(update: Update, context):
             return
         code = result["code"]
         tg = update.effective_user
-        handle = (f" @{_alert_label(tg.username, '')}"
-                  if getattr(tg, "username", "") else "")
+        handle = _alert_handle(getattr(tg, "username", ""))
         await notify_owners(
             context.bot,
             f"شراء هدية اشتراك: "
@@ -3572,7 +3769,7 @@ async def _on_successful_payment_once(update: Update, context):
     if result["status"] == "refund_pending":
         refunded = await _refund_pending(context, uid, charge)
         await notify_owners(context.bot,
-            f"دفع بلا منح ({result.get('reason')}): {uid} | "
+            f"دفع بلا منح ({_alert_label(result.get('reason'), '-')}): {uid} | "
             f"{payment.total_amount} نجمة | "
             f"{'تم الاسترداد' if refunded else 'الاسترداد يحتاج مراجعة'}",
             "owner_notify_payment", exclude_uid=uid)
@@ -3587,7 +3784,7 @@ async def _on_successful_payment_once(update: Update, context):
     referral_code_doc = result.get("code_doc")
     context.user_data.pop("discount", None)
     tg = update.effective_user
-    handle = f" @{tg.username}" if getattr(tg, "username", "") else ""
+    handle = _alert_handle(getattr(tg, "username", ""))
     await notify_owners(
         context.bot,
         f"{'تجديد' if was_paid else 'شراء'} اشتراك: "
@@ -3595,13 +3792,13 @@ async def _on_successful_payment_once(update: Update, context):
         f"({uid})\nالخطة: {core.PLANS[plan_key]['name']} | "
         f"{payment.total_amount} نجمة\n"
         f"ينتهي: {_fmt_date(sub['expires_at'])}"
-        + (f"\nرمز الخصم: {parsed['code']}" if parsed["code"] else ""),
+        + (f"\nرمز الخصم: {_alert_label(parsed['code'], '-')}" if parsed["code"] else ""),
         "owner_notify_payment", exclude_uid=uid)
     if referral_sale:
         await notify_owners(
             context.bot,
-            f"عملية إحالة جديدة بالكود {parsed['code']}\n"
-            f"المسوّق: {referral_code_doc.get('affiliate_name') or '-'} | "
+            f"عملية إحالة جديدة بالكود {_alert_label(parsed['code'], '-')}\n"
+            f"المسوّق: {_alert_label(referral_code_doc.get('affiliate_name'), '-')} | "
             f"المشتري: {uid}\n"
             f"الخطة: {core.PLANS[plan_key]['name']} | "
             f"الدفع: {payment.total_amount} نجمة | "
@@ -3711,7 +3908,9 @@ async def show_addon_detail(update, context, addon_key: str):
         await show_plans(update, context)
         return
     name = info["name_en"] if lang == "en" else info["name"]
-    applied = applied_discount(context, uid, f"addon:{addon_key}")
+    applied = applied_discount(
+                context, uid, f"addon:{addon_key}",
+                getattr(update.effective_user, "username", "") or "")
     price = applied[1] if applied else info["stars"]
     lines = [name, "",
              (info.get("desc_en") if lang == "en"
@@ -3762,7 +3961,9 @@ async def buy_addon(update, context, addon_key: str):
     if not info or is_unlimited(uid) or is_banned(uid):
         await show_plans(update, context)
         return
-    applied = applied_discount(context, uid, f"addon:{addon_key}")
+    applied = applied_discount(
+                context, uid, f"addon:{addon_key}",
+                getattr(update.effective_user, "username", "") or "")
     if applied and applied[1] == 0:
         # Same atomic path as a paid pack (code consumption +
         # grant + payment record + ban check in one transaction),
@@ -3844,7 +4045,7 @@ async def on_addon_payment(update, context, parsed, payment):
     if result["status"] == "refund_pending":
         refunded = await _refund_pending(context, uid, charge)
         await notify_owners(context.bot,
-            f"دفع باقة بلا منح ({result.get('reason')}): {uid} | "
+            f"دفع باقة بلا منح ({_alert_label(result.get('reason'), '-')}): {uid} | "
             f"{payment.total_amount} نجمة | "
             f"{'تم الاسترداد' if refunded else 'الاسترداد يحتاج مراجعة'}",
             "owner_notify_payment", exclude_uid=uid)
@@ -3856,7 +4057,7 @@ async def on_addon_payment(update, context, parsed, payment):
         return
     context.user_data.pop("discount", None)
     tg = update.effective_user
-    handle = f" @{tg.username}" if getattr(tg, "username", "") else ""
+    handle = _alert_handle(getattr(tg, "username", ""))
     await notify_owners(
         context.bot,
         f"شراء باقة إضافية: {_alert_label(getattr(tg, 'first_name', ''))}"
@@ -3879,6 +4080,13 @@ async def deny(update: Update, context):
 
 
 # ---------------------------------------------------------------- users
+def _copy_user_doc(doc):
+    out = dict(doc or {})
+    if isinstance(out.get("settings"), dict):
+        out["settings"] = dict(out["settings"])
+    return out
+
+
 def track_user(update, context=None) -> tuple[dict, bool]:
     """Record the user once; refresh last_seen at most hourly.
 
@@ -3891,7 +4099,7 @@ def track_user(update, context=None) -> tuple[dict, bool]:
         stamp = context.user_data.get("_tracked_at", 0)
         import time as _time
         if cached and _time.monotonic() - stamp < 3600:
-            return cached, False
+            return _copy_user_doc(cached), False
     doc = _tap_get("users", uid)
     now = datetime.now(timezone.utc)
     if doc is None:
@@ -3908,9 +4116,9 @@ def track_user(update, context=None) -> tuple[dict, bool]:
         store.put("users", str(uid), doc)
         if context is not None:
             import time as _time
-            context.user_data["_tracked_user"] = doc
+            context.user_data["_tracked_user"] = _copy_user_doc(doc)
             context.user_data["_tracked_at"] = _time.monotonic()
-        return doc, True
+        return _copy_user_doc(doc), True
     last = core.parse_iso(doc.get("last_seen"))
     if last is None or now - last > timedelta(hours=1):
         doc["last_seen"] = core.iso(now)
@@ -3918,9 +4126,9 @@ def track_user(update, context=None) -> tuple[dict, bool]:
         store.put("users", str(uid), doc)
     if context is not None:
         import time as _time
-        context.user_data["_tracked_user"] = doc
+        context.user_data["_tracked_user"] = _copy_user_doc(doc)
         context.user_data["_tracked_at"] = _time.monotonic()
-    return doc, False
+    return _copy_user_doc(doc), False
 
 
 async def _warn_owner_once(app, key: str, text: str):
@@ -4298,9 +4506,19 @@ async def owner_snapshot(force: bool = False) -> dict:
     return data
 
 
-def owner_dashboard_data() -> dict:
+def _fresh_owner_snapshot():
+    import time as _time
     cached = _OWNER_SNAPSHOT["data"]
-    if cached is not None and _OWNER_SNAPSHOT.get("store") is store:
+    if cached is not None and _OWNER_SNAPSHOT.get("store") is store \
+            and _time.monotonic() - _OWNER_SNAPSHOT.get("at", 0) \
+            < _OWNER_SNAPSHOT_TTL:
+        return cached
+    return None
+
+
+def owner_dashboard_data() -> dict:
+    cached = _fresh_owner_snapshot()
+    if cached is not None:
         return cached["dashboard"]
     return core.owner_dashboard(
         store.list("users"), store.list("subscriptions"),
@@ -4309,8 +4527,8 @@ def owner_dashboard_data() -> dict:
 
 
 def owner_users_data() -> list[dict]:
-    cached = _OWNER_SNAPSHOT["data"]
-    if cached is not None and _OWNER_SNAPSHOT.get("store") is store:
+    cached = _fresh_owner_snapshot()
+    if cached is not None:
         return cached["users"]
     return core.owner_users(
         store.list("users"), store.list("subscriptions"),
@@ -4324,7 +4542,7 @@ def _fmt_date(value) -> str:
 
 def _user_label(u: dict) -> str:
     name = core.strip_emojis(u.get("first_name") or "") or "بدون اسم"
-    handle = f" @{u['username']}" if u.get("username") else ""
+    handle = _alert_handle(u.get("username"))
     return f"{name}{handle}"
 
 
@@ -4373,6 +4591,8 @@ async def show_owner_dashboard(update, context):
                 f"آخر نشاط {_fmt_date(u['last_seen'])}")
     rows = [[InlineKeyboardButton(t, callback_data=f"owner_group:{k}")]
             for k, t in OWNER_GROUPS]
+    rows.append([InlineKeyboardButton(
+        "طلبات سحب رصيد الإعلانات", callback_data="owner_adwd")])
     rows.append([InlineKeyboardButton("أدوات المالك بالأزرار",
                                       callback_data="bd:owner")])
     rows.append([InlineKeyboardButton("تحديث",
@@ -4479,11 +4699,22 @@ async def export_owner_stats(update, context):
     # Junk stored rows must not crash the export (sim1000).
     _dicts = lambda rows: [r for r in (rows or [])
                            if isinstance(r, dict)]
+    _codes = _dicts(snap["collections"]["discount_codes"])
+    _entries = {}
+    for _code in _codes:
+        if _code.get("referral") and _code.get("code"):
+            try:
+                _entries[_code["code"]] = {
+                    "sales": core.list_code_entries(
+                        store, _code["code"], "sales", limit=500),
+                    "payouts": core.list_code_entries(
+                        store, _code["code"], "payouts", limit=500)}
+            except Exception:
+                pass  # legacy embedded rows still export
     csv_text = core.stats_export_csv(
         snap["dashboard"],
         _dicts(snap["collections"]["payments"]),
-        _dicts(snap["users"]),
-        _dicts(snap["collections"]["discount_codes"]))
+        _dicts(snap["users"]), _codes, entries=_entries)
     await context.bot.send_document(
         update.effective_chat.id,
         document=io.BytesIO(csv_text.encode("utf-8-sig")),
@@ -4533,7 +4764,8 @@ async def show_owner_user_card(update, context, uid: int,
         for c in docs[:10]:
             title = core.strip_emojis(
                 str(c.get("title") or "بدون اسم")) or "بدون اسم"
-            handle = f" @{c['username']}" if c.get("username") else ""
+            handle = _alert_handle(
+                str(c.get("username") or "").lstrip("@"))
             out.append(f"- {title}{handle}")
         if len(docs) > 10:
             out.append(f"و{len(docs) - 10} أخرى")
@@ -5293,6 +5525,9 @@ async def notify_owners(bot, text: str, kind: str,
     """
     if exclude_uid is not None and _owner_alert_excluded(exclude_uid):
         return
+    # Bounded, bidi-safe alert text whatever a caller interpolated.
+    text = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069"
+                  r"\ufeff]", "", str(text or ""))[:3500]
     for uid in OWNER_IDS:
         if uid == exclude_uid:
             continue
@@ -5354,8 +5589,7 @@ async def track_and_notify(update, context=None):
         return doc, _is_new
     doc["owner_notified_new"] = True
     if context is not None and getattr(context, "bot", None):
-        username = _alert_label(doc.get("username"), "")
-        handle = f" @{username}" if username else ""
+        handle = _alert_handle(doc.get("username"))
         await notify_owners(
             context.bot,
             f"مستخدم جديد في البوت: "
@@ -5432,30 +5666,93 @@ def discount_context(uid: int, username: str = "") -> dict:
             "username": username or doc.get("username") or ""}
 
 
+def _discount_used_count(code, uid: int) -> int:
+    """Per-user uses across split counter + legacy list."""
+    if not code:
+        return 0
+    try:
+        counter = store.get(
+            "discount_user_counts",
+            core.discount_user_count_id(code["code"], uid))
+    except Exception:
+        counter = None
+    if isinstance(counter, dict):
+        return (max(0, core.safe_int(counter.get("legacy_count")))
+                + max(0, core.safe_int(counter.get("new_count"))))
+    return core.discount_used_by_user(code, uid)
+
+
+def _code_entries(code_name, kind, limit=15):
+    try:
+        return core.list_code_entries(store, code_name, kind,
+                                      limit=limit)
+    except Exception:
+        return []
+
+
+def _schedule_code_migrations(context, codes, limit=3):
+    """Lazy, non-blocking legacy-ledger migration.
+
+    Display reads merge split + legacy either way, so opening a
+    screen never waits for migration; a few unmigrated codes are
+    copied in a worker thread per open until none remain."""
+    names = []
+    for code in codes or []:
+        if not isinstance(code, dict) or code.get("ledger_migrated"):
+            continue
+        if any(code.get(field) for field in (
+                "redemptions", "referral_sales",
+                "commission_payouts")) and code.get("code"):
+            names.append(code["code"])
+        if len(names) >= limit:
+            break
+    if not names:
+        return
+    def _run():
+        for name in names:
+            try:
+                core.migrate_discount_code(store, name)
+            except Exception:
+                pass
+    try:
+        asyncio.get_running_loop().create_task(
+            asyncio.to_thread(_run))
+    except RuntimeError:
+        pass
+
+
 def check_discount(raw: str, plan_key: str, uid: int,
                    username: str = ""):
     code = get_discount_code(raw)
     ctx = discount_context(uid, username)
-    used = core.discount_used_by_user(code, uid) if code else 0
+    used = _discount_used_count(code, uid)
     base_price = None
     if plan_key.startswith("addon:"):
         info = core.ADDONS.get(plan_key.split(":", 1)[1])
         base_price = info["stars"] if info else 0
+    # The CURRENT username rules specific/affiliate checks; a
+    # stored username the user has since dropped must not apply.
     ok, error, final = core.validate_discount(
-        code, plan_key, uid, username=ctx["username"],
+        code, plan_key, uid, username=username or "",
         used_by_user=used, is_new=ctx["is_new"],
         is_first_paid=ctx["is_first_paid"], base_price=base_price)
     return ok, error, final, code
 
 
-def applied_discount(context, uid: int, plan_key: str):
-    """(code_doc, final_price) if a valid code is applied, else None."""
+def applied_discount(context, uid: int, plan_key: str,
+                     username: str = ""):
+    """(code_doc, final_price) if a valid code is applied, else None.
+
+    username is the caller's current Telegram username; the one
+    saved when the code was entered is only a fallback for
+    callers without an update."""
     applied = (context.user_data.get("discount") or {}) \
         if context is not None else {}
     if applied.get("plan") != plan_key or not applied.get("code"):
         return None
     ok, _error, final, code = check_discount(
-        applied["code"], plan_key, uid)
+        applied["code"], plan_key, uid,
+        username or applied.get("username") or "")
     return (code, final) if ok else None
 
 
@@ -5518,7 +5815,8 @@ async def discount_code_received(update, context, text: str):
                      fresh=True)
         return
     context.user_data["discount"] = {
-        "code": code["code"], "plan": plan_key}
+        "code": code["code"], "plan": plan_key,
+        "username": username or ""}
     before = (core.ADDONS[plan_key[6:]]["stars"]
               if plan_key.startswith("addon:")
               else core.PLANS[plan_key]["stars"])
@@ -5547,7 +5845,9 @@ async def clear_discount(update, context, plan_key: str):
 
 async def confirm_free_discount(update, context, plan_key: str):
     uid = update.effective_user.id
-    applied = applied_discount(context, uid, plan_key)
+    applied = applied_discount(
+                context, uid, plan_key,
+                getattr(update.effective_user, "username", "") or "")
     if not applied or applied[1] != 0:
         return await show_plan_detail(update, context, plan_key)
     code = applied[0]
@@ -5568,7 +5868,9 @@ async def do_free_discount(update, context, plan_key: str):
     uid = update.effective_user.id
     if is_banned(uid) or is_unlimited(uid):
         return await show_plans(update, context)
-    applied = applied_discount(context, uid, plan_key)
+    applied = applied_discount(
+                context, uid, plan_key,
+                getattr(update.effective_user, "username", "") or "")
     if not applied or applied[1] != 0:
         return await show_plan_detail(update, context, plan_key)
     code = applied[0]
@@ -5584,12 +5886,12 @@ async def do_free_discount(update, context, plan_key: str):
     sub = result["doc"]
     context.user_data.pop("discount", None)
     tg = update.effective_user
-    handle = f" @{tg.username}" if getattr(tg, "username", "") else ""
+    handle = _alert_handle(getattr(tg, "username", ""))
     await notify_owners(
         context.bot,
         f"تفعيل مجاني بكود خصم: "
-        f"{getattr(tg, 'first_name', '') or 'بدون اسم'}{handle} ({uid})\n"
-        f"الكود: {code['code']} | الخطة: {core.PLANS[plan_key]['name']}",
+        f"{_alert_label(getattr(tg, 'first_name', ''))}{handle} ({uid})\n"
+        f"الكود: {_alert_label(code['code'], '-')} | الخطة: {core.PLANS[plan_key]['name']}",
         "owner_notify_payment", exclude_uid=uid)
     await render(update, context,
                  f"تم تفعيل اشتراك {core.PLANS[plan_key]['name']} "
@@ -5653,6 +5955,7 @@ async def show_owner_codes(update, context):
     codes = sorted((await owner_snapshot())["collections"]["discount_codes"],
                    key=lambda c: c.get("created_at") or "",
                    reverse=True)
+    _schedule_code_migrations(context, codes)
     rows = [
         [InlineKeyboardButton("إنشاء كود خصم",
                               callback_data="owner_code_new"),
@@ -5688,8 +5991,15 @@ async def show_owner_code_detail(update, context, raw: str,
         await render(update, context, "الكود غير موجود.",
                      reply_markup=back_markup("owner_codes"))
         return
-    redemptions = code.get("redemptions") or []
-    revenue = sum(core.safe_int(r.get("price_after") or 0) for r in redemptions)
+    _schedule_code_migrations(context, [code], limit=1)
+    redemptions = _code_entries(code["code"], "redemptions", 10)
+    revenue = sum(
+        core.safe_int(pay.get("stars"))
+        for pay in store.list("payments")
+        if isinstance(pay, dict)
+        and pay.get("discount_code") == code["code"]
+        and pay.get("status") not in ("refunded", "refund_pending",
+                                      "refund_failed"))
     lines = []
     if notice:
         lines += [notice, ""]
@@ -5708,7 +6018,7 @@ async def show_owner_code_detail(update, context, raw: str,
     lines += ["لنسخ الكود اضغط عليه:", f"`{code['code']}`"]
     if redemptions:
         lines += ["", "أحدث الاستخدامات:"]
-        for r in list(reversed(redemptions))[:10]:
+        for r in redemptions[:10]:
             plan = core.PLANS.get(r.get("plan") or "free", {}).get(
                 "name", r.get("plan"))
             lines.append(
@@ -5796,19 +6106,20 @@ async def show_referral_history(update, context, raw: str):
              f"{stats['commission_paid']} | المتبقي: "
              f"{stats['commission_remaining']} نجمة", "",
              "أحدث عمليات الإحالة المدفوعة:"]
-    sales = list(reversed(code.get("referral_sales") or []))[:15]
+    _schedule_code_migrations(context, [code], limit=1)
+    sales = _code_entries(code["code"], "sales", 15)
     if not sales:
         lines.append("لا توجد عمليات بعد.")
     for sale in sales:
         plan = core.PLANS.get(sale.get("plan") or "free", {}).get(
             "name", sale.get("plan"))
-        handle = f" @{sale['username']}" if sale.get("username") else ""
+        handle = _alert_handle(sale.get("username"))
         lines.append(
             f"- {_fmt_date(sale.get('at'))} | مستخدم "
             f"{sale.get('user_id')}{handle} | {plan} | دفع "
             f"{sale.get('amount')} | عمولة {sale.get('commission')} نجمة")
     lines += ["", "دفعات العمولة المسجلة:"]
-    payouts = list(reversed(code.get("commission_payouts") or []))[:15]
+    payouts = _code_entries(code["code"], "payouts", 15)
     if not payouts:
         lines.append("لا توجد دفعات بعد.")
     for payout in payouts:
@@ -5896,18 +6207,22 @@ async def do_referral_payout(update, context, raw: str, amount: int):
         f"ref_payout_id:{code['code']}:{amount}",
         core.new_id("commission_"))
 
-    def _payout_fn(current):
-        fresh = current.get(("discount_codes", code["code"]))
-        if not fresh or not fresh.get("referral"):
-            return {}, None
-        updated, payout = core.record_commission_payout(
-            fresh, amount, payout_id)
-        if not payout:
-            return {}, None
-        return {("discount_codes", code["code"]): updated}, payout
+    try:
+        payout, _reason = core.record_commission_payout_tx(
+            store, code["code"], amount, payout_id)
+    except AttributeError:
+        def _payout_fn(current):
+            fresh = current.get(("discount_codes", code["code"]))
+            if not fresh or not fresh.get("referral"):
+                return {}, None
+            updated, payout = core.record_commission_payout(
+                fresh, amount, payout_id)
+            if not payout:
+                return {}, None
+            return {("discount_codes", code["code"]): updated}, payout
 
-    payout = _store_transact(
-        [("discount_codes", code["code"])], _payout_fn)
+        payout = _store_transact(
+            [("discount_codes", code["code"])], _payout_fn)
     if not payout:
         return await show_referral_payout(update, context, raw)
     await show_owner_code_detail(
@@ -6316,8 +6631,25 @@ async def save_owner_code(update, context):
                            if existing else []),
         "commission_payouts": (existing.get("commission_payouts") or []
                                if existing else []),
+        # Split-ledger totals survive an edit exactly as stored;
+        # the draft copy may be stale by save time.
+        "ledger_agg": (existing.get("ledger_agg")
+                       if existing else {}),
+        "ledger_migrated": bool(existing.get("ledger_migrated"))
+        if existing else False,
     }
+    if existing and existing.get("commission_reversal_due"):
+        doc["commission_reversal_due"] = \
+            existing["commission_reversal_due"]
+    if not existing:
+        # A reused name must not resurrect a deleted code's
+        # split entries.
+        try:
+            core.delete_code_ledger(store, code_name)
+        except Exception:
+            pass
     store.put("discount_codes", code_name, doc)
+    _schedule_code_migrations(context, [doc], limit=1)
     context.user_data.pop("code_draft", None)
     context.user_data.pop("state", None)
     await show_owner_code_detail(update, context, code_name,
@@ -6366,7 +6698,19 @@ async def confirm_owner_code_delete(update, context, raw: str):
 async def do_owner_code_delete(update, context, raw: str):
     if not _is_owner(update):
         return await deny(update, context)
-    store.delete("discount_codes", core.normalize_discount_code(raw))
+    code_name = core.normalize_discount_code(raw)
+    try:
+        core.delete_code_ledger(store, code_name)
+    except Exception:
+        # Ledger first: deleting the code alone would let a later
+        # code with the same name resurrect these entries.
+        await show_owner_code_detail(
+            update, context, raw,
+            notice="تعذر حذف سجل الكود، فما حذفت الكود نفسه. "
+                   "جرّب مرة ثانية.")
+        return
+    store.delete("discount_codes", code_name)
+    invalidate_owner_snapshot()
     await show_owner_codes(update, context)
 
 
@@ -6905,9 +7249,10 @@ async def show_owner_list(update, context, kind, page=0):
     elif kind == "partners":
         rows = []
         for c in cols["discount_codes"]:
-            if c.get("referral_sales"):
+            if c.get("referral"):
                 s = core.referral_stats(c)
-                rows.append((s["commission_total"], c, s))
+                if s["sales_count"]:
+                    rows.append((s["commission_total"], c, s))
         rows.sort(key=lambda x: -x[0])
         lines = [f"- {c.get('affiliate_name') or c.get('code')} | "
                  f"مبيعات {s['sales_count']} | عمولة {s['commission_total']}"
@@ -7196,7 +7541,7 @@ def owner_controls() -> dict:
     import time as _t
     if _CONTROLS_CACHE["data"] is not None and \
             _t.monotonic() - _CONTROLS_CACHE["at"] < 30:
-        return _CONTROLS_CACHE["data"]
+        return dict(_CONTROLS_CACHE["data"])
     doc = _tap_get("settings", "owner_controls") or {}
     if not isinstance(doc, dict):
         doc = {}
@@ -7214,8 +7559,8 @@ def owner_controls() -> dict:
                 1, core.safe_int(doc.get("growth_threshold"), 20)
                 or 20)}
     _CONTROLS_CACHE["at"] = _t.monotonic()
-    _CONTROLS_CACHE["data"] = result
-    return result
+    _CONTROLS_CACHE["data"] = dict(result)
+    return dict(result)
 
 
 def _save_controls(**kw):
@@ -7259,6 +7604,13 @@ def gate_message(uid, is_new=False):
     if hit and _t.monotonic() - hit[0] < 30 and not is_new:
         return hit[1]
     result = _gate_message_inner(uid, is_new)
+    if len(_GATE_CACHE) > 5000:
+        _now = _t.monotonic()
+        for _k in [_k for _k, _v in list(_GATE_CACHE.items())
+                   if _now - _v[0] >= 30]:
+            _GATE_CACHE.pop(_k, None)
+        while len(_GATE_CACHE) > 5000:
+            _GATE_CACHE.pop(next(iter(_GATE_CACHE)), None)
     _GATE_CACHE[uid] = (_t.monotonic(), result)
     return result
 
@@ -8888,6 +9240,9 @@ def _settings_section(uid: int, settings: dict,
                 tr(lang, "نسخة احتياطية", "Backup settings"),
                 callback_data="settings:backup")])
         rows.append([InlineKeyboardButton(
+            tr(lang, "رصيد إعلاناتي وسحبه", "My ad balance"),
+            callback_data="adwd:home")])
+        rows.append([InlineKeyboardButton(
             tr(lang, "إعادة تعيين الإعدادات", "Reset settings"),
             callback_data="settings:reset")])
     elif section == "admin":
@@ -9312,8 +9667,10 @@ async def show_delete_data(update, context):
               "وسجل مكافأة الدعوة تبقى بلا ربط بك لمنع إعادة "
               "استخدام الاحتيال والخصومات والمكافآت. صفقات "
               "الإعلانات الحية أو المحجوزة والهدايا غير "
-              "المستخدمة تبقى حتى تُسوّى. رصيد الإعلانات داخل "
-              "البوت يُحذف. ما تقدر تتراجع بعد التأكيد.",
+              "المستخدمة تبقى حتى تُسوّى. إذا عندك رصيد "
+              "إعلانات متاح أو محجوز أو طلب سحب معلق، ما ينحذف "
+              "حسابك حتى تسحبه أو يُسوّى أو يرجع إليك. ما تقدر "
+              "تتراجع بعد التأكيد.",
               "This deletes your channels, posts, templates, media, "
               "settings, and current subscription from the bot. "
               "Stars payment records remain for accounting; "
@@ -9321,8 +9678,10 @@ async def show_delete_data(update, context):
               "codes and the invite-reward record remain "
               "unlinked to prevent fraud, discount and reward "
               "reuse. Live or escrowed ad deals and unused "
-              "gifts remain until settled. In-bot ad balance "
-              "is deleted. This cannot be undone after "
+              "gifts remain until settled. An available or held "
+              "ad balance, or a pending withdrawal request, "
+              "blocks deletion until it is withdrawn, settled, "
+              "or returned. This cannot be undone after "
               "confirmation.")
     rows = [
         [InlineKeyboardButton(tr(lang, "تأكيد حذف بياناتي",
@@ -9339,8 +9698,43 @@ async def show_delete_data(update, context):
 async def delete_my_data(update, context):
     uid = update.effective_user.id
     lang = user_language(uid)
+    _release_expired_withdrawals(uid)
+    _available, _held = ads_market.ad_balance_view(
+        store.get("ad_balances", str(uid)) or {})
+    _pending_wd = any(
+        isinstance(d, dict) and d.get("status") == "held"
+        and core.safe_int(d.get("user_id")) == uid
+        for d in store.list("ad_withdrawals"))
+    if _available or _held or _pending_wd:
+        # Money owed to the user is never deleted with the
+        # account: withdraw/settle/return first, then delete.
+        await render(update, context, tr(
+            lang,
+            f"ما حذفت بياناتك: عندك رصيد إعلانات متاح "
+            f"{_available} نجمة ومحجوز {_held} نجمة"
+            + (" وطلب سحب معلق" if _pending_wd else "")
+            + ". اسحب الرصيد أو انتظر تسوية الطلب أو رجوعه، "
+            "ثم احذف بياناتك.",
+            f"Nothing was deleted: you have an available ad "
+            f"balance of {_available} Stars and {_held} held"
+            + (" with a pending withdrawal" if _pending_wd else "")
+            + ". Withdraw it or wait for settlement/return, "
+            "then delete your data."),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(
+                    tr(lang, "رصيد إعلاناتي وسحبه",
+                       "My ad balance"),
+                    callback_data="adwd:home")],
+                [InlineKeyboardButton(
+                    tr(lang, "الرجوع", "Back"),
+                    callback_data="settings:sec:data")]]))
+        return
     own_channels = [c["id"] for c in store.list("channels")
-                    if c.get("added_by") == uid]
+                    if core.safe_int(c.get("added_by")) == uid]
+    own_channels += [c["id"] for c in
+                     jabal_actions.canonical_channels(bot_module())
+                     if core.safe_int(c.get("added_by")) == uid
+                     and c["id"] not in own_channels]
     # Staff membership in other users' channels, and control link.
     for ch in store.list("channels"):
         changed = False
@@ -9379,6 +9773,7 @@ async def delete_my_data(update, context):
         "batch_cycles": ("created_by", "user_id", "owner_id"),
         "ad_deals": ("advertiser", "channel_owner"),
         "ad_balances": ("user_id",),
+        "ad_withdrawals": ("user_id",),
         "ad_exchanges": ("user_id", "owner_id", "created_by"),
         "giveaways": ("user_id", "owner_id", "created_by"),
         "setup_requests": ("user_id",),
@@ -9516,44 +9911,54 @@ async def channel_detail(update: Update, context, ch_id: str):
     noun = "المجموعة" if is_group_doc(ch) else "القناة"
     stats = core.compute_stats(store.list("posts"), store.list("logs"),
                                [ch])["channels"][str(ch["chat_id"])]
+    uid = update.effective_user.id
+    _rank = jabal_actions.channel_rank(bot_module(), ch, uid)
     text = (f"{ch.get('title')}\n"
             f"المعرف: {ch.get('username') or ch['chat_id']}\n"
-            f"الحالة: {'موقوفة مؤقتًا' if ch.get('paused') else 'شغالة'}\n"
-            f"مجدول: {stats['pending']} • منشور: {stats['published']} • "
-            f"فاشل: {stats['failed']}")
-    uid = update.effective_user.id
+            f"الحالة: {'موقوفة مؤقتًا' if ch.get('paused') else 'شغالة'}")
+    if _rank == "viewer":
+        # View-only follower: no internal queue/failure counts.
+        text += f"\nمنشور: {stats['published']}"
+    else:
+        text += (f"\nمجدول: {stats['pending']} • "
+                 f"منشور: {stats['published']} • "
+                 f"فاشل: {stats['failed']}")
     can = lambda a: jabal_actions.channel_can(
         bot_module(), ch, uid, a)
     rows = []
     if can("manage_channels"):
         rows.append([InlineKeyboardButton(
             "إيقاف مؤقت" if not ch.get("paused") else "تشغيل",
-            callback_data=f"ch_pause:{ch_id}")])
+            callback_data=f"ch_pause:{ch['id']}")])
     if can("schedule_post"):
         rows.append([InlineKeyboardButton(
-            "جدولة فيها", callback_data=f"sched_ch:{ch_id}"),
+            "جدولة فيها", callback_data=f"sched_ch:{ch['id']}"),
             InlineKeyboardButton(
                 "دفعة وسائط لها",
-                callback_data=f"batch_ch:{ch_id}")])
-    rows.append([InlineKeyboardButton(
-        f"إحصائيات {noun}", callback_data=f"ch_stats:{ch_id}")])
+                callback_data=f"batch_ch:{ch['id']}")])
+    if core.safe_int(ch.get("added_by")) == uid:
+        # Stats screens are channel-owner only; never show a
+        # follower/staff a button that only answers not-found.
+        rows.append([InlineKeyboardButton(
+            f"إحصائيات {noun}", callback_data=f"ch_stats:{ch['id']}")])
     if can("manage_roles"):
         rows.append([InlineKeyboardButton(
-            "رتب الطاقم", callback_data=f"jb:ranks:{ch_id}")])
+            "رتب الطاقم", callback_data=f"jb:ranks:{ch['id']}")])
     if can("moderate"):
         rows.append([InlineKeyboardButton(
-            "حماية النقاش", callback_data=f"jb:protect:{ch_id}"),
+            "حماية النقاش", callback_data=f"jb:protect:{ch['id']}"),
             InlineKeyboardButton(
-                f"قوانين {noun}", callback_data=f"jb:rules:{ch_id}")])
+                f"قوانين {noun}", callback_data=f"jb:rules:{ch['id']}")])
         rows.append([InlineKeyboardButton(
-            "سجل الطاقم", callback_data=f"jb:stafflog:{ch_id}")])
-    rows.append([InlineKeyboardButton(
-        "إعادة فحص الإشرافية",
-        callback_data=f"jb:recheck:{ch_id}")])
+            "سجل الطاقم", callback_data=f"jb:stafflog:{ch['id']}")])
+    if _rank != "viewer":
+        rows.append([InlineKeyboardButton(
+            "إعادة فحص الإشرافية",
+            callback_data=f"jb:recheck:{ch['id']}")])
     if str(ch.get("added_by")) == str(update.effective_user.id) \
             or update.effective_user.id in OWNER_IDS:
         rows.append([InlineKeyboardButton(
-            f"حذف {noun}", callback_data=f"ch_del:{ch_id}")])
+            f"حذف {noun}", callback_data=f"ch_del:{ch['id']}")])
     rows.append([InlineKeyboardButton("الرجوع",
                                       callback_data="channels")])
     await render(update, context,
@@ -10295,7 +10700,21 @@ async def confirm_schedule(update: Update, context):
         float(dedup_days) * 24)
     store.put("posts", post["id"], post)
     await maybe_reward_invite(context, update.effective_user.id)
+    # The deferred AI schedule completed: its receipt settles
+    # (never refunded as an orphan), and compound steps queued
+    # behind it survive clear_state and resume below.
+    _compound = {k: context.user_data.get(k) for k in (
+        "ai_compound_remaining", "ai_compound_outcomes",
+        "ai_compound_prior_outcomes", "ai_compound_deferred_step",
+        "ai_charge_receipt")}
+    _has_compound = any(_compound[k] for k in (
+        "ai_compound_remaining", "ai_compound_deferred_step"))
     clear_state(context)
+    if _has_compound:
+        context.user_data.update(
+            {k: v for k, v in _compound.items() if v})
+    else:
+        context.user_data.pop("ai_charge_receipt", None)
     immediate = when <= datetime.now(timezone.utc) + timedelta(seconds=30)
     note = "\nتنبيه: نفس المحتوى نُشر قبل في هذي القناة." if dup else ""
     await render(update, context,
@@ -10305,6 +10724,8 @@ async def confirm_schedule(update: Update, context):
         reply_markup=main_menu_for(update.effective_user.id))
     if immediate:
         await publish_due(context.application)
+    if _has_compound:
+        await _after_deferred_ai(update, context, failed=False)
 
 
 # ---------------------------------------------------------------- batch
@@ -11325,8 +11746,23 @@ def save_media_item(content: dict, caption: str, user_id: int) -> dict:
     doc_id = "media_" + hashlib.sha256(
         f"{user_id}:{digest}".encode()).hexdigest()[:32]
     existing = store.get("media", doc_id)
-    if existing:
+    if existing and core.safe_int(existing.get("added_by")) == \
+            core.safe_int(user_id):
         return existing
+    # Restored/legacy items may carry another id for the same
+    # file: dedup by owner + content hash, never across owners.
+    try:
+        _mine = store.list_where("media", "added_by", user_id) \
+            if hasattr(store, "list_where") else [
+                m for m in store.list("media")
+                if core.safe_int(m.get("added_by"))
+                == core.safe_int(user_id)]
+    except Exception:
+        _mine = []
+    for _item in _mine:
+        if isinstance(_item, dict) and \
+                _item.get("content_hash") == digest:
+            return _item
     cap = (None if is_unlimited(user_id)
            else MEDIA_LIBRARY_CAPS.get(user_plan(user_id), 100))
     count_id = f"media_count_{user_id}"
@@ -11488,6 +11924,64 @@ def filter_media(items: list[dict], type_filter: str = "all",
                               page * MEDIA_PAGE_SIZE],
             "total": len(filtered), "page": page, "pages": pages,
             "counts": counts}
+
+
+def _delete_media_item(uid: int, media_id: str) -> bool:
+    """Atomically delete one library item and its owner's count.
+
+    Only the item's owner deletes it (a bot owner/admin viewing
+    another user's library does not), and the counter decremented
+    is the item owner's, in the same transaction."""
+    count_id = f"media_count_{uid}"
+
+    def fn(current):
+        item = current.get(("media", media_id))
+        if not isinstance(item, dict) or core.safe_int(
+                item.get("added_by")) != core.safe_int(uid):
+            return {}, None
+        updates = {("media", media_id): None}
+        count_doc = current.get(("settings", count_id))
+        if isinstance(count_doc, dict):
+            count_doc = dict(count_doc)
+            count_doc["count"] = max(
+                0, core.safe_int(count_doc.get("count")) - 1)
+            updates[("settings", count_id)] = count_doc
+        return updates, item
+
+    deleted = _store_transact(
+        [("media", media_id), ("settings", count_id)], fn)
+    if deleted:
+        media_storage.delete(deleted.get("storage_path", ""))
+    return bool(deleted)
+
+
+def _reconcile_media_counters() -> None:
+    """After a restore: dedup media by owner+hash and rebuild
+    every media_count from what actually exists."""
+    seen, counts = set(), {}
+    for item in store.list("media"):
+        if not isinstance(item, dict):
+            continue
+        owner = core.safe_int(item.get("added_by"))
+        digest = item.get("content_hash") or ""
+        key = (owner, digest)
+        if owner and digest and key in seen:
+            store.delete("media", item.get("id"))
+            continue
+        if owner and digest:
+            seen.add(key)
+        if owner:
+            counts[owner] = counts.get(owner, 0) + 1
+    for doc in store.list("settings"):
+        doc_id = str(doc.get("id") or "") if isinstance(doc, dict) \
+            else ""
+        if doc_id.startswith("media_count_"):
+            owner = core.safe_int(doc_id[len("media_count_"):])
+            if owner not in counts:
+                store.delete("settings", doc_id)
+    for owner, count in counts.items():
+        store.put("settings", f"media_count_{owner}", {
+            "id": f"media_count_{owner}", "count": count})
 
 
 async def show_media(update: Update, context, notice: str = "",
@@ -12201,9 +12695,21 @@ async def upgrade_notice(update, context, feature_ar: str,
             [InlineKeyboardButton("الرجوع", callback_data=back)]]))
 
 
+def _is_own_or_staff(ch, uid) -> bool:
+    return core.safe_int(ch.get("added_by")) == core.safe_int(uid) \
+        or jabal_actions.staff_rank(ch, uid) is not None
+
+
 def ai_own_channels(user_id: int) -> list[dict]:
-    return [c for c in _tap_list("channels")
-            if c.get("added_by") == user_id and not c.get("paused")]
+    """Canonical channels the user may schedule into: their own
+    plus staff channels where their rank allows scheduling.
+    A view-only follower never appears here, legacy duplicate
+    records collapse to the canonical one, and a global admin
+    does not inherit every user's channels."""
+    return [c for c in jabal_actions.canonical_channels(bot_module())
+            if _is_own_or_staff(c, user_id) and not c.get("paused")
+            and jabal_actions.channel_can(
+                bot_module(), c, user_id, "schedule_post")]
 
 
 def bot_module():
@@ -12287,8 +12793,8 @@ async def ai_link_summary_received(update, context, request_text):
         return
     _release("ai", uid, 1)
     ai_record_request(uid, credits=1, feature="link_summary", count_daily=False)
-    context.user_data["ai_plan"] = plan
-    context.user_data["ai_plan_at"] = time.monotonic()
+    _replace_waiting_plan(context, uid, plan, cost=0,
+                          feature="link_summary")
     summary = word_actions.summarize(plan, lang, user_timezone(uid))
     body = tr(lang,
               "فهمت: " + summary.split("\n")[0][:160] +
@@ -13314,16 +13820,21 @@ def ai_drop_waiting_plan(uid: int, context):
     receipt = context.user_data.pop("ai_charge_receipt", None)
     if receipt:
         ai_refund_request(uid, receipt)
-    for key in ("ai_plan", "ai_plan_at", "ai_plan_cost",
-                "ai_plan_feature", "ai_photo_plan", "bulk_delete_ok"):
+    for key in ("ai_plan", "ai_plan_at", "ai_photo_plan",
+                "bulk_delete_ok", "ai_compound_remaining",
+                "ai_compound_outcomes",
+                "ai_compound_prior_outcomes",
+                "ai_compound_deferred_step"):
         context.user_data.pop(key, None)
+    pending_state.clear_plan_cost(context.user_data)
 
 
 async def ai_request_received(update, context, text: str):
+    uid = update.effective_user.id
+    _refund_orphan_receipt(context, uid)
     if await jabal_actions.word_request(bot_module(), update,
                                         context, text):
         return
-    uid = update.effective_user.id
     request_text = (text or "").strip()
     lang = detect_request_language(request_text, user_language(uid))
     context.user_data["ai_reply_lang"] = lang
@@ -13665,8 +14176,8 @@ async def ai_request_received(update, context, text: str):
                 lang, "راجعت منشوراتك المجدولة وما لقيت أخطاء.",
                 "Reviewed your scheduled posts; no errors."))
             return
-        context.user_data["ai_plan"] = plan
-        context.user_data["ai_plan_at"] = time.monotonic()
+        _replace_waiting_plan(context, uid, plan, cost=0,
+                              feature="review_all")
         await render(update, context,
                      ai_assistant.summarize_bulk(
                          plan, lang, user_timezone(uid))[:3500],
@@ -14246,7 +14757,8 @@ async def ai_request_received(update, context, text: str):
         await render(update, context, "\n".join(lines),
                      reply_markup=InlineKeyboardMarkup(rows))
         return
-    await ai_plan_preview(update, context, plan, lang)
+    await ai_plan_preview(update, context, plan, lang, cost=cost,
+                          feature=plan["action"])
 
 
 async def overflow_plan_confirm(update, context):
@@ -14291,7 +14803,7 @@ async def overflow_plan_confirm(update, context):
             f"Running {now_count} now, charging {now_count} "
             f"only; {waiting} saved as a queued draft that "
             "resumes on renewal, a pack, or an upgrade."))
-        await ai_plan_preview(update, context, plan, lang)
+        await ai_plan_preview(update, context, plan, lang, cost=0)
         return
     # Indivisible request: queue the whole draft, charge nothing.
     queue_limit_overflow(uid, "request_draft", {
@@ -14351,16 +14863,21 @@ async def overflow_resume(update, context, queue_id: str):
     ai_record_request(uid, credits=cost, feature=plan.get(
         "action", "request"))
     _release("ai", uid, cost)
-    await ai_plan_preview(update, context, plan, lang)
+    await ai_plan_preview(update, context, plan, lang, cost=0)
 
 
-async def ai_plan_preview(update, context, plan, lang):
+async def ai_plan_preview(update, context, plan, lang, cost=0,
+                          feature=None):
     """Confirm-preview for a validated assistant plan; shared by
-    the direct flow and by limit-overflow partial/queued plans."""
+    the direct flow and by limit-overflow partial/queued plans.
+
+    cost is THIS plan's charge on confirm; already-charged
+    overflow/link/review paths pass 0, so a previous plan's cost
+    can never be charged again here."""
     uid = update.effective_user.id
     posts = ai_own_pending(uid)
-    context.user_data["ai_plan"] = plan
-    context.user_data["ai_plan_at"] = time.monotonic()
+    _replace_waiting_plan(context, uid, plan, cost=cost,
+                          feature=feature or plan.get("action"))
     if plan["action"] == "quote_image":
         # Real preview: the designed image itself, with confirm.
         channel = next(
@@ -14473,7 +14990,7 @@ async def ai_plan_preview(update, context, plan, lang):
     else:
         summary = ai_assistant.summarize(
             plan, posts, user_timezone(uid), lang)
-    _cost = core.safe_int(context.user_data.get("ai_last_cost") or 0)
+    _cost = core.safe_int(context.user_data.get("ai_plan_cost") or 0)
     _cost_line = tr(
         lang,
         f"\n\nتكلفة الأمر: {_cost} أمر كتابي.",
@@ -14518,23 +15035,51 @@ async def ai_plan_preview(update, context, plan, lang):
 
 
 def own_channels_all(uid: int) -> list[dict]:
-    """The user's own channels, paused included (deleting a post
-    from a paused channel is still the user's own business)."""
-    return [c for c in _tap_list("channels")
-            if c.get("added_by") == uid]
+    """Canonical own + staff channels, paused included.
+
+    View-only followers are included for viewing; callers that
+    mutate must still check channel_can for their action."""
+    return [c for c in jabal_actions.canonical_channels(bot_module())
+            if _is_own_or_staff(c, uid)]
+
+
+def _channel_ref_matches(channels, name):
+    """Exact doc id / chat_id / @username / t.me link matches."""
+    raw = (name or "").strip()
+    wanted = raw.lower()
+    handle = wanted
+    for prefix in ("https://t.me/", "http://t.me/", "t.me/",
+                   "https://telegram.me/", "telegram.me/"):
+        if handle.startswith(prefix):
+            handle = handle[len(prefix):]
+            break
+    handle = handle.split("/")[0].split("?")[0].lstrip("@")
+    out = []
+    for c in channels:
+        username = str(c.get("username") or "").strip().lstrip("@")
+        if raw and raw in (str(c.get("id") or ""),
+                           str(c.get("chat_id") or "")):
+            out.append(c)
+        elif handle and username and handle == username.lower():
+            out.append(c)
+    return out
 
 
 def match_channels(channels: list[dict], name: str) -> list[dict]:
     wanted = (name or "").strip().lower()
     if not wanted:
         return channels if len(channels) == 1 else []
+    by_ref = _channel_ref_matches(channels, name)
+    if by_ref:
+        return by_ref
     exact = [c for c in channels
              if (c.get("title") or "").strip().lower() == wanted]
     if exact:
         return exact
     contains = [c for c in channels
-                if wanted in (c.get("title") or "").lower()
-                or (c.get("title") or "").lower() in wanted]
+                if (c.get("title") or "").strip()
+                and (wanted in (c.get("title") or "").lower()
+                     or (c.get("title") or "").lower() in wanted)]
     if contains:
         return contains
     title = smart_words.descriptive_match(
@@ -14552,7 +15097,9 @@ def resolve_delete_targets(uid: int, plan: dict):
     bot-published post is unknown (never published by the bot, or
     no message id recorded) is marked known=False: stated in the
     preview and skipped, never guessed."""
-    channels = own_channels_all(uid)
+    channels = [c for c in own_channels_all(uid)
+                if jabal_actions.channel_can(
+                    bot_module(), c, uid, "delete_post")]
     if plan.get("all_channels"):
         chosen = list(channels)
     else:
@@ -14654,6 +15201,8 @@ async def ai_delete_channels_execute(update, context, plan):
         channel = next((c for c in own_channels_all(uid)
                         if c["id"] == t.get("channel_id")), None)
         if post is None or channel is None \
+                or not jabal_actions.channel_can(
+                    bot_module(), channel, uid, "delete_post") \
                 or not post.get("message_id"):
             results.append(tr(
                 lang,
@@ -15052,40 +15601,29 @@ async def ai_growth_execute(update, context, plan):
         lang, "ما نفذت شيئًا.", "Nothing was changed."))
 
 
-async def ai_execute(update, context):
-    """Execute with automatic refund: if nothing happened (data
-    changed, frozen channel, limit, unknown action) or execution
-    raised, the charged written commands return exactly, including
-    any purchased pack balance. Compound plans refund the failed
-    steps' share. A plan deferred to channel/time picking keeps
-    its receipt until it actually schedules or is cancelled."""
+async def _settle_ai_receipt(update, context):
+    """Settle a charged plan: refund the failed share exactly.
+
+    Compound outcomes from every segment (before and after a
+    deferred step) count together."""
     uid = update.effective_user.id
     lang = ai_reply_language(uid, context)
-    context.user_data["ai_execute_failed"] = False
-    context.user_data.pop("ai_compound_outcomes", None)
-    try:
-        await _ai_execute_dispatch(update, context)
-    except Exception:
-        receipt = context.user_data.pop("ai_charge_receipt", None)
-        if receipt:
-            ai_refund_request(uid, receipt)
-        raise
-    receipt = context.user_data.get("ai_charge_receipt")
+    receipt = context.user_data.pop("ai_charge_receipt", None)
+    outcomes = list(
+        context.user_data.pop("ai_compound_prior_outcomes", None)
+        or []) + list(
+        context.user_data.pop("ai_compound_outcomes", None) or [])
+    context.user_data.pop("ai_compound_remaining", None)
+    context.user_data.pop("ai_compound_deferred_step", None)
     if not receipt:
         return
-    # Deferred: plan re-stored for channel picking, or content
-    # waiting on the when-screen. Keep receipt; ai_ch / schedule
-    # completion / cancel settles it.
-    if context.user_data.get("ai_plan") or \
-            context.user_data.get("state") == "ai_when":
-        return
-    context.user_data.pop("ai_charge_receipt", None)
-    outcomes = context.user_data.pop("ai_compound_outcomes", None)
     refund = 0
-    if outcomes:
-        total_steps = [st for st, _f in outcomes
-                       if not st.get("_gated")]
-        failed_steps = [st for st, f in outcomes
+    rows = [(row[0], row[1]) for row in outcomes
+            if isinstance(row, (list, tuple)) and len(row) >= 2
+            and isinstance(row[0], dict)]
+    if rows:
+        total_steps = [st for st, _f in rows if not st.get("_gated")]
+        failed_steps = [st for st, f in rows
                         if f and not st.get("_gated")]
         if failed_steps and total_steps:
             refund = round(receipt["credits"]
@@ -15107,6 +15645,68 @@ async def ai_execute(update, context):
                 pass
 
 
+async def _after_deferred_ai(update, context, failed=False):
+    """A deferred step finished (channel picked / time chosen).
+
+    Queued compound steps resume now; the receipt settles only
+    after the last one, refunding the failed share. A step that
+    defers again simply re-queues the rest."""
+    deferred_step = context.user_data.pop(
+        "ai_compound_deferred_step", None)
+    if deferred_step is not None:
+        prior = list(context.user_data.get(
+            "ai_compound_prior_outcomes") or [])
+        prior.append((deferred_step, bool(failed)))
+        context.user_data["ai_compound_prior_outcomes"] = prior
+    remaining = context.user_data.pop("ai_compound_remaining", None)
+    if remaining:
+        plan = {"action": "compound", "steps": list(remaining)}
+        _arm_ai_plan(context, plan, cost=0)
+        context.user_data["ai_execute_failed"] = False
+        await _ai_execute_dispatch(update, context)
+        if _ai_deferred(context):
+            return
+    elif deferred_step is None and failed:
+        # Plain (non-compound) deferred plan failed: full refund
+        # through the settle path.
+        context.user_data["ai_execute_failed"] = True
+    await _settle_ai_receipt(update, context)
+
+
+async def ai_execute(update, context):
+    """Execute with automatic refund: if nothing happened (data
+    changed, frozen channel, limit, unknown action) or execution
+    raised, the charged written commands return exactly, including
+    any purchased pack balance. Compound plans refund the failed
+    steps' share. A plan deferred to channel/time picking keeps
+    its receipt until it actually schedules or is cancelled."""
+    uid = update.effective_user.id
+    context.user_data["ai_execute_failed"] = False
+    context.user_data.pop("ai_compound_outcomes", None)
+    context.user_data.pop("ai_compound_prior_outcomes", None)
+    context.user_data.pop("ai_compound_remaining", None)
+    context.user_data.pop("ai_compound_deferred_step", None)
+    try:
+        await _ai_execute_dispatch(update, context)
+    except Exception:
+        receipt = context.user_data.pop("ai_charge_receipt", None)
+        for key in ("ai_compound_remaining", "ai_compound_outcomes",
+                    "ai_compound_prior_outcomes",
+                    "ai_compound_deferred_step"):
+            context.user_data.pop(key, None)
+        if receipt:
+            ai_refund_request(uid, receipt)
+        raise
+    if not context.user_data.get("ai_charge_receipt"):
+        return
+    # Deferred: plan re-stored for channel picking, or content
+    # waiting on the when-screen (sched_when and its later steps).
+    # Keep the receipt; ai_ch / schedule completion / cancel
+    # settles it, never an early settle here.
+    if _ai_deferred(context):
+        return
+    await _settle_ai_receipt(update, context)
+
 async def _ai_execute_dispatch(update, context):
     """Run the confirmed plan, re-verifying ownership and state."""
     uid = update.effective_user.id
@@ -15114,15 +15714,18 @@ async def _ai_execute_dispatch(update, context):
     plan = context.user_data.pop("ai_plan", None)
     _plan_at = context.user_data.pop("ai_plan_at", None)
     if plan and _plan_at and time.monotonic() - _plan_at > 600:
-        for _k in ("ai_plan_cost", "ai_plan_feature", "ai_last_cost"):
-            context.user_data.pop(_k, None)
+        pending_state.clear_plan_cost(context.user_data)
         context.user_data["ai_execute_failed"] = True
         await show_ai(update, context, notice=tr(
             lang, "انتهت مهلة تأكيد ذا الطلب، اكتبه من جديد.",
             "That request confirmation expired; write it again."))
         return
     context.user_data.pop("state", None)
-    _cost = core.safe_int(context.user_data.pop("ai_plan_cost", 0))
+    # Bounded cost only: a restored negative/giant cost must
+    # never mint or drain balance at confirmation.
+    _raw_cost = context.user_data.pop("ai_plan_cost", 0)
+    _cost = 0 if isinstance(_raw_cost, bool) else max(
+        0, min(10000, core.safe_int(_raw_cost)))
     if plan and _cost:
         _remaining = ai_credits_remaining(uid)
         if _remaining is not None and _cost > _remaining:
@@ -15141,20 +15744,34 @@ async def _ai_execute_dispatch(update, context):
         return
     if plan["action"] == "compound":
         outcomes = []
-        for _step in plan["steps"]:
+        steps = list(plan["steps"])
+        for _index, _step in enumerate(steps):
             if _step.get("_gated"):
                 outcomes.append((_step, True))
                 continue
-            context.user_data["ai_plan"] = _step
-            context.user_data["ai_plan_at"] = time.monotonic()
-            context.user_data["ai_plan_cost"] = 0
+            _arm_ai_plan(context, _step, cost=0)
             context.user_data["ai_execute_failed"] = False
             await _ai_execute_dispatch(update, context)
+            if _ai_deferred(context):
+                # This step waits on channel/time picking: queue
+                # the rest instead of running them over it (they
+                # would overwrite the deferred plan/content), and
+                # keep the receipt unsettled until they finish.
+                prior = list(context.user_data.get(
+                    "ai_compound_prior_outcomes") or [])
+                context.user_data["ai_compound_prior_outcomes"] = \
+                    prior + outcomes
+                context.user_data["ai_compound_deferred_step"] = _step
+                context.user_data["ai_compound_remaining"] = \
+                    steps[_index + 1:]
+                context.user_data["ai_execute_failed"] = False
+                return
             outcomes.append((_step, bool(
                 context.user_data.get("ai_execute_failed"))))
         context.user_data["ai_compound_outcomes"] = outcomes
         context.user_data["ai_execute_failed"] = all(
-            failed for _s, failed in outcomes if not _s.get("_gated"))
+            failed for _s, failed in outcomes if not _s.get("_gated")) \
+            if outcomes else False
         return
     if plan["action"] == "delete_last_channels":
         await ai_delete_channels_execute(update, context, plan)
@@ -15434,8 +16051,9 @@ async def ai_pick_channel(update, context, plan):
                   "«القنوات» ثم أعد الطلب.",
             "You have no channel yet. Add one from Channels first."))
         return
-    context.user_data["ai_plan"] = plan
-    context.user_data["ai_plan_at"] = time.monotonic()
+    # Already charged in dispatch (receipt rides along); arming
+    # with cost 0 keeps a stale cost off this plan.
+    _arm_ai_plan(context, plan, cost=0)
     rows = [[InlineKeyboardButton(
         core.strip_emojis(c.get("title") or "قناة") or "قناة",
         callback_data=f"ai_ch:{c['id']}")] for c in channels]
@@ -15582,18 +16200,22 @@ async def _download_photo(context, file_id: str,
 
 
 def _ai_match_channel(uid: int, name: str):
-    """Own channels matching a spoken name: exact, then contains."""
+    """Own channels matching a spoken name, id, or @username."""
     channels = ai_own_channels(uid)
     wanted = (name or "").strip().lower()
     if not wanted:
         return channels if len(channels) == 1 else []
+    by_ref = _channel_ref_matches(channels, name)
+    if by_ref:
+        return by_ref
     exact = [c for c in channels
              if (c.get("title") or "").strip().lower() == wanted]
     if exact:
         return exact
     return [c for c in channels
-            if wanted in (c.get("title") or "").lower()
-            or (c.get("title") or "").lower() in wanted]
+            if (c.get("title") or "").strip()
+            and (wanted in (c.get("title") or "").lower()
+                 or (c.get("title") or "").lower() in wanted)]
 
 
 _MEDIA_ERRORS = {
@@ -15972,8 +16594,9 @@ async def _ai_media_execute(update, context, content, request_text,
     if unresolved and len(raw_targets) == 1:
         # Single unnamed/unknown channel: picker buttons, as before.
         # Caption already written, so the cost is charged here.
-        ai_record_request(uid, credits=cost,
-                          feature=f"media_caption_{kind}")
+        ai_record_request(
+            uid, **media_caption.success_record_kwargs(cost, kind))
+        pending_state.clear_plan_cost(context.user_data)
         context.user_data["ai_photo_plan"] = plan
         rows = [[InlineKeyboardButton(
             core.strip_emojis(c.get("title") or "قناة") or "قناة",
@@ -16008,11 +16631,12 @@ async def _ai_media_execute(update, context, content, request_text,
             "published."),
             reply_markup=back_markup("ai"))
         return
-    ai_record_request(uid, credits=cost,
-                      feature=f"media_caption_{kind}")
+    ai_record_request(
+        uid, **media_caption.success_record_kwargs(cost, kind))
     plan["targets"] = targets
     plan["channel_id"] = targets[0]["channel_id"]
     plan["caption"] = targets[0]["caption"]
+    pending_state.clear_plan_cost(context.user_data)
     context.user_data["ai_photo_plan"] = plan
     await ai_photo_preview(update, context)
 
@@ -18144,7 +18768,11 @@ async def on_message_reaction_count(update, context):
 def record_discussion_comment(msg) -> bool:
     """Count a discussion-group comment on a channel post. Needs
     the bot as admin in the linked discussion group; comments
-    before that never reach the bot. Returns True when counted."""
+    before that never reach the bot. Returns True when counted.
+
+    One group message counts once (redelivery/edit safe when its
+    ids are known), the update is transactional, and a known
+    discussion-group mismatch is never counted."""
     reply = getattr(msg, "reply_to_message", None)
     if reply is None or getattr(msg, "is_automatic_forward", False):
         return False
@@ -18158,33 +18786,63 @@ def record_discussion_comment(msg) -> bool:
     if not getattr(reply, "is_automatic_forward", False) \
             and origin is None:
         return False
+    chat_id = getattr(getattr(msg, "chat", None), "id", None)
+    if chat_id is not None:
+        known = [c for c in jabal_actions.canonical_channels(
+            bot_module())
+            if core.safe_int(c.get("chat_id"))
+            == core.safe_int(getattr(channel, "id", 0))]
+        if known and all(
+                c.get("discussion_group_id")
+                and core.safe_int(c.get("discussion_group_id"))
+                != core.safe_int(chat_id) for c in known):
+            return False  # not the linked discussion group
     doc_id = f"{channel.id}_{channel_msg_id}"
-    doc = store.get("comments", doc_id) or {
-        "id": doc_id, "chat_id": channel.id,
-        "message_id": channel_msg_id, "count": 0}
-    doc["count"] = core.safe_int(doc.get("count") or 0) + 1
-    # Keep unique commenters too, so a contest can collect its
-    # participants from discussion comments (Khaled 2027-01-01).
+    seen_key = (f"{chat_id}:{msg.message_id}"
+                if chat_id is not None
+                and getattr(msg, "message_id", None) else "")
     author = getattr(msg, "from_user", None)
-    if author is not None and getattr(author, "id", None):
-        people = list(doc.get("participants") or [])
-        if not any(x.get("user_id") == author.id for x in people):
-            people.append({
-                "user_id": author.id,
-                "name": (getattr(author, "first_name", "") or "")[:80],
-                "username": ("@" + author.username
-                             if getattr(author, "username", None)
-                             else "")})
-            doc["participants"] = people[-1000:]
-    samples = list(doc.get("samples") or [])
     sample_text = (getattr(msg, "text", None)
                    or getattr(msg, "caption", "") or "")[:300]
-    if sample_text:
-        samples.append(sample_text)
-        doc["samples"] = samples[-50:]
-    doc["updated_at"] = core.iso(datetime.now(timezone.utc))
-    store.put("comments", doc_id, doc)
-    return True
+
+    def decide(current):
+        doc = current.get(("comments", doc_id)) or {
+            "id": doc_id, "chat_id": channel.id,
+            "message_id": channel_msg_id, "count": 0}
+        seen = [str(x) for x in (doc.get("seen") or [])
+                if isinstance(x, (str, int))]
+        if seen_key and seen_key in seen:
+            return {}, False
+        doc = dict(doc)
+        doc["count"] = core.safe_int(doc.get("count")) + 1
+        if seen_key:
+            doc["seen"] = (seen + [seen_key])[-1000:]
+        if author is not None and getattr(author, "id", None):
+            people = [dict(x) for x in (doc.get("participants")
+                                        or [])
+                      if isinstance(x, dict)]
+            if not any(x.get("user_id") == author.id
+                       for x in people):
+                people.append({
+                    "user_id": author.id,
+                    "name": (getattr(author, "first_name", "")
+                             or "")[:80],
+                    "username": ("@" + author.username
+                                 if getattr(author, "username",
+                                            None) else "")})
+                doc["participants"] = people[-1000:]
+        if sample_text:
+            samples = list(doc.get("samples") or [])
+            samples.append(sample_text)
+            doc["samples"] = samples[-50:]
+        doc["updated_at"] = core.iso(datetime.now(timezone.utc))
+        return {("comments", doc_id): doc}, True
+
+    try:
+        return bool(_store_transact(
+            [("comments", doc_id)], decide))
+    except Exception:
+        return False
 
 
 async def ai_link_received(update, context, url: str):
@@ -18542,15 +19200,37 @@ async def shift_post(update, context, post_id: str, minutes: int):
 
 
 # --------------------------------- copy a post to another channel
+def _can_copy_post(uid, post) -> bool:
+    if not post:
+        return False
+    if core.safe_int(post.get("created_by")) == core.safe_int(uid):
+        return True
+    channel = jabal_actions.canonical_channel(
+        bot_module(), post.get("channel_doc") or "")
+    return bool(channel and jabal_actions.channel_can(
+        bot_module(), channel, uid, "delete_post"))
+
+
+def _copy_target_channel(uid, channel_doc_id):
+    channel = jabal_actions.canonical_channel(
+        bot_module(), channel_doc_id or "")
+    if channel and _is_own_or_staff(channel, uid) and \
+            jabal_actions.channel_can(
+                bot_module(), channel, uid, "schedule_post"):
+        return channel
+    return None
+
+
 async def show_copy_to_channel(update, context, post_id: str):
     uid = update.effective_user.id
     lang = user_language(uid)
     post = store.get("posts", post_id)
-    if not post or not visible(post, uid, "created_by"):
+    if not _can_copy_post(uid, post):
         await render(update, context, "غير موجود.", reply_markup=BACK)
         return
     targets = [c for c in channels_for(uid)
-               if c.get("id") != post.get("channel_doc")]
+               if c.get("id") != post.get("channel_doc")
+               and _copy_target_channel(uid, c.get("id"))]
     if not targets:
         await render(update, context, tr(
             lang,
@@ -18581,9 +19261,8 @@ async def show_copy_preview(update, context, post_id: str,
     uid = update.effective_user.id
     lang = user_language(uid)
     post = store.get("posts", post_id)
-    channel = store.get("channels", channel_doc_id)
-    if not post or not visible(post, uid, "created_by") \
-            or not channel or not visible(channel, uid, "added_by"):
+    channel = _copy_target_channel(uid, channel_doc_id)
+    if not _can_copy_post(uid, post) or not channel:
         await render(update, context, "غير موجود.", reply_markup=BACK)
         return
     context.user_data.update({"copy_post_id": post_id,
@@ -18619,8 +19298,8 @@ async def show_copy_confirm(update, context, when_key: str):
     post_id = context.user_data.get("copy_post_id", "")
     channel_doc_id = context.user_data.get("copy_channel_id", "")
     post = store.get("posts", post_id)
-    channel = store.get("channels", channel_doc_id)
-    if not post or not channel:
+    channel = _copy_target_channel(uid, channel_doc_id)
+    if not _can_copy_post(uid, post) or not channel:
         await show_log(update, context)
         return
     if when_key == "now":
@@ -18654,14 +19333,13 @@ async def execute_copy_to_channel(update, context):
     uid = update.effective_user.id
     lang = user_language(uid)
     post = store.get("posts", context.user_data.get("copy_post_id", ""))
-    channel = store.get("channels",
-                        context.user_data.get("copy_channel_id", ""))
+    channel = _copy_target_channel(
+        uid, context.user_data.get("copy_channel_id", ""))
     when = core.parse_iso(context.user_data.get("copy_when")) \
         or datetime.now(timezone.utc)
     for key in ("copy_post_id", "copy_channel_id", "copy_when"):
         context.user_data.pop(key, None)
-    if not post or not visible(post, uid, "created_by") \
-            or not channel or not visible(channel, uid, "added_by"):
+    if not _can_copy_post(uid, post) or not channel:
         await render(update, context, "غير موجود.", reply_markup=BACK)
         return
     if await limit_hit(update, context, "posts"):
@@ -18731,7 +19409,7 @@ async def copy_post(update, context, post_id: str):
                              back=f"post:{post_id}")
         return
     p = store.get("posts", post_id)
-    if not p or not visible(p, uid, "created_by"):
+    if not _can_copy_post(uid, p):
         await render(update, context, "غير موجود.", reply_markup=BACK)
         return
     if await limit_hit(update, context, "posts"):
@@ -18937,6 +19615,13 @@ async def subscriber_counts(context, channels_list) -> dict:
     """Member counts in parallel, cached 10 minutes per channel."""
     import time as _time
     now = _time.monotonic()
+    if len(_SUBSCRIBER_CACHE) > 5000:
+        for _k in [_k for _k, _v in list(
+                _SUBSCRIBER_CACHE.items()) if now - _v[0] >= 600]:
+            _SUBSCRIBER_CACHE.pop(_k, None)
+        while len(_SUBSCRIBER_CACHE) > 5000:
+            _SUBSCRIBER_CACHE.pop(
+                next(iter(_SUBSCRIBER_CACHE)), None)
     out, todo = {}, []
     for ch in channels_list:
         hit = _SUBSCRIBER_CACHE.get(ch["chat_id"])
@@ -19268,6 +19953,10 @@ async def restore_backup(update: Update, context):
                      reply_markup=main_menu_for(
                          update.effective_user.id))
         return
+    try:
+        _reconcile_media_counters()
+    except Exception as exc:
+        print(f"[bot] media counter reconcile failed: {exc!r}")
     clear_state(context)
     await render(update, context, f"استعدت النسخة: {counts}",
                  reply_markup=main_menu_for(update.effective_user.id))
@@ -19776,14 +20465,25 @@ async def publish_due(app: Application):
     # queue, preserving spacing, never a mass burst.
     revived = [p for p in posts if p.get("status") == "pending"
                and p.get("frozen") and p["id"] not in frozen
-               and (core.parse_iso(p.get("scheduled_at") or "")
-                    or now) <= now]
-    by_creator = {}
-    for post in revived:
-        by_creator.setdefault(post.get("created_by"), []).append(post)
-    shifted = {}
-    for items in by_creator.values():
-        shifted.update(plan_freeze.shifted_times(items, now))
+               and core.parse_iso(p.get("scheduled_at") or "")
+               and core.parse_iso(p.get("scheduled_at")) <= now]
+    # Posts whose time is unparseable stay frozen: never guess a
+    # new time for them, and never unfreeze into an instant burst.
+    _bad_time = [p for p in posts if p.get("status") == "pending"
+                 and p.get("frozen") and p["id"] not in frozen
+                 and not core.parse_iso(p.get("scheduled_at") or "")]
+    if _bad_time:
+        print("[publish_due] frozen posts with unparseable time "
+              f"kept frozen: {[p.get('id') for p in _bad_time][:10]}")
+    _revived_ids = {p["id"] for p in revived}
+    _busy = [p for p in posts if p.get("status") == "pending"
+             and p["id"] not in frozen
+             and p["id"] not in _revived_ids]
+    _overlap = plan_freeze.overlap_report(revived, _busy)
+    if _overlap:
+        print(f"[publish_due] revive overlaps resolved by delay: "
+              f"{_overlap[:10]}")
+    shifted = plan_freeze.revived_times(revived, now, _busy)
     for post in posts:
         if post.get("status") != "pending":
             continue
@@ -19793,6 +20493,8 @@ async def publish_due(app: Application):
             post["frozen"] = True
             changed = True
         elif not is_frozen and post.get("frozen"):
+            if not core.parse_iso(post.get("scheduled_at") or ""):
+                continue  # bad time: stays frozen, never guessed
             post.pop("frozen", None)
             changed = True
             if post["id"] in shifted:
@@ -21092,7 +21794,7 @@ async def _on_callback_inner(update: Update,
               "contact", "ads", "join_check", "dev", "discount_enter",
               "invite",
               "discount_clear", "discount_free_confirm",
-              "discount_free_do")
+              "discount_free_do", "adwd")
     if head.startswith("owner_"):
         exempt = exempt + (head,)
     if head == "join_check" and not is_unlimited(uid) and \
@@ -21525,6 +22227,26 @@ async def _on_callback_inner(update: Update,
         await show_owner_export_menu(update, context)
     elif data == "owner_export_users":
         await export_owner_users(update, context)
+    elif data == "adwd:home":
+        await show_ad_withdrawal(update, context)
+    elif data == "adwd:ask":
+        await ask_ad_withdrawal(update, context)
+    elif data == "adwd:do":
+        await do_ad_withdrawal(update, context)
+    elif data == "owner_adwd":
+        await show_owner_ad_withdrawals(update, context)
+    elif data.startswith("owner_adwd_settle_do:"):
+        await do_owner_ad_withdrawal(
+            update, context, "settle", data.split(":", 1)[1])
+    elif data.startswith("owner_adwd_reject_do:"):
+        await do_owner_ad_withdrawal(
+            update, context, "reject", data.split(":", 1)[1])
+    elif data.startswith("owner_adwd_settle:"):
+        await confirm_owner_ad_withdrawal(
+            update, context, "settle", data.split(":", 1)[1])
+    elif data.startswith("owner_adwd_reject:"):
+        await confirm_owner_ad_withdrawal(
+            update, context, "reject", data.split(":", 1)[1])
     elif data.startswith("discount_enter:"):
         await show_discount_enter(update, context, data.split(":", 1)[1])
     elif data.startswith("discount_clear:"):
@@ -22338,14 +23060,18 @@ async def _on_callback_inner(update: Update,
         context.user_data["ai_execute_failed"] = False
         await ai_schedule_content(update, context,
                                   data.split(":", 1)[1])
-        _receipt = context.user_data.get("ai_charge_receipt")
-        if _receipt and context.user_data.get(
-                "ai_execute_failed"):
-            context.user_data.pop("ai_charge_receipt", None)
-            ai_refund_request(uid, _receipt)
-        elif _receipt and context.user_data.get(
-                "state") != "ai_when":
-            context.user_data.pop("ai_charge_receipt", None)
+        if context.user_data.get("ai_charge_receipt") or \
+                context.user_data.get("ai_compound_remaining") or \
+                context.user_data.get(
+                    "ai_compound_deferred_step") is not None:
+            if _ai_deferred(context) and not context.user_data.get(
+                    "ai_execute_failed"):
+                pass  # when-screen open: receipt stays unsettled
+            else:
+                await _after_deferred_ai(
+                    update, context,
+                    failed=bool(context.user_data.get(
+                        "ai_execute_failed")))
     elif data == "overflow_batch":
         await overflow_batch_confirm(update, context)
     elif data == "overflow_captions":
@@ -22375,9 +23101,12 @@ async def _on_callback_inner(update: Update,
             ai_refund_request(uid, _receipt)
         for key in ("ai_plan", "ai_photo_plan", "ai_photo_content",
                     "ai_media_pending", "ai_cap_items",
-                    "ai_cap_channel", "state", "ai_plan_cost",
-                    "ai_plan_feature", "ai_last_cost"):
+                    "ai_cap_channel", "state",
+                    "ai_compound_remaining", "ai_compound_outcomes",
+                    "ai_compound_prior_outcomes",
+                    "ai_compound_deferred_step"):
             context.user_data.pop(key, None)
+        pending_state.clear_plan_cost(context.user_data)
         await show_ai(update, context, notice=tr(
             user_language(uid), "ألغيت الطلب، ما تغير شيء.",
             "Request cancelled; nothing changed."))
@@ -22530,7 +23259,7 @@ async def _on_callback_inner(update: Update,
             try:
                 await notify_owners(
                     context.bot,
-                    f"حذف سجل قناة {ch.get('title')} بواسطة {uid}",
+                    f"حذف سجل قناة {_alert_label(ch.get('title'))} بواسطة {uid}",
                     "owner_alerts")
             except Exception:
                 pass
@@ -22695,15 +23424,7 @@ async def _on_callback_inner(update: Update,
     elif data.startswith("media_del:"):
         if not allowed(uid, "manage_media"):
             return await deny(update, context)
-        m = store.get("media", data.split(":", 1)[1])
-        if m and visible(m, uid, "added_by"):
-            media_storage.delete(m.get("storage_path", ""))
-            store.delete("media", m["id"])
-            _mc = store.get("settings", f"media_count_{uid}")
-            if _mc:
-                _mc["count"] = max(
-                    0, core.safe_int(_mc.get("count")) - 1)
-                store.put("settings", _mc["id"], _mc)
+        _delete_media_item(uid, data.split(":", 1)[1])
         await show_media(update, context)
     elif data.startswith("media:"):
         await media_detail(update, context, data.split(":", 1)[1])
@@ -23112,9 +23833,6 @@ async def _on_message_inner(update: Update,
     chat_type = getattr(getattr(msg, "chat", None), "type", "private")
     if chat_type in ("group", "supergroup"):
         _text = (msg.text or "").strip()
-        # Ready replies in groups only when the bot is addressed
-        # («يا بوت السلام عليكم») or replied to; never on every
-        # greeting between members. The sender own setting rules.
         _addressed = re.sub(r"^يا\s*بوت[\s،,:]*", "", _text) \
             if _text.startswith(("يا بوت", "يابوت")) else None
         _reply_msg = getattr(msg, "reply_to_message", None)
@@ -23124,13 +23842,32 @@ async def _on_message_inner(update: Update,
             and getattr(_reply_from, "is_bot", False)
             and getattr(context.bot, "id", None) is not None
             and getattr(_reply_from, "id", None) == context.bot.id)
-        _group_quick = None
-        # An edited group message never earns a fresh ready reply
-        # (protection below still scans it); private edits already
-        # never re-run flows.
         _is_edited = getattr(update, "edited_message", None) \
             is not None and update.message is None
-        if not is_banned(uid) and not _is_edited:
+        # Protection decides FIRST: a violating message earns no
+        # ready reply, no «يا بوت» request, and no comment count.
+        # Edited messages are scanned too, then stop.
+        if await jabal_actions.on_group_message(
+                bot_module(), update, context):
+            return
+        if _is_edited or getattr(
+                msg, "is_automatic_forward", False):
+            return
+        record_discussion_comment(msg)
+        # A keyword auto-reply already answered inside protection;
+        # do not stack a ready reply on top of it.
+        _auto_replied = False
+        for _ch in jabal_actions.canonical_channels(bot_module()):
+            if core.safe_int(_ch.get("discussion_group_id")) \
+                    != core.safe_int(msg.chat.id):
+                continue
+            for _rule in _ch.get("auto_replies") or []:
+                if isinstance(_rule, dict) and _rule.get(
+                        "keyword") and str(
+                        _rule["keyword"]).lower() in _text.lower():
+                    _auto_replied = True
+        _group_quick = None
+        if not is_banned(uid) and not _auto_replied:
             if _addressed:
                 _group_quick = quick_reply_for(uid, _addressed)
             elif _replied_to_bot:
@@ -23152,30 +23889,29 @@ async def _on_message_inner(update: Update,
                     reply_to_message_id=getattr(
                         msg, "message_id", None))
             except Exception:
-                pass  # kicked/no permission: never crash the handler
+                pass
             return
         if _text.startswith(("يا بوت", "يابوت")):
             if is_banned(uid):
                 return
-            _owned = [c for c in store.list("channels")
-                      if (c.get("discussion_group_id") == msg.chat.id
-                          or (c.get("chat_id") == msg.chat.id
+            _owned = [c for c in
+                      jabal_actions.canonical_channels(bot_module())
+                      if (core.safe_int(
+                          c.get("discussion_group_id"))
+                          == core.safe_int(msg.chat.id)
+                          or (core.safe_int(c.get("chat_id"))
+                              == core.safe_int(msg.chat.id)
                               and c.get("chat_type") in (
                                   "group", "supergroup")))
-                      and c.get("added_by") == uid]
+                      and core.safe_int(c.get("added_by")) == uid]
             if _owned:
                 _request = re.sub(r"^يا\s*بوت\s*", "", _text)
                 if _request:
                     await ai_request_received(
                         update, context, _request)
-                return
             return  # not the owner: never act from a group
-        record_discussion_comment(msg)
-        if await button_doors.group_reply_panel(
-                bot_module(), update, context):
-            return
-        await jabal_actions.on_group_message(bot_module(), update,
-                                             context)
+        await button_doors.group_reply_panel(
+            bot_module(), update, context)
         return
     if chat_type != "private":
         return
@@ -23281,8 +24017,7 @@ async def _on_message_inner(update: Update,
             return
         doc, sub = redeemed
         tg = update.effective_user
-        handle = (f" @{_alert_label(tg.username, '')}"
-                  if getattr(tg, "username", "") else "")
+        handle = _alert_handle(getattr(tg, "username", ""))
         await notify_owners(
             context.bot,
             f"مشترك جديد بهدية: "
@@ -23294,6 +24029,10 @@ async def _on_message_inner(update: Update,
                      f"تم تفعيل هدية اشتراك "
                      f"{core.PLANS[doc['plan']]['name']}.",
                      reply_markup=back_markup("plans"))
+        return
+    if context.user_data.get("state") == "adwd_amount":
+        await ad_withdrawal_amount_received(
+            update, context, msg.text or "")
         return
     if context.user_data.get("state") == "discount_code":
         await discount_code_received(update, context, msg.text or "")
@@ -24036,6 +24775,329 @@ def start_health_server(port: int | None = None):
 
 
 
+# ------------------------------------------------ ad balance withdrawal
+def _release_expired_withdrawals(uid=None, limit=50) -> int:
+    """Lazy/periodic expiry sweep: held past its TTL returns to
+    the available balance. Exactly-once lives in ads_market."""
+    try:
+        if uid:
+            rows = ads_market.list_ad_withdrawals(store, uid, 50)
+        else:
+            rows = [d for d in store.list("ad_withdrawals")
+                    if isinstance(d, dict)]
+    except Exception:
+        return 0
+    now = datetime.now(timezone.utc)
+    released = 0
+    for row in rows:
+        if released >= limit or row.get("status") != "held":
+            continue
+        expires = core.parse_iso(row.get("expires_at") or "")
+        if expires and expires <= now:
+            try:
+                result = ads_market.release_expired_ad_withdrawal(
+                    store, row.get("id"), actor=0, now=now)
+                if result.get("ok"):
+                    released += 1
+            except Exception:
+                pass
+    return released
+
+
+async def _ad_withdrawal_sweep(app):
+    await asyncio.to_thread(_release_expired_withdrawals)
+
+
+def _withdrawal_status_text(status, lang):
+    return {
+        "held": tr(lang, "محجوز بانتظار تسوية المالك",
+                   "Held, awaiting owner settlement"),
+        "settled": tr(lang, "مسوّى خارج البوت",
+                      "Settled outside the bot"),
+        "returned": tr(lang, "رجع إلى رصيدك المتاح",
+                       "Returned to your available balance"),
+    }.get(status, _alert_label(status, "-"))
+
+
+async def show_ad_withdrawal(update, context, notice=""):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    _release_expired_withdrawals(uid)
+    doc = store.get("ad_balances", str(uid)) or {}
+    available, held = ads_market.ad_balance_view(doc)
+    try:
+        rows = ads_market.list_ad_withdrawals(store, uid, 10)
+    except Exception:
+        rows = []
+    lines = [tr(lang, "رصيد إعلاناتي", "My ad balance"), ""]
+    if notice:
+        lines += [notice, ""]
+    lines += [
+        tr(lang, f"المتاح للسحب: {available} نجمة",
+           f"Available to withdraw: {available} Stars"),
+        tr(lang, f"المحجوز بطلبات معلقة: {held} نجمة",
+           f"Held by pending requests: {held} Stars"),
+        tr(lang,
+           f"الحد الأدنى للطلب: {ads_market.WITHDRAW_MIN_STARS} نجمة. "
+           "طلب السحب يحجز المبلغ فقط؛ الدفع الفعلي يدوي من "
+           "المالك خارج البوت عبر TON وFragment بعد مراجعته، "
+           "وليس دفعًا تلقائيًا. إذا لم تتم التسوية خلال مدة "
+           "الحجز رجع المبلغ إلى رصيدك المتاح.",
+           f"Minimum request: {ads_market.WITHDRAW_MIN_STARS} "
+           "Stars. A request only holds the amount; the actual "
+           "payout is manual by the owner outside the bot via TON "
+           "and Fragment after review, never automatic. If it is "
+           "not settled within the hold period it returns to your "
+           "available balance."),
+        ads_market.payout_notice(lang=lang),
+    ]
+    if rows:
+        lines += ["", tr(lang, "أحدث طلباتي:", "My latest requests:")]
+        for row in rows:
+            lines.append(
+                f"- {core.safe_int(row.get('amount'))} | "
+                f"{_withdrawal_status_text(row.get('status'), lang)}"
+                f" | {_fmt_date(row.get('created_at'))}")
+    buttons = []
+    if available >= ads_market.WITHDRAW_MIN_STARS:
+        buttons.append([InlineKeyboardButton(
+            tr(lang, "طلب سحب", "Request withdrawal"),
+            callback_data="adwd:ask")])
+    buttons.append([InlineKeyboardButton(
+        tr(lang, "الرجوع", "Back"),
+        callback_data="settings:sec:data")])
+    await render(update, context, "\n".join(lines),
+                 reply_markup=InlineKeyboardMarkup(buttons))
+
+
+async def ask_ad_withdrawal(update, context):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    _release_expired_withdrawals(uid)
+    available, _held = ads_market.ad_balance_view(
+        store.get("ad_balances", str(uid)) or {})
+    if available < ads_market.WITHDRAW_MIN_STARS:
+        await show_ad_withdrawal(update, context, notice=tr(
+            lang, "رصيدك المتاح أقل من الحد الأدنى للسحب.",
+            "Your available balance is below the minimum."))
+        return
+    context.user_data["state"] = "adwd_amount"
+    await render(update, context, tr(
+        lang,
+        f"اكتب مبلغ السحب بالنجوم، من "
+        f"{ads_market.WITHDRAW_MIN_STARS} إلى {available}.",
+        f"Write the withdrawal amount in Stars, from "
+        f"{ads_market.WITHDRAW_MIN_STARS} to {available}."),
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton(tr(lang, "الرجوع", "Back"),
+                                 callback_data="adwd:home")]]))
+
+
+async def ad_withdrawal_amount_received(update, context, text):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    context.user_data.pop("state", None)
+    digits = re.sub(r"\D", "", (text or "").translate(
+        str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹",
+                      "01234567890123456789")))
+    amount = int(digits) if digits and len(digits) <= 9 else 0
+    _release_expired_withdrawals(uid)
+    available, _held = ads_market.ad_balance_view(
+        store.get("ad_balances", str(uid)) or {})
+    if amount < ads_market.WITHDRAW_MIN_STARS or amount > available:
+        await show_ad_withdrawal(update, context, notice=tr(
+            lang,
+            f"المبلغ غير صالح. المتاح {available} نجمة والحد "
+            f"الأدنى {ads_market.WITHDRAW_MIN_STARS}.",
+            f"Invalid amount. Available {available} Stars, "
+            f"minimum {ads_market.WITHDRAW_MIN_STARS}."))
+        return
+    pending = context.user_data.get("adwd_pending") or {}
+    if pending.get("amount") != amount or not pending.get("key"):
+        # One fixed idempotency key per confirmation: re-tapping
+        # confirm, or re-entering the same amount, can never hold
+        # the money twice.
+        pending = {"amount": amount,
+                   "key": core.new_id("adwd_").replace("_", "-")}
+        context.user_data["adwd_pending"] = pending
+    await render(update, context, tr(
+        lang,
+        f"تأكيد طلب سحب {amount} نجمة؟\n\n"
+        "بينحجز المبلغ من رصيدك المتاح وينتظر تسوية المالك "
+        "اليدوية خارج البوت. هذا ليس دفعًا تلقائيًا ولا يصل "
+        "إلى حسابك الآن.",
+        f"Confirm a withdrawal request of {amount} Stars?\n\n"
+        "The amount is held from your available balance pending "
+        "the owner's manual payout outside the bot. This is not "
+        "an automatic payment and nothing reaches your account "
+        "now."),
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton(
+                tr(lang, "تأكيد طلب السحب",
+                   "Confirm withdrawal request"),
+                callback_data="adwd:do")],
+            [InlineKeyboardButton(tr(lang, "الرجوع", "Back"),
+                                  callback_data="adwd:home")]]))
+
+
+async def do_ad_withdrawal(update, context):
+    uid = update.effective_user.id
+    lang = user_language(uid)
+    pending = context.user_data.get("adwd_pending") or {}
+    amount = core.safe_int(pending.get("amount"))
+    key = pending.get("key") or ""
+    if not amount or not key:
+        await show_ad_withdrawal(update, context)
+        return
+    _release_expired_withdrawals(uid)
+    try:
+        result = ads_market.request_ad_withdrawal(
+            store, uid, amount, key)
+    except (ValueError, TypeError):
+        result = {"ok": False, "reason": "invalid"}
+    if not result.get("ok"):
+        await show_ad_withdrawal(update, context, notice=tr(
+            lang, "ما تم طلب السحب. راجع رصيدك المتاح وحاول مرة "
+            "ثانية.", "The request was not placed. Check your "
+            "available balance and try again."))
+        return
+    context.user_data.pop("adwd_pending", None)
+    if result.get("reason") != "duplicate":
+        await notify_owners(
+            context.bot,
+            f"طلب سحب رصيد إعلانات: مستخدم {uid} | "
+            f"{amount} نجمة محجوزة بانتظار تسويتك اليدوية.",
+            "owner_alerts", exclude_uid=uid)
+    await show_ad_withdrawal(update, context, notice=tr(
+        lang,
+        f"سجلت طلب سحب {amount} نجمة وحجزتها. التسوية يدوية "
+        "من المالك خارج البوت، وليست دفعًا تلقائيًا.",
+        f"Withdrawal request for {amount} Stars recorded and "
+        "held. Settlement is manual by the owner outside the "
+        "bot, not an automatic payment."))
+
+
+def _withdrawal_by_prefix(prefix):
+    prefix = re.sub(r"[^0-9a-f]", "", str(prefix or "").lower())[:32]
+    if len(prefix) < 12:
+        return None
+    matches = [d for d in store.list("ad_withdrawals")
+               if isinstance(d, dict)
+               and str(d.get("id") or "").startswith("wd_" + prefix)]
+    return matches[0] if len(matches) == 1 else None
+
+
+async def show_owner_ad_withdrawals(update, context, notice=""):
+    if not _is_owner(update):
+        return await deny(update, context)
+    _release_expired_withdrawals()
+    rows = [d for d in store.list("ad_withdrawals")
+            if isinstance(d, dict) and d.get("status") == "held"]
+    rows.sort(key=lambda d: str(d.get("created_at") or ""))
+    lines = ["طلبات سحب رصيد الإعلانات المعلقة", ""]
+    if notice:
+        lines += [notice, ""]
+    lines.append(
+        "التسوية يدوية منك خارج البوت. زر التسوية يسجل فقط أنك "
+        "دفعت خارجيًا؛ البوت لا يدفع تلقائيًا. الرفض يرجع "
+        "المبلغ إلى رصيد المستخدم المتاح.")
+    if not rows:
+        lines += ["", "لا توجد طلبات معلقة."]
+    buttons = []
+    for row in rows[:20]:
+        short = str(row.get("id") or "")[3:23]
+        lines.append(
+            f"- مستخدم {core.safe_int(row.get('user_id'))} | "
+            f"{core.safe_int(row.get('amount'))} نجمة | "
+            f"{_fmt_date(row.get('created_at'))}")
+        buttons.append([
+            InlineKeyboardButton(
+                f"تسوية {core.safe_int(row.get('amount'))}",
+                callback_data=f"owner_adwd_settle:{short}"),
+            InlineKeyboardButton(
+                "رفض وإرجاع",
+                callback_data=f"owner_adwd_reject:{short}")])
+    buttons.append([InlineKeyboardButton(
+        "الرجوع", callback_data="owner_dash")])
+    await render(update, context, "\n".join(lines),
+                 reply_markup=InlineKeyboardMarkup(buttons))
+
+
+async def confirm_owner_ad_withdrawal(update, context, action,
+                                      prefix):
+    if not _is_owner(update):
+        return await deny(update, context)
+    row = _withdrawal_by_prefix(prefix)
+    if not row or row.get("status") != "held":
+        await show_owner_ad_withdrawals(
+            update, context, notice="الطلب غير موجود أو انتهى.")
+        return
+    short = str(row["id"])[3:23]
+    amount = core.safe_int(row.get("amount"))
+    owner_uid = core.safe_int(row.get("user_id"))
+    if action == "settle":
+        text = (f"تأكيد أنك دفعت {amount} نجمة خارج البوت "
+                f"للمستخدم {owner_uid}؟\n\n"
+                "التأكيد يسجل التسوية ويغلق الحجز فقط، ولا "
+                "يرسل البوت أي مبلغ.")
+        do_data = f"owner_adwd_settle_do:{short}"
+        confirm_label = "دفعت خارجيًا، سجل التسوية"
+    else:
+        text = (f"رفض طلب سحب {amount} نجمة للمستخدم "
+                f"{owner_uid} وإرجاعها إلى رصيده المتاح؟")
+        do_data = f"owner_adwd_reject_do:{short}"
+        confirm_label = "تأكيد الرفض والإرجاع"
+    await render(update, context, text,
+                 reply_markup=InlineKeyboardMarkup([
+                     [InlineKeyboardButton(confirm_label,
+                                           callback_data=do_data)],
+                     [InlineKeyboardButton(
+                         "الرجوع",
+                         callback_data="owner_adwd")]]))
+
+
+async def do_owner_ad_withdrawal(update, context, action, prefix):
+    if not _is_owner(update):
+        return await deny(update, context)
+    row = _withdrawal_by_prefix(prefix)
+    if not row:
+        await show_owner_ad_withdrawals(
+            update, context, notice="الطلب غير موجود.")
+        return
+    actor = update.effective_user.id
+    try:
+        if action == "settle":
+            result = ads_market.settle_ad_withdrawal(
+                store, row["id"], actor,
+                note="manual external payout confirmed by owner")
+        else:
+            result = ads_market.reject_ad_withdrawal(
+                store, row["id"], actor,
+                note="rejected by owner")
+    except (ValueError, TypeError):
+        result = {"ok": False}
+    if not result.get("ok"):
+        await show_owner_ad_withdrawals(
+            update, context,
+            notice="ما تمت العملية؛ يمكن الطلب انتهى أو تغير.")
+        return
+    amount = core.safe_int(row.get("amount"))
+    target = core.safe_int(row.get("user_id"))
+    try:
+        await context.bot.send_message(target, (
+            f"سوّى المالك طلب سحب رصيد إعلاناتك يدويًا خارج "
+            f"البوت: {amount} نجمة."
+            if action == "settle" else
+            f"رفض المالك طلب سحب {amount} نجمة، ورجع المبلغ "
+            "إلى رصيد إعلاناتك المتاح."))
+    except Exception:
+        pass
+    await show_owner_ad_withdrawals(update, context, notice=(
+        f"سجلت تسوية {amount} نجمة." if action == "settle"
+        else f"رفضت الطلب ورجعت {amount} نجمة لصاحبها."))
+
+
+
 async def _credit_ad_balance(uid, amount):
     amount = core.safe_int(amount)
     if not uid or amount <= 0:
@@ -24725,6 +25787,8 @@ async def scheduler_loop(app: Application):
                 ("periodic", lambda: jabal_actions.periodic_checks(
                     bot_module(), app)),
                 ("lifecycle", lambda: post_lifecycle_check(app)),
+                ("ad_withdrawals",
+                 lambda: _ad_withdrawal_sweep(app)),
             ]
         async def _renew_lease():
             while True:
@@ -24749,7 +25813,7 @@ async def scheduler_loop(app: Application):
                         await notify_owners(
                             app.bot,
                             "تنبيه عطل: المجدول أو التخزين واجه "
-                            f"خطأ في {name}: {str(exc)[:200]}",
+                            f"خطأ في {name}: {_alert_label(str(exc)[:200], 'خطأ')}",
                             "owner_alerts")
                 except Exception:
                     pass

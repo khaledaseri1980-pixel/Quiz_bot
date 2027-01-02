@@ -740,7 +740,8 @@ def test_translate_channel_same_times_after_confirm(
     fresh, seen = setup_bot(tmp_path, monkeypatch, posts)
     grant_plan(fresh)
     fresh.put("channels", "ch1", make_channel())
-    fresh.put("channels", "ch2", make_channel("ch2", "Kahrabidia EN"))
+    ch2 = make_channel("ch2", "Kahrabidia EN"); ch2["chat_id"] = -1002
+    fresh.put("channels", "ch2", ch2)
     mock_gemini(monkeypatch, {
         "action": "translate_channel", "channel_name": "Kahrabidia EN",
         "language": "en",
@@ -881,7 +882,8 @@ def test_seasonal_best_time_copy_schedule(tmp_path, monkeypatch):
     fresh, seen = setup_bot(tmp_path, monkeypatch, posts)
     grant_plan(fresh)
     fresh.put("channels", "ch1", make_channel())
-    fresh.put("channels", "ch2", make_channel("ch2", "قناتي الثانية"))
+    ch2 = make_channel("ch2", "قناتي الثانية"); ch2["chat_id"] = -1002
+    fresh.put("channels", "ch2", ch2)
     assert "ramadan" in ai_assistant.SEASONAL_TEMPLATES
     mock_gemini(monkeypatch, {"action": "create_posts", "posts": [
         {"text": "تهنئة رمضان", "day_offset": 1, "time": "20:00"}]})

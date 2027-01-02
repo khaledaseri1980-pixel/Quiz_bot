@@ -36,6 +36,16 @@ def safe_collection(collection) -> str:
     return value
 
 
+def safe_field(field) -> str:
+    """Field names for filtered queries: plain identifiers only,
+    never a path/expression smuggled into a query."""
+    value = str(field)
+    if not value.replace("_", "").isalnum() or value[:1].isdigit() \
+            or len(value) > 64:
+        raise ValueError(f"unsafe field name: {value[:80]!r}")
+    return value
+
+
 COLLECTIONS = ("channels", "templates", "posts", "media", "roles", "logs",
                "settings", "subscriptions", "payments", "users",
                "discount_codes", "ai_usage", "addons", "trash",
@@ -52,7 +62,14 @@ COLLECTIONS = ("channels", "templates", "posts", "media", "roles", "logs",
                "protection_members", "deleted_hashes",
                "image_decisions", "impersonation_alerts",
                "smart_alert_marks", "group_cmd_pending",
-               "group_warnings", "pending_welcomes")
+               "group_warnings", "pending_welcomes",
+               # Split-out ledgers (fixall storage/money): one doc
+               # per entry so a discount/referral code doc can
+               # never grow toward Firestore's 1 MiB document cap,
+               # plus atomic ad-balance withdrawal holds.
+               "discount_redemptions", "referral_sales",
+               "commission_payouts", "discount_user_counts",
+               "referral_buyers", "ad_withdrawals")
 
 
 class JsonStore:
@@ -110,6 +127,15 @@ class JsonStore:
     def list(self, collection: str) -> list[dict]:
         collection = safe_collection(collection)
         return [deepcopy(d) for d in self._data.get(collection, {}).values()]
+
+    def list_where(self, collection: str, field: str, value) -> list[dict]:
+        """Docs whose field == value (scalar only)."""
+        collection, field = safe_collection(collection), safe_field(field)
+        if not isinstance(value, (str, int, float, bool)) \
+                or isinstance(value, float) and value != value:
+            raise ValueError("list_where value must be a scalar")
+        return [deepcopy(d) for d in self._data.get(collection, {}).values()
+                if isinstance(d, dict) and d.get(field) == value]
 
     def transact_docs(self, keys, fn):
         """Atomic read-modify-write over [(collection, doc_id)].
@@ -215,6 +241,19 @@ class FirestoreStore:
         return [snap.to_dict() for snap in
                 self.db.collection(collection).stream()]
 
+    def list_where(self, collection: str, field: str, value) -> list[dict]:
+        collection, field = safe_collection(collection), safe_field(field)
+        if not isinstance(value, (str, int, float, bool)) \
+                or isinstance(value, float) and value != value:
+            raise ValueError("list_where value must be a scalar")
+        col = self.db.collection(collection)
+        try:
+            from google.cloud.firestore_v1.base_query import FieldFilter
+            query = col.where(filter=FieldFilter(field, "==", value))
+        except Exception:
+            query = col.where(field, "==", value)
+        return [snap.to_dict() for snap in query.stream()]
+
     def transact_docs(self, keys, fn):
         """Firestore transaction; see JsonStore.transact_docs."""
         from firebase_admin import firestore
@@ -307,6 +346,29 @@ CACHE_TTLS = {"posts": 120, "logs": 120, "users": 300, "roles": 300,
               "subscriptions": 300, "settings": 300, "channels": 300,
               "templates": 300, "media": 300, "payments": 300}
 
+# Money / permission data must never be served stale without a
+# bound: during a storage outage the old stale-while-revalidate
+# path served the last cached copy forever, so a revoked role, a
+# refunded subscription or a spent balance could keep acting.
+# Sensitive collections may be served stale for at most
+# SENSITIVE_MAX_STALE_SECONDS past their TTL; after that reads load
+# synchronously and FAIL (raise) if storage is still down, instead
+# of inventing authority from an ancient copy.  Other collections
+# get a longer, still finite, grace period.
+SENSITIVE_COLLECTIONS = frozenset({
+    "roles", "subscriptions", "payments", "users", "settings",
+    "addons", "discount_codes", "discount_redemptions",
+    "referral_sales", "commission_payouts", "discount_user_counts",
+    "referral_buyers", "ad_balances", "ad_deals", "ad_withdrawals",
+    "ad_exchanges", "gift_codes", "loyalty", "blacklist",
+    "invite_claims", "protection_members", "staff_log",
+    "owner_log", "ai_usage"})
+SENSITIVE_MAX_STALE_SECONDS = 60.0
+# Hard ceiling even if the operator asks for more via env: stale
+# money/permission data older than this is never served.
+SENSITIVE_MAX_STALE_HARD_CAP = 300.0
+DEFAULT_MAX_STALE_SECONDS = 900.0
+
 
 class CachedStore:
     """TTL cache + single-flight reads + async wrappers over a store.
@@ -317,7 +379,8 @@ class CachedStore:
     into one underlying read. Writes update the cache in place.
     """
 
-    def __init__(self, inner, ttls=None, clock=time.monotonic):
+    def __init__(self, inner, ttls=None, clock=time.monotonic,
+                 max_stale=None, sensitive_max_stale=None):
         self.inner = inner
         self.backend = inner.backend
         override = os.environ.get("AUTOMATION_CACHE_TTL_SECONDS", "").strip()
@@ -328,11 +391,25 @@ class CachedStore:
                 self.ttls = {name: seconds for name in COLLECTIONS}
             except ValueError:
                 pass
+        # Stale grace past TTL (see SENSITIVE_COLLECTIONS note).
+        self.max_stale = (max(0.0, float(max_stale))
+                          if max_stale is not None else
+                          self._env_seconds(
+                              "AUTOMATION_CACHE_MAX_STALE_SECONDS",
+                              DEFAULT_MAX_STALE_SECONDS))
+        self.sensitive_max_stale = min(
+            SENSITIVE_MAX_STALE_HARD_CAP,
+            max(0.0, float(sensitive_max_stale))
+            if sensitive_max_stale is not None else
+            self._env_seconds(
+                "AUTOMATION_CACHE_SENSITIVE_MAX_STALE_SECONDS",
+                SENSITIVE_MAX_STALE_SECONDS))
         self._clock = clock
         self._lock = threading.Lock()
         self._key_locks: dict[str, threading.Lock] = {}
-        self._docs: dict[tuple, tuple] = {}    # (col,id)->(expiry,doc|None)
-        self._lists: dict[str, tuple] = {}     # col->(expiry,[docs])
+        # (col,id)->(expiry,fetched_at,doc|None); col->same for lists
+        self._docs: dict[tuple, tuple] = {}
+        self._lists: dict[str, tuple] = {}
         self.hits = 0
         self.misses = 0
         # Per-collection write versions: per-tap memoisation in bot.py
@@ -341,8 +418,26 @@ class CachedStore:
         self.versions = {name: 0 for name in COLLECTIONS}
         self._refreshing: set[str] = set()
 
+    @staticmethod
+    def _env_seconds(name, default):
+        raw = os.environ.get(name, "").strip()
+        if raw:
+            try:
+                return max(0.0, float(raw))
+            except ValueError:
+                pass
+        return max(0.0, float(default))
+
     def _ttl(self, collection: str) -> float:
         return float(self.ttls.get(collection, 30))
+
+    def _stale_deadline(self, collection, fetched_at):
+        """Absolute clock time after which a cached copy of this
+        collection must not be served at all."""
+        grace = (self.sensitive_max_stale
+                 if collection in SENSITIVE_COLLECTIONS
+                 else self.max_stale)
+        return fetched_at + self._ttl(collection) + grace
 
     def _key_lock(self, key: str) -> threading.Lock:
         with self._lock:
@@ -351,26 +446,44 @@ class CachedStore:
     def _fresh_doc(self, collection, doc_id):
         entry = self._docs.get((collection, str(doc_id)))
         if entry and entry[0] > self._clock():
-            return True, entry[1]
+            return True, entry[2]
         # A fresh collection list also answers doc reads (incl. missing).
         listing = self._lists.get(collection)
         if listing and listing[0] > self._clock():
-            for doc in listing[1]:
+            for doc in listing[2]:
                 if str(doc.get("id") or doc.get("user_id")) == str(doc_id):
                     return True, doc
             return True, None
         return False, None
 
     def _stale_doc(self, collection, doc_id):
+        """Cached copy only while inside the stale cap; past the
+        cap it is evicted and reported missing so the caller loads
+        synchronously (and fails closed if storage is down)."""
+        now = self._clock()
         entry = self._docs.get((collection, str(doc_id)))
         if entry:
-            return True, entry[1]
+            if now <= self._stale_deadline(collection, entry[1]):
+                return True, entry[2]
+            self._docs.pop((collection, str(doc_id)), None)
         listing = self._lists.get(collection)
         if listing:
-            for doc in listing[1]:
-                if str(doc.get("id") or doc.get("user_id")) == str(doc_id):
-                    return True, doc
-            return True, None
+            if now <= self._stale_deadline(collection, listing[1]):
+                for doc in listing[2]:
+                    if str(doc.get("id")
+                           or doc.get("user_id")) == str(doc_id):
+                        return True, doc
+                return True, None
+            self._lists.pop(collection, None)
+        return False, None
+
+    def _stale_list(self, collection):
+        entry = self._lists.get(collection)
+        if not entry:
+            return False, None
+        if self._clock() <= self._stale_deadline(collection, entry[1]):
+            return True, entry[2]
+        self._lists.pop(collection, None)
         return False, None
 
     def _refresh_in_background(self, key, loader):
@@ -393,19 +506,21 @@ class CachedStore:
 
     def _load_doc(self, collection, doc_id):
         doc = self.inner.get(collection, doc_id)
+        now = self._clock()
         self._docs[(collection, str(doc_id))] = (
-            self._clock() + self._ttl(collection), deepcopy(doc))
+            now + self._ttl(collection), now, deepcopy(doc))
         return doc
 
     def _load_list(self, collection):
         docs = self.inner.list(collection)
-        expiry = self._clock() + self._ttl(collection)
-        self._lists[collection] = (expiry, deepcopy(docs))
+        now = self._clock()
+        expiry = now + self._ttl(collection)
+        self._lists[collection] = (expiry, now, deepcopy(docs))
         for doc in docs:
             doc_id = doc.get("id") or doc.get("user_id")
             if doc_id is not None:
                 self._docs[(collection, str(doc_id))] = (
-                    expiry, deepcopy(doc))
+                    expiry, now, deepcopy(doc))
         return docs
 
     def get(self, collection: str, doc_id: str) -> dict | None:
@@ -433,58 +548,81 @@ class CachedStore:
         entry = self._lists.get(collection)
         if entry and entry[0] > self._clock():
             self.hits += 1
-            return deepcopy(entry[1])
-        if entry:  # stale: serve now, refresh behind the scenes
+            return deepcopy(entry[2])
+        found, docs = self._stale_list(collection)
+        if found:  # stale within cap: serve, refresh behind scenes
             self.hits += 1
             self._refresh_in_background(
                 f"list:{collection}",
                 lambda: self._load_list(collection))
-            return deepcopy(entry[1])
+            return deepcopy(docs)
+        # Past the stale cap (or never loaded): load synchronously.
+        # If storage is down this raises -- fail closed rather
+        # than serve money/permission data of unbounded age.
         with self._key_lock(f"list:{collection}"):
             entry = self._lists.get(collection)
             if entry and entry[0] > self._clock():
                 self.hits += 1
-                return deepcopy(entry[1])
+                return deepcopy(entry[2])
             self.misses += 1
             return deepcopy(self._load_list(collection))
+
+    def list_where(self, collection: str, field: str, value) -> list[dict]:
+        """Filtered read, always fresh from the inner store (ledger
+        entries are not served from the TTL list cache)."""
+        collection, field = safe_collection(collection), safe_field(field)
+        if hasattr(self.inner, "list_where"):
+            return self.inner.list_where(collection, field, value)
+        return [d for d in self.inner.list(collection)
+                if isinstance(d, dict) and d.get(field) == value]
+
+    async def alist_where(self, collection: str, field: str, value):
+        return await asyncio.to_thread(
+            self.list_where, collection, field, value)
 
     def _cache_put(self, collection: str, doc: dict, doc_id=None):
         doc_id = doc_id or doc.get("id") or doc.get("user_id")
         if doc_id is None:
             return
-        expiry = self._clock() + self._ttl(collection)
-        self._docs[(collection, str(doc_id))] = (expiry, deepcopy(doc))
+        now = self._clock()
+        expiry = now + self._ttl(collection)
+        self._docs[(collection, str(doc_id))] = (
+            expiry, now, deepcopy(doc))
         entry = self._lists.get(collection)
         if entry:
-            docs = [d for d in entry[1]
+            docs = [d for d in entry[2]
                     if str(d.get("id") or d.get("user_id")) != str(doc_id)]
             docs.append(deepcopy(doc))
-            self._lists[collection] = (expiry, docs)
+            # Keep the list's original fetched_at/expiry: writing
+            # one doc must not renew the whole list's stale cap,
+            # or frequent writes would keep other docs ancient.
+            self._lists[collection] = (entry[0], entry[1], docs)
 
     def _cache_put_many(self, collection: str, docs: list[dict]):
         """Batch form of _cache_put: one list rebuild for the whole
         batch. Calling _cache_put per doc rebuilt (and deep-copied
         around) the cached list every time, so put_many of a few
         thousand docs was quadratic in the collection size."""
-        expiry = self._clock() + self._ttl(collection)
+        now = self._clock()
+        expiry = now + self._ttl(collection)
         prepared = {}
         for doc in docs:
             doc_id = doc.get("id") or doc.get("user_id")
             if doc_id is None:
                 continue
             key = str(doc_id)
-            self._docs[(collection, key)] = (expiry, deepcopy(doc))
+            self._docs[(collection, key)] = (expiry, now, deepcopy(doc))
             # Reinsert so a repeated id keeps its last position,
             # matching sequential _cache_put order.
             prepared.pop(key, None)
             prepared[key] = deepcopy(doc)
         entry = self._lists.get(collection)
         if entry and prepared:
-            kept = [d for d in entry[1]
+            kept = [d for d in entry[2]
                     if str(d.get("id") or d.get("user_id"))
                     not in prepared]
             self._lists[collection] = (
-                expiry, kept + list(prepared.values()))
+                entry[0], entry[1], kept + list(prepared.values()))
 
     def _bump(self, collection: str):
         self.versions[collection] = self.versions.get(collection, 0) + 1
@@ -539,14 +677,15 @@ class CachedStore:
 
     def _cache_delete(self, collection: str, doc_ids: list):
         ids = {str(i) for i in doc_ids}
-        expiry = self._clock() + self._ttl(collection)
+        now = self._clock()
+        expiry = now + self._ttl(collection)
         for doc_id in ids:
-            self._docs[(collection, doc_id)] = (expiry, None)
+            self._docs[(collection, doc_id)] = (expiry, now, None)
         entry = self._lists.get(collection)
         if entry:
-            docs = [d for d in entry[1]
+            docs = [d for d in entry[2]
                     if str(d.get("id") or d.get("user_id")) not in ids]
-            self._lists[collection] = (expiry, docs)
+            self._lists[collection] = (entry[0], entry[1], docs)
 
     def transact_docs(self, keys, fn):
         """Atomic inner transaction; reads fresh state, never TTL
@@ -601,11 +740,13 @@ class CachedStore:
         return found, (deepcopy(doc) if doc else None)
 
     def peek_list(self, collection: str):
-        """(found, docs) from memory only; never touches Firestore."""
+        """(found, docs) from memory only; never touches Firestore.
+        Past the stale cap it reports not-found, like reads."""
         entry = self._lists.get(collection)
-        if entry is None:
-            return False, None
-        return True, deepcopy(entry[1])
+        if entry and entry[0] > self._clock():
+            return True, deepcopy(entry[2])
+        found, docs = self._stale_list(collection)
+        return found, (deepcopy(docs) if found else None)
 
     def cache_stats(self) -> dict:
         return {"hits": self.hits, "misses": self.misses,
@@ -628,13 +769,19 @@ class CachedStore:
 
     async def alist(self, collection: str):
         entry = self._lists.get(collection)
-        if entry:
-            if entry[0] <= self._clock():
-                self._refresh_in_background(
-                    f"list:{collection}",
-                    lambda: self._load_list(collection))
+        if entry and entry[0] > self._clock():
             self.hits += 1
-            return deepcopy(entry[1])
+            return deepcopy(entry[2])
+        found, docs = self._stale_list(collection)
+        if found:
+            self._refresh_in_background(
+                f"list:{collection}",
+                lambda: self._load_list(collection))
+            self.hits += 1
+            return deepcopy(docs)
+        # Past the stale cap: synchronous load in a thread; a
+        # storage outage raises here instead of serving ancient
+        # money/permission lists.
         return await asyncio.to_thread(self.list, collection)
 
     async def aput(self, collection: str, doc_id: str, doc: dict):

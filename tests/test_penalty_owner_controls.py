@@ -79,7 +79,11 @@ def _upd(uid):
 
 def test_only_group_owner_changes_penalties(tmp_path, monkeypatch):
     seen = _setup(tmp_path, monkeypatch)
-    ctx = SimpleNamespace(user_data={})
+    class _Bot:
+        async def get_chat_member(self, chat_id, user_id):
+            return SimpleNamespace(status="administrator",
+                                   can_post_messages=True)
+    ctx = SimpleNamespace(user_data={}, bot=_Bot())
     # Staff manager cannot toggle ban off.
     asyncio.run(jb.on_callback_extra(
         bot, _upd(222), ctx, "jb:penalty_toggle:ch1:ban"))

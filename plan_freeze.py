@@ -191,6 +191,148 @@ def shifted_times(posts, now, min_gap_minutes=5):
     return out
 
 
+def _parse_dt(value):
+    try:
+        when = datetime.fromisoformat(
+            str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return when.replace(tzinfo=timezone.utc) \
+        if when.tzinfo is None else when
+
+
+def _post_channel(post):
+    if not isinstance(post, dict):
+        return ""
+    return str(post.get("channel_doc") or post.get("chat_id")
+               or post.get("channel_id") or "")
+
+
+def revived_times(posts, now, busy_posts=(), min_gap_minutes=5):
+    """Safe new times for a batch of unfrozen overdue posts.
+
+    Grouping is by channel, not by creator: two staff creators'
+    frozen posts in the SAME channel used to revive onto the
+    same minute, and a revived post could land on top of an
+    already-scheduled one.  Each channel queue keeps its
+    original spacing (shifted_times), then every post is only
+    ever delayed -- never moved earlier, dropped, or reordered
+    -- until it sits at least min_gap from its queue neighbours
+    and from busy_posts (pending posts that were never frozen)
+    in the same channel.  Posts with unparseable times are left
+    out rather than guessed; overlap_report names them for the
+    owner.  Duplicate doc ids keep the earliest shift."""
+    gap_minutes = min(10080, max(0, _safe_int(min_gap_minutes, 5)))
+    gap = timedelta(minutes=gap_minutes)
+    groups = {}
+    revived_ids = set()
+    for post in posts or []:
+        if _doc_id(post) is None:
+            continue
+        groups.setdefault(_post_channel(post), []).append(post)
+        revived_ids.add(post["id"])
+    busy = {}
+    for post in busy_posts or []:
+        if _doc_id(post) is None or post["id"] in revived_ids:
+            continue
+        when = _parse_dt(post.get("scheduled_at"))
+        if when is not None:
+            busy.setdefault(_post_channel(post), []).append(when)
+    out = {}
+    for channel, items in groups.items():
+        shifted = shifted_times(items, now, gap_minutes)
+        ordered = sorted(
+            ((when, pid) for pid, when in shifted.items()
+             if pid not in out),
+            key=lambda pair: (pair[0], str(pair[1])))
+        taken = sorted(busy.get(channel) or [])
+        previous = None
+        extra = timedelta(0)
+        for when, pid in ordered:
+            # A delay forced on one post shifts the rest of its
+            # queue by the same amount, preserving spacing.
+            candidate = when + extra
+            for _ in range(len(taken) + 2):
+                if previous is not None \
+                        and candidate < previous + gap:
+                    candidate = previous + gap
+                if gap_minutes == 0:
+                    break
+                clash = [b for b in taken
+                         if abs(candidate - b) < gap]
+                if not clash:
+                    break
+                candidate = max(b + gap for b in clash)
+            out[pid] = candidate
+            previous = candidate
+            extra = candidate - when
+    return out
+
+
+def overlap_report(posts, busy_posts=(), min_gap_minutes=5):
+    """Conflicts in a deferred queue, for the owner to see.
+
+    Pure reporting, no mutation and no guessing: duplicate doc
+    ids, unparseable times, posts closer than min_gap in one
+    channel, and posts landing on busy (never-frozen) posts.
+    revived_times resolves the timing conflicts by delaying;
+    duplicates and unparseable times need a human decision."""
+    gap = timedelta(
+        minutes=min(10080, max(0, _safe_int(min_gap_minutes, 5))))
+    report = []
+    seen_ids = set()
+    by_channel = {}
+    for post in posts or []:
+        pid = _doc_id(post)
+        if pid is None:
+            continue
+        channel = _post_channel(post)
+        if pid in seen_ids:
+            report.append({"kind": "duplicate_id", "post_id": pid,
+                           "channel": channel})
+            continue
+        seen_ids.add(pid)
+        when = _parse_dt(post.get("scheduled_at"))
+        if when is None:
+            report.append({"kind": "unparseable", "post_id": pid,
+                           "channel": channel,
+                           "at": post.get("scheduled_at")})
+            continue
+        by_channel.setdefault(channel, []).append((when, pid))
+    busy = {}
+    for post in busy_posts or []:
+        pid = _doc_id(post)
+        if pid is None or pid in seen_ids:
+            continue
+        when = _parse_dt(post.get("scheduled_at"))
+        if when is not None:
+            busy.setdefault(_post_channel(post), []).append(
+                (when, pid))
+    for channel, items in by_channel.items():
+        items.sort(key=lambda pair: (pair[0], str(pair[1])))
+        for (when_a, pid_a), (when_b, pid_b) in zip(
+                items, items[1:]):
+            if when_b - when_a < gap:
+                report.append({
+                    "kind": "overlap", "post_id": pid_b,
+                    "other_id": pid_a, "channel": channel,
+                    "at": when_b.isoformat(),
+                    "other_at": when_a.isoformat()})
+        for when, pid in items:
+            for busy_when, busy_id in busy.get(channel) or []:
+                if abs(when - busy_when) < gap:
+                    report.append({
+                        "kind": "busy_overlap", "post_id": pid,
+                        "other_id": busy_id, "channel": channel,
+                        "at": when.isoformat(),
+                        "other_at": busy_when.isoformat()})
+    report.sort(key=lambda r: (str(r.get("channel")),
+                               str(r.get("at") or ""),
+                               str(r.get("post_id")),
+                               str(r.get("kind"))))
+    return report
+
+
 def expiry_notice_kind(expires_at, now):
     """'pre3' three days before, 'expiry' on the last day (with a
     one-day catch-up if the bot was down), else None."""

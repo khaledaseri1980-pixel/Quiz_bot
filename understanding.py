@@ -52,6 +52,36 @@ SELECT_RULE = (
     "including any post another compound step deletes.\n")
 
 
+_ALERT_UNSAFE = re.compile(
+    r"[\x00-\x1f\x7f\u2028\u2029\u202a-\u202e\u2066-\u2069"
+    r"\u200b-\u200f\ufeff]+")
+
+
+def safe_alert_label(value, fallback: str = "بدون اسم",
+                     limit: int = 64) -> str:
+    """One-line, length-capped label for owner-alert text.
+
+    A crafted first name / username / channel title must not
+    forge extra alert lines (line injection) or reorder the
+    alert with bidi controls. Non-text junk (dict/list from a
+    restored record) is the fallback, never its repr.
+
+    bot.py integration (full-audit-1, bot.py not edited here):
+    bot._alert_label already covers first names; the remaining
+    raw handles (``handle = f" @{tg.username}"``) should use
+    ``" @" + safe_alert_label(username, "")`` when username is
+    non-empty, or _alert_label should delegate to this."""
+    if not isinstance(value, (str, int, float)) \
+            or isinstance(value, bool):
+        return fallback
+    text = " ".join(_ALERT_UNSAFE.sub(" ", str(value)).split())
+    try:
+        limit = max(1, min(int(limit), 200))
+    except (TypeError, ValueError):
+        limit = 64
+    return text[:limit].strip() or fallback
+
+
 def weekday(value, tz_name: str) -> str:
     when = core.parse_iso(value)
     return WEEKDAYS[when.astimezone(core.tz(tz_name)).weekday()] \
@@ -739,8 +769,8 @@ def apply_aliases(text: str, aliases: dict, titles: dict) -> str:
         if title and not any(ord(c) < 32 for c in alias):
             # Channel titles are user-controlled: a newline/quote in
             # one must not break out into the request sent onward.
-            clean = " ".join(re.sub(
-                r"[«»\"']", "", str(title)).split())[:100]
+            clean = " ".join(_ALERT_UNSAFE.sub(" ", re.sub(
+                r"[«»\"']", "", str(title))).split())[:100]
             if clean:
                 pairs.append((alias.strip(), clean))
     if not pairs:
@@ -796,7 +826,7 @@ def summary_line(plan: dict, posts: list[dict], tz_name: str,
         if not verb or not ids:
             continue
         first = by_id[ids[0]]
-        name = post_text(first)[:30] or weekday(
+        name = safe_alert_label(post_text(first), "", 30) or weekday(
             first.get("scheduled_at"), tz_name)
         more = len(ids) - 1
         extra = (f" و{more} غيره" if not en else f" and {more} more") \

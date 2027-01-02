@@ -44,6 +44,16 @@ def staff(*entries):
             for uid, rank, uname in entries]
 
 
+def admin_in(*chat_ids, uid=10):
+    """Guard fixture, explicit: the actor is a real Telegram
+    admin with posting permission in each named chat, as
+    verify_actor_fresh demands for sensitive actions. Targets
+    not listed stay plain members (FakeBot default), and are
+    named explicitly where the test is about a plain member."""
+    return {(chat_id, uid): ("administrator", True)
+            for chat_id in chat_ids}
+
+
 # ------------------------------------------------------------- (1) ban
 def test_global_ban_shield_blocks_owner_botowner_self_staff_admin():
     for target in (10, 1, 20, 21, 30):
@@ -51,7 +61,8 @@ def test_global_ban_shield_blocks_owner_botowner_self_staff_admin():
         channel(store, discussion_group_id=-2002, staff=staff(
             (20, "manager", "mgr"), (21, "supervisor", "sup"),
             (22, "editor", "ed")))
-        bot = FakeBot({(-1001, 30): ("administrator", True)})
+        bot = FakeBot({**admin_in(-1001),
+                       (-1001, 30): ("administrator", True)})
         B, store, bot, update, context, _ = make_env(store, bot)
         run(jb.do_global_ban(B, update, context, target_id=target))
         assert bot.banned == [], target
@@ -62,7 +73,10 @@ def test_global_ban_shield_username_and_plain_member_allowed():
     store = FakeStore()
     channel(store, discussion_group_id=-2002, staff=staff(
         (20, "manager", "mgr")))
-    B, store, bot, update, context, _ = make_env(store)
+    bot = FakeBot({**admin_in(-1001),
+                   (-1001, 99): ("member", None),
+                   (-2002, 99): ("member", None)})
+    B, store, bot, update, context, _ = make_env(store, bot)
     run(jb.do_global_ban(B, update, context, username="@mgr"))
     assert store.list("blacklist") == []
     # Plain member: banned from channel + discussion, entry stored.
@@ -72,7 +86,10 @@ def test_global_ban_shield_username_and_plain_member_allowed():
     # Editor (lower rank, not a Telegram admin) is bannable.
     store2 = FakeStore()
     channel(store2, staff=staff((22, "editor", "ed")))
-    B2, store2, bot2, update2, context2, _ = make_env(store2)
+    bot2 = FakeBot({**admin_in(-1001),
+                    (-1001, 22): ("member", None)})
+    B2, store2, bot2, update2, context2, _ = make_env(
+        store2, bot2)
     run(jb.do_global_ban(B2, update2, context2, target_id=22))
     assert bot2.banned == [(-1001, 22)]
 
@@ -84,7 +101,8 @@ def test_multi_ban_shield_manager_actor():
         channel(store, discussion_group_id=-2002, staff=staff(
             (20, "manager", "mgr"), (21, "supervisor", "sup"),
             (23, "manager", "mgr2")))
-        bot = FakeBot({(-2002, 21): ("administrator", None)})
+        bot = FakeBot({**admin_in(-1001, uid=20),
+                       (-2002, 21): ("administrator", None)})
         B, store, bot, update, context, _ = make_env(
             store, bot, uid=20)
         context.user_data["jb_multi_pending"] = {
@@ -97,7 +115,11 @@ def test_multi_ban_shield_manager_actor():
     store = FakeStore()
     channel(store, discussion_group_id=-2002, staff=staff(
         (20, "manager", "mgr")))
-    B, store, bot, update, context, _ = make_env(store, uid=20)
+    bot = FakeBot({**admin_in(-1001, uid=20),
+                   (-1001, 99): ("member", None),
+                   (-2002, 99): ("member", None)})
+    B, store, bot, update, context, _ = make_env(
+        store, bot, uid=20)
     context.user_data["jb_multi_pending"] = {
         "action": "ban", "target_id": 99, "channels": ["ch1"]}
     run(jb.multi_execute(B, update, context))
@@ -108,7 +130,8 @@ def test_multi_ban_shield_manager_actor():
 def test_ban_preview_shield_sets_no_pending():
     store = FakeStore()
     channel(store, staff=staff((20, "manager", "mgr")))
-    B, store, bot, update, context, rendered = make_env(store)
+    B, store, bot, update, context, rendered = make_env(
+        store, FakeBot(admin_in(-1001)))
     run(jb.ban_preview(B, update, context, 20))
     assert "jb_ban_target" not in context.user_data
     assert rendered and "مشرف" in rendered[-1][0]
@@ -121,7 +144,8 @@ def test_publish_rules_respects_all_stops():
                {"bot_access_ok": False}):
         store = FakeStore()
         channel(store, **kw)
-        B, store, bot, update, context, _ = make_env(store)
+        B, store, bot, update, context, _ = make_env(
+            store, FakeBot(admin_in(-1001)))
         run(jb.publish_rules(B, update, context, "ch1"))
         assert bot.sent == [], kw
     # Owner emergency-stopped as a user stops his channel too.
@@ -129,13 +153,15 @@ def test_publish_rules_respects_all_stops():
     channel(store)
     store.put("users", "10", {"id": "10", "user_id": 10,
                               "emergency_stopped_user": True})
-    B, store, bot, update, context, _ = make_env(store)
+    B, store, bot, update, context, _ = make_env(
+        store, FakeBot(admin_in(-1001)))
     run(jb.publish_rules(B, update, context, "ch1"))
     assert bot.sent == []
     # Unstopped channel publishes.
     store = FakeStore()
     channel(store)
-    B, store, bot, update, context, _ = make_env(store)
+    B, store, bot, update, context, _ = make_env(
+        store, FakeBot(admin_in(-1001)))
     run(jb.publish_rules(B, update, context, "ch1"))
     assert bot.sent and bot.sent[0][0] == -1001
 
@@ -146,7 +172,8 @@ def test_multi_announce_skips_stopped_and_resume_keeps_emergency():
     channel(store, "ch2", -1002, title="موقوفة", paused=True)
     channel(store, "ch3", -1003, title="طارئة",
             emergency_stopped=True, paused=True)
-    B, store, bot, update, context, rendered = make_env(store)
+    B, store, bot, update, context, rendered = make_env(
+        store, FakeBot(admin_in(-1001, -1002, -1003)))
     context.user_data["jb_multi_pending"] = {
         "action": "announce", "text": "إعلان",
         "channels": ["ch1", "ch2", "ch3"]}
@@ -184,14 +211,17 @@ def test_control_promote_all_channels_and_manager_stays():
         (20, "supervisor", "sup"), (21, "manager", "mgr")))
     channel(store, "ch2", -1002, staff=staff(
         (20, "supervisor", "sup"), (21, "manager", "mgr")))
-    B, update, context = control_env(store, FakeBot(), "رقي 20")
+    bot = FakeBot({**admin_in(-1001, -1002),
+                   **admin_in(-1001, -1002, uid=20),
+                   **admin_in(-1001, -1002, uid=21)})
+    B, update, context = control_env(store, bot, "رقي 20")
     assert run(jb.on_group_message(B, update, context)) is True
     for doc_id in ("ch1", "ch2"):
         ranks = {e["user_id"]: e["rank"]
                  for e in store.get("channels", doc_id)["staff"]}
         assert ranks[20] == "manager", doc_id  # supervisor -> mgr
     # Promoting a manager keeps manager (never demotes to sup.).
-    B, update, context = control_env(store, FakeBot(), "رقي 21")
+    B, update, context = control_env(store, bot, "رقي 21")
     assert run(jb.on_group_message(B, update, context)) is True
     for doc_id in ("ch1", "ch2"):
         ranks = {e["user_id"]: e["rank"]
@@ -203,8 +233,11 @@ def test_control_promote_editor_needs_verified_admin_per_channel():
     store = FakeStore()
     channel(store, "ch1", -1001, staff=staff((22, "editor", "ed")))
     channel(store, "ch2", -1002, staff=staff((22, "editor", "ed")))
-    # Admin in ch1 only.
-    bot = FakeBot({(-1001, 22): ("administrator", True)})
+    # Actor verified in both; target admin in ch1 only and a
+    # plain member in ch2.
+    bot = FakeBot({**admin_in(-1001, -1002),
+                   (-1001, 22): ("administrator", True),
+                   (-1002, 22): ("member", None)})
     B, update, context = control_env(store, bot, "رقي 22")
     assert run(jb.on_group_message(B, update, context)) is True
     rank1 = store.get("channels", "ch1")["staff"][0]["rank"]
@@ -221,7 +254,8 @@ def test_forged_callback_ints_rejected_quietly():
             banned_words=["spam"], trusted_members=["55"],
             link_block=["evil.example"],
             staff=staff((20, "manager", "mgr")))
-    B, store, bot, update, context, _ = make_env(store)
+    B, store, bot, update, context, _ = make_env(
+        store, FakeBot(admin_in(-1001)))
     forged = [
         "jb:staff_del:ch1:abc",
         "jb:staff_del:ch1:" + "9" * 5000,
@@ -417,7 +451,8 @@ def test_ads_offer_giant_price_rejected_not_clamped():
     store = FakeStore()
     channel(store, ad_offer={"enabled": True, "price": 100,
                              "days": 3, "types": "تقنية"})
-    B, store, bot, update, context, rendered = make_env(store)
+    B, store, bot, update, context, rendered = make_env(
+        store, FakeBot(admin_in(-1001)))
     for bad in ("999999999999 3 تقنية", "100001 3", "5 3",
                 "100 31", "9" * 5000 + " 3"):
         context.user_data.update(

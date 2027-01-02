@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import re
 from datetime import datetime, timedelta, timezone
 
 import core
@@ -27,16 +28,22 @@ ACTIONS = ("conditional_post", "milestone_celebration",
 
 PROMPT_LINES = (
     '- {"action":"conditional_post","text":"full post text",'
-    '"channel_names":["exact own channel name"],"threshold":1000} '
+    '"channel_names":["exact own channel name"],"threshold":1000,'
+    '"expires_at":"YYYY-MM-DD HH:MM optional"} '
     "publish this post only when the channel reaches that many "
     "subscribers («انشرها إذا وصل المشتركون 1000»). No channel "
-    "named: empty channel_names.\n"
+    "named: empty channel_names. expires_at only when the user "
+    "gave a deadline («إذا ما وصلنا قبل الجمعة لا تنشرها»); "
+    "after it the post expires unpublished.\n"
     '- {"action":"milestone_celebration","channel_names":'
     '["exact own channel name"],"step":100,"text":"celebration '
-    'text, may contain {count}"} automatic celebration post at '
+    'text, may contain {count}",'
+    '"expires_at":"YYYY-MM-DD HH:MM optional"} automatic '
+    "celebration post at "
     "every subscriber milestone («سوّ منشور احتفال كل 100 "
     "مشترك»); write the celebration text yourself when not given, "
-    "with {count} where the number goes.\n"
+    "with {count} where the number goes. expires_at only when "
+    "the user gave an end date for the celebration.\n"
     '- {"action":"reorder_pending","order":[3,1,2]} reorder the '
     "pending scheduled posts by importance («رتب منشوراتي "
     "المجدولة حسب الأهمية»): order lists pending positions from "
@@ -55,11 +62,15 @@ PROMPT_LINES = (
     "stronger title for the LAST published post and edit it "
     "(«اقترح عنوانًا أقوى لآخر منشور وعدّله»).\n"
     '- {"action":"vacation_mode","days":14,"interval_days":2,'
+    '"start_at":"YYYY-MM-DD HH:MM optional",'
     '"posts":[{"text":"light post"},...],"channel_names":'
     '["exact own channel name"]} vacation mode («جدول إجازتي '
     "أسبوعين محتوى خفيف»): write light posts for the whole "
     "period, one every interval_days; regular scheduled posts in "
-    "the period are postponed until after the vacation.\n"
+    "the period are postponed until after the vacation. "
+    "start_at is the future vacation start when the user gave "
+    "one («إجازتي تبدأ الأسبوع القادم»); omit it to start now. "
+    "The vacation window is start_at .. start_at+days.\n"
     '- {"action":"announce_all","text":"announcement text"} '
     "publish one announcement to ALL own channels now («انشر "
     "تنبيه صيانة في كل قنواتي»).\n"
@@ -106,13 +117,28 @@ def _last_subscribers(channel):
     return values[-1] if values else None
 
 
+def channel_name_value(value):
+    """One channel reference as text: a title, a document id, an
+    @username, or a numeric chat_id (int from the model counts).
+    Junk shapes are rejected, never stringified into a guess."""
+    if value is None:
+        return ""
+    if isinstance(value, bool) or isinstance(value, (dict, list)):
+        raise ValueError("bad_channel")
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise ValueError("bad_channel")
+        value = int(value)
+    return str(value).strip()[:200]
+
+
 def _names(action):
     raw = action.get("channel_names") or []
     if not isinstance(raw, list) or len(raw) > 25:
         raise ValueError("bad_channel")
     names, seen = [], set()
     for item in raw:
-        name = str(item or "").strip()[:200]
+        name = channel_name_value(item)
         if name and name.lower() not in seen:
             seen.add(name.lower())
             names.append(name)
@@ -135,24 +161,376 @@ def _int_in(value, lo, hi):
     return value
 
 
+# ------------------------------------------------- expiry / start times
+_EXPIRY_KEYS = ("expires_at", "expiry_at", "expiry", "expires")
+_MAX_FUTURE = timedelta(days=366 * 5)
+
+
+def _model_datetime(value, tz_name, *, date_only_end=False):
+    """A model-supplied datetime -> aware UTC, or ValueError with a
+    short code. Accepts ISO with offset, naive ISO / «YYYY-MM-DD
+    HH:MM» in the user's zone, a bare date, and the natural forms
+    core.parse_when knows. Past/far/malformed never silently
+    becomes «now» or «no expiry»."""
+    now = datetime.now(timezone.utc)
+    if isinstance(value, bool) or isinstance(value, (dict, list)):
+        raise ValueError("bad_time")
+    if isinstance(value, (int, float)):
+        # Numeric expiry: epoch seconds when epoch-shaped, else a
+        # day count from now («expiry: 7» = in seven days).
+        if value != value or value in (float("inf"), float("-inf")):
+            raise ValueError("bad_time")
+        if value >= 1_000_000_000:
+            try:
+                when = datetime.fromtimestamp(value, timezone.utc)
+            except (OverflowError, OSError, ValueError):
+                raise ValueError("bad_time") from None
+        elif 0 < value <= 3660:
+            when = now + timedelta(days=float(value))
+        else:
+            raise ValueError("bad_time")
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text or len(text) > 80:
+            raise ValueError("bad_time")
+        when = None
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            try:
+                day = datetime.strptime(text, "%Y-%m-%d")
+            except ValueError:
+                raise ValueError("bad_time") from None
+            clock = (23, 59) if date_only_end else (20, 0)
+            when = day.replace(hour=clock[0], minute=clock[1],
+                               tzinfo=core.tz(tz_name))
+        else:
+            parsed = core.parse_iso(text)
+            if parsed is not None and re.search(
+                    r"(?:[+-]\d{2}:?\d{2}|[Zz])$", text):
+                when = parsed
+            elif parsed is not None and "T" in text:
+                # Naive ISO is the user's local wall time.
+                when = parsed.replace(tzinfo=None).replace(
+                    tzinfo=core.tz(tz_name))
+            else:
+                try:
+                    when = core.parse_when(text, tz_name)
+                except ValueError as exc:
+                    raise ValueError(
+                        "past_time" if "الماضي" in str(exc)
+                        else "bad_time") from None
+    else:
+        raise ValueError("bad_time")
+    when = when.astimezone(timezone.utc)
+    if when <= now:
+        raise ValueError("past_time")
+    if when > now + _MAX_FUTURE:
+        raise ValueError("bad_time")
+    return when
+
+
+def parse_expiry(action, tz_name):
+    """Optional expires_at/expiry on a creation action -> ISO or
+    None. A present-but-malformed or past expiry is rejected
+    outright: dropping it would publish after the user's
+    deadline, the exact failure the expiry exists to prevent."""
+    if not isinstance(action, dict):
+        return None
+    for key in _EXPIRY_KEYS:
+        value = action.get(key)
+        if value is None or value == "":
+            continue
+        return core.iso(_model_datetime(value, tz_name,
+                                        date_only_end=True))
+    return None
+
+
+def parse_start_at(action, tz_name):
+    """Optional vacation start_at (aliases start/start_time) ->
+    ISO or None. Past or malformed is rejected, never treated as
+    «start now»."""
+    if not isinstance(action, dict):
+        return None
+    for key in ("start_at", "start_time", "start"):
+        value = action.get(key)
+        if value is None or value == "":
+            continue
+        if isinstance(value, (int, float)) \
+                and not isinstance(value, bool) \
+                and value < 1_000_000_000:
+            # A bare number is not a start moment (unlike expiry
+            # day counts); guessing would start the vacation on a
+            # wrong day.
+            raise ValueError("bad_time")
+        return core.iso(_model_datetime(value, tz_name))
+    return None
+
+
+def stored_expiry(doc):
+    """(state, when) for a stored doc's expires_at: state is
+    «none» (no expiry), «ok», or «bad» (present but unparseable
+    -- callers fail closed and expire it, never publish)."""
+    if not isinstance(doc, dict):
+        return "none", None
+    value = None
+    for key in _EXPIRY_KEYS:
+        if doc.get(key) not in (None, ""):
+            value = doc.get(key)
+            break
+    if value is None:
+        return "none", None
+    if isinstance(value, datetime):
+        return "ok", (value if value.tzinfo else
+                      value.replace(tzinfo=timezone.utc))
+    if isinstance(value, (int, float)) \
+            and not isinstance(value, bool) \
+            and value >= 1_000_000_000:
+        try:
+            return "ok", datetime.fromtimestamp(value, timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return "bad", None
+    when = core.parse_iso(value) if isinstance(value, str) else None
+    return ("ok", when) if when is not None else ("bad", None)
+
+
+def expire_doc(bot, collection, doc, now, expected):
+    """Conditional transition to «expired»: a doc the scheduler or
+    a tap just published/used is never overwritten back. Uses the
+    store transaction when available; the fresh copy's expiry is
+    re-checked inside it. Returns True when this call expired it."""
+    doc_id = doc.get("id") if isinstance(doc, dict) else None
+    if not doc_id:
+        return False
+
+    def _due(fresh):
+        if not isinstance(fresh, dict) \
+                or fresh.get("status") not in expected:
+            return False
+        state, when = stored_expiry(fresh)
+        return state == "bad" or (state == "ok" and when <= now)
+
+    def _apply(current):
+        fresh = current.get((collection, str(doc_id)))
+        if not _due(fresh):
+            return {}, False
+        out = dict(fresh)
+        out["status"] = "expired"
+        out["expired_at"] = core.iso(now)
+        return {(collection, str(doc_id)): out}, True
+
+    transact = getattr(bot.store, "transact_docs", None)
+    if callable(transact):
+        try:
+            return bool(transact([(collection, str(doc_id))],
+                                 _apply))
+        except Exception:
+            return False
+    fresh = bot.store.get(collection, doc_id)
+    if not _due(fresh):
+        return False
+    out = dict(fresh)
+    out["status"] = "expired"
+    out["expired_at"] = core.iso(now)
+    bot.store.put(collection, doc_id, out)
+    return True
+
+
+def claim_doc(bot, collection, doc, expected, mutate, now=None,
+              guard=None):
+    """Atomic status claim for schedulers: the fresh copy must
+    still be in an expected status and not past its expiry, so a
+    concurrent expiry/cancel/choice can never be overwritten by
+    a publish that started earlier. Returns the claimed doc or
+    None. mutate(fresh) edits the copy in place."""
+    now = now or datetime.now(timezone.utc)
+    doc_id = doc.get("id") if isinstance(doc, dict) else None
+    if not doc_id:
+        return None
+
+    def _apply(current):
+        fresh = current.get((collection, str(doc_id)))
+        if not isinstance(fresh, dict) \
+                or fresh.get("status") not in expected \
+                or (guard is not None and not guard(fresh)):
+            return {}, None
+        state, when = stored_expiry(fresh)
+        if state == "bad" or (state == "ok" and when <= now):
+            out = dict(fresh)
+            out["status"] = "expired"
+            out["expired_at"] = core.iso(now)
+            return {(collection, str(doc_id)): out}, None
+        out = dict(fresh)
+        mutate(out)
+        return {(collection, str(doc_id)): out}, out
+
+    transact = getattr(bot.store, "transact_docs", None)
+    if callable(transact):
+        try:
+            return transact([(collection, str(doc_id))], _apply)
+        except Exception:
+            return None
+    fresh = bot.store.get(collection, doc_id)
+    _updates, out = _apply({(collection, str(doc_id)): fresh})
+    if _updates:
+        bot.store.put(collection, doc_id,
+                      _updates[(collection, str(doc_id))])
+    return out
+
+
+def plan_expiry_ok(plan, now=None):
+    """Re-check a confirmed plan's expires_at at execution: the
+    preview may have sat past the deadline. (ok, iso_or_None);
+    malformed/past is not ok -- create nothing."""
+    now = now or datetime.now(timezone.utc)
+    state, when = stored_expiry(plan if isinstance(plan, dict)
+                                else {})
+    if state == "none":
+        return True, None
+    if state == "bad" or when <= now:
+        return False, None
+    return True, core.iso(when)
+
+
+# ------------------------------------------------- channel resolution
+def _norm_title(value):
+    text = str(value or "").lower()
+    text = re.sub(r"[ً-ٰٟـ]", "", text)
+    text = text.translate(str.maketrans("أإآٱةى", "ااااهي"))
+    return re.sub(r"\s+", " ", text).strip(" «»\"'()[]")
+
+
+def _username_of(channel):
+    raw = str((channel or {}).get("username") or "").strip()
+    return raw.lstrip("@").lower()
+
+
+def _similar_titles(a, b):
+    """Two different titles a fuzzy match could confuse: one
+    contains the other, or they share a long common prefix."""
+    if not a or not b or a == b:
+        return False
+    if a in b or b in a:
+        return True
+    prefix = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        prefix += 1
+    return prefix >= max(4, int(min(len(a), len(b)) * 0.7))
+
+
+def resolve_channel_ref(channels, name, match_fn=None):
+    """Exactly one of the user's OWN channels for a reference, or
+    None -- never a guess among similar names.
+
+    Accepted, strongest first: document id («ch_-100…»), chat_id
+    («-100…»), @username / t.me/username, «Title (@username)» /
+    «Title (-100…)» / «Title (ch_…)» as the button doors label
+    same-title channels, and an exact (folded) title. A fuzzy
+    fallback through match_fn (bot.match_channels) is used only
+    when it returns one channel and no other own channel has a
+    similar title. Duplicate exact titles, duplicate usernames
+    and title/identifier mismatches are ambiguous: None."""
+    channels = [c for c in (channels or [])
+                if isinstance(c, dict) and c.get("id")]
+    try:
+        ref = channel_name_value(name)
+    except ValueError:
+        return None
+    if not ref:
+        return channels[0] if len(channels) == 1 else None
+    title_part, ident = ref, ""
+    m = re.fullmatch(r"(.+?)\s*\(([^()]*)\)\s*", ref)
+    if m and m.group(2).strip():
+        title_part, ident = m.group(1).strip(), m.group(2).strip()
+    link = re.fullmatch(
+        r"(?:https?://)?(?:t\.me|telegram\.me)/@?([A-Za-z0-9_]{3,})",
+        ident or ref, re.IGNORECASE)
+    candidates = []
+    probes = [p for p in (ident, ref) if p]
+    for probe in probes:
+        low = probe.lower()
+        if link:
+            candidates = [c for c in channels
+                          if _username_of(c)
+                          == link.group(1).lower()]
+        elif probe.startswith("@") and len(probe) > 1:
+            candidates = [c for c in channels
+                          if _username_of(c) == low[1:]]
+        elif re.fullmatch(r"-\d+|\d{5,}", probe):
+            candidates = [c for c in channels
+                          if str(c.get("chat_id")) == probe]
+        else:
+            candidates = [c for c in channels
+                          if str(c.get("id") or "") == probe]
+        if candidates:
+            break
+    if candidates:
+        if len(candidates) != 1:
+            return None
+        chosen = candidates[0]
+        # «Title (@other)» where the title is a different own
+        # channel's exact title is a contradiction, not a match.
+        if ident and title_part and _norm_title(title_part) \
+                != _norm_title(chosen.get("title")):
+            return None
+        return chosen
+    if ident:
+        return None  # named an identifier that is not theirs
+    wanted = _norm_title(ref)
+    exact = [c for c in channels
+             if _norm_title(c.get("title")) == wanted]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        return None
+    if match_fn is None:
+        return None
+    try:
+        matches = match_fn(channels, ref)
+    except Exception:
+        return None
+    own_ids = {c["id"] for c in channels}
+    matches = [c for c in (matches or [])
+               if isinstance(c, dict) and c.get("id") in own_ids]
+    if len(matches) != 1:
+        return None
+    chosen = next(c for c in channels
+                  if c["id"] == matches[0]["id"])
+    chosen_title = _norm_title(chosen.get("title"))
+    if any(c is not chosen and c.get("id") != chosen.get("id")
+           and _similar_titles(chosen_title,
+                               _norm_title(c.get("title")))
+           for c in channels):
+        return None
+    return chosen
+
+
 def validate(action, posts, published, tz_name):
     """Normalized plan or None when not one of these actions."""
     kind = action.get("action")
     if kind not in ACTIONS:
         return None
     if kind == "conditional_post":
-        return {"action": kind, "text": _clean(action.get("text")),
+        plan = {"action": kind, "text": _clean(action.get("text")),
                 "channel_names": _names(action),
                 "threshold": _int_in(action.get("threshold"),
                                      1, 100_000_000)}
+        expires = parse_expiry(action, tz_name)
+        if expires:
+            plan["expires_at"] = expires
+        return plan
     if kind == "milestone_celebration":
         text = str(action.get("text") or "").strip()
         if len(text) > 1024:
             raise ValueError("bad_caption")
-        return {"action": kind, "channel_names": _names(action),
+        plan = {"action": kind, "channel_names": _names(action),
                 "step": _int_in(action.get("step", 100),
                                 1, 10_000_000),
                 "text": text}
+        expires = parse_expiry(action, tz_name)
+        if expires:
+            plan["expires_at"] = expires
+        return plan
     if kind == "reorder_pending":
         order = action.get("order")
         if not isinstance(order, list) or len(order) < 2 \
@@ -222,14 +600,18 @@ def validate(action, posts, published, tz_name):
         # Only what actually fits the vacation is previewed/charged;
         # extra light posts were silently skipped at execution.
         items = items[:days // interval + 1]
-        return {"action": kind, "days": days,
+        plan = {"action": kind, "days": days,
                 "interval_days": interval, "posts": items,
                 "channel_names": _names(action)}
+        start_at = parse_start_at(action, tz_name)
+        if start_at:
+            plan["start_at"] = start_at
+        return plan
     if kind == "announce_all":
         return {"action": kind, "text": _clean(action.get("text"))}
     if kind == "copy_channel_settings":
-        source = str(action.get("source_name") or "").strip()[:200]
-        target = str(action.get("target_name") or "").strip()[:200]
+        source = channel_name_value(action.get("source_name"))
+        target = channel_name_value(action.get("target_name"))
         if not source or not target:
             raise ValueError("bad_channel")
         return {"action": kind, "source_name": source,
@@ -258,20 +640,46 @@ def plan_cost(plan):
 
 # ------------------------------------------------------------- targets
 def _choose(bot, uid, names, all_channels=False):
+    """Own channels for the given references (title, document id,
+    @username or chat_id); None when any reference is not exactly
+    one own channel -- similar names are never guessed."""
     channels = bot.own_channels_all(uid)
     if all_channels:
         return list(channels)
     if names:
         chosen, seen = [], set()
         for name in names:
-            matches = bot.match_channels(channels, name)
-            if len(matches) != 1:
+            channel = resolve_channel_ref(
+                channels, name,
+                match_fn=getattr(bot, "match_channels", None))
+            if channel is None:
                 return None
-            if matches[0]["id"] not in seen:
-                seen.add(matches[0]["id"])
-                chosen.append(matches[0])
+            if channel["id"] not in seen:
+                seen.add(channel["id"])
+                chosen.append(channel)
         return chosen
     return list(channels) if len(channels) == 1 else None
+
+
+def vacation_window(plan, now=None):
+    """(start, end) of a vacation plan, or None when its start_at
+    is malformed or already past (a 15-minute confirm grace keeps
+    a just-started vacation usable; older is refused, never
+    silently restarted from now). No start_at = starts now."""
+    now = now or datetime.now(timezone.utc)
+    raw = plan.get("start_at") if isinstance(plan, dict) else None
+    if raw in (None, ""):
+        start = now
+    else:
+        start = core.parse_iso(raw) if isinstance(raw, str) else None
+        if start is None or start < now - timedelta(minutes=15) \
+                or start > now + _MAX_FUTURE:
+            return None
+    try:
+        days = _int_in(plan.get("days"), 1, 90)
+    except ValueError:
+        return None
+    return start, start + timedelta(days=days)
 
 
 def resolve_targets(bot, uid, plan):
@@ -285,8 +693,10 @@ def resolve_targets(bot, uid, plan):
             return True
         channels = bot.own_channels_all(uid)
         for name in names:
-            matches = bot.match_channels(channels, name)
-            if len(matches) != 1 or matches[0].get("title") != \
+            channel = resolve_channel_ref(
+                channels, name,
+                match_fn=getattr(bot, "match_channels", None))
+            if channel is None or channel.get("title") != \
                     plan.get("channel_title"):
                 return False
         return True
@@ -326,14 +736,18 @@ def resolve_targets(bot, uid, plan):
             "channel_title": channel.get("title"),
             "subscribers": _last_subscribers(channel)})
     if kind == "vacation_mode":
-        end = datetime.now(timezone.utc) + timedelta(
-            days=plan["days"])
+        window = vacation_window(plan)
+        if window is None:
+            return False
+        start, end = window
+        now = datetime.now(timezone.utc)
         ids = {t["channel_id"] for t in plan["targets"]}
-        plan["postponed"] = sum(
-            1 for p in bot.ai_own_pending(uid)
-            if p.get("channel_doc") in ids
-            and (core.parse_iso(p.get("scheduled_at"))
-                 or end) <= end)
+        plan["postponed"] = 0
+        for post in bot.ai_own_pending(uid):
+            when = core.parse_iso(post.get("scheduled_at"))
+            if post.get("channel_doc") in ids and when \
+                    and when > now and start <= when <= end:
+                plan["postponed"] += 1
     return True
 
 
@@ -354,6 +768,15 @@ def summarize(plan, lang="ar", tz_name="Asia/Riyadh"):
     kind = plan["action"]
     targets = ", ".join(str(t.get("channel_title") or "")
                         for t in plan.get("targets") or [])
+    expiry = plan.get("expires_at")
+    expiry_tail = ""
+    if expiry:
+        expiry_tail = ("\n\nExpires " if en else
+                       "\n\nينتهي ") + core.format_dt(
+                           expiry, tz_name, lang) + (
+            " unpublished if the condition is not met by then."
+            if en else
+            " دون نشر إذا ما تحقق الشرط قبلها.")
     if kind == "conditional_post":
         current = (plan.get("targets") or [{}])[0].get("subscribers")
         now_text = (f" (الآن {current})" if current is not None
@@ -365,7 +788,7 @@ def summarize(plan, lang="ar", tz_name="Asia/Riyadh"):
                 if en else
                 f"النشر في {targets} فقط إذا وصل المشتركون "
                 f"{plan['threshold']}{now_text}:")
-        return head + "\n\n" + plan["text"]
+        return head + "\n\n" + plan["text"] + expiry_tail
     if kind == "milestone_celebration":
         text = plan.get("text") or (
             "وصلنا {count} مشترك، شكرًا لكم")
@@ -374,7 +797,7 @@ def summarize(plan, lang="ar", tz_name="Asia/Riyadh"):
                 if en else
                 f"منشور احتفال في {targets} عند كل "
                 f"{plan['step']} مشترك، بهذا النص:")
-        return head + "\n\n" + text
+        return head + "\n\n" + text + expiry_tail
     if kind == "reorder_pending":
         lines = [f"{i}. {p}" for i, p in
                  enumerate(plan["previews"], start=1)]
@@ -414,18 +837,27 @@ def summarize(plan, lang="ar", tz_name="Asia/Riyadh"):
     if kind == "vacation_mode":
         lines = [f"{i}. {t[:110]}" for i, t in
                  enumerate(plan["posts"], start=1)]
+        window = vacation_window(plan)
+        span = ""
+        if window and plan.get("start_at"):
+            span = ((" from " if en else " من ")
+                    + core.format_dt(window[0], tz_name, lang)
+                    + (" to " if en else " إلى ")
+                    + core.format_dt(window[1], tz_name, lang))
         if en:
             head = (f"Vacation mode in {targets} for "
-                    f"{plan['days']} day(s): one light post every "
-                    f"{plan['interval_days']} day(s); "
+                    f"{plan['days']} day(s){span}: one light post "
+                    f"every {plan['interval_days']} day(s) from "
+                    "the start; "
                     f"{plan.get('postponed', 0)} regular scheduled "
-                    "post(s) postponed until after the vacation:")
+                    "post(s) inside the window postponed until "
+                    "after the vacation:")
         else:
             head = (f"وضع إجازة في {targets} لمدة "
-                    f"{plan['days']} يوم: منشور خفيف كل "
-                    f"{plan['interval_days']} يوم، وتأجيل "
-                    f"{plan.get('postponed', 0)} منشور مجدول "
-                    "عادي إلى بعد الإجازة:")
+                    f"{plan['days']} يوم{span}: منشور خفيف كل "
+                    f"{plan['interval_days']} يوم من البداية، "
+                    f"وتأجيل {plan.get('postponed', 0)} منشور "
+                    "مجدول عادي داخل الفترة إلى بعد الإجازة:")
         return head + "\n\n" + "\n".join(lines)
     if kind == "announce_all":
         head = (f"Announcement to all your channels ({targets}), "
@@ -643,6 +1075,25 @@ async def execute(bot, update, context, plan):
             f"Last post title is now: {plan['new_title']}"))
         return True
 
+    # A preview confirmed after its deadline/start must not
+    # create anything: expiry and vacation start are re-checked
+    # here, not only at validation time.
+    if kind in ("conditional_post", "milestone_celebration"):
+        ok, _expires = plan_expiry_ok(plan)
+        if not ok:
+            await bot.show_ai(update, context, notice=tr(
+                lang, "موعد الانتهاء صار في الماضي أو غير صالح، "
+                "فما أنشأت شيئًا. اطلبه من جديد بموعد قادم.",
+                "The expiry is past or invalid; nothing was "
+                "created. Ask again with a future date."))
+            return True
+    if kind == "vacation_mode" and vacation_window(plan) is None:
+        await bot.show_ai(update, context, notice=tr(
+            lang, "بداية الإجازة صارت في الماضي أو غير صالحة، "
+            "فما نفذت شيئًا. اطلبها من جديد ببداية قادمة.",
+            "The vacation start is past or invalid; nothing was "
+            "changed. Ask again with a future start."))
+        return True
     # Channel-target actions re-verify ownership at execution.
     if not resolve_targets(bot, uid, plan):
         await bot.show_ai(update, context, notice=tr(
@@ -678,6 +1129,8 @@ async def execute(bot, update, context, plan):
                    "channel_title": channel.get("title"),
                    "text": plan["text"],
                    "threshold": plan["threshold"],
+                   **({"expires_at": plan["expires_at"]}
+                      if plan.get("expires_at") else {}),
                    "status": "waiting",
                    "created_at": core.iso(
                        datetime.now(timezone.utc))}
@@ -704,6 +1157,8 @@ async def execute(bot, update, context, plan):
                    "channel_id": channel["chat_id"],
                    "channel_title": channel.get("title"),
                    "step": plan["step"], "text": text,
+                   **({"expires_at": plan["expires_at"]}
+                      if plan.get("expires_at") else {}),
                    "next_at": next_at, "status": "active",
                    "created_at": core.iso(
                        datetime.now(timezone.utc))}
@@ -866,13 +1321,22 @@ async def execute(bot, update, context, plan):
                                * len(channels)):
             return True
         now = datetime.now(timezone.utc)
-        end = now + timedelta(days=plan["days"])
+        window = vacation_window(plan, now)
+        if window is None:  # re-checked; never guess a start
+            await bot.show_ai(update, context, notice=tr(
+                lang, "بداية الإجازة غير صالحة، فما نفذت شيئًا.",
+                "The vacation start is invalid; nothing ran."))
+            return True
+        start, end = window
         ids = {c["id"] for c in channels}
         postponed = []
         for post in bot.ai_own_pending(uid):
             when = core.parse_iso(post.get("scheduled_at"))
+            # Only regular posts inside start..start+days move,
+            # by exactly the vacation length, landing after it.
+            # Posts before a future start keep their time.
             if post.get("channel_doc") in ids and when \
-                    and now < when <= end:
+                    and when > now and start <= when <= end:
                 post["scheduled_at"] = core.iso(
                     when + timedelta(days=plan["days"]))
                 post["next_retry_at"] = None
@@ -890,29 +1354,51 @@ async def execute(bot, update, context, plan):
             except Exception:
                 hour, minute = 20, 0
             for i, text in enumerate(plan["posts"]):
-                day = (now.astimezone(zone)
-                       + timedelta(days=i * plan["interval_days"]))
-                when = day.replace(hour=hour, minute=minute,
-                                   second=0, microsecond=0)
-                if when <= now.astimezone(zone):
-                    when += timedelta(days=plan["interval_days"])
-                if when > end.astimezone(zone) \
-                        + timedelta(days=plan["interval_days"]):
+                if plan.get("start_at"):
+                    # Light posts run from the vacation start
+                    # itself, at its clock time, inside the window.
+                    when = start + timedelta(
+                        days=i * plan["interval_days"])
+                    if when <= now:  # confirm grace just passed
+                        when = now + timedelta(minutes=1)
+                else:
+                    day = (now.astimezone(zone)
+                           + timedelta(
+                               days=i * plan["interval_days"]))
+                    when = day.replace(hour=hour, minute=minute,
+                                       second=0, microsecond=0)
+                    if when <= now.astimezone(zone):
+                        when += timedelta(
+                            days=plan["interval_days"])
+                if when > end + timedelta(
+                        days=plan["interval_days"]):
                     continue
                 created.append(bot.make_post(
                     channel, {"type": "text", "text": text},
                     when, "", created_by=uid))
         if created:
             await store.aput_many("posts", created)
+        span = ""
+        if plan.get("start_at"):
+            span = ((" من " + core.format_dt(
+                        start, bot.user_timezone(uid))
+                     + " إلى " + core.format_dt(
+                        end, bot.user_timezone(uid)))
+                    if lang != "en" else
+                    (" from " + core.format_dt(
+                        start, bot.user_timezone(uid), lang)
+                     + " to " + core.format_dt(
+                        end, bot.user_timezone(uid), lang)))
         await bot.show_pending(update, context, notice=tr(
             lang,
-            f"وضع الإجازة شغال {plan['days']} يوم: جدولت "
-            f"{len(created)} منشور خفيف، وأجّلت "
-            f"{len(postponed)} منشور عادي إلى بعد الإجازة. "
-            "ما حذفت شيئًا.",
-            f"Vacation mode on for {plan['days']} day(s): "
-            f"{len(created)} light post(s) scheduled, "
-            f"{len(postponed)} regular post(s) postponed."))
+            f"وضع الإجازة {plan['days']} يوم{span}: جدولت "
+            f"{len(created)} منشور خفيف من البداية، وأجّلت "
+            f"{len(postponed)} منشور عادي داخل الفترة إلى بعد "
+            "الإجازة. ما حذفت شيئًا.",
+            f"Vacation mode for {plan['days']} day(s){span}: "
+            f"{len(created)} light post(s) scheduled from the "
+            f"start, {len(postponed)} regular post(s) inside "
+            "the window postponed until after it."))
         return True
     return False
 
@@ -942,13 +1428,21 @@ async def conditional_check(bot, app, now=None, force=False):
     """Publish waiting conditional posts whose threshold is met.
 
     The same collection also holds win/lose conditional posts
-    (pack5, with options and no threshold/text): those are skipped
-    here, never treated as threshold 0. Ownership is re-verified
-    against the channel's current added_by before publishing."""
+    (pack5, with options and no threshold/text): those are never
+    treated as threshold 0 here, but their expiry is enforced
+    here too. An expires_at that has passed (or is malformed)
+    transitions the doc to «expired» before any publish/choice,
+    whoever owns it now. Ownership is re-verified against the
+    channel's current added_by before publishing."""
     now = now or datetime.now(timezone.utc)
     published = 0
     for doc in bot.store.list("conditional_posts"):
         if not isinstance(doc, dict) or doc.get("status") != "waiting":
+            continue
+        state, when = stored_expiry(doc)
+        if state == "bad" or (state == "ok" and when <= now):
+            expire_doc(bot, "conditional_posts", doc, now,
+                       ("waiting",))
             continue
         text = doc.get("text")
         if not isinstance(text, str) or not text.strip() \
@@ -977,11 +1471,18 @@ async def conditional_check(bot, app, now=None, force=False):
         post = bot.make_post(
             channel, {"type": "text", "text": text},
             now, "", created_by=owner)
+
+        def _claim(fresh, _post=post):
+            fresh["status"] = "published"
+            fresh["published_at"] = core.iso(now)
+            fresh["post_id"] = _post["id"]
+            fresh["last_checked_at"] = core.iso(now)
+            fresh["last_count"] = count
+
+        if claim_doc(bot, "conditional_posts", doc,
+                     ("waiting",), _claim, now) is None:
+            continue  # expired/cancelled meanwhile: publish nothing
         bot.store.put("posts", post["id"], post)
-        doc["status"] = "published"
-        doc["published_at"] = core.iso(now)
-        doc["post_id"] = post["id"]
-        bot.store.put("conditional_posts", doc["id"], doc)
         await bot.publish_due(app)
         lang = bot.user_language(owner)
         try:
@@ -1002,12 +1503,21 @@ async def milestones_check(bot, app, now=None, force=False):
 
     Malformed restored docs (step 0, text missing, owner no longer
     owns the channel) are skipped, never published with invented
-    defaults."""
+    defaults. A passed/malformed expires_at transitions active
+    and paused celebrations to «expired» before any publish."""
     now = now or datetime.now(timezone.utc)
     sent = 0
     for doc in bot.store.list("milestones"):
-        if not isinstance(doc, dict) or doc.get("status") != "active" \
+        if not isinstance(doc, dict) \
+                or doc.get("status") not in ("active", "paused") \
                 or not doc.get("id"):
+            continue
+        state, when = stored_expiry(doc)
+        if state == "bad" or (state == "ok" and when <= now):
+            expire_doc(bot, "milestones", doc, now,
+                       ("active", "paused"))
+            continue
+        if doc.get("status") != "active":
             continue
         try:
             step = _int_in(doc.get("step"), 1, 10_000_000)
@@ -1040,10 +1550,17 @@ async def milestones_check(bot, app, now=None, force=False):
             channel, {"type": "text", "text": text},
             now, "", created_by=owner)
         post["allow_duplicate"] = True
+
+        def _claim(fresh):
+            fresh["next_at"] = reached + step
+            fresh["last_celebrated"] = reached
+            fresh["last_checked_at"] = core.iso(now)
+            fresh["last_count"] = count
+
+        if claim_doc(bot, "milestones", doc, ("active",),
+                     _claim, now) is None:
+            continue  # expired/paused meanwhile: publish nothing
         bot.store.put("posts", post["id"], post)
-        doc["next_at"] = reached + step
-        doc["last_celebrated"] = reached
-        bot.store.put("milestones", doc["id"], doc)
         await bot.publish_due(app)
         sent += 1
     return sent

@@ -10,8 +10,10 @@ No extra smart-credit cost, no model names shown to users."""
 import datetime
 import json
 import os
+import sys
 
-import ai_assistant as ai
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import ai_assistant as ai  # noqa: E402
 
 POSTS = [{"id": f"p{i}",
           "scheduled_at": "2027-01-02T17:00:00+00:00",

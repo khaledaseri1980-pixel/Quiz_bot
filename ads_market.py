@@ -420,3 +420,273 @@ def verify_outcome(deal, still_visible, at=None):
                           f"refund {refund}"), "refund"
     deal["last_verified_at"] = at.isoformat()
     return deal, "still_live"
+
+
+# ------------------------------------------- ad-balance withdrawals
+# The in-bot balance (ad_balances/{uid}.balance) had no withdrawal
+# path at all: owners were told to ask support, with no hold, no
+# record and nothing stopping a double payout.  This is the safe
+# in-bot half only -- it does NOT pay anything externally:
+#   request: atomically move amount balance -> held and create an
+#            ad_withdrawals record (status "held"), idempotent on
+#            a caller-supplied key, so a double-tap or a retry
+#            after a crash returns the same record, never a
+#            second deduction.
+#   settle:  support/owner confirms the external payout (TON via
+#            Fragment) was actually sent by hand; held is cleared
+#            and the record closes as "settled" with who/when and
+#            an optional external reference.
+#   reject / expire: held returns to balance exactly once
+#            ("returned"); an expired hold can no longer settle.
+# Credits keep adding to .balance only, so existing credit paths
+# and the balance display stay correct; held money is separate
+# and cannot be spent or withdrawn twice.
+import hashlib as _hashlib
+
+WITHDRAW_MAX_STARS = 1000000
+WITHDRAW_HOLD_TTL_HOURS = 24 * 7
+_WITHDRAW_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{8,128}$")
+
+
+def _withdraw_id(uid, idempotency_key):
+    digest = _hashlib.sha256(
+        f"ad_withdrawal\x00{uid}\x00{idempotency_key}".encode()
+    ).hexdigest()
+    return f"wd_{digest}"
+
+
+def _clean_ref(value, limit=120):
+    text = value if isinstance(value, str) else ""
+    text = re.sub(r"[\x00-\x1f\x7f\u200b-\u200f\ufeff]+", " ", text)
+    return " ".join(text.split())[:limit]
+
+
+def ad_balance_view(doc):
+    """(available, held) from a balance doc, junk-safe."""
+    doc = doc if isinstance(doc, dict) else {}
+    return (max(0, _safe_int(doc.get("balance"))),
+            max(0, _safe_int(doc.get("held"))))
+
+
+def _balance_doc(current, uid):
+    doc = current.get(("ad_balances", str(uid)))
+    doc = dict(doc) if isinstance(doc, dict) else {}
+    doc.setdefault("id", str(uid))
+    doc["balance"] = max(0, _safe_int(doc.get("balance")))
+    doc["held"] = max(0, _safe_int(doc.get("held")))
+    return doc
+
+
+def _withdraw_history(record, status, actor, note=""):
+    history = record.get("history")
+    history = list(history) if isinstance(history, list) else []
+    history.append({"status": status, "actor": actor,
+                    "note": _clean_ref(note), "at": now_iso()})
+    record["history"] = history[-20:]
+    record["status"] = status
+    record["updated_at"] = now_iso()
+    return record
+
+
+def request_ad_withdrawal(store, uid, amount, idempotency_key,
+                          now=None, hold_hours=WITHDRAW_HOLD_TTL_HOURS):
+    """Reserve a withdrawal hold.  Returns a result dict:
+    {ok, reason, withdrawal, available, held}.  Business refusals
+    (below minimum, insufficient) return ok=False; malformed input
+    raises ValueError.  Same (uid, idempotency_key) always returns
+    the original record without deducting again; reusing the key
+    with a different amount is refused, never silently changed."""
+    uid = _strict_int(uid, "معرّف مستخدم غير صالح")
+    amount = _strict_int(amount, "مبلغ سحب غير صالح")
+    if uid <= 0:
+        raise ValueError("معرّف مستخدم غير صالح")
+    if not isinstance(idempotency_key, str) \
+            or not _WITHDRAW_KEY_RE.match(idempotency_key):
+        raise ValueError("مفتاح منع تكرار غير صالح")
+    hold_hours = _strict_int(hold_hours, "مدة حجز غير صالحة")
+    if not 1 <= hold_hours <= 24 * 30:
+        raise ValueError("مدة حجز غير صالحة")
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    wid = _withdraw_id(uid, idempotency_key)
+    wkey = ("ad_withdrawals", wid)
+    bkey = ("ad_balances", str(uid))
+
+    def fn(current):
+        existing = current.get(wkey)
+        balance = _balance_doc(current, uid)
+        if isinstance(existing, dict):
+            if _safe_int(existing.get("user_id")) != uid:
+                return {}, {"ok": False, "reason": "key_conflict",
+                            "withdrawal": None,
+                            "available": balance["balance"],
+                            "held": balance["held"]}
+            if _safe_int(existing.get("amount")) != amount:
+                return {}, {"ok": False, "reason": "key_conflict",
+                            "withdrawal": existing,
+                            "available": balance["balance"],
+                            "held": balance["held"]}
+            return {}, {"ok": True, "reason": "duplicate",
+                        "withdrawal": existing,
+                        "available": balance["balance"],
+                        "held": balance["held"]}
+        if amount < WITHDRAW_MIN_STARS:
+            return {}, {"ok": False, "reason": "below_minimum",
+                        "withdrawal": None,
+                        "available": balance["balance"],
+                        "held": balance["held"]}
+        if amount > WITHDRAW_MAX_STARS:
+            return {}, {"ok": False, "reason": "above_maximum",
+                        "withdrawal": None,
+                        "available": balance["balance"],
+                        "held": balance["held"]}
+        if amount > balance["balance"]:
+            return {}, {"ok": False, "reason": "insufficient",
+                        "withdrawal": None,
+                        "available": balance["balance"],
+                        "held": balance["held"]}
+        balance["balance"] -= amount
+        balance["held"] += amount
+        balance["updated_at"] = now_iso()
+        record = {"id": wid, "user_id": uid, "amount": amount,
+                  "status": "held", "history": [],
+                  "created_at": now.isoformat(),
+                  "expires_at": (now + timedelta(
+                      hours=hold_hours)).isoformat()}
+        _withdraw_history(record, "held", uid, "requested")
+        return {bkey: balance, wkey: record}, {
+            "ok": True, "reason": "", "withdrawal": record,
+            "available": balance["balance"], "held": balance["held"]}
+
+    return store.transact_docs([bkey, wkey], fn)
+
+
+def _finish_withdrawal(store, withdrawal_id, actor, action,
+                       external_ref="", note="", now=None):
+    """Shared settle/return transition; exactly-once by status."""
+    if not isinstance(withdrawal_id, str) \
+            or not re.fullmatch(r"wd_[0-9a-f]{64}", withdrawal_id):
+        raise ValueError("معرّف سحب غير صالح")
+    actor = _strict_int(actor, "معرّف منفّذ غير صالح")
+    # actor 0 = system expiry sweep only; settle/reject need a
+    # real person (authorization itself is the caller's check).
+    if actor < 0 or (actor == 0 and action != "expire"):
+        raise ValueError("معرّف منفّذ غير صالح")
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    wkey = ("ad_withdrawals", withdrawal_id)
+    # The balance key depends on the record's owner, read first;
+    # the transaction re-checks ownership before moving money.
+    record0 = store.get("ad_withdrawals", withdrawal_id)
+    if not isinstance(record0, dict):
+        return {"ok": False, "reason": "not_found",
+                "withdrawal": None}
+    uid = _safe_int(record0.get("user_id"))
+    if uid <= 0:
+        return {"ok": False, "reason": "corrupt",
+                "withdrawal": record0}
+    bkey = ("ad_balances", str(uid))
+
+    def fn(current):
+        record = current.get(wkey)
+        if not isinstance(record, dict) \
+                or _safe_int(record.get("user_id")) != uid:
+            return {}, {"ok": False, "reason": "not_found",
+                        "withdrawal": None}
+        balance = _balance_doc(current, uid)
+        if record.get("status") != "held":
+            return {}, {"ok": False, "reason": "already_finished",
+                        "withdrawal": record,
+                        "available": balance["balance"],
+                        "held": balance["held"]}
+        amount = _safe_int(record.get("amount"))
+        if amount <= 0 or amount > balance["held"]:
+            # Held total does not cover this record: refuse to
+            # invent or double-return money; needs owner review.
+            return {}, {"ok": False, "reason": "held_mismatch",
+                        "withdrawal": record,
+                        "available": balance["balance"],
+                        "held": balance["held"]}
+        try:
+            expires = datetime.fromisoformat(
+                str(record.get("expires_at")))
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            expires = None
+        expired = expires is not None and now > expires
+        record = dict(record)
+        if action == "settle":
+            if expired:
+                return {}, {"ok": False, "reason": "expired",
+                            "withdrawal": record,
+                            "available": balance["balance"],
+                            "held": balance["held"]}
+            balance["held"] -= amount
+            record["settled_by"] = actor
+            record["settled_at"] = now.isoformat()
+            record["external_ref"] = _clean_ref(external_ref)
+            _withdraw_history(record, "settled", actor, note)
+        elif action == "expire":
+            if not expired:
+                return {}, {"ok": False, "reason": "not_expired",
+                            "withdrawal": record,
+                            "available": balance["balance"],
+                            "held": balance["held"]}
+            balance["held"] -= amount
+            balance["balance"] += amount
+            _withdraw_history(record, "returned", actor,
+                              note or "hold expired")
+        else:  # reject / cancel: money returns to available
+            balance["held"] -= amount
+            balance["balance"] += amount
+            _withdraw_history(record, "returned", actor, note)
+        balance["updated_at"] = now_iso()
+        return {bkey: balance, wkey: record}, {
+            "ok": True, "reason": "", "withdrawal": record,
+            "available": balance["balance"], "held": balance["held"]}
+
+    return store.transact_docs([bkey, wkey], fn)
+
+
+def settle_ad_withdrawal(store, withdrawal_id, actor,
+                         external_ref="", note="", now=None):
+    """Confirm the external payout was sent by hand.  This never
+    sends money itself; it only closes the hold as settled."""
+    return _finish_withdrawal(store, withdrawal_id, actor, "settle",
+                              external_ref, note, now)
+
+
+def reject_ad_withdrawal(store, withdrawal_id, actor, note="",
+                         now=None):
+    """Cancel/reject a held withdrawal; amount returns to balance."""
+    return _finish_withdrawal(store, withdrawal_id, actor, "reject",
+                              "", note, now)
+
+
+def release_expired_ad_withdrawal(store, withdrawal_id, actor=0,
+                                  now=None):
+    """Return an expired hold to balance (lazy expiry sweep)."""
+    return _finish_withdrawal(
+        store, withdrawal_id, actor, "expire",
+        "", "hold expired", now)
+
+
+def list_ad_withdrawals(store, uid, limit=20):
+    """This user's withdrawal records only, newest first."""
+    uid = _strict_int(uid, "معرّف مستخدم غير صالح")
+    if uid <= 0:
+        raise ValueError("معرّف مستخدم غير صالح")
+    limit = max(1, min(200, _safe_int(limit, 20) or 20))
+    if hasattr(store, "list_where"):
+        rows = store.list_where("ad_withdrawals", "user_id", uid)
+    else:
+        rows = [d for d in store.list("ad_withdrawals")
+                if isinstance(d, dict)
+                and _safe_int(d.get("user_id")) == uid]
+    rows = [d for d in rows if isinstance(d, dict)]
+    rows.sort(key=lambda d: str(d.get("created_at") or ""),
+              reverse=True)
+    return rows[:limit]

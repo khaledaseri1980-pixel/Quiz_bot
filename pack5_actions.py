@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 import core
+import milestone_actions
 
 ACTIONS = ("weekly_digest_post", "translate_all_scheduled",
            "conditional_posts", "classify_library",
@@ -39,11 +40,14 @@ PROMPT_LINES = (
     "channel. This differs from translate_channel (copy to "
     "another channel).\n"
     '- {"action":"conditional_posts","channel_name":"optional",'
+    '"expires_at":"YYYY-MM-DD HH:MM optional",'
     '"options":[{"label":"فوز","text":"full ready post"},'
     '{"label":"خسارة","text":"full ready post"}]} two ready '
     "posts for two outcomes, user picks one by tap when the "
     "event ends («انشر ذا إذا فاز فريقي», win/lose posts). "
-    "Write both texts yourself from the topic given.\n"
+    "Write both texts yourself from the topic given. "
+    "expires_at only when the user gave a deadline; after it "
+    "neither outcome can be chosen.\n"
     '- {"action":"classify_library"} classify the media library '
     "by topic automatically («رتّب صوري حسب الموضوع», "
     "«صنّف مكتبة الوسائط»).\n"
@@ -90,7 +94,7 @@ def _names(action):
         raise ValueError("bad_channel")
     names, seen = [], set()
     for item in raw:
-        name = str(item or "").strip()[:200]
+        name = milestone_actions.channel_name_value(item)
         if name and name.lower() not in seen:
             seen.add(name.lower())
             names.append(name)
@@ -120,8 +124,8 @@ def validate(action, posts, published, tz_name):
         if not published:
             raise ValueError("bad_position")
         plan = {"action": kind, "text": _clean(action.get("text")),
-                "channel_name": str(action.get("channel_name")
-                                    or "").strip()[:200]}
+                "channel_name": milestone_actions.channel_name_value(
+                                    action.get("channel_name"))}
         plan["new_time"], plan["immediate"] = _when(action, tz_name)
         return plan
     if kind == "translate_all_scheduled":
@@ -155,17 +159,21 @@ def validate(action, posts, published, tz_name):
         if len(options) != 2 \
                 or options[0]["label"] == options[1]["label"]:
             raise ValueError("bad_caption")
-        return {"action": kind, "options": options,
-                "channel_name": str(action.get("channel_name")
-                                    or "").strip()[:200]}
+        plan = {"action": kind, "options": options,
+                "channel_name": milestone_actions.channel_name_value(
+                                    action.get("channel_name"))}
+        expires = milestone_actions.parse_expiry(action, tz_name)
+        if expires:
+            plan["expires_at"] = expires
+        return plan
     if kind == "classify_library":
         return {"action": kind}
     if kind == "comment_reply_publish":
         return {"action": kind,
                 "comment": _clean(action.get("comment"), 1000),
                 "text": _clean(action.get("text")),
-                "channel_name": str(action.get("channel_name")
-                                    or "").strip()[:200]}
+                "channel_name": milestone_actions.channel_name_value(
+                                    action.get("channel_name"))}
     if kind == "event_schedule":
         raw = action.get("items")
         if not isinstance(raw, list) or not 1 <= len(raw) <= 20:
@@ -191,16 +199,18 @@ def validate(action, posts, published, tz_name):
         return {"action": kind, "items": items,
                 "event_name": str(action.get("event_name")
                                   or "").strip()[:200],
-                "channel_name": str(action.get("channel_name")
-                                    or "").strip()[:200]}
+                "channel_name": milestone_actions.channel_name_value(
+                                    action.get("channel_name"))}
     if kind == "article_two_versions":
         plan = {"action": kind,
                 "short_text": _clean(action.get("short_text")),
                 "long_text": _clean(action.get("long_text")),
-                "short_channel": str(action.get("short_channel")
-                                     or "").strip()[:200],
-                "long_channel": str(action.get("long_channel")
-                                    or "").strip()[:200]}
+                "short_channel":
+                    milestone_actions.channel_name_value(
+                        action.get("short_channel")),
+                "long_channel":
+                    milestone_actions.channel_name_value(
+                        action.get("long_channel"))}
         if not plan["short_channel"] or not plan["long_channel"]:
             raise ValueError("bad_channel")
         plan["new_time"], plan["immediate"] = _when(action, tz_name)
@@ -284,9 +294,12 @@ def classify_item(item):
 
 # ------------------------------------------------------- enriching
 def _resolve_one(bot, uid, name):
-    channels = bot.own_channels_all(uid)
-    matches = bot.match_channels(channels, name)
-    return matches[0] if len(matches) == 1 else None
+    """Exactly one own channel for a title / document id /
+    @username / chat_id reference; similar names never guessed
+    (shared resolver with milestone_actions)."""
+    return milestone_actions.resolve_channel_ref(
+        bot.own_channels_all(uid), name,
+        match_fn=getattr(bot, "match_channels", None))
 
 
 def enrich(bot, uid, plan):
@@ -318,12 +331,14 @@ def enrich(bot, uid, plan):
         elif plan.get("channel_names"):
             chosen, seen = [], set()
             for name in plan["channel_names"]:
-                matches = bot.match_channels(channels, name)
-                if len(matches) != 1:
+                channel = milestone_actions.resolve_channel_ref(
+                    channels, name,
+                    match_fn=getattr(bot, "match_channels", None))
+                if channel is None:
                     return False
-                if matches[0]["id"] not in seen:
-                    seen.add(matches[0]["id"])
-                    chosen.append(matches[0])
+                if channel["id"] not in seen:
+                    seen.add(channel["id"])
+                    chosen.append(channel)
         elif len(channels) == 1:
             chosen = list(channels)
         else:
@@ -418,6 +433,13 @@ def summarize(plan, lang="ar", tz_name="Asia/Riyadh"):
                   "المختار فقط:"), ""]
         for o in plan["options"]:
             lines += [o["label"] + ":", o["text"], ""]
+        if plan.get("expires_at"):
+            lines.append(
+                ("Expires " if en else "ينتهي ")
+                + core.format_dt(plan["expires_at"], tz_name, lang)
+                + ("; after that neither outcome can be chosen."
+                   if en else
+                   "؛ وبعدها ما ينختار أي احتمال."))
         return "\n".join(lines).strip()
     if kind == "classify_library":
         counts = plan.get("counts") or {}
@@ -510,6 +532,15 @@ async def execute(bot, update, context, plan):
     lang = bot.ai_reply_language(uid, context)
     tr = bot.tr
     store = bot.store
+    if kind == "conditional_posts":
+        ok, _expires = milestone_actions.plan_expiry_ok(plan)
+        if not ok:
+            await bot.show_ai(update, context, notice=tr(
+                lang, "موعد الانتهاء صار في الماضي أو غير صالح، "
+                "فما جهزت شيئًا. اطلبه من جديد بموعد قادم.",
+                "The expiry is past or invalid; nothing was "
+                "prepared. Ask again with a future date."))
+            return True
     if not enrich(bot, uid, plan):
         await bot.show_ai(update, context, notice=tr(
             lang, "تغيرت قنواتك أو منشوراتك، فما نفذت شيئًا.",
@@ -617,7 +648,10 @@ async def execute(bot, update, context, plan):
         doc = {"id": core.new_id("cond_"), "user_id": uid,
                "channel_doc": channel["id"],
                "channel_title": channel.get("title"),
-               "options": plan["options"], "status": "waiting",
+               "options": plan["options"],
+               **({"expires_at": plan["expires_at"]}
+                  if plan.get("expires_at") else {}),
+               "status": "waiting",
                "created_at": core.iso(datetime.now(timezone.utc))}
         store.put("conditional_posts", doc["id"], doc)
         rows = [[InlineKeyboardButton(
@@ -692,10 +726,16 @@ async def execute(bot, update, context, plan):
 
 
 async def conditional_choice(bot, update, context, doc_id, index):
-    """One tap at event end: publish only the chosen outcome."""
+    """One tap at event end: publish only the chosen outcome.
+
+    A passed/malformed expires_at transitions the doc to
+    «expired» before any choice publishes -- checked on sight
+    and again inside the atomic claim, so a tap racing the
+    deadline cannot publish after it."""
     uid = update.effective_user.id
     lang = bot.ai_reply_language(uid, context)
     tr = bot.tr
+    now = datetime.now(timezone.utc)
     doc = bot.store.get("conditional_posts", doc_id)
     options = doc.get("options") if isinstance(doc, dict) else None
     if not isinstance(doc, dict) or doc.get("user_id") != uid \
@@ -710,6 +750,14 @@ async def conditional_choice(bot, update, context, doc_id, index):
             lang, "ذا الاختيار ما عاد متاح (يمكن استخدمته).",
             "That choice is no longer available."))
         return
+    state, when = milestone_actions.stored_expiry(doc)
+    if state == "bad" or (state == "ok" and when <= now):
+        milestone_actions.expire_doc(
+            bot, "conditional_posts", doc, now, ("waiting",))
+        await bot.show_ai(update, context, notice=tr(
+            lang, "انتهى موعد ذا الاختيار، فما نشرت شيئًا.",
+            "That choice has expired; nothing was published."))
+        return
     channel = next((c for c in bot.own_channels_all(uid)
                     if c["id"] == doc.get("channel_doc")), None)
     if channel is None:
@@ -720,33 +768,37 @@ async def conditional_choice(bot, update, context, doc_id, index):
     if await bot.limit_hit(update, context, "posts", adding=1):
         return
     option = doc["options"][index]
-    def _claim(current):
-        fresh = dict(current.get(("conditional_posts", doc_id))
-                     or {})
-        if fresh.get("status") != "waiting":
-            return {}, False
+
+    def _claim(fresh):
         fresh["status"] = "used"
         fresh["chosen"] = index
-        return {("conditional_posts", doc_id): fresh}, True
-    if not bot.store.transact_docs(
-            [("conditional_posts", doc_id)], _claim):
+        fresh["used_at"] = core.iso(now)
+
+    claimed = milestone_actions.claim_doc(
+        bot, "conditional_posts", doc, ("waiting",), _claim, now,
+        guard=lambda fresh: fresh.get("user_id") == uid)
+    if claimed is None:
+        fresh = bot.store.get("conditional_posts", doc_id)
+        expired = isinstance(fresh, dict) \
+            and fresh.get("status") == "expired"
         await bot.show_ai(update, context, notice=tr(
-            lang, "ذا الاختيار ما عاد متاح (يمكن استخدمته).",
+            lang,
+            "انتهى موعد ذا الاختيار، فما نشرت شيئًا." if expired
+            else "ذا الاختيار ما عاد متاح (يمكن استخدمته).",
+            "That choice has expired; nothing was published."
+            if expired else
             "That choice is no longer available."))
         return
     done, _post = await _publish_text(
         bot, context, uid, channel, option["text"])
-    doc["status"] = "used"
-    doc["chosen"] = index
-    doc["used_at"] = core.iso(datetime.now(timezone.utc))
-    bot.store.put("conditional_posts", doc["id"], doc)
+    label = option.get("label") or ""
     await bot.show_pending(update, context, notice=tr(
         lang,
-        (f"نشرت منشور «{option['label']}» في "
+        (f"نشرت منشور «{label}» في "
          f"{channel.get('title')}، والثاني انحذف من الانتظار."
          if done else
          "ما اكتمل النشر الحين وبيعاد تلقائيًا. شيّك سجل النشر."),
-        (f"Published the «{option['label']}» post in "
+        (f"Published the «{label}» post in "
          f"{channel.get('title')}; the other was discarded."
          if done else
          "Publishing did not complete yet; it will retry.")))
