@@ -77,10 +77,33 @@ PROMPT_LINES = (
 
 
 def _clean(value, limit=3500):
+    if isinstance(value, (dict, list, bool)):
+        raise ValueError("bad_caption")
     text = str(value or "").strip()
     if not text or len(text) > limit:
         raise ValueError("bad_caption")
     return text
+
+
+def _post_text(post):
+    if not isinstance(post, dict):
+        return ""
+    content = post.get("content")
+    text = content.get("text") if isinstance(content, dict) else ""
+    if not isinstance(text, str) or not text:
+        caption = post.get("caption")
+        text = caption if isinstance(caption, str) else ""
+    return text
+
+
+def _last_subscribers(channel):
+    history = channel.get("stats_history") if isinstance(channel, dict) else None
+    values = [h.get("subscribers") for h in history or []
+              if isinstance(h, dict)
+              and isinstance(h.get("subscribers"), int)
+              and not isinstance(h.get("subscribers"), bool)
+              and h.get("subscribers") >= 0]
+    return values[-1] if values else None
 
 
 def _names(action):
@@ -97,8 +120,17 @@ def _names(action):
 
 
 def _int_in(value, lo, hi):
-    if not isinstance(value, int) or isinstance(value, bool) \
-            or not lo <= value <= hi:
+    if isinstance(value, bool):
+        raise ValueError("bad_caption")
+    if isinstance(value, str):
+        digits = value.strip().translate(
+            str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
+        if not digits.isdigit() or len(digits) > 12:
+            raise ValueError("bad_caption")
+        value = int(digits)
+    elif isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if not isinstance(value, int) or not lo <= value <= hi:
         raise ValueError("bad_caption")
     return value
 
@@ -134,10 +166,8 @@ def validate(action, posts, published, tz_name):
             seen.add(pos)
         return {"action": kind,
                 "post_ids": [posts[p - 1]["id"] for p in order],
-                "previews": [
-                    ((posts[p - 1].get("content") or {}).get("text")
-                     or posts[p - 1].get("caption") or "")[:100]
-                    for p in order]}
+                "previews": [_post_text(posts[p - 1])[:100]
+                             for p in order]}
     if kind == "merge_posts":
         positions = action.get("positions") or []
         if not isinstance(positions, list) or len(positions) > 10:
@@ -148,8 +178,12 @@ def validate(action, posts, published, tz_name):
                     or not 1 <= pos <= len(posts):
                 raise ValueError("bad_position")
             ids.append(posts[pos - 1]["id"])
-        if len(positions) < 2:
+        if len(positions) < 2 or len(set(ids)) != len(ids):
             raise ValueError("bad_position")
+        docs = {posts[pos - 1].get("channel_doc") for pos in positions}
+        docs.discard(None)
+        if len(docs) > 1:
+            raise ValueError("bad_channel")
         return {"action": kind, "post_ids": ids,
                 "text": _clean(action.get("text")),
                 "channel_names": _names(action)}
@@ -169,8 +203,7 @@ def validate(action, posts, published, tz_name):
         if not published:
             raise ValueError("bad_position")
         source = published[0]
-        old = ((source.get("content") or {}).get("text")
-               or source.get("caption") or "")
+        old = _post_text(source)
         return {"action": kind, "source_id": source["id"],
                 "channel_names": _names(action),
                 "new_title": _clean(action.get("new_title"), 200),
@@ -186,6 +219,9 @@ def validate(action, posts, published, tz_name):
         for item in raw:
             text = item.get("text") if isinstance(item, dict) else item
             items.append(_clean(text))
+        # Only what actually fits the vacation is previewed/charged;
+        # extra light posts were silently skipped at execution.
+        items = items[:days // interval + 1]
         return {"action": kind, "days": days,
                 "interval_days": interval, "posts": items,
                 "channel_names": _names(action)}
@@ -241,8 +277,18 @@ def _choose(bot, uid, names, all_channels=False):
 def resolve_targets(bot, uid, plan):
     """Fill plan['targets'] from the user's OWN channels only."""
     kind = plan["action"]
-    if kind in ("reorder_pending", "daily_suggestion",
-                "stronger_title"):
+    if kind in ("reorder_pending", "daily_suggestion"):
+        return True
+    if kind == "stronger_title":
+        names = plan.get("channel_names") or []
+        if not names:
+            return True
+        channels = bot.own_channels_all(uid)
+        for name in names:
+            matches = bot.match_channels(channels, name)
+            if len(matches) != 1 or matches[0].get("title") != \
+                    plan.get("channel_title"):
+                return False
         return True
     if kind == "copy_channel_settings":
         source = _choose(bot, uid, [plan["source_name"]])
@@ -259,7 +305,11 @@ def resolve_targets(bot, uid, plan):
     if kind == "merge_posts" and plan.get("post_ids"):
         own = {p["id"]: p for p in bot.ai_own_pending(uid)}
         first = own.get(plan["post_ids"][0])
-        if first is None:
+        if first is None or len(set(plan["post_ids"])) != \
+                len(plan["post_ids"]):
+            return False
+        if any(pid not in own or own[pid].get("channel_doc") !=
+               first.get("channel_doc") for pid in plan["post_ids"]):
             return False
         plan["targets"] = [{
             "channel_id": first.get("channel_doc"),
@@ -271,13 +321,10 @@ def resolve_targets(bot, uid, plan):
         return False
     plan["targets"] = []
     for channel in chosen:
-        history = [h.get("subscribers")
-                   for h in (channel.get("stats_history") or [])
-                   if isinstance(h.get("subscribers"), int)]
         plan["targets"].append({
             "channel_id": channel["id"],
             "channel_title": channel.get("title"),
-            "subscribers": history[-1] if history else None})
+            "subscribers": _last_subscribers(channel)})
     if kind == "vacation_mode":
         end = datetime.now(timezone.utc) + timedelta(
             days=plan["days"])
@@ -546,6 +593,11 @@ async def execute(bot, update, context, plan):
         return True
 
     if kind == "stronger_title":
+        if not resolve_targets(bot, uid, plan):
+            await bot.show_ai(update, context, notice=tr(
+                lang, "تغيرت قنواتك، فما نفذت شيئًا.",
+                "Your channels changed; nothing was changed."))
+            return True
         source = next(
             (x for x in bot.ai_own_published(uid, limit=50)
              if x["id"] == plan.get("source_id")), None)
@@ -555,8 +607,10 @@ async def execute(bot, update, context, plan):
                 "شيئًا.", "I do not know the last bot-published "
                 "post; nothing changed."))
             return True
-        content = source.get("content") or {}
-        old = content.get("text") or source.get("caption") or ""
+        content = source.get("content")
+        if not isinstance(content, dict):
+            content = {}
+        old = _post_text(source)
         lines = old.split("\n")
         if lines and len(lines[0]) <= 200 and len(lines) > 1:
             lines[0] = plan["new_title"]
@@ -643,10 +697,7 @@ async def execute(bot, update, context, plan):
         text = plan.get("text") or (
             "وصلنا {count} مشترك، شكرًا لكم على دعمكم")
         for channel in channels:
-            history = [h.get("subscribers") for h in
-                       (channel.get("stats_history") or [])
-                       if isinstance(h.get("subscribers"), int)]
-            current = history[-1] if history else 0
+            current = _last_subscribers(channel) or 0
             next_at = (current // plan["step"] + 1) * plan["step"]
             doc = {"id": f"mile_{channel['id']}", "user_id": uid,
                    "channel_doc": channel["id"],
@@ -869,6 +920,8 @@ async def execute(bot, update, context, plan):
 # ------------------------------------------------------------ scheduler
 async def _subscriber_count(app, doc, now, force=False):
     """Real count from Telegram, throttled per document."""
+    if not isinstance(doc, dict) or not doc.get("channel_id"):
+        return None
     last = core.parse_iso(doc.get("last_checked_at"))
     if not force and last and now - last < timedelta(minutes=10):
         return None
@@ -877,84 +930,115 @@ async def _subscriber_count(app, doc, now, force=False):
             doc["channel_id"])
     except Exception:
         return None
+    if isinstance(count, bool) or not isinstance(count, int) \
+            or count < 0:
+        return None
     doc["last_checked_at"] = core.iso(now)
     doc["last_count"] = count
     return count
 
 
 async def conditional_check(bot, app, now=None, force=False):
-    """Publish waiting conditional posts whose threshold is met."""
+    """Publish waiting conditional posts whose threshold is met.
+
+    The same collection also holds win/lose conditional posts
+    (pack5, with options and no threshold/text): those are skipped
+    here, never treated as threshold 0. Ownership is re-verified
+    against the channel's current added_by before publishing."""
     now = now or datetime.now(timezone.utc)
     published = 0
     for doc in bot.store.list("conditional_posts"):
-        if doc.get("status") != "waiting":
+        if not isinstance(doc, dict) or doc.get("status") != "waiting":
             continue
-        if doc.get("user_id") and bot.is_banned(int(doc["user_id"])):
+        text = doc.get("text")
+        if not isinstance(text, str) or not text.strip() \
+                or not doc.get("id"):
             continue
-        count = await _subscriber_count(app, doc, now, force)
-        if count is None:
+        try:
+            threshold = _int_in(doc.get("threshold"), 1, 100_000_000)
+            owner = _int_in(doc.get("user_id"), 1, 10**19)
+        except ValueError:
             continue
-        if count < int(doc.get("threshold") or 0):
-            bot.store.put("conditional_posts", doc["id"], doc)
+        if bot.is_banned(owner):
             continue
         channel = bot.store.get("channels",
                                 doc.get("channel_doc") or "")
-        if channel is None or channel.get("paused"):
+        if not isinstance(channel, dict) or channel.get("paused") \
+                or channel.get("added_by") != owner \
+                or not channel.get("chat_id"):
+            continue
+        doc["channel_id"] = channel["chat_id"]
+        count = await _subscriber_count(app, doc, now, force)
+        if count is None:
+            continue
+        if count < threshold:
             bot.store.put("conditional_posts", doc["id"], doc)
             continue
         post = bot.make_post(
-            channel, {"type": "text", "text": doc["text"]},
-            now, "", created_by=doc.get("user_id"))
+            channel, {"type": "text", "text": text},
+            now, "", created_by=owner)
         bot.store.put("posts", post["id"], post)
         doc["status"] = "published"
         doc["published_at"] = core.iso(now)
         doc["post_id"] = post["id"]
         bot.store.put("conditional_posts", doc["id"], doc)
         await bot.publish_due(app)
-        owner = doc.get("user_id")
-        if owner:
-            lang = bot.user_language(owner)
-            try:
-                await app.bot.send_message(owner, bot.tr(
-                    lang,
-                    f"وصلت قناة {doc.get('channel_title')} "
-                    f"{count} مشترك، فنشرت المنشور المشروط.",
-                    f"{doc.get('channel_title')} reached {count} "
-                    "subscribers; the conditional post is out."))
-            except bot.TelegramError:
-                pass
+        lang = bot.user_language(owner)
+        try:
+            await app.bot.send_message(owner, bot.tr(
+                lang,
+                f"وصلت قناة {doc.get('channel_title')} "
+                f"{count} مشترك، فنشرت المنشور المشروط.",
+                f"{doc.get('channel_title')} reached {count} "
+                "subscribers; the conditional post is out."))
+        except bot.TelegramError:
+            pass
         published += 1
     return published
 
 
 async def milestones_check(bot, app, now=None, force=False):
-    """Celebration post at each crossed subscriber milestone."""
+    """Celebration post at each crossed subscriber milestone.
+
+    Malformed restored docs (step 0, text missing, owner no longer
+    owns the channel) are skipped, never published with invented
+    defaults."""
     now = now or datetime.now(timezone.utc)
     sent = 0
     for doc in bot.store.list("milestones"):
-        if doc.get("status") != "active":
+        if not isinstance(doc, dict) or doc.get("status") != "active" \
+                or not doc.get("id"):
             continue
-        if doc.get("user_id") and bot.is_banned(int(doc["user_id"])):
+        try:
+            step = _int_in(doc.get("step"), 1, 10_000_000)
+            next_at = _int_in(doc.get("next_at"), 1, 100_000_000)
+            owner = _int_in(doc.get("user_id"), 1, 10**19)
+        except ValueError:
             continue
-        count = await _subscriber_count(app, doc, now, force)
-        if count is None:
-            continue
-        step = int(doc.get("step") or 100)
-        next_at = int(doc.get("next_at") or step)
-        if count < next_at:
-            bot.store.put("milestones", doc["id"], doc)
+        if bot.is_banned(owner):
             continue
         channel = bot.store.get("channels",
                                 doc.get("channel_doc") or "")
-        if channel is None or channel.get("paused"):
+        if not isinstance(channel, dict) or channel.get("paused") \
+                or channel.get("added_by") != owner \
+                or not channel.get("chat_id"):
+            continue
+        doc["channel_id"] = channel["chat_id"]
+        count = await _subscriber_count(app, doc, now, force)
+        if count is None:
+            continue
+        if count < next_at:
             bot.store.put("milestones", doc["id"], doc)
             continue
         reached = (count // step) * step
-        text = str(doc.get("text") or "").replace(
-            "{count}", str(reached))
+        raw_text = doc.get("text")
+        text = (raw_text if isinstance(raw_text, str)
+                and raw_text.strip()
+                else "وصلنا {count} مشترك، شكرًا لكم على دعمكم")
+        text = text.replace("{count}", str(reached))
         post = bot.make_post(
             channel, {"type": "text", "text": text},
-            now, "", created_by=doc.get("user_id"))
+            now, "", created_by=owner)
         post["allow_duplicate"] = True
         bot.store.put("posts", post["id"], post)
         doc["next_at"] = reached + step

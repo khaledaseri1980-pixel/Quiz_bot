@@ -11,6 +11,7 @@ live here and in bot.py. Nothing runs before the user confirms.
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
@@ -75,6 +76,8 @@ PROMPT_LINES = (
 
 
 def _clean(value, limit=3500):
+    if isinstance(value, (dict, list, bool)):
+        raise ValueError("bad_caption")
     text = str(value or "").strip()
     if not text or len(text) > limit:
         raise ValueError("bad_caption")
@@ -177,6 +180,13 @@ def validate(action, posts, published, tz_name):
                 raise ValueError("bad_time")
             items.append({"text": _clean(item.get("text")),
                           "new_time": when_iso})
+        seen_items, unique = set(), []
+        for item in items:
+            key = (item["text"], item["new_time"])
+            if key not in seen_items:
+                seen_items.add(key)
+                unique.append(item)
+        items = unique
         items.sort(key=lambda i: i["new_time"])
         return {"action": kind, "items": items,
                 "event_name": str(action.get("event_name")
@@ -198,6 +208,13 @@ def validate(action, posts, published, tz_name):
     if kind == "silence_alert":
         names, all_channels = _names(action)
         days = action.get("days", 1)
+        if isinstance(days, str):
+            digits = days.strip().translate(str.maketrans(
+                "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
+            try:
+                days = float(digits) if len(digits) <= 12 else -1
+            except ValueError:
+                days = -1
         if not isinstance(days, (int, float)) \
                 or isinstance(days, bool) or not 0 < days <= 90:
             raise ValueError("bad_time")
@@ -223,6 +240,7 @@ def plan_cost(plan):
 
 # ------------------------------------------------- library topics
 TOPICS = (
+    ("سيارات", ("سيارة", "سيارات", "محرك سيارة", "car", "auto")),
     ("كهرباء", ("كهرب", "محرك", "قاطع", "مكيف", "ثلاج", "غسال",
                 "سخان", "مصباح", "بطاري", "مولد", "electric",
                 "motor", "fridge", "battery")),
@@ -234,7 +252,6 @@ TOPICS = (
                 "ذكاء", "phone", "computer", "app", "tech")),
     ("تعليم", ("درس", "تعليم", "لغة", "إنجليزي", "انجليزي",
                 "مدرسة", "lesson", "english", "learn")),
-    ("سيارات", ("سيارة", "سيارات", "محرك سيارة", "car", "auto")),
     ("طبيعة", ("طبيعة", "بحر", "جبل", "شجرة", "حيوان", "قطة",
                 "كلب", "nature", "sea", "animal")),
     ("أخبار", ("خبر", "أخبار", "عاجل", "news")),
@@ -254,8 +271,14 @@ def classify_item(item):
     if not hay.strip():
         return "أخرى"
     for topic, words in TOPICS:
-        if any(w in hay for w in words):
-            return topic
+        for w in words:
+            if w.isascii():
+                # Word boundaries: "car" must not match "card",
+                # "app" must not match "happy", "sea" not "search".
+                if re.search(r"\b" + re.escape(w) + r"s?\b", hay):
+                    return topic
+            elif w in hay:
+                return topic
     return "أخرى"
 
 
@@ -313,12 +336,19 @@ def enrich(bot, uid, plan):
         return True
     if kind == "classify_library":
         items = [m for m in bot.store.list("media")
-                 if m.get("added_by") == uid]
+                 if isinstance(m, dict) and m.get("id")
+                 and m.get("added_by") == uid]
+        def _label(m):
+            caption = m.get("caption")
+            if isinstance(caption, str) and caption:
+                return caption[:60]
+            content = m.get("content")
+            name = content.get("file_name") \
+                if isinstance(content, dict) else ""
+            return name[:60] if isinstance(name, str) else ""
         assignments = [{"media_id": m["id"],
                         "topic": classify_item(m),
-                        "label": (m.get("caption")
-                                  or (m.get("content") or {})
-                                  .get("file_name") or "")[:60]}
+                        "label": _label(m)}
                        for m in items]
         counts = {}
         for a in assignments:
@@ -332,10 +362,15 @@ def enrich(bot, uid, plan):
             post = pending.get(item["post_id"])
             if post is None:
                 return False
-            content = post.get("content") or {}
+            content = post.get("content")
+            if not isinstance(content, dict):
+                content = {}
+            old = content.get("text")
+            if not isinstance(old, str) or not old:
+                caption = post.get("caption")
+                old = caption if isinstance(caption, str) else ""
             item["channel_title"] = post.get("channel_title")
-            item["old_text"] = (content.get("text")
-                                or post.get("caption") or "")[:120]
+            item["old_text"] = old[:120]
             item["is_caption"] = content.get("type") != "text"
             item["skipped"] = bool(item["is_caption"]
                                    and len(item["text"]) > 1024)
@@ -555,7 +590,9 @@ async def execute(bot, update, context, plan):
             if post is None or item.get("skipped"):
                 skipped += 1
                 continue
-            content = dict(post.get("content") or {})
+            raw_content = post.get("content")
+            content = dict(raw_content) \
+                if isinstance(raw_content, dict) else {}
             if content.get("type") == "text":
                 content["text"] = item["text"]
                 post["content"] = content
@@ -660,9 +697,15 @@ async def conditional_choice(bot, update, context, doc_id, index):
     lang = bot.ai_reply_language(uid, context)
     tr = bot.tr
     doc = bot.store.get("conditional_posts", doc_id)
-    if doc is None or doc.get("user_id") != uid \
+    options = doc.get("options") if isinstance(doc, dict) else None
+    if not isinstance(doc, dict) or doc.get("user_id") != uid \
             or doc.get("status") != "waiting" \
-            or not 0 <= index < len(doc.get("options") or []):
+            or isinstance(index, bool) or not isinstance(index, int) \
+            or not isinstance(options, list) \
+            or not 0 <= index < len(options) \
+            or not isinstance(options[index], dict) \
+            or not isinstance(options[index].get("text"), str) \
+            or not options[index]["text"].strip():
         await bot.show_ai(update, context, notice=tr(
             lang, "ذا الاختيار ما عاد متاح (يمكن استخدمته).",
             "That choice is no longer available."))
@@ -711,28 +754,36 @@ async def conditional_choice(bot, update, context, doc_id, index):
 
 async def silence_check(bot, app, now=None):
     """Alert once per silence period when a channel with the alarm
-    on has had no bot-published post for the chosen days."""
+    on has had no bot-published post for the chosen days.
+
+    Malformed restored values (days text/huge, published_at junk,
+    channel without id) are skipped, never crash the scheduler."""
     now = now or datetime.now(timezone.utc)
     sent = 0
-    posts = bot.store.list("posts")
+    posts = [p for p in bot.store.list("posts") if isinstance(p, dict)]
     for channel in bot.store.list("channels"):
-        days = channel.get("silence_alert_days")
-        if not days:
+        if not isinstance(channel, dict) or not channel.get("id"):
+            continue
+        days = core.safe_float(channel.get("silence_alert_days"))
+        if not 0 < days <= 90:
             continue
         owner = channel.get("added_by")
-        if not owner:
+        if not owner or isinstance(owner, bool):
             continue
         published = [p for p in posts
                      if p.get("channel_doc") == channel["id"]
                      and p.get("status") in ("published", "sent",
                                              "done")
+                     and isinstance(p.get("published_at"), str)
                      and p.get("published_at")]
         last = max((p["published_at"] for p in published),
-                   default=channel.get("created_at") or "")
+                   default=channel.get("created_at")
+                   if isinstance(channel.get("created_at"), str)
+                   else "")
         last_dt = core.parse_iso(last) if last else None
         if last_dt is None:
             continue
-        if now - last_dt < timedelta(days=float(days)):
+        if now - last_dt < timedelta(days=days):
             if channel.get("silence_alerted_for"):
                 channel.pop("silence_alerted_for", None)
                 bot.store.put("channels", channel["id"], channel)
@@ -743,10 +794,10 @@ async def silence_check(bot, app, now=None):
         text = bot.tr(
             lang,
             f"تنبيه صمت: قناة {channel.get('title')} ما نزل "
-            f"فيها منشور من {float(days):g} يوم أو أكثر. "
+            f"فيها منشور من {days:g} يوم أو أكثر. "
             "جدول منشورات جديدة قبل ما توقف القناة.",
             f"Silence alarm: {channel.get('title')} has had no "
-            f"post for {float(days):g} day(s) or more. Schedule "
+            f"post for {days:g} day(s) or more. Schedule "
             "new posts before the channel stalls.")
         try:
             await app.bot.send_message(owner, text)
