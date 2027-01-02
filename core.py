@@ -14,6 +14,7 @@ import json
 import hmac
 import ipaddress
 import os
+import random
 import re
 import uuid
 from urllib.parse import urlparse
@@ -435,7 +436,7 @@ def distribute_batch(count: int, start: datetime,
     return [start + timedelta(days=i * interval_days) for i in range(count)]
 
 
-def next_recurrence(current: datetime, rule: dict | None) -> datetime | None:
+def _next_recurrence_base(current: datetime, rule: dict | None) -> datetime | None:
     """rule: {kind: daily|weekly|interval, days: n, weekdays: [0..6 Mon=0]}
 
     A malformed stored/restored rule returns None instead of
@@ -499,6 +500,23 @@ def next_recurrence(current: datetime, rule: dict | None) -> datetime | None:
                     return cand
         return None
     return None
+
+
+def next_recurrence(current: datetime, rule: dict | None) -> datetime | None:
+    """Next occurrence, plus an optional random minute within
+    ``jitter_minutes`` (0..120) after the set time.  The result is
+    always after ``current`` so a jittered repeat never fires in
+    the past or twice for the same slot."""
+    nxt = _next_recurrence_base(current, rule)
+    if nxt is None or not isinstance(rule, dict):
+        return nxt
+    jitter = safe_int(rule.get("jitter_minutes"), 0)
+    jitter = max(0, min(120, jitter))
+    if jitter:
+        nxt = nxt + timedelta(minutes=random.randint(0, jitter))
+        if nxt <= current:
+            nxt = current + timedelta(minutes=1)
+    return nxt
 
 
 def parse_recurrence(text: str) -> dict | None:
@@ -675,6 +693,9 @@ def recurrence_summary(rule: dict | None) -> str:
         base = "يتكرر في أوقات محددة"
     else:
         return ""
+    jitter = max(0, min(120, safe_int(rule.get("jitter_minutes"), 0)))
+    if jitter:
+        base += f"، بدقيقة عشوائية حتى {jitter} دقيقة بعد الوقت"
     if "remaining" in rule:
         left = safe_int(rule.get("remaining"), 0)
         base += f"، {left} تكرار بعد أول نشر (المجموع {left + 1})"

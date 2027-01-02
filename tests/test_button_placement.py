@@ -31,13 +31,13 @@ def assert_no_emoji(markup):
 
 def test_stats_screen_has_no_other_section_buttons():
     menu = bot.stats_menu()
-    assert labels(menu) == ["تحديث الإحصائيات", "الرجوع"]
-    assert callbacks(menu) == ["stats", "home"]
+    assert labels(menu) == ["تحديث الإحصائيات", "أرقامي", "الرجوع"]
+    assert callbacks(menu) == ["stats", "bd:numbers", "home"]
     for forbidden in ("الاشتراك", "المساعدة", "الإعدادات",
                       "سجل النشر", "القنوات", "المنشورات المجدولة"):
         assert forbidden not in labels(menu)
     assert labels(bot.localize_markup(menu, "en")) == [
-        "Refresh statistics", "Back"]
+        "Refresh statistics", "My numbers", "Back"]
     assert_no_emoji(menu)
 
 
@@ -49,7 +49,7 @@ def test_each_command_screen_only_own_branches(tmp_path, monkeypatch):
     assert callbacks(help_menu) == [
         "help_guide", "jb:index", "jb:support", "jb:security",
         "guide_search", "diagnose", "tour", "service_status",
-        "home"]
+        "bd:support", "home"]
     assert not {"settings", "language", "legal", "plans", "log",
                 "stats"} & set(callbacks(help_menu))
 
@@ -148,7 +148,7 @@ def test_owner_dashboard_only_owner_export(tmp_path, monkeypatch):
     assert callbacks(captured["markup"]) == [
         "owner_group:today", "owner_group:users",
         "owner_group:channels", "owner_group:money",
-        "owner_group:system", "owner_dash", "settings"]
+        "owner_group:system", "bd:owner", "owner_dash", "settings"]
     for forbidden in ("نسخة احتياطية الآن", "المسؤولون والرتب"):
         assert forbidden not in labels(captured["markup"])
     assert_no_emoji(captured["markup"])

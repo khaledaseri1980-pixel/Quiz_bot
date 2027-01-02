@@ -116,8 +116,8 @@ def test_help_settings_language_have_only_own_branches():
 
 def test_log_stats_have_only_own_branches():
     stats = bot.stats_menu()
-    assert labels(stats) == ["تحديث الإحصائيات", "الرجوع"]
-    assert callbacks(stats) == ["stats", "home"]
+    assert labels(stats) == ["تحديث الإحصائيات", "أرقامي", "الرجوع"]
+    assert callbacks(stats) == ["stats", "bd:numbers", "home"]
     assert not {"log", "pending", "channels", "plans", "settings",
                 "help"} & set(callbacks(stats))
     log = bot.log_markup("all", 1, 3)

@@ -50,6 +50,7 @@ import word_actions
 import stats_chart
 import stats_flex
 import jabal_actions
+import button_doors
 import limit_overflow
 import batch_cycles
 import pending_state
@@ -189,7 +190,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-02-sim-fixes-11"
+BUILD_ID = "2027-01-02-button-doors-1"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -566,6 +567,10 @@ BUTTON_TRANSLATIONS_EN = {
     "آخر الأخطاء": "Recent failures",
     "تحديث قائمة الأوامر": "Refresh command menu",
     "تحديث الإحصائيات": "Refresh statistics",
+    "أرقامي": "My numbers",
+    "أدوات بالأزرار": "Button tools",
+    "أدوات المجدولة": "Scheduled tools",
+    "أدوات المالك بالأزرار": "Owner button tools",
     "تشغيل النشر المستحق": "Run due publishing",
     "فحص الصحة": "Health check",
     "تنبيه تجريبي": "Test alert",
@@ -1020,6 +1025,14 @@ def _is_nav_screen(data: str) -> bool:
         return not data.endswith(("_confirm", ":export"))
     if data.startswith("owner_users"):
         return True
+    if data.startswith("bd:"):
+        head = data.split(":")[1] if len(data.split(":")) > 1 else ""
+        return head in {
+            "home", "content", "publish", "audience", "sched",
+            "filter", "shift", "redist", "compound", "cmpadd",
+            "multi", "recur", "numbers", "shortcuts", "owner",
+            "group", "support", "media", "lastpost", "flow", "req",
+            "copysched", "transched"}
     return data.startswith(_NAV_SCREEN_PREFIXES)
 
 
@@ -4325,6 +4338,8 @@ async def show_owner_dashboard(update, context):
                 f"آخر نشاط {_fmt_date(u['last_seen'])}")
     rows = [[InlineKeyboardButton(t, callback_data=f"owner_group:{k}")]
             for k, t in OWNER_GROUPS]
+    rows.append([InlineKeyboardButton("أدوات المالك بالأزرار",
+                                      callback_data="bd:owner")])
     rows.append([InlineKeyboardButton("تحديث",
                                       callback_data="owner_dash")])
     rows.append([InlineKeyboardButton("الرجوع",
@@ -7775,6 +7790,9 @@ def help_menu(lang: str = "ar",
                              callback_data="tour"),
         InlineKeyboardButton("حالة الخدمة",
                              callback_data="service_status")])
+    rows.append([InlineKeyboardButton(
+        tr(lang, "تشخيص مشكلة", "Diagnose a problem"),
+        callback_data="bd:support")])
     rows.append([InlineKeyboardButton("الرجوع", callback_data="home")])
     return reflow_markup(InlineKeyboardMarkup(rows),
                          settings.get("appearance_layout", "balanced"))
@@ -8780,6 +8798,9 @@ def _settings_section(uid: int, settings: dict,
                     "strong_routing",
                     settings.get("strong_routing", True), lang),
                 callback_data="settings:strong_routing")],
+            [InlineKeyboardButton(
+                tr(lang, "اختصاراتي وأسماء قنواتي", "My shortcuts"),
+                callback_data="bd:shortcuts")],
             [InlineKeyboardButton(
                 tr(lang, "الردود الجاهزة: ", "Ready replies: ")
                 + _setting_value_label(
@@ -11523,6 +11544,9 @@ async def show_pending(update: Update, context, notice: str = ""):
             InlineKeyboardButton(
                 tr(lang, "نشر الكل الآن", "Publish all now"),
                 callback_data="pending_action:publish:all")])
+        rows.append([InlineKeyboardButton(
+            tr(lang, "أدوات المجدولة", "Scheduled tools"),
+            callback_data="bd:sched")])
         rows.append([
             InlineKeyboardButton(
                 tr(lang, "تغيير موعد الكل", "Reschedule all"),
@@ -12262,6 +12286,9 @@ def ai_menu(lang: str = "ar") -> InlineKeyboardMarkup:
              tr(lang, "أوصاف دفعة صور", "Batch photo captions"),
              callback_data="ai_captions")],
         [InlineKeyboardButton(
+            tr(lang, "أدوات بالأزرار", "Button tools"),
+            callback_data="bd:home"),
+         InlineKeyboardButton(
             tr(lang, "عرض المجدولة", "Show scheduled"),
             callback_data="pending")],
         [InlineKeyboardButton("الرجوع", callback_data="home")],
@@ -18789,7 +18816,8 @@ def stats_menu(settings: dict | None = None, page: int = 1,
     settings = settings or dict(DEFAULT_USER_SETTINGS)
     rows = [
         [InlineKeyboardButton("تحديث الإحصائيات",
-                              callback_data="stats")],
+                              callback_data="stats"),
+         InlineKeyboardButton("أرقامي", callback_data="bd:numbers")],
     ]
     if pages > 1:
         nav = []
@@ -20922,6 +20950,10 @@ async def _on_callback_inner(update: Update,
     if is_banned(uid):
         await show_banned(update, context)
         return
+    if data.startswith(("bd:gact:", "bd:gdur:")):
+        await button_doors.group_callback(bot_module(), update,
+                                          context, data)
+        return
     if data.startswith("owner_") and data not in (
             "owner_dash", "owner_users", "owner_plans", "owner_stats",
             "owner_payments", "owner_codes", "owner_marketers",
@@ -22902,6 +22934,9 @@ async def _on_callback_inner(update: Update,
                                       callback_data="btn:none")],
                 [InlineKeyboardButton("الرجوع لاختيار الأزرار",
                                       callback_data="btn:edit")]]))
+    elif data.startswith("bd:"):
+        await button_doors.on_callback(bot_module(), update,
+                                       context, data)
     elif data.startswith("jb:"):
         await jabal_actions.on_callback(bot_module(), update,
                                         context, data)
@@ -22987,6 +23022,9 @@ async def _on_message_inner(update: Update,
                 return
             return  # not the owner: never act from a group
         record_discussion_comment(msg)
+        if await button_doors.group_reply_panel(
+                bot_module(), update, context):
+            return
         await jabal_actions.on_group_message(bot_module(), update,
                                              context)
         return
@@ -23306,7 +23344,11 @@ async def _on_message_inner(update: Update,
                 "That message is not from your added channel."))
         return
     try:
-        if str(state or "").startswith("jb_"):
+        if state == "bd_input":
+            if not await button_doors.on_state(
+                    bot_module(), update, context, msg.text or ""):
+                await show_home(update, context)
+        elif str(state or "").startswith("jb_"):
             await jabal_actions.on_state(bot_module(), update,
                                          context, state,
                                          msg.text or "")
@@ -23360,6 +23402,14 @@ async def _on_message_inner(update: Update,
                     "Send a photo, video, audio or file with "
                     "your request as its caption."),
                     reply_markup=back_markup("ai"))
+            elif context.user_data.get("bd_media_request"):
+                guided = context.user_data.pop("bd_media_request")
+                caption = (msg.caption or "").strip()
+                context.user_data.pop("state", None)
+                await ai_photo_received(
+                    update, context, content,
+                    guided + (f". ملاحظة مني: {caption}"
+                              if caption else ""))
             elif (msg.caption or "").strip():
                 context.user_data.pop("state", None)
                 await ai_photo_received(update, context, content,

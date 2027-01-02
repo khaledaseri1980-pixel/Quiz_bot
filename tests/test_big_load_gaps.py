@@ -375,11 +375,12 @@ def test_stats_single_page_unchanged_and_menu_nav():
     menu = bot.stats_menu()
     assert [(b.text, b.callback_data)
             for row in menu.inline_keyboard for b in row] == [
-        ("تحديث الإحصائيات", "stats"), ("الرجوع", "home")]
+        ("تحديث الإحصائيات", "stats"),
+            ("أرقامي", "bd:numbers"), ("الرجوع", "home")]
     menu = bot.stats_menu(page=2, pages=4)
     callbacks = [b.callback_data
                  for row in menu.inline_keyboard for b in row]
-    assert callbacks == ["stats", "stats_page:1",
+    assert callbacks == ["stats", "bd:numbers", "stats_page:1",
                          "stats_page:current",
                          "stats_page:3", "home"]
 
