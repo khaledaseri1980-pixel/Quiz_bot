@@ -76,7 +76,28 @@ def _bd(context) -> dict:
 
 
 def _clean(value, limit=MAX_TEXT):
-    return str(value or "").strip()[:limit]
+    # Restored/junk containers must not leak their repr into a
+    # composed request or a screen; only real text/numbers count.
+    if isinstance(value, bool) or value is None:
+        return ""
+    if isinstance(value, (int, float)):
+        value = str(value)
+    if not isinstance(value, str):
+        return ""
+    return value.strip()[:limit]
+
+
+def _safe_int(value):
+    """int for restored state: bool/NaN/inf/junk -> None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return int(number)
 
 
 def _quote(value):
@@ -100,12 +121,19 @@ def _channel_by_id(B, uid, ch_id):
 
 
 def _post_text(post):
-    content = post.get("content") or {}
-    return (content.get("text") or post.get("caption") or "").strip()
+    if not isinstance(post, dict):
+        return ""
+    content = post.get("content")
+    text = content.get("text") if isinstance(content, dict) else ""
+    return _clean(text) or _clean(post.get("caption"))
 
 
 def _post_kind(post):
-    return str((post.get("content") or {}).get("type") or "text")
+    if not isinstance(post, dict):
+        return "text"
+    content = post.get("content")
+    kind = content.get("type") if isinstance(content, dict) else ""
+    return _clean(kind, 40).lower() or "text"
 
 
 def _quote_lines(value):
@@ -1315,14 +1343,28 @@ async def show_sched(B, update, context, notice=""):
 def _filter_criteria(context):
     raw = context.user_data.get("bd_filter")
     crit = raw if isinstance(raw, dict) else {}
+    day = _clean(crit.get("day"), 20)
+    if day not in ("", "today", "tomorrow", "week") and not (
+            len(day) == 3 and day.startswith("wd")
+            and day[2] in "0123456"):
+        day = ""
+    channel = crit.get("channel")
     return {
-        "channel": crit.get("channel") or "",
-        "kind": crit.get("kind") or "",
-        "day": crit.get("day") or "",
+        "channel": channel if isinstance(channel, (str, int))
+        and not isinstance(channel, bool) else "",
+        "kind": _clean(crit.get("kind"), 40).lower()
+        if isinstance(crit.get("kind"), str) else "",
+        "day": day,
         "word": _clean(crit.get("word"), 100),
-        "except_first": bool(crit.get("except_first")),
+        "except_first": crit.get("except_first") is True,
         "except_word": _clean(crit.get("except_word"), 100),
     }
+
+
+def _fold(value):
+    """Match words ignoring Arabic diacritics/tatweel/case."""
+    text = _clean(value, 10000).lower()
+    return re.sub(r"[\u064b-\u0652\u0670\u0640]", "", text)
 
 
 def filter_posts(B, uid, crit):
@@ -1336,10 +1378,11 @@ def filter_posts(B, uid, crit):
         if crit.get("channel") and str(post.get("channel_doc")) \
                 != str(crit["channel"]):
             continue
-        if crit.get("kind") and _post_kind(post) != crit["kind"]:
+        if crit.get("kind") and _post_kind(post) != _clean(
+                crit["kind"], 40).lower():
             continue
         when = core.parse_iso(post.get("scheduled_at"))
-        day = crit.get("day") or ""
+        day = _clean(crit.get("day"), 20)
         if day:
             if not when:
                 continue
@@ -1351,17 +1394,23 @@ def filter_posts(B, uid, crit):
             if day == "week" and not (today <= local
                                       < today + timedelta(7)):
                 continue
-            if day.startswith("wd") and local.weekday() \
-                    != int(day[2:]):
+            if day.startswith("wd") and len(day) == 3 \
+                    and day[2] in "0123456" \
+                    and local.weekday() != int(day[2:]):
                 continue
-        text = _post_text(post).lower()
-        if crit.get("word") and crit["word"].lower() not in text:
+        text = _fold(_post_text(post))
+        word = _fold(crit.get("word"))
+        if word.startswith("ال") and len(word) > 4:
+            word = word[2:]
+        if word and word not in text:
             continue
-        if crit.get("except_word") \
-                and crit["except_word"].lower() in text:
+        except_word = _fold(crit.get("except_word"))
+        if except_word.startswith("ال") and len(except_word) > 4:
+            except_word = except_word[2:]
+        if except_word and except_word in text:
             continue
         out.append(post)
-    if crit.get("except_first") and out:
+    if crit.get("except_first") is True and out:
         out = out[1:]
     return out
 
@@ -1711,21 +1760,26 @@ def _cmp(context):
         context.user_data["bd_comp"] = raw
     if not isinstance(raw.get("steps"), list):
         raw["steps"] = []
+    raw["steps"] = [step for step in raw["steps"]
+                    if isinstance(step, dict)]
     if not isinstance(raw.get("draft"), dict):
         raw["draft"] = {}
     return raw
 
 
 def _step_label(B, lang, step):
+    if not isinstance(step, dict):
+        step = {}
     kind = step.get("kind")
     name = next((_t(B, lang, ar, en) for k, ar, en in _CMP_TYPES
                  if k == kind), str(kind))
-    detail = step.get("label") or step.get("channel_title") or ""
+    detail = _clean(step.get("label"), 200) or _clean(
+        step.get("channel_title"), 200)
     extra = ""
     if kind == "shift":
-        extra = f" {step.get('hours'):+} ساعة"
+        extra = f" {_safe_int(step.get('hours')) or 0:+} ساعة"
     if kind == "pause":
-        extra = f" {step.get('days')} أيام"
+        extra = f" {_safe_int(step.get('days')) or 0} أيام"
     return f"{name}: {detail}{extra}".strip()
 
 
@@ -2377,23 +2431,42 @@ async def show_recur(B, update, context, notice=""):
 
 
 def recur_rule(recur):
+    if not isinstance(recur, dict):
+        recur = {}
     if recur.get("mode") == "interval":
-        seconds = int(recur.get("interval") or 0)
+        seconds = _safe_int(recur.get("interval")) or 0
         if recur.get("unit") == "minutes":
             seconds *= 60
         rule = {"kind": "interval",
                 "seconds": max(30, min(seconds, 365 * 86400))}
     else:
-        rule = {"kind": "times",
-                "weekdays": sorted(set(recur.get("weekdays") or [])),
-                "times": sorted(set(recur.get("times") or []))}
-    if recur.get("count"):
-        rule["remaining"] = max(1, min(100, int(recur["count"])))
-    if recur.get("jitter"):
-        rule["jitter_minutes"] = max(
-            0, min(120, int(recur["jitter"])))
+        raw_days = recur.get("weekdays")
+        if isinstance(raw_days, (int, str)):
+            raw_days = [raw_days]
+        weekdays = sorted({day for day in
+                           (_safe_int(d) for d in raw_days or [])
+                           if day is not None and 0 <= day <= 6}) \
+            if isinstance(raw_days, (list, tuple, set)) else []
+        raw_times = recur.get("times")
+        if isinstance(raw_times, str):
+            raw_times = [raw_times]
+        times = []
+        if isinstance(raw_times, (list, tuple, set)):
+            for value in raw_times:
+                text = _clean(value, 10)
+                m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", text)
+                if m:
+                    times.append(f"{int(m.group(1)):02d}:"
+                                 f"{m.group(2)}")
+        rule = {"kind": "times", "weekdays": weekdays,
+                "times": sorted(set(times))}
+    count = _safe_int(recur.get("count"))
+    if count:
+        rule["remaining"] = max(1, min(100, count))
+    jitter = _safe_int(recur.get("jitter"))
+    if jitter:
+        rule["jitter_minutes"] = max(0, min(120, jitter))
     return rule
-
 
 async def recur_preview(B, update, context):
     uid = update.effective_user.id
@@ -2674,23 +2747,36 @@ async def numbers_channel(B, update, context, ch_id):
 
 
 def _parse_number(text):
-    digits = str(text or "").translate(
+    digits = _clean(text, 10000).translate(
         str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
-    m = re.search(r"(-?\d[\d,٬]*(?:\.\d+)?)\s*([kKmMألفمليون]*)",
-                  digits)
+    # A negated number is the wrong one ("مو 5000 هي 300",
+    # "not 5000 but 300"): drop it and take the correction.
+    digits = re.sub(
+        r"(?:مو|لا|ليس|ليست|not|no)\s+-?\d[\d,٬]*(?:\.\d+)?",
+        " ", digits, flags=re.IGNORECASE)
+    # Decimal comma ("1,5k" = 1500) vs thousands ("1,500").
+    digits = re.sub(r"(\d),(\d{1,2})(?=\s*(?:k|K|ألف|آلاف|مليون|$|\s))",
+                    r"\1.\2", digits)
+    m = re.search(
+        r"(-?\d[\d,٬]*(?:\.\d+)?)\s*"
+        r"(آلاف|ألف|مليون|k|K|m|M)?", digits)
     if not m:
         return None
+    raw = m.group(1).replace(",", "").replace("٬", "")
+    # Cap by digit count first: a 400-digit spam number must not
+    # overflow float before the 10**12 cap applies.
+    if len(raw.lstrip("-").split(".")[0]) > 15:
+        return -10**12 if raw.startswith("-") else 10**12
     try:
-        value = float(m.group(1).replace(",", "").replace("٬", ""))
+        value = float(raw)
     except ValueError:
         return None
     suffix = m.group(2) or ""
-    if suffix in ("k", "K", "ألف"):
+    if suffix in ("k", "K", "ألف", "آلاف"):
         value *= 1000
     elif suffix in ("m", "M", "مليون"):
         value *= 1000000
     return max(-10**12, min(10**12, int(round(value))))
-
 
 def _stats_channel_ok(B, uid, ch):
     return bool(ch and B._stats_allowed(uid) and (
