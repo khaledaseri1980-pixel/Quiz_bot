@@ -110,6 +110,7 @@ _VERBS = (
     "ابغى اشوف", "ابغى أشوف", "ابغى", "أبغى", "ابغا", "اريد",
     "أريد", "عايز", "بدي", "بغيت", "عرض", "اعرض",
     "ورني", "أرني", "هات", "جيب لي", "جيب", "خذني ل", "خذني",
+    "بغيت نشوف", "نشوف", "نشوفو", "عايز اشوف", "بدي شوف", "شوف",
     "وين", "open", "show me", "show", "go to", "take me to",
     "i want", "please open", "please", "plz", "pls",
 )
@@ -169,8 +170,22 @@ def match(text: str):
     raw = text.strip()
     if not raw or len(raw) > 60:
         return None, []
+    # Correction: «لا تفتح المساعدة، افتح الإحصائيات» opens the
+    # corrected screen, never the negated one and never nothing.
+    _parts = [p.strip() for p in re.split(r"[،,؛;]", raw) if p.strip()]
+    if len(_parts) >= 2 and set(normalize(_parts[0]).split()) & {
+            "لا", "ما", "مو", "مش", "never", "not", "no", "dont", "don"}:
+        _key, _cand = match(_parts[-1])
+        if _key or _cand:
+            return _key, _cand
     full = normalize(raw)
     norm = _strip_verb(full)
+    # Trailing politeness: «open my channels please» / «المساعدة
+    # لو سمحت» is still just the screen name.
+    for _tail in (" please", " plz", " pls", " لو سمحت", " من فضلك",
+                  " يعطيك العافيه"):
+        if norm.endswith(_tail):
+            norm = norm[:-len(_tail)].strip()
     # An exact screen name wins before the negation guard: the ai
     # screen is literally «اوصف للبوت ما تريد», whose «ما» is part
     # of the name, not a negation.
@@ -211,6 +226,12 @@ def match(text: str):
         if len(keys) == 1:
             return next(iter(keys)), []
         return None, sorted(keys)
+    # Doubled final letter typo: «المساعدهه» -> «المساعده».
+    if len(norm) > 3 and norm[-1] == norm[-2] and \
+            norm[:-1] in _ALIAS_INDEX:
+        _keys = _ALIAS_INDEX[norm[:-1]]
+        if len(_keys) == 1:
+            return next(iter(_keys)), []
     # Close names: the typed words are a prefix of a known alias or
     # share its first word («سوق» -> marketplace, «لوحة» -> owner).
     # Only for very short input so real requests are never stolen.

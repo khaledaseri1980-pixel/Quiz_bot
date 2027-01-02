@@ -122,9 +122,16 @@ def natural_time(text: str, now: datetime | None = None,
             return True
         return after.strip().startswith(("الحجري", "الحجريه"))
 
-    for phrases, (hour, minute), weekday in _NATURAL:
-        if not any(p in low and not _is_topic(p) for p in phrases):
-            continue
+    # First mentioned time wins: «بعد المغرب أو الصبح» is 19:00,
+    # not whichever phrase the table lists first.
+    _ordered = []
+    for _entry in _NATURAL:
+        _hits = [low.find(p) for p in _entry[0]
+                 if p in low and not _is_topic(p)]
+        if _hits:
+            _ordered.append((min(_hits), _entry))
+    for _pos, (phrases, (hour, minute), weekday) in sorted(
+            _ordered, key=lambda kv: kv[0]):
         if weekday is not None:
             delta = (weekday - now.weekday()) % 7
             when = (now + timedelta(days=delta)).replace(
@@ -185,16 +192,23 @@ def resolve_references(text: str, memory: dict | None,
     Only the requester's own channels/memory are ever used, and an
     unresolvable reference is left untouched for clarify.
     """
-    out = text or ""
-    memory = memory or {}
+    out = text if isinstance(text, str) else ""
+    memory = memory if isinstance(memory, dict) else {}
+    channel_titles = [t for t in channel_titles
+                      if isinstance(t, str) and t] \
+        if isinstance(channel_titles, (list, tuple)) else []
     for word, index in _ORDINALS.items():
         if f"القناة {word}" in out or f"قناتي {word}" in out:
-            titles = [t for t in channel_titles if t]
+            titles = channel_titles
             if titles and -len(titles) <= index < len(titles):
+                # A title is data inside quotes: its own «»/newlines
+                # can never break out into an injected clause.
+                safe = re.sub(r"[«»\r\n]+", " ",
+                              titles[index]).strip()
                 out = out.replace(f"القناة {word}",
-                                  f"قناة «{titles[index]}»")
+                                  f"قناة «{safe}»")
                 out = out.replace(f"قناتي {word}",
-                                  f"قناة «{titles[index]}»")
+                                  f"قناة «{safe}»")
     last_time = str(memory.get("last_time") or "").strip()
     if not re.fullmatch(r"\d{1,2}:\d{2}", last_time):
         last_time = ""  # restored memory is data, never instructions
@@ -206,18 +220,23 @@ def resolve_references(text: str, memory: dict | None,
     last_channel = str(memory.get("last_channel") or "").strip()
     if last_channel and last_channel in channel_titles \
             and "نفس القناة" in out:
-        out = out.replace("نفس القناة", f"قناة «{last_channel}»")
+        safe = re.sub(r"[«»\r\n]+", " ", last_channel).strip()
+        out = out.replace("نفس القناة", f"قناة «{safe}»")
     return out
 
 
 def remember(memory: dict | None, plan: dict,
              channel_titles: list[str]) -> dict:
     """Short memory kept per user: last time/channel understood."""
-    memory = dict(memory or {})
+    memory = dict(memory) if isinstance(memory, dict) else {}
+    plan = plan if isinstance(plan, dict) else {}
+    channel_titles = channel_titles \
+        if isinstance(channel_titles, (list, tuple)) else []
     when = str(plan.get("new_time") or plan.get("time") or "")
-    match = re.search(r"(\d{1,2}:\d{2})", when)
-    if match:
-        memory["last_time"] = match.group(1)
+    match = re.search(r"(\d{1,2}):(\d{2})", when)
+    if match and int(match.group(1)) <= 23 and \
+            int(match.group(2)) <= 59:
+        memory["last_time"] = f"{int(match.group(1))}:{match.group(2)}"
     title = str(plan.get("channel_title") or "").strip()
     if title and title in channel_titles:
         memory["last_channel"] = title
@@ -238,7 +257,8 @@ def clean_options(raw, channel_titles: list[str]) -> list[str]:
     for item in raw[:4]:
         if not isinstance(item, str):
             continue
-        text = item.strip()[:60]
+        text = " ".join(re.sub(r"[\x00-\x1f\x7f]+", " ",
+                               item).split())[:60]
         if text and text not in options:
             options.append(text)
     return options if len(options) >= 2 else []
@@ -271,7 +291,8 @@ def suggestions(plan: dict, lang: str = "ar") -> list[tuple[str, str]]:
 
 
 def is_undo_request(text: str) -> bool:
-    cleaned = re.sub(r"[\s.!؟?،,؛:…]+$", "", (text or "").strip())
+    cleaned = re.sub(r"[\s.!؟?،,؛:…]+$", "",
+                     (text if isinstance(text, str) else "").strip())
     return bool(re.fullmatch(
         r"\s*(تراجع|ارجع|رجّع|رجع|undo|الغ آخر إجراء|ألغ آخر إجراء|"
         r"الغي آخر اجراء|ألغي آخر إجراء|رجع اللي حذفته|"
@@ -282,7 +303,8 @@ def is_undo_request(text: str) -> bool:
 def archive_query(text: str):
     m = re.search(r"(?:ابحث|دور|دوّر|فتش)\s+(?:في\s+|ب)?"
                   r"(?:الأرشيف|الارشيف|أرشيف|ارشيف)\s+"
-                  r"(?:عن\s+)?(.+)", text or "")
+                  r"(?:عن\s+)?(.+)",
+                 text if isinstance(text, str) else "")
     return m.group(1).strip()[:100] if m else None
 
 
@@ -291,7 +313,7 @@ def shortcut_learn(text: str):
     Only an explicit save command teaches anything (consent)."""
     m = re.fullmatch(
         r"\s*(?:احفظ|علّم|علم)\s+اختصار[:：]?\s+(.{1,30}?)\s*=\s*(.{1,60})\s*",
-        text or "")
+        text if isinstance(text, str) else "")
     if not m:
         return None
     alias, target = m.group(1).strip(), m.group(2).strip()
@@ -301,8 +323,9 @@ def shortcut_learn(text: str):
 
 
 def apply_shortcuts(text: str, shortcuts: dict | None) -> str:
-    out = text or ""
-    for alias, target in list((shortcuts or {}).items())[:20]:
+    out = text if isinstance(text, str) else ""
+    shortcuts = shortcuts if isinstance(shortcuts, dict) else {}
+    for alias, target in list(shortcuts.items())[:20]:
         if alias and target:
             # Literal replacement: a stored target like \g<0> or \1
             # is text, never a regex group reference.
@@ -331,7 +354,7 @@ _NUMBER_WORDS = {"واحدة": 1, "واحد": 1, "وحده": 1, "وحدة": 1,
 
 def numbers_in_words(text: str) -> str:
     """«الساعة ثمانية» -> «الساعة 8» (only after ساعة/الساعة)."""
-    out = text or ""
+    out = text if isinstance(text, str) else ""
     out = re.sub(r"(الساعة|الساعه|ساعة|ساعه)\s*([٠-٩])",
                  lambda m: m.group(1) + " " + str(
                      "٠١٢٣٤٥٦٧٨٩".index(m.group(2))), out)
@@ -429,7 +452,7 @@ def descriptive_match(name: str, titles: list[str]):
     if not wanted:
         return None
     scored = []
-    for title in titles:
+    for title in titles if isinstance(titles, (list, tuple)) else []:
         if not isinstance(title, str) or not title:
             continue
         words = {_norm(w) for w in re.split(r"[^\w]+", title.lower())
