@@ -104,6 +104,40 @@ _REPLIES = {
            "Okay. How can I help you?"),
     "okay": ("Okay. How can I help you?",
              "Okay. How can I help you?"),
+    "وعليكم السلام ورحمه الله وبركاته": (
+        "أهلًا بك. كيف أقدر أساعدك؟",
+        "Welcome. How can I help you?"),
+    "صباح النور": ("صباح النور والسرور. كيف أقدر أساعدك؟",
+                   "Good morning. How can I help you?"),
+    "مساء النور": ("مساء النور والسرور. كيف أقدر أساعدك؟",
+                   "Good evening. How can I help you?"),
+    "حياك الله": ("حيّاك الله وبيّاك. كيف أقدر أساعدك؟",
+                  "Welcome. How can I help you?"),
+    "اهلا بك": ("أهلًا وسهلًا بك. كيف أقدر أساعدك؟",
+                "Hello and welcome. How can I help you?"),
+    "يعطيك العافيه": ("الله يعافيك. كيف أقدر أساعدك؟",
+                      "Thank you. How can I help you?"),
+    "الله يعطيك العافيه": ("الله يعافيك ويبارك فيك. كيف أقدر أساعدك؟",
+                           "Thank you. How can I help you?"),
+    "تسلم": ("الله يسلّمك. كيف أقدر أساعدك؟",
+             "Thank you. How can I help you?"),
+    "ممنون": ("العفو، سعيد بمساعدتك.",
+              "You are welcome, glad to help."),
+    "بارك الله فيك": ("وفيك بارك الله. كيف أقدر أساعدك؟",
+                      "And you too, thank you."),
+    "كيداير": ("لاباس، الحمد لله. كيف أقدر أساعدك؟",
+               "I am well, thank you. How can I help you?"),
+    "لاباس": ("لاباس، الحمد لله. كيف أقدر أساعدك؟",
+              "I am well, thank you. How can I help you?"),
+    "good night": ("Good night. Glad to help.",
+                   "Good night. Glad to help."),
+    "thx": ("You are welcome, glad to help.",
+            "You are welcome, glad to help."),
+    "welcome": ("Welcome. How can I help you?",
+                "Welcome. How can I help you?"),
+    "assalamu alaikum": (
+        "Wa alaikum assalam. How can I help you?",
+        "Wa alaikum assalam. How can I help you?"),
 }
 
 _DIACRITICS = re.compile(r"[ً-ٰٟ]")
@@ -137,12 +171,21 @@ def normalize(text) -> str:
     return cleaned
 
 
+def _squeezed(phrase: str) -> str:
+    return re.sub(r"(.)\1+", r"\1", phrase)
+
+
+_SQUEEZED = {_squeezed(k): v for k, v in _REPLIES.items()}
+
+
 def quick_reply(text, lang: str = "ar") -> str | None:
     """Ready reply for a whole famous phrase, else None."""
     phrase = normalize(text)
     if not phrase:
         return None
-    pair = _REPLIES.get(phrase)
+    # A doubled final letter («هلاا», «شكراا») is the same greeting;
+    # squeezed lookup only, whole message still required.
+    pair = _REPLIES.get(phrase) or _SQUEEZED.get(_squeezed(phrase))
     if pair is None:
         return None
     return pair[1] if lang == "en" else pair[0]

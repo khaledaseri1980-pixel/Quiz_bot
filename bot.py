@@ -189,7 +189,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-02-quick-replies"
+BUILD_ID = "2027-01-02-sim-fixes-11"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -12899,6 +12899,12 @@ async def try_word_all(update, context, text: str,
     return True
 
 
+# Per-group ready-reply cooldown, shared across members: five
+# accounts greeting at once in one group get one reply, not five.
+# In memory only; a restart merely resets the 10-second window.
+_QUICK_REPLY_GROUP_AT: dict = {}
+
+
 def quick_reply_for(uid: int, text: str) -> str | None:
     """Ready reply if this user kept the feature on (default on).
 
@@ -22935,27 +22941,34 @@ async def _on_message_inner(update: Update,
             and getattr(context.bot, "id", None) is not None
             and getattr(_reply_from, "id", None) == context.bot.id)
         _group_quick = None
-        if not is_banned(uid):
+        # An edited group message never earns a fresh ready reply
+        # (protection below still scans it); private edits already
+        # never re-run flows.
+        _is_edited = getattr(update, "edited_message", None) \
+            is not None and update.message is None
+        if not is_banned(uid) and not _is_edited:
             if _addressed:
                 _group_quick = quick_reply_for(uid, _addressed)
             elif _replied_to_bot:
                 _group_quick = quick_reply_for(uid, _text)
         if _group_quick:
             _now = time.monotonic()
-            _seen = context.user_data.setdefault(
-                "_quick_reply_at", {})
-            if not isinstance(_seen, dict):
-                _seen = {}
-                context.user_data["_quick_reply_at"] = _seen
-            if _now - float(_seen.get(msg.chat.id) or 0) < 10:
+            if _now - _QUICK_REPLY_GROUP_AT.get(
+                    msg.chat.id, 0.0) < 10:
                 return
-            _seen[msg.chat.id] = _now
-            if len(_seen) > 50:
-                context.user_data["_quick_reply_at"] = {
-                    msg.chat.id: _now}
-            await context.bot.send_message(
-                msg.chat.id, _group_quick,
-                reply_to_message_id=getattr(msg, "message_id", None))
+            _QUICK_REPLY_GROUP_AT[msg.chat.id] = _now
+            if len(_QUICK_REPLY_GROUP_AT) > 200:
+                for _cid in [c for c, t in
+                             _QUICK_REPLY_GROUP_AT.items()
+                             if _now - t >= 10]:
+                    del _QUICK_REPLY_GROUP_AT[_cid]
+            try:
+                await context.bot.send_message(
+                    msg.chat.id, _group_quick,
+                    reply_to_message_id=getattr(
+                        msg, "message_id", None))
+            except Exception:
+                pass  # kicked/no permission: never crash the handler
             return
         if _text.startswith(("يا بوت", "يابوت")):
             if is_banned(uid):
@@ -23041,6 +23054,12 @@ async def _on_message_inner(update: Update,
                          reply_markup=InlineKeyboardMarkup(rows))
         return
     if context.user_data.get("state") == "gift_redeem":
+        _gift_quick = quick_reply_for(uid, (msg.text or "").strip())
+        if _gift_quick:
+            # A greeting is not a code guess: reply and keep the
+            # entry state so the real code can still follow.
+            await send_quick_reply(update, context, _gift_quick)
+            return
         context.user_data.pop("state", None)
         code = (msg.text or "").strip().upper()
         # Consume + grant (+ ban check) in one transaction: a
@@ -23228,6 +23247,9 @@ async def _on_message_inner(update: Update,
     if getattr(msg, "forward_origin", None) is not None \
             and state is None:
         _content = extract_content(msg)
+        if _content and _content.get("type") == "text" \
+                and is_greeting_only(_content.get("text") or ""):
+            _content = None  # a forwarded greeting is not a post
         if _content:
             context.user_data["smart_forward"] = _content
             await render(update, context, tr(
