@@ -81,6 +81,200 @@ TIMES = {
     "night": "21:00", "midnight": "00:00",
 }
 
+# Classified by dialect (2027-01-02 expansion). Same hint-only
+# rule: a word here never acts by itself.
+DIALECTS = {
+ "gulf": {
+  "delete": "شيله اشيله امسحه احذفه طيّره فكنا منه|شيل ذا",
+  "publish now": "نزّله دزّه طرشه ارسله حطّه|نزله الحين",
+  "schedule": "جدوله وقّته خلّه لبعدين|حطه بالجدولة",
+  "move later": "ودّه بعدين ودّه بكرة أخّره خلّه عقب|خلّه لبعدين",
+  "move earlier": "قدّمه بكّر فيه عجّل فيه|قرّبه شوي",
+  "edit": "عدّله غيّره بدّله صلّحه|زبّطه",
+  "show": "ورّني علّمني وش عندي|هات اللي عندي",
+  "want": "ابغى أبي ودي نبغى|ودي اسوي",
+  "now": "الحين ذلحين توّه|على طول",
+  "tomorrow": "بكرة باكر عقب باكر|بعد بكرة",
+  "all": "الكل كلها جميعها|كل شي",
+  "except": "إلا ما عدا غيره|بس مو ذا",
+  "repeat": "كرّره عيده ردّده|مرة ثانية",
+  "stop": "وقّفه خلاص وقف|لا عاد",
+  "pin": "ثبّته علّقه فوق|خلّه مثبت",
+  "copy": "انسخه سوّ مثله|نفسه بالضبط",
+ },
+ "egyptian": {
+  "delete": "شيله امسحه احذفه الغيه|شيل ده|امسح ده",
+  "publish now": "نزّله ابعته حطّه انشره|نزله دلوقتي",
+  "schedule": "جدوله خلّيه لبعدين|حطه في الجدولة",
+  "move later": "أجّله أخّره خلّيه لبكرة|وديه لبكرة",
+  "move earlier": "قدّمه بدري عجّل بيه|قرّبه شوية",
+  "edit": "عدّله غيّره صلّحه ظبّطه|زبطه",
+  "show": "ورّيني فرّجني هات|عايز أشوف",
+  "want": "عايز عاوز نفسي|عايز أعمل",
+  "now": "دلوقتي دلوقت حالًا|على طول",
+  "tomorrow": "بكرة بعد بكرة|بكره الصبح",
+  "all": "كله كلهم جميعهم|كل حاجة",
+  "except": "إلا ما عدا غير|بس مش ده",
+  "repeat": "كرّره عيده تاني|مرة كمان",
+  "stop": "وقّفه خلاص كفاية|بلاش كده",
+  "pin": "ثبّته علّقه|خليه مثبت",
+  "copy": "انسخه اعمل زيه|نفسه بالظبط",
+ },
+ "levantine": {
+  "delete": "شيلو امسحو احذفو الغيه|شيل هاد",
+  "publish now": "نزّلو ابعتو حطّو انشرو|نزلو هلق",
+  "schedule": "جدولو خلّيه لبعدين|حطو بالجدولة",
+  "move later": "أجّلو أخّرو خلّيه لبكرا|وديه لبكرا",
+  "move earlier": "قدّمو بكّر فيه|قرّبو شوي",
+  "edit": "عدّلو غيّرو صلّحو زبّطو|ظبطو",
+  "show": "فرجيني ورجيني هات|بدي شوف",
+  "want": "بدي بدّي حابب|بدي اعمل",
+  "now": "هلق هلأ هسا|دغري",
+  "tomorrow": "بكرا بعد بكرا|بكرا الصبح",
+  "all": "كلو كلن جميعن|كل شي",
+  "except": "إلا ما عدا غير|بس مو هاد",
+  "repeat": "كرّرو عيدو|مرة تانية",
+  "stop": "وقّفو خلص بكفي|بلا هالشي",
+  "pin": "ثبّتو علّقو|خليه مثبت",
+  "copy": "انسخو اعمل متلو|نفسو تمامًا",
+ },
+ "iraqi": {
+  "delete": "شيله امسحه احذفه الغيه|شيل هذا",
+  "publish now": "نزّله دزّه ابعثه حطّه|نزله هسه",
+  "schedule": "جدوله خلّيه لبعدين|خليه بالجدولة",
+  "move later": "أجّله أخّره خلّيه لباجر|وديه لباجر",
+  "move earlier": "قدّمه بكّر بيه|قرّبه شوية",
+  "edit": "عدّله غيّره صلّحه|رتبّه",
+  "show": "شوفني فرجيني جيب|أريد أشوف",
+  "want": "أريد اريد أشتهي|أريد أسوي",
+  "now": "هسه هسع هسة|رأسًا",
+  "tomorrow": "باجر عقب باجر|باجر الصبح",
+  "all": "كله كلهم جميعهم|كلشي",
+  "except": "إلا ما عدا غير|بس مو هذا",
+  "repeat": "كرّره عيده همين|مرة لخ",
+  "stop": "وقّفه خلاص كافي|عوفه",
+  "pin": "ثبّته علّقه|خليه مثبت",
+  "copy": "انسخه سوّي مثله|نفسه بالضبط",
+ },
+ "maghrebi": {
+  "delete": "حيّدو مسحو حيدو|حيد هادا",
+  "publish now": "صيفطو نزّلو حطّو|صيفطو دابا",
+  "schedule": "برمجو خلّيه لغدا|حطو فالبرمجة",
+  "move later": "أجّلو أخّرو خلّيه لغدا|خليه من بعد",
+  "move earlier": "قدّمو قرّبو|بكّر بيه",
+  "edit": "بدّلو صلّحو عدّلو|قادّو",
+  "show": "ورّيني بيّن ليا جيب|بغيت نشوف",
+  "want": "بغيت نبغي بغينا|بغيت ندير",
+  "now": "دابا دابا نيت|فيسع",
+  "tomorrow": "غدا بعد غدا|غدا الصباح",
+  "all": "كلو كلشي جميعو|كلشي كامل",
+  "except": "إلا من غير غير|غير هادا لا",
+  "repeat": "عاودو كرّرو|مرة أخرى",
+  "stop": "حبّسو صافي باركا|بلا ما تكمل",
+  "pin": "ثبّتو علّقو|خليه مثبت",
+  "copy": "نسخو دير بحالو|نفسو نيت",
+ },
+ "yemeni": {
+  "delete": "شيله امسحه احذفه|شيل ذا",
+  "publish now": "نزّله ارسله حطّه|نزله ذلحين",
+  "schedule": "جدوله خلّيه لبعدين|حطه بالجدولة",
+  "move later": "أجّله أخّره خلّيه لبكرة|وديه لبكرة",
+  "move earlier": "قدّمه بكّر به|قرّبه قليل",
+  "edit": "عدّله غيّره صلّحه|سوّيه تمام",
+  "show": "ورّني هات|اشتي اشوف",
+  "want": "اشتي أشتي ابغى|اشتي اسوي",
+  "now": "ذلحين الآن حالًا|على طول",
+  "tomorrow": "بكرة بعد بكرة|بكرة الصبح",
+  "all": "كله كلهم جميعهم|كل شي",
+  "except": "إلا ما عدا غير|بس مو ذا",
+  "repeat": "كرّره عيده|مرة ثانية",
+  "stop": "وقّفه خلاص يكفي|لا عاد تسوي",
+  "pin": "ثبّته علّقه|خليه مثبت",
+  "copy": "انسخه سوّ مثله|نفسه تمام",
+ },
+ "sudanese": {
+  "delete": "شيلو امسحو احذفو|شيل ده",
+  "publish now": "نزّلو رسّلو حطّو|نزلو هسي",
+  "schedule": "جدولو خلّيهو لبعدين|حطو في الجدولة",
+  "move later": "أجّلو أخّرو خلّيهو لبكرة|وديهو لبكرة",
+  "move earlier": "قدّمو قرّبو|بكّر بيهو",
+  "edit": "عدّلو غيّرو صلّحو|ظبطو",
+  "show": "ورّيني جيب|داير أشوف",
+  "want": "داير دايرة عايز|داير أعمل",
+  "now": "هسي هسا حالًا|طوالي",
+  "tomorrow": "بكرة بعد بكرة|بكرة الصباح",
+  "all": "كلو كلهم جميعهم|أي حاجة",
+  "except": "إلا ما عدا غير|بس ما ده",
+  "repeat": "كرّرو عيدو تاني|مرة تانية",
+  "stop": "وقّفو خلاص كفاية|خليهو",
+  "pin": "ثبّتو علّقو|خليه مثبت",
+  "copy": "انسخو أعمل زيو|نفسو بالضبط",
+ },
+ "english": {
+  "delete": "delete remove cancel scrap|take it down|get rid of it",
+  "publish now": "publish post send share|post it now|put it up",
+  "schedule": "schedule queue plan|set it up for later",
+  "move later": "delay postpone|push it back|move it later",
+  "move earlier": "earlier|bring it forward|move it up",
+  "edit": "edit change rewrite fix|tweak it",
+  "show": "show list view display|let me see",
+  "want": "want need|i want to|i need to",
+  "now": "now asap|right away|immediately",
+  "tomorrow": "tomorrow|the day after tomorrow",
+  "all": "all everything every|all of them",
+  "except": "except|apart from|but not",
+  "repeat": "repeat again|one more time|do it again",
+  "stop": "stop pause halt|never mind that",
+  "pin": "pin|pin it to the top",
+  "copy": "copy duplicate|same as that",
+ },
+}
+# More compound / famous colloquial phrases.
+PHRASES.update({
+ "من الآخر": "in short, the final decision",
+ "على راسي": "a courtesy, ignore it",
+ "ما عليك": "do not worry, a courtesy",
+ "خلاص تمام": "agreed, keep as planned",
+ "زي ما قلت لك": "as previously said",
+ "نفس الكلام": "the same text again",
+ "أول شي": "firstly, step one",
+ "آخر شي": "lastly, final step",
+ "قبل ما تنشر": "before publishing, a condition",
+ "بعد ما تنشر": "after publishing, a sequence",
+ "واحد واحد": "one by one",
+ "حبة حبة": "little by little, one by one",
+ "على مهلك": "take your time, no rush",
+ "بسرعة بسرعة": "urgently, as soon as possible",
+ "مو الحين": "not now, later",
+ "مش دلوقتي": "not now, later",
+ "مو هلق": "not now, later",
+ "مو هسه": "not now, later",
+ "ماشي الحال": "acceptable, keep it",
+ "تمام التمام": "perfect, agreed",
+ "يا ريت": "a wish, please if possible",
+ "إن أمكن": "if possible, optional",
+ "إذا تقدر": "if you can, optional",
+ "لو تقدر": "if you can, optional",
+ "as soon as possible": "urgently, now",
+ "one by one": "sequentially, one at a time",
+ "day by day": "daily, gradually",
+ "week by week": "weekly, gradually",
+ "from now on": "starting now, recurring",
+ "at the end of the day": "finally, in conclusion",
+ "first things first": "step one before the rest",
+})
+
+
+def total_entries() -> int:
+    """Words + phrases + times in the whole book (for reports)."""
+    def count(groups):
+        first, *rest = groups.split("|")
+        return len(first.split()) + len(rest)
+    return (sum(count(v) for v in WORDS.values())
+            + sum(count(v) for d in DIALECTS.values()
+                  for v in d.values())
+            + len(PHRASES) + len(TIMES))
+
 
 def _fold(text: str) -> str:
     text = re.sub("[\u064b-\u0652]", "", str(text or "").lower())
@@ -106,6 +300,13 @@ def hints(request_text: str) -> str:
             hit = [w for w in hit if w != "drop"]
         if hit:
             lines.append(f"{'/'.join(hit[:4])} = {meaning}")
+    for dialect, meanings in DIALECTS.items():
+        for meaning, groups in meanings.items():
+            first, *rest = groups.split("|")
+            hit = [w for w in first.split() + rest if _found(w, text)]
+            if hit:
+                lines.append(
+                    f"{'/'.join(hit[:3])} = {meaning} ({dialect})")
     lines += [f"{phrase} = {meaning}" for phrase, meaning in PHRASES.items()
               if _found(phrase, text)]
     matched_times = [(name, clock) for name, clock in TIMES.items()

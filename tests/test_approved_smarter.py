@@ -69,11 +69,12 @@ def test_dictionary_covers_dialects_and_english():
     assert glossary.hints("xyz") == ""
 
 
-def test_reply_shape_is_off_unless_switched_on(monkeypatch):
-    monkeypatch.delenv("GEMINI_REPLY_SCHEMA", raising=False)
+def test_reply_shape_on_by_default_opt_out(monkeypatch):
+    # Khaled 2027-01-02 «سويهم كلهم»: template on, =0 switches off
+    monkeypatch.setenv("GEMINI_REPLY_SCHEMA", "0")
     _, sent = ask(monkeypatch, "وش عندي", {"action": "list_pending"})
     assert "responseJsonSchema" not in sent[0]["generationConfig"]
-    monkeypatch.setenv("GEMINI_REPLY_SCHEMA", "1")
+    monkeypatch.delenv("GEMINI_REPLY_SCHEMA", raising=False)
     out, sent = ask(monkeypatch, "وش عندي", {"action": "list_pending"})
     schema = sent[0]["generationConfig"]["responseJsonSchema"]
     assert "select_posts" in schema["properties"]["action"]["enum"]

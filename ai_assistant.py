@@ -162,6 +162,10 @@ def second_base_url() -> str:
     rather than leak the key somewhere unexpected."""
     raw = (os.environ.get("SECOND_AI_BASE_URL") or "").strip()
     if not raw:
+        provider = (os.environ.get("SECOND_AI_PROVIDER")
+                    or "").strip().lower()
+        raw = SECOND_PROVIDER_URLS.get(provider, "")
+    if not raw:
         return ""
     try:
         parsed = urllib.parse.urlsplit(raw)
@@ -202,6 +206,45 @@ def second_model_name() -> str:
 def second_enabled() -> bool:
     return bool(second_api_key() and second_base_url()
                 and second_model_name())
+
+
+def reply_schema_enabled() -> bool:
+    """Mandatory reply template; owner can switch it off in the
+    hosting environment (GEMINI_REPLY_SCHEMA=0) -- flexibility
+    rule: nothing forced, lightest safe default."""
+    return (os.environ.get("GEMINI_REPLY_SCHEMA") or "1").strip() != "0"
+
+
+# Known OpenAI-compatible endpoints, so Khaled only adds a key
+# and a model name in Render (SECOND_AI_PROVIDER=groq etc.)
+# instead of hunting the base URL. An explicit SECOND_AI_BASE_URL
+# always wins. No key is ever in code.
+SECOND_PROVIDER_URLS = {
+    "groq": "https://api.groq.com/openai/v1",
+    "mistral": "https://api.mistral.ai/v1",
+    "deepseek": "https://api.deepseek.com/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+}
+
+
+def second_provider() -> str:
+    name = (os.environ.get("SECOND_AI_PROVIDER") or "").strip().lower()
+    return name if name in SECOND_PROVIDER_URLS else ""
+
+
+def second_status() -> str:
+    """Owner-facing readiness of the second layer, no secrets."""
+    if second_enabled():
+        return "جاهز ويعمل عند تعذر الأول"
+    missing = []
+    if not second_api_key():
+        missing.append("المفتاح SECOND_AI_API_KEY")
+    if not second_base_url():
+        missing.append("الرابط SECOND_AI_BASE_URL أو "
+                       "SECOND_AI_PROVIDER")
+    if not second_model_name():
+        missing.append("اسم النموذج SECOND_AI_MODEL")
+    return "غير مفعّل، ينقصه: " + " و".join(missing)
 
 
 def assistant_enabled() -> bool:
@@ -786,6 +829,10 @@ def build_prompt(request_text: str, posts: list[dict], tz_name: str,
         "carefully to the user's zone above and state both "
         "times in the clarify/summary, or clarify if unsure; "
         "never silently use the user's zone. "
+        "AMBIGUOUS PRONOUN: «ودّه بعدين» / «احذفه» / «غيره» "
+        "with several posts and no post just discussed names "
+        "no target -- clarify «أي منشور؟» with options, never "
+        "guess the first post. "
         "QUESTION VS COMMAND: «هل تقدر تحذف...؟» with a clear "
         "target is a request to do it after confirmation; a "
         "pure question («متى ينشر آخر منشور؟») is answered, "
@@ -855,10 +902,31 @@ def _response_text(data: dict) -> str:
     return text
 
 
-def _guarded_action(action, request_text, posts, tz_name):
+def _guarded_action(action, request_text, posts, tz_name,
+                    previous=None):
     """Expand a model reply, unless its destructive plan is one
     the user's own words never asked for (sim1000 intent guard):
     then ask, never delete."""
+    if not previous and understanding.ambiguous_target(
+            request_text, posts):
+        steps = action.get("steps") if isinstance(action, dict) \
+            and action.get("action") == "compound" else [action]
+        targeted = any(
+            isinstance(step, dict) and (
+                step.get("position") or step.get("positions")
+                or step.get("action") in (
+                    "reschedule_post", "delete_posts",
+                    "set_caption", "rewrite_post", "review_post"))
+            for step in steps if isinstance(steps, (list, tuple)))
+        if targeted:
+            options = [
+                f"{i}. {understanding.post_text(post)[:40] or 'منشور'}"
+                for i, post in enumerate(
+                    [p for p in posts if isinstance(p, dict)][:4],
+                    start=1)]
+            return {"action": "clarify",
+                    "message": "أي منشور تقصد؟ / Which post?",
+                    "options": options}
     if understanding.intent_problem(request_text, action):
         return {"action": "clarify",
                 "message": "ما نفذت شيئًا، لأن طلبك ما كان حذفًا. "
@@ -891,7 +959,7 @@ def call_gemini(request_text: str, posts: list[dict], tz_name: str,
             return _guarded_action(
                 parse_action(_request_second_text(
                     prompt, opener=opener, timeout=30)),
-                request_text, posts, tz_name)
+                request_text, posts, tz_name, previous)
         raise ValueError("not_enabled")
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
@@ -904,13 +972,33 @@ def call_gemini(request_text: str, posts: list[dict], tz_name: str,
             "maxOutputTokens": 8192,
         },
     }
-    # Reply shape: off until evals/gemini_eval.py passes with it on,
-    # because a schema can make a model drop the other fields.
-    if os.environ.get("GEMINI_REPLY_SCHEMA") == "1":
+    # Reply shape (mandatory template, Khaled 2027-01-02 «سويهم
+    # كلهم»): on by default, GEMINI_REPLY_SCHEMA=0 turns it off
+    # without a redeploy of code. A model refusing the schema
+    # (HTTP 400) is retried once without it in _request_gemini,
+    # so the template can never stop the assistant; every field
+    # stays allowed (additionalProperties) and parse_action /
+    # validation / confirmation are unchanged.
+    if reply_schema_enabled():
         payload["generationConfig"]["responseJsonSchema"] = {
             "type": "object",
-            "properties": {"action": {
-                "type": "string", "enum": sorted(ALLOWED_ACTIONS)}},
+            "properties": {
+                "action": {"type": "string",
+                           "enum": sorted(ALLOWED_ACTIONS)},
+                "position": {"type": "integer"},
+                "positions": {"type": "array",
+                              "items": {"type": "integer"}},
+                "shift_hours": {"type": "number"},
+                "interval_days": {"type": "integer"},
+                "text": {"type": "string"},
+                "caption": {"type": "string"},
+                "message": {"type": "string"},
+                "new_time": {"type": "string"},
+                "time_of_day": {"type": "string"},
+                "options": {"type": "array",
+                            "items": {"type": "string"}},
+                "steps": {"type": "array",
+                          "items": {"type": "object"}}},
             "required": ["action"], "additionalProperties": True}
     try:
         data = _request_gemini(payload, opener=opener, timeout=30,
@@ -924,14 +1012,14 @@ def call_gemini(request_text: str, posts: list[dict], tz_name: str,
             return _guarded_action(
                 parse_action(_request_second_text(
                     prompt, opener=opener, timeout=30)),
-                request_text, posts, tz_name)
+                request_text, posts, tz_name, previous)
         raise
     if not isinstance(text, str):
         if second_enabled():
             return _guarded_action(
                 parse_action(_request_second_text(
                     prompt, opener=opener, timeout=30)),
-                request_text, posts, tz_name)
+                request_text, posts, tz_name, previous)
         raise ValueError("gemini_unavailable")
     action = parse_action(text)
     problem = understanding.problem_with(action, posts, now, tz_name) \
@@ -944,7 +1032,8 @@ def call_gemini(request_text: str, posts: list[dict], tz_name: str,
                 payload, opener=opener, timeout=20)))
         except (ValueError, KeyError, IndexError, TypeError):
             pass  # the first reply goes on to validation
-    return _guarded_action(action, request_text, posts, tz_name)
+    return _guarded_action(action, request_text, posts,
+                           tz_name, previous)
 
 
 _ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹",

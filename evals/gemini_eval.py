@@ -92,8 +92,11 @@ def read(action):
             positions = {1, 2, 3, 4}
         if step.get("last_n"):
             positions = set(range(5 - int(step["last_n"]), 5))
+        # reschedule_batch is its own expected kind; mapping it
+        # to "move" made the checker fail a correct reply
+        # («انشر الكل مرة وحدة كل يومين الساعة ٨», 2027-01-01).
         kinds.add("delete" if str(kind).startswith("delete") else
-                  "move" if str(kind).startswith("reschedule") else kind)
+                  "move" if kind == "reschedule_post" else kind)
         touched |= positions
     return kinds, touched
 
@@ -107,10 +110,32 @@ def correct(expected, action):
     return kinds == wanted and touched == numbers
 
 
+HARD_CASES = [
+    ("ودّه بعدين", "clarify"), ("أخره ساعة", "clarify"),
+    ("احذفه", "clarify"), ("غيره بسرعة", "clarify"),
+    ("حيّدو دابا", "clarify"), ("شيلو هلق", "clarify"),
+    ("push it back", "clarify"),
+    ("لا تحذف القهوة، أخرها يوم", m(1)),
+    ("امسح كل شي إلا منشور النوم", d(1, 2, 4)),
+    ("قدّم منشورات متجر سعد ساعة واحذف المباراة", ("both", {1, 3, 4})),
+    ("انشر الكل مرة وحدة كل يومين الساعة ٨", "reschedule_batch"),
+    ("خلّي العطور لبكرة العصر", m(2)),
+    ("ودي حق النوم لباجر", m(3)),
+    ("صيفط المباراة دابا", "clarify"),
+    ("شنو عندي مجدول هسه", "list_pending"),
+    ("عايز أشوف المتجدول دلوقتي", "list_pending"),
+    ("بدي شوف شو عندي هلق", "list_pending"),
+    ("بغيت نشوف المجدول دابا", "list_pending"),
+    ("داير أشوف المجدول هسي", "list_pending"),
+    ("اشتي اشوف المجدول ذلحين", "list_pending"),
+]
+
+
 def main():
+    cases = HARD_CASES if os.environ.get("EVAL_HARD") == "1" else CASES
     assert len(CASES) == 50
     passed = errors = 0
-    for text, expected in CASES:
+    for text, expected in cases:
         try:
             action = ai_assistant.call_gemini(
                 text, POSTS, TZ, channel_titles=["متجر سعد", "العروض",
@@ -124,7 +149,7 @@ def main():
         time.sleep(float(os.environ.get("EVAL_PAUSE", "4")))
         if errors >= 8 and not passed:
             sys.exit("API unavailable: " + ai_assistant.last_error_text())
-    print(f"{passed}/{len(CASES)} correct, {errors} API errors")
+    print(f"{passed}/{len(cases)} correct, {errors} API errors")
 
 
 if __name__ == "__main__":

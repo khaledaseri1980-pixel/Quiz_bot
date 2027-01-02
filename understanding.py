@@ -35,6 +35,8 @@ EXAMPLES = (
     "position explicitly in except_positions, including a post "
     "another step deletes, so it is not also shifted)\n"
     "«زبطه» with no clear target -> clarify with options\n"
+    "«ودّه بعدين» with NO post just discussed -> clarify "
+    "«أي منشور؟» with options; never guess the first post\n"
 )
 
 SELECT_RULE = (
@@ -197,6 +199,52 @@ def _delete_intent(low: str) -> tuple[bool, bool]:
         else:
             positive = True
     return positive, negated
+
+
+_PRONOUN_VERB_RE = re.compile(
+    r"^(?:و|ف)?(?:ود|اخر|اجل|احذف|امسح|شيل|انشر|نزل|غير|عدل|"
+    r"قدم|خل|خلي|زبط|صلح|كرر|وقف|حيد|صيفط|طرش|دز|حط|رسل|"
+    r"ابعث|ابعت|الغي|كنسل|طير|بدل|ثبت|انسخ)(?:ه|ها|هم|و|يه|يها)$")
+_VAGUE_WORDS = {"زبطه", "سوها", "غيره", "عدله", "صلحه", "هذا",
+                "ذا", "ده", "دي", "هاد", "هيك", "كذا", "ذاك"}
+_IDENT_WORDS = {"الاول", "الأول", "الثاني", "الثالث", "الرابع",
+                "الخامس", "الاخير", "الأخير", "كل", "الكل",
+                "الباقي", "جميع", "الاثنين", "الخميس", "الجمعة",
+                "السبت", "الأحد", "الاحد", "الثلاثاء", "الأربعاء",
+                "الاربعاء"}
+
+
+def ambiguous_target(request_text, posts) -> bool:
+    """«ودّه بعدين» with several posts and no named target.
+
+    A bare pronoun verb in a short request names no post; the
+    model must not guess the first one (real Gemini eval
+    2027-01-01: this was its one genuine miss). An ordinal, a
+    weekday, «الكل», a channel title or a word from a post's own
+    text identifies the target and passes. One pending post is
+    unambiguous. Context (a post just discussed) is the caller's
+    check: it passes `previous` and skips this guard."""
+    posts = [p for p in (posts or []) if isinstance(p, dict)]
+    if len(posts) <= 1:
+        return False
+    text = _norm(request_text)
+    words = [w.strip("«»\".,،:؛!?؟") for w in text.split()]
+    words = [w for w in words if w]
+    if not words or len(words) > 6:
+        return False
+    if any(w in _IDENT_WORDS or any(ch.isdigit() for ch in w)
+           for w in words):
+        return False
+    known = set()
+    for post in posts:
+        known |= {w for w in _loose(post_text(post)).split()
+                  if len(w) >= 3}
+        known |= {w for w in _loose(post.get("channel_title"))
+                  .split() if len(w) >= 3}
+    if any(_loose(w) in known for w in words):
+        return False
+    return any(_PRONOUN_VERB_RE.match(w) or w in _VAGUE_WORDS
+               for w in words)
 
 
 def intent_problem(request_text: str, action: dict) -> str:

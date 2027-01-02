@@ -188,7 +188,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-02-ci-fixes"
+BUILD_ID = "2027-01-02-smarter-2"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -7441,6 +7441,12 @@ def dev_health_text() -> str:
         f"البديل: {ai_assistant.GEMINI_FALLBACK_MODEL}\n"
         f"الفلاش القوي اليوم: {used}/"
         f"{ai_assistant.STRONG_DAILY_LIMIT} للمشتركين فقط\n"
+        "قالب الرد الإلزامي: "
+        + ("مفعّل" if ai_assistant.reply_schema_enabled()
+           else "مطفي من الإعدادات")
+        + f" | قاموس اللهجات: {ai_assistant.glossary.total_entries()}"
+        " كلمة وعبارة\n"
+        f"النموذج الثاني الاحتياطي: {ai_assistant.second_status()}\n"
         f"آخر خطأ جيماني: {ai_assistant.last_error_text()}")
 
 
