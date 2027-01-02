@@ -10,12 +10,12 @@ import re
 # meaning -> words and phrases (Gulf, Egyptian, Levantine, Iraqi,
 # Maghrebi, Yemeni, Sudanese, English)
 WORDS = {
-    "delete": "احذف امسح شيل اشيل نمسح نشيل الغ الغي كنسل فكنا طير "
+    "delete": "احذف امسح شيل اشيل نمسح نشيل الغ الغي كنسل فكنا طير حذف الغاء مسح ازالة "
               "شطب امحي احذفها شيلو|delete|remove|cancel|drop|"
               "get rid of|scrap|emsa7",
-    "publish now": "انشر نزل نزّل ارسل دز طرش ابعث ابعت حط ودي صيفط "
+    "publish now": "انشر نزل نزّل ارسل دز طرش ابعث ابعت حط صيفط "
                    "رسل|publish|post it|send|share|drop it now",
-    "schedule": "جدول برمج وقت حدد موعد|schedule|queue|plan it|set up",
+    "schedule": "جدول جدولة برمج وقت حدد موعد|schedule|queue|plan it|set up",
     "move earlier": "قدم قدّم بكّر بكر عجل عجّل|earlier|bring forward|"
                     "move up",
     "move later": "أخر اخر أجل اجل أخّر وخر أخره ركن|later|delay|"
@@ -24,7 +24,7 @@ WORDS = {
                    "change|rewrite|fix",
     "show": "ورني وريني ورجيني فرجيني شوفني شوف اعرض طلع عطني هات "
             "أرني|show|list|view|display",
-    "want": "ابغى أبغى ابي أبي عايز عاوز بدي أريد اريد نبغي بغيت "
+    "want": "ابغى أبغى ابي أبي عايز عاوز بدي أريد اريد نبغي بغيت ودي "
             "داير أشتي اشتي|i want|i need|gonna|wanna",
     "now": "الحين دلوقتي دلوقت هلأ هلق هسه هسع توا دابا ذلحين الآن "
            "فيسع|now|right away|asap|immediately",
@@ -96,7 +96,8 @@ def _found(word: str, text: str) -> bool:
 
 
 def hints(request_text: str) -> str:
-    text = _fold(request_text)
+    # Hints only: a giant pasted text must not stall the request.
+    text = _fold(str(request_text or "")[:4000])
     lines = []
     for meaning, groups in WORDS.items():
         first, *rest = groups.split("|")

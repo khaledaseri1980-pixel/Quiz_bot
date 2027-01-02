@@ -73,7 +73,9 @@ def test_corrupt_pending_record_never_sticks_user():
         {"ai_plan": {"a": 1}, "_plan_age": "قديم"}), "saved_at": "أمس"})
     ud = {}
     assert pending_state.begin(store, 20, ud) is True
-    assert ud == {"ai_plan": {"a": 1}}
+    # Unknown plan age restores already expired, never immortal.
+    assert ud["ai_plan"] == {"a": 1}
+    assert time.monotonic() - ud["ai_plan_at"] > 600
 
 
 def test_pending_save_scrubs_secret_named_keys():

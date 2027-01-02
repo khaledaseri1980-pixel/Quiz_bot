@@ -6,6 +6,7 @@ instead of running or charging it twice."""
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from datetime import datetime
@@ -40,18 +41,35 @@ def _decode(obj):
 
 
 _SECRET_KEY = re.compile(
-    r"token|secret|password|passwd|api_?key|private_?key|session|"
-    r"cookie|bearer", re.I)
+    r"token|secret|password|passwd|api[-_ ]?key|private[-_ ]?key|"
+    r"session|cookie|bearer|otp|verification|pincode|cvv|iban|"
+    r"card[-_ ]?(?:number|no|num)|(?<![a-z])pin(?![a-z])", re.I)
+
+
+_DROP = object()
 
 
 def _scrub(value):
-    """Never persist secret-named values with the waiting request."""
+    """Never persist secret-named values with the waiting request, and
+    never let one unserializable value lose the whole record (plan and
+    charge receipt included): sets become lists, unknown objects and
+    non-finite numbers are dropped/nulled in place."""
     if isinstance(value, dict):
-        return {k: _scrub(v) for k, v in value.items()
-                if not _SECRET_KEY.search(str(k))}
-    if isinstance(value, (list, tuple)):
-        return [_scrub(v) for v in value]
-    return value
+        out = {}
+        for k, v in value.items():
+            if _SECRET_KEY.search(str(k)):
+                continue
+            cleaned = _scrub(v)
+            if cleaned is not _DROP:
+                out[k] = cleaned
+        return out
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [c for c in (_scrub(v) for v in value) if c is not _DROP]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if value is None or isinstance(value, (str, int, bool, float, datetime)):
+        return value
+    return _DROP
 
 
 def _write(store, uid: int, data: str) -> None:
@@ -65,7 +83,11 @@ def begin(store, uid: int, user_data: dict) -> bool:
     waiting request exists but storage refused the claim: do nothing."""
     seen = _seen.get(uid)
     if seen is None or seen[0] is not store:
-        record = store.get(COLLECTION, str(uid)) or {}
+        try:
+            record = store.get(COLLECTION, str(uid)) or {}
+        except Exception as exc:
+            print(f"[pending] restore failed: {type(exc).__name__}")
+            return False  # storage refused: run nothing, like a failed claim
         has = bool(record.get("data"))
         if has and not _is_pending(user_data):
             try:
@@ -74,13 +96,24 @@ def begin(store, uid: int, user_data: dict) -> bool:
                 restored = None  # corrupt record: drop it, never stick
             if isinstance(restored, dict):
                 age = restored.pop("_plan_age", None)
+                # A saved monotonic stamp is meaningless after a restart
+                # and a corrupt one must not crash or immortalise a plan.
+                restored.pop("ai_plan_at", None)
                 saved_at = record.get("saved_at", 0)
                 if isinstance(age, (int, float)) \
-                        and not isinstance(age, bool):
+                        and not isinstance(age, bool) \
+                        and math.isfinite(age) and age >= 0:
                     if isinstance(saved_at, (int, float)) \
-                            and not isinstance(saved_at, bool):
+                            and not isinstance(saved_at, bool) \
+                            and math.isfinite(saved_at):
                         age += max(0.0, time.time() - saved_at)
+                    age = min(age, 30 * 86400.0)
                     restored["ai_plan_at"] = time.monotonic() - age
+                elif restored.get("ai_plan"):
+                    # Unknown age: the confirmation window cannot be
+                    # proven, so the plan restores already expired
+                    # instead of never expiring.
+                    restored["ai_plan_at"] = time.monotonic() - 601
                 user_data.update(restored)
         _seen[uid] = seen = (store, has)
     if seen[1]:
@@ -99,8 +132,10 @@ def end(store, uid: int, user_data: dict) -> None:
         return
     data = _scrub({k: v for k, v in user_data.items()
                    if not str(k).startswith("_") and k != "ai_plan_at"})
-    if user_data.get("ai_plan_at") is not None:
-        data["_plan_age"] = time.monotonic() - user_data["ai_plan_at"]
+    plan_at = user_data.get("ai_plan_at")
+    if isinstance(plan_at, (int, float)) and not isinstance(plan_at, bool) \
+            and math.isfinite(plan_at):
+        data["_plan_age"] = max(0.0, time.monotonic() - plan_at)
     try:
         _write(store, uid, json.dumps(data, ensure_ascii=False,
                                       default=_encode))
