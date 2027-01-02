@@ -180,6 +180,9 @@ def validate(action, posts, published, tz_name):
         plan["new_time"], plan["immediate"] = _when(action, tz_name)
         if not plan["new_time"] and not plan["immediate"]:
             plan["immediate"] = True
+        _close = action.get("close_hours") or action.get("poll_close_hours")
+        if isinstance(_close,(int,float)) and not isinstance(_close,bool) and 1 <= _close <= 24*30:
+            plan["poll_close_hours"] = int(_close)
         return plan
     if kind == "reminder":
         text = _clean(action.get("text"), 500)
@@ -739,6 +742,8 @@ async def execute(bot, update, context, plan):
                 caption = ""
             post = bot.make_post(channel, content, when, caption,
                                  created_by=uid)
+            if kind == "create_poll" and plan.get("poll_close_hours"):
+                post["poll_close_hours"] = plan["poll_close_hours"]
             store.put("posts", post["id"], post)
             posts.append((channel, post))
         if any(p["scheduled_at"] <= core.iso(

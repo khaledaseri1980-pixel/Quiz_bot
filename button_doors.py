@@ -108,6 +108,48 @@ def _post_kind(post):
     return str((post.get("content") or {}).get("type") or "text")
 
 
+def _quote_lines(value):
+    """Multi-line user data: keep line breaks, neutralise quotes."""
+    lines = [_quote(line) for line in _clean(value).splitlines()]
+    return "\n".join(line for line in lines if line)
+
+
+_POST_ACTION_PERM = {"delete": "delete_post", "publish": "publish_now",
+                     "shift": "schedule_post", "redist": "schedule_post",
+                     "caption": "schedule_post"}
+
+
+def _can_post_action(B, uid, post, action):
+    if core.safe_int(post.get("created_by")) == core.safe_int(uid) \
+            and core.safe_int(uid):
+        return True
+    ch = _channel_by_id(B, uid, post.get("channel_doc"))
+    return bool(ch and jabal_actions.channel_can(
+        B.bot_module(), ch, uid,
+        _POST_ACTION_PERM.get(action, "delete_post")))
+
+
+def _allowed_posts(B, uid, posts, action):
+    return [post for post in posts
+            if _can_post_action(B, uid, post, action)]
+
+
+def _fresh_pending(B, posts):
+    """Re-read before a bulk write: a post the scheduler published
+    (or anyone edited) since the preview is dropped, never written
+    back as pending.  Returns (fresh_posts, skipped_count)."""
+    out, skipped = [], 0
+    for post in posts:
+        fresh = B.store.get("posts", post.get("id"))
+        if not isinstance(fresh, dict) \
+                or fresh.get("status") != "pending" \
+                or fresh.get("scheduled_at") != post.get("scheduled_at"):
+            skipped += 1
+            continue
+        out.append(fresh)
+    return out, skipped
+
+
 # ------------------------------------------------------------ home doors
 async def show_home(B, update, context, notice=""):
     uid = update.effective_user.id
@@ -140,12 +182,14 @@ async def show_home(B, update, context, notice=""):
         B, lang,
         "كل ميزة هنا تبدأ بزر وتكمل بنموذج موجه. الاختيارات "
         "بالأزرار، والكتابة فقط لما طبيعته نص أو موضوع أو رقم. "
-        "قبل أي تنفيذ أعرض المعاينة وأطلب تأكيدك، والخصم نفسه "
-        "خصم الأمر الكتابي.",
+        "أدوات التوليد والتحليل بنفس خصم الأمر الكتابي، وبعضها "
+        "فوري بلا تأكيد؛ وأدوات التحديد والإزاحة والخطوات "
+        "المباشرة مجانية وبمعاينة وتأكيد قبل التنفيذ.",
         "Every feature here starts with a button and continues "
-        "with a guided form. Choices are buttons; typing is only "
-        "for text, topics or numbers. You always see a preview "
-        "and confirm first, at the same written-command cost.")
+        "with a guided form. Generation and analysis cost the "
+        "same as a written command and some are instant; direct "
+        "selection, shift and step tools are free and confirm "
+        "before running.")
     if notice:
         body = notice + "\n\n" + body
     await _show(B, update, context,
@@ -207,6 +251,15 @@ async def show_content(B, update, context):
          "bd:flow:review_post"),
         ("إعادة نشر منشور بصياغة", "Republish reworded",
          "bd:flow:recycle"),
+        ("تكرار منشور منشور كما هو", "Repeat a published post",
+         "bd:flow:repeat_published"),
+        ("تعديل وصف منشور مجدول", "Edit a scheduled caption",
+         "bd:flow:set_caption"),
+        ("إعادة جدولة منشور", "Reschedule a post",
+         "bd:flow:reschedule_one"),
+        ("عنوان أقوى لآخر منشور", "Stronger last-post title",
+         "bd:flow:stronger_last"),
+        ("عرض إحصائياتي", "View my statistics", "stats"),
     ]
     await _show(B, update, context,
                 _t(B, lang, "أدوات المحتوى", "Content tools"),
@@ -271,6 +324,13 @@ async def show_audience(B, update, context):
          "bd:flow:compare"),
         ("أفضل وقت للنشر", "Best posting time",
          "bd:flow:best_time"),
+        ("تصدير الإحصائيات", "Export statistics",
+         "bd:flow:stats_export"),
+        ("صيغة الإحصائيات", "Statistics format",
+         "bd:flow:stats_format"),
+        ("إظهار أو إخفاء قسم", "Show or hide a section",
+         "bd:flow:stats_section"),
+        ("عرض الإحصائيات", "View statistics", "stats"),
     ]
     await _show(B, update, context,
                 _t(B, lang, "جمهور وإعلانات", "Audience and ads"),
@@ -309,7 +369,9 @@ _CURRENCIES = [("ريال سعودي", "ريال سعودي", "Saudi riyal"),
                ("درهم إماراتي", "درهم إماراتي", "UAE dirham"),
                ("دينار كويتي", "دينار كويتي", "Kuwaiti dinar"),
                ("ريال قطري", "ريال قطري", "Qatari riyal"),
-               ("جنيه إسترليني", "جنيه إسترليني", "Pound sterling")]
+               ("جنيه إسترليني", "جنيه إسترليني", "Pound sterling"),
+               ("دينار أردني", "دينار أردني", "Jordanian dinar"),
+               ("درهم مغربي", "درهم مغربي", "Moroccan dirham")]
 
 
 def _ch(v, key="channel"):
@@ -448,9 +510,10 @@ FLOWS = {
            "اكتب أرقام المنشورات المجدولة مفصولة بمسافة، مثال: 1 2 3",
            "Scheduled post numbers, e.g. 1 2 3", limit=100),
         _f("time", "when", "متى ينشر المدمج؟", "When?"),
-    ], lambda v: f"ادمج المنشورات المجدولة أرقام "
-                 f"{_quote(v['positions'])} في منشور واحد وانشره "
-                 f"{_when(v)}"),
+    ], lambda v: "ادمج المنشورات المجدولة أرقام "
+                 + " ".join(re.findall(r"\d{1,3}",
+                                       str(v.get("positions") or ""))[:20])
+                 + f" في منشور واحد وانشره {_when(v)}"),
     "reorder": ("إعادة ترتيب بالأهمية", "Reorder by importance", [
         _f("channel", "channel", "لأي قناة؟", "Which channel?",
            opt=True),
@@ -520,10 +583,38 @@ FLOWS = {
            "Pick the scheduled post:"),
     ], lambda v: f"راجع المنشور المجدول رقم {v['post']} قبل النشر"),
     "recycle": ("إعادة نشر منشور بصياغة", "Republish reworded", [
-        _f("post", "post", "اختر المنشور:", "Pick the post:"),
+        _f("published", "post", "اختر المنشور المنشور:",
+           "Pick the published post:"),
         _f("time", "when", "متى يعاد نشره؟", "Republish when?"),
     ], lambda v: f"أعد نشر المنشور رقم {v['post']} بصياغة جديدة "
                  f"{_when(v)}"),
+    "repeat_published": ("تكرار منشور منشور كما هو",
+                         "Repeat a published post", [
+        _f("published", "post", "اختر المنشور المنشور:",
+           "Pick the published post:"),
+        _f("time", "when", "متى يكرر؟", "Repeat when?"),
+    ], lambda v: f"كرر المنشور المنشور رقم {v['post']} كما هو "
+                 f"{_when(v)}"),
+    "set_caption": ("تعديل وصف منشور مجدول",
+                    "Edit a scheduled caption", [
+        _f("post", "post", "اختر المنشور المجدول:",
+           "Pick the scheduled post:"),
+        _f("text", "caption", "اكتب الوصف الجديد:",
+           "Type the new caption:", limit=1024),
+    ], lambda v: f"عدل وصف المنشور المجدول رقم {v['post']} إلى: "
+                 f"«{_quote(v['caption'])}»"),
+    "reschedule_one": ("إعادة جدولة منشور", "Reschedule a post", [
+        _f("post", "post", "اختر المنشور المجدول:",
+           "Pick the scheduled post:"),
+        _f("time", "when", "الموعد الجديد؟", "New time?"),
+    ], lambda v: f"أعد جدولة المنشور المجدول رقم {v['post']} إلى "
+                 f"{_when(v)}"),
+    "stronger_last": ("عنوان أقوى لآخر منشور",
+                      "Stronger last-post title", [
+        _f("channel", "channel", "لآخر منشور في أي قناة؟",
+           "Last post in which channel?"),
+    ], lambda v: "اقترح عنوانًا أقوى لآخر منشور في قناة "
+                 f"«{_quote(_ch(v))}» وعدّله"),
     "conditional": ("منشور مشروط بعدد مشتركين", "Conditional post", [
         _f("channel", "channel", "لأي قناة؟", "Which channel?"),
         _f("number", "threshold", "ينشر عند كم مشترك؟",
@@ -576,8 +667,8 @@ FLOWS = {
            "Event times and posts, one per line:", limit=3000),
         _f("channel", "channel", "لأي قناة؟", "Which channel?"),
     ], lambda v: f"جدول منشورات حول حدث «{_quote(v['name'])}» في "
-                 f"قناة «{_quote(_ch(v))}» حسب المواعيد التالية: "
-                 f"{_quote(v['details'])}"),
+                 f"قناة «{_quote(_ch(v))}» حسب المواعيد التالية:\n"
+                 f"{_quote_lines(v['details'])}"),
     "poll": ("استطلاع عام", "Public poll", [
         _f("text", "question", "اكتب سؤال الاستطلاع:",
            "Poll question:", limit=300),
@@ -708,6 +799,27 @@ FLOWS = {
            opt=True),
     ], lambda v: "ما أفضل وقت للنشر عندي؟"
                  + (f" في قناة «{_quote(_ch(v))}»" if _ch(v) else "")),
+    "stats_export": ("تصدير الإحصائيات", "Export statistics", [
+        _f("channel", "channel", "لأي قناة؟", "Which channel?",
+           opt=True),
+    ], lambda v: "صدر إحصائياتي"
+                 + (f" لقناة «{_quote(_ch(v))}»" if _ch(v) else "")),
+    "stats_format": ("صيغة الإحصائيات", "Statistics format", [
+        _f("choice", "format", "أي صيغة؟", "Which format?",
+           options=[("مختصرة", "مختصرة", "Brief"),
+                    ("كاملة", "كاملة", "Full")]),
+        _f("channel", "channel", "لأي قناة؟", "Which channel?",
+           opt=True),
+    ], lambda v: f"هات إحصائياتي {v.get('format') or 'مختصرة'}"
+                 + (f" لقناة «{_quote(_ch(v))}»" if _ch(v) else "")),
+    "stats_section": ("إظهار أو إخفاء قسم", "Show/hide a section", [
+        _f("choice", "mode", "إظهار أو إخفاء؟", "Show or hide?",
+           options=[("أظهر", "إظهار", "Show"),
+                    ("اخف", "إخفاء", "Hide")]),
+        _f("text", "section", "اكتب اسم القسم:", "Section name:",
+           limit=60),
+    ], lambda v: f"{v.get('mode') or 'أظهر'} قسم "
+                 f"«{_quote(v.get('section'))}» في الإحصائيات"),
     "support_diag": ("تشخيص مشكلة", "Diagnose a problem", [
         _f("choice", "kind", "ما نوع المشكلة؟", "Problem type?",
            options=[("منشور لم ينشر", "منشور لم ينشر",
@@ -745,7 +857,8 @@ async def start_flow(B, update, context, key, back="bd:home"):
         await show_home(B, update, context)
         return
     context.user_data["bd"] = {"flow": key, "step": 0, "vals": {},
-                               "back": back}
+                               "back": back,
+                               "nonce": secrets.token_hex(4)}
     await ask_step(B, update, context)
 
 
@@ -780,17 +893,19 @@ async def ask_step(B, update, context):
             f"Step {step + 1} of {total}\n\n{prompt}")
     rows = []
     kind = field["kind"]
+    _nonce = bd.get("nonce") or ""
+    _tag = f"{_nonce}:{step}"
     if kind == "text":
         context.user_data["state"] = "bd_input"
         if field.get("opt"):
             rows.append([_btn(_t(B, lang, "تخطي", "Skip"),
-                              "bd:skip")])
+                              f"bd:skip:{_tag}")])
     elif kind == "choice":
         context.user_data.pop("state", None)
         row = []
         for value, ar, en in field.get("options") or []:
             row.append(_btn(_t(B, lang, ar, en),
-                            f"bd:val:{value}"))
+                            f"bd:val:{_tag}:{value}"))
             if len(row) == 2:
                 rows.append(row)
                 row = []
@@ -800,29 +915,29 @@ async def ask_step(B, update, context):
         context.user_data.pop("state", None)
         row = []
         for value, ar, en in _TIME_PRESETS:
-            row.append(_btn(_t(B, lang, ar, en), f"bd:val:{value}"))
+            row.append(_btn(_t(B, lang, ar, en), f"bd:val:{_tag}:{value}"))
             if len(row) == 2:
                 rows.append(row)
                 row = []
         if row:
             rows.append(row)
         rows.append([_btn(_t(B, lang, "وقت أكتبه بنفسي",
-                             "Type a time"), "bd:custom")])
+                             "Type a time"), f"bd:custom:{_tag}")])
         if field.get("opt"):
             rows.append([_btn(_t(B, lang, "تخطي", "Skip"),
-                              "bd:skip")])
+                              f"bd:skip:{_tag}")])
     elif kind == "number":
         context.user_data.pop("state", None)
         row = []
         for value in field.get("options") or []:
-            row.append(_btn(str(value), f"bd:val:{value}"))
+            row.append(_btn(str(value), f"bd:val:{_tag}:{value}"))
             if len(row) == 4:
                 rows.append(row)
                 row = []
         if row:
             rows.append(row)
         rows.append([_btn(_t(B, lang, "رقم أكتبه بنفسي",
-                             "Type a number"), "bd:custom")])
+                             "Type a number"), f"bd:custom:{_tag}")])
     elif kind == "channel":
         context.user_data.pop("state", None)
         channels = _own_channels(B, uid)
@@ -840,30 +955,31 @@ async def ask_step(B, update, context):
             return
         for ch in channels[:30]:
             rows.append([_btn(ch.get("title") or "قناة",
-                              f"bd:chan:{ch['id']}")])
+                              f"bd:chan:{_tag}:{ch['id']}")])
         if field.get("allow_all") and len(channels) > 1:
             rows.append([_btn(_t(B, lang, "كل قنواتي",
-                                 "All my channels"), "bd:chan:all")])
+                                 "All my channels"), f"bd:chan:{_tag}:all")])
         if field.get("opt"):
             rows.append([_btn(_t(B, lang, "تخطي", "Skip"),
-                              "bd:skip")])
-    elif kind == "post":
+                              f"bd:skip:{_tag}")])
+    elif kind in ("post", "published"):
         context.user_data.pop("state", None)
-        posts = B.ai_own_pending(uid)
+        posts = B.ai_own_published(uid, limit=20) \
+            if kind == "published" else B.ai_own_pending(uid)
         if not posts:
             rows.append(_back_row(B, lang, bd.get("back") or "bd:home"))
             await _show(B, update, context, title,
-                        _t(B, lang, "ما عندك منشورات مجدولة بعد.",
-                           "You have no scheduled posts yet."), rows)
+                        _t(B, lang, "ما عندك منشورات بعد.",
+                           "You have no posts yet."), rows)
             return
         for i, post in enumerate(posts[:20], start=1):
             label = f"{i}. " + (_post_text(post)[:40]
                                 or _post_kind(post))
-            rows.append([_btn(label, f"bd:val:{i}")])
+            rows.append([_btn(label, f"bd:val:{_tag}:{i}")])
     nav = []
     if step > 0:
         nav.append(_btn(_t(B, lang, "الخطوة السابقة", "Previous step"),
-                        "bd:backstep"))
+                        f"bd:backstep:{_tag}"))
     nav.append(_btn(_t(B, lang, "إلغاء", "Cancel"),
                     f"bd:cancel:{bd.get('back') or 'bd:home'}"))
     rows.append(nav)
@@ -897,6 +1013,14 @@ async def finish_flow(B, update, context):
     if flow is None:
         await show_home(B, update, context)
         return
+    if bd.get("flow") == "classify_library":
+        try:
+            library = B.media_library(uid) if hasattr(B, "media_library") else [1]
+        except Exception:
+            library = []
+        if not library:
+            await show_content(B, update, context)
+            return
     try:
         request = flow[3](vals)
     except Exception:
@@ -967,10 +1091,10 @@ async def show_media(B, update, context):
                 _t(B, lang, "وصف وسائط موجه", "Guided media caption"),
                 _t(B, lang,
                    "اختر القناة والوقت ونوع الوصف بالأزرار، ثم "
-                   "أرسل الوسائط. التكلفة تظهر قبل أي خصم.",
+                   "أرسل الوسائط. التكلفة تظهر في المعاينة قبل النشر.",
                    "Pick channel, time and caption type by buttons, "
-                   "then send the media. Cost shows before any "
-                   "charge."), rows)
+                   "then send the media. Cost shows in the "
+                   "preview before publishing."), rows)
 
 
 async def media_start(B, update, context):
@@ -1029,9 +1153,9 @@ async def media_ask(B, update, context):
                     _t(B, lang,
                        "تمام. أرسل الصورة أو الفيديو أو الصوت أو "
                        "الملف الآن، وأعرض التكلفة والمعاينة قبل "
-                       "أي خصم أو نشر.",
+                       "النشر، والخصم عند توليد الوصف.",
                        "Now send the photo, video, audio or file. "
-                       "Cost and preview show before any charge."),
+                       "Cost and preview show before publishing."),
                     rows)
         return
     rows.append([_btn(_t(B, lang, "إلغاء", "Cancel"),
@@ -1368,7 +1492,9 @@ async def _sel_preview(B, update, context, action, posts,
 async def sel_action(B, update, context, action):
     uid = update.effective_user.id
     lang = _lang(B, uid)
-    posts = filter_posts(B, uid, _filter_criteria(context))
+    posts = _allowed_posts(
+        B, uid, filter_posts(B, uid, _filter_criteria(context)),
+        action)
     if not posts:
         await show_filter(B, update, context)
         return
@@ -1412,8 +1538,11 @@ async def sel_execute(B, update, context, token):
             "That button is old or already used; nothing ran."))
         return
     ids = {str(i) for i in (sel.get("ids") or [])}
-    posts = [p for p in B.pending_posts(uid) if p["id"] in ids]
     action = sel.get("action")
+    posts = _allowed_posts(
+        B, uid,
+        [p for p in B.pending_posts(uid) if p["id"] in ids], action)
+    posts, skipped = _fresh_pending(B, posts)
     if not posts:
         await show_sched(B, update, context, notice=_t(
             B, lang, "المنشورات المختارة لم تعد مجدولة.",
@@ -1437,6 +1566,14 @@ async def sel_execute(B, update, context, token):
                            "posts. Trash keeps them 7 days."), rows)
             return
         B.trash_posts(posts, uid)
+        if skipped:
+            notice_extra = _t(
+                B, lang,
+                f" وتخطيت {skipped} تغيرت أو نُشرت بعد المعاينة.",
+                f" Skipped {skipped} changed/published since "
+                "preview.")
+        else:
+            notice_extra = ""
         notice = _t(B, lang,
                     f"حذفت {len(posts)} منشور مجدول، تلقاها في "
                     "سلة المحذوفات 7 أيام.",
@@ -1447,6 +1584,16 @@ async def sel_execute(B, update, context, token):
         hours = hours if isinstance(hours, int) \
             and not isinstance(hours, bool) else 0
         hours = max(-24 * 365, min(24 * 365, hours))
+        _now = datetime.now(timezone.utc)
+        if any((core.parse_iso(p.get("scheduled_at")) or _now)
+               + timedelta(hours=hours) <= _now for p in posts):
+            await show_sched(B, update, context, notice=_t(
+                B, lang,
+                "الإزاحة توصل منشورًا للماضي فينشر فورًا، فما "
+                "نفذتها. اختر إزاحة أصغر.",
+                "That shift lands a post in the past; nothing "
+                "ran. Pick a smaller shift."))
+            return
         for post in posts:
             when = core.parse_iso(post.get("scheduled_at"))
             if when:
@@ -1499,6 +1646,14 @@ async def sel_execute(B, update, context, token):
                     f"{days} days at {hour}:00.")
     else:
         notice = ""
+    if skipped and action != "delete":
+        notice += _t(B, lang,
+                     f" وتخطيت {skipped} تغيرت أو نُشرت بعد "
+                     "المعاينة.",
+                     f" Skipped {skipped} changed/published "
+                     "since preview.")
+    if action == "delete":
+        notice += notice_extra
     await show_sched(B, update, context, notice=notice)
 
 
@@ -1809,6 +1964,12 @@ async def _compound_step(B, update, context, step):
                      if p["id"] == step.get("post_id")), None)
         if not post:
             return False, "المنشور لم يعد مجدولًا"
+        if not _can_post_action(B, uid, post, kind):
+            return False, "رتبتك لا تسمح بهذا الإجراء"
+        fresh, _sk = _fresh_pending(B, [post])
+        if not fresh:
+            return False, "المنشور تغير أو نُشر"
+        post = fresh[0]
         if kind == "delete":
             B.trash_posts([post], uid)
             return True, "في سلة المحذوفات 7 أيام"
@@ -1831,13 +1992,30 @@ async def _compound_step(B, update, context, step):
             return bool(await B.publish_post(
                 context.application, post)), ""
         if kind == "caption":
-            post["caption"] = _clean(step.get("caption"), 1024)
+            text = _clean(step.get("caption"), 3500)
+            content = dict(post.get("content") or {})
+            if content.get("type") == "text":
+                content["text"] = text
+                post["content"] = content
+                post["caption"] = ""
+            else:
+                post["caption"] = text[:1024]
+            c = post.get("content") or {}
+            post["content_hash"] = core.content_hash(
+                c.get("type", ""), c.get("file_unique_id", ""),
+                c.get("text", ""), post.get("caption", ""))
             await B.store.aput_many("posts", [post])
             return True, ""
     if kind in ("pause", "resume", "schedule"):
         ch = _channel_by_id(B, uid, step.get("channel_doc"))
         if not ch:
             return False, "القناة غير موجودة عندك"
+        _perm = {"pause": "manage_channels",
+                 "resume": "manage_channels",
+                 "schedule": "schedule_post"}[kind]
+        if not jabal_actions.channel_can(
+                B.bot_module(), ch, uid, _perm):
+            return False, "رتبتك لا تسمح بهذا الإجراء"
         if kind == "pause":
             days = step.get("days")
             days = days if isinstance(days, int) else 7
@@ -1848,12 +2026,17 @@ async def _compound_step(B, update, context, step):
             B.store.put("channels", ch["id"], ch)
             return True, ""
         if kind == "resume":
+            if ch.get("emergency_stopped") \
+                    and B.user_role(uid) != "owner":
+                return False, "إيقاف طارئ من المالك، لا يستأنف هنا"
             ch["paused"] = False
             ch.pop("paused_until", None)
             ch.pop("emergency_stopped", None)
             B.store.put("channels", ch["id"], ch)
             return True, ""
         if kind == "schedule":
+            if ch.get("paused") or B.channel_frozen(ch):
+                return False, "القناة موقوفة أو مجمدة"
             if await B.limit_hit(update, context, "posts", adding=1):
                 return False, "بلغت سعة المجدولة"
             when = _preset_when(B, uid, step.get("when") or "")
@@ -2026,13 +2209,15 @@ async def multi_execute(B, update, context, token):
             B, lang, "هذا الزر قديم أو نُفذ من قبل.",
             "That button is old or already used."))
         return
-    channels = [c for c in (_channel_by_id(B, uid, i)
-                            for i in multi.get("channels") or [])
+    _wanted = [_channel_by_id(B, uid, i)
+               for i in multi.get("channels") or []]
+    channels = [c for c in _wanted
                 if c and not c.get("paused")
                 and not B.channel_frozen(c)
                 and jabal_actions.channel_can(
                     B.bot_module(), c, uid, "schedule_post")]
-    context.user_data.pop("bd_multi", None)
+    skipped_names = [str(c.get("title") or c.get("id"))
+                     for c in _wanted if c and c not in channels]
     if not channels:
         await show_multi(B, update, context, notice=_t(
             B, lang, "القنوات المختارة غير متاحة للجدولة الآن.",
@@ -2040,7 +2225,10 @@ async def multi_execute(B, update, context, token):
         return
     if await B.limit_hit(update, context, "posts",
                          adding=len(channels)):
+        multi.pop("token", None)
+        context.user_data["bd_multi"] = multi
         return
+    context.user_data.pop("bd_multi", None)
     posts = []
     for ch in channels:
         variant = (multi.get("variants") or {}).get(ch["id"]) or {}
@@ -2062,7 +2250,9 @@ async def multi_execute(B, update, context, token):
     await B.render(update, context, _t(
         B, lang,
         f"جدولت {len(posts)} نسخ في {len(channels)} قنوات"
-        + (f"، ونشرت {published} الآن." if published else "."),
+        + (f"، ونشرت {published} الآن." if published else ".")
+        + (f" وتخطيت غير المتاحة: {', '.join(skipped_names)}."
+           if skipped_names else ""),
         f"Scheduled {len(posts)} copies in {len(channels)} "
         "channels."), reply_markup=InlineKeyboardMarkup(
             [_back_row(B, lang, "bd:publish")]))
@@ -2214,7 +2404,10 @@ async def recur_preview(B, update, context):
     token = secrets.token_hex(8)
     recur["token"] = token
     context.user_data["bd_recur"] = recur
-    first = core.next_recurrence(datetime.now(timezone.utc), rule)
+    first = core.next_recurrence(
+        core.now_tz(B.user_timezone(uid)), rule)
+    recur["first_iso"] = core.iso(first) if first else ""
+    context.user_data["bd_recur"] = recur
     lines = [
         _t(B, lang, "معاينة التكرار المتقدم:",
            "Advanced recurrence preview:"), "",
@@ -2257,8 +2450,13 @@ async def recur_execute(B, update, context, token):
     if await B.limit_hit(update, context, "posts", adding=1):
         return
     rule = recur_rule(recur)
-    first = core.next_recurrence(datetime.now(timezone.utc), rule) \
+    first = core.parse_iso(recur.get("first_iso")) or \
+        core.next_recurrence(core.now_tz(B.user_timezone(uid)),
+                             rule) \
         or (datetime.now(timezone.utc) + timedelta(days=1))
+    if first <= datetime.now(timezone.utc):
+        first = core.next_recurrence(
+            core.now_tz(B.user_timezone(uid)), rule) or first
     post = B.make_post(ch, {"type": "text",
                             "text": _clean(recur.get("text"))},
                        first, recurrence=rule, created_by=uid)
@@ -2275,23 +2473,6 @@ async def recur_execute(B, update, context, token):
 
 # ------------------------------------- extra guided flows (scheduled)
 FLOWS.update({
-    "stronger_title": ("عنوان أقوى لمنشور", "Stronger title", [
-        _f("channel", "channel", "لآخر منشور في أي قناة؟",
-           "Last post in which channel?"),
-    ], lambda v: f"اقترح عنوانًا أقوى لآخر منشور في قناة "
-                 f"«{_quote(_ch(v))}» وعدّله"),
-    "two_versions": ("نسختان طويلة وقصيرة", "Long and short", [
-        _f("text", "text", "الصق النص أو اكتب الموضوع:",
-           "Paste the text or topic:", limit=3000),
-        _f("channel", "short_channel", "النسخة القصيرة لأي قناة؟",
-           "Short version to which channel?"),
-        _f("channel", "long_channel", "النسخة الطويلة لأي قناة؟",
-           "Long version to which channel?"),
-        _f("time", "when", "متى تنشر النسختان؟", "When?"),
-    ], lambda v: f"اكتب نسختين طويلة وقصيرة من «{_quote(v['text'])}» "
-                 f"وانشر القصيرة في قناة "
-                 f"«{_quote(v.get('short_channel'))}» والطويلة في "
-                 f"قناة «{_quote(v.get('long_channel'))}» {_when(v)}"),
     "review_all": ("مراجعة كل المجدولة", "Review all scheduled", [],
                    lambda v: "راجع كل منشوراتي المجدولة واقترح "
                              "الإصلاحات"),
@@ -2423,8 +2604,10 @@ async def numbers_channel(B, update, context, ch_id):
     ch = _channel_by_id(B, uid, ch_id)
     state = _num_state(context)
     action = state.get("action") or ""
-    if not ch or not B._stats_allowed(uid):
-        await show_numbers(B, update, context)
+    if not _stats_channel_ok(B, uid, ch):
+        await show_numbers(B, update, context, notice=_t(
+            B, lang, "هذه القناة ليست لك أو رتبتك لا تسمح.",
+            "That channel is not yours to record for."))
         return
     state["channel"] = ch["id"]
     context.user_data["bd_numbers"] = state
@@ -2493,8 +2676,27 @@ async def numbers_channel(B, update, context, ch_id):
 def _parse_number(text):
     digits = str(text or "").translate(
         str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
-    m = re.search(r"\d{1,12}", digits.replace(",", "").replace("٬", ""))
-    return int(m.group(0)) if m else None
+    m = re.search(r"(-?\d[\d,٬]*(?:\.\d+)?)\s*([kKmMألفمليون]*)",
+                  digits)
+    if not m:
+        return None
+    try:
+        value = float(m.group(1).replace(",", "").replace("٬", ""))
+    except ValueError:
+        return None
+    suffix = m.group(2) or ""
+    if suffix in ("k", "K", "ألف"):
+        value *= 1000
+    elif suffix in ("m", "M", "مليون"):
+        value *= 1000000
+    return max(-10**12, min(10**12, int(round(value))))
+
+
+def _stats_channel_ok(B, uid, ch):
+    return bool(ch and B._stats_allowed(uid) and (
+        core.safe_int(ch.get("added_by")) == core.safe_int(uid)
+        or jabal_actions.channel_can(
+            B.bot_module(), ch, uid, "manage_channels")))
 
 
 # ----------------------------------------------------------- shortcuts
@@ -2539,7 +2741,7 @@ async def show_shortcuts(B, update, context, notice=""):
     if aliases:
         rows.append([_btn(_t(B, lang, "حذف اسم مختصر",
                              "Delete nickname"), "bd:alias_del")])
-    rows.append(_back_row(B, lang, "settings:sec:general"))
+    rows.append(_back_row(B, lang, "bd:home"))
     body = "\n".join(lines)
     if notice:
         body = notice + "\n\n" + body
@@ -2609,20 +2811,30 @@ async def _owner_prompt(B, update, context, purpose, ar, en,
                  _back_row(B, lang, "bd:owner")])
 
 
-async def owner_misses(B, update, context):
+async def owner_misses(B, update, context, page=0):
     uid = update.effective_user.id
     lang = _lang(B, uid)
     if B.user_role(uid) != "owner":
-        await B.deny(update, context)
-        return
-    rows = sorted(B.store.list("ai_misses"),
-                  key=lambda d: d.get("at") or "", reverse=True)[:20]
-    body = "\n".join(f"- {_clean(d.get('text'), 300)}" for d in rows) \
-        or _t(B, lang, "ما فيه شيء مسجل.", "Nothing recorded.")
-    await _show(B, update, context,
-                _t(B, lang, "جمل ما فهمتها",
-                   "Misunderstood sentences"), body[:3500],
-                [_back_row(B, lang, "bd:owner")])
+        await B.deny(update, context); return
+    rows_all = sorted(B.store.list("ai_misses"), key=lambda d: d.get("at") or "", reverse=True)
+    page = max(0, min(page, max(0,(len(rows_all)-1)//10)))
+    rows = rows_all[page*10:page*10+10]
+    lines=[]
+    for d in rows:
+        who = d.get("user_id") or d.get("uid") or ""
+        when = str(d.get("at") or "")[:16]
+        lines.append(f"- {_clean(d.get('text'),300)}" + (f" | {who} {when}" if who or when else ""))
+    body = "\n".join(lines) or _t(B, lang, "ما فيه شيء مسجل.", "Nothing recorded.")
+    btns=[]
+    for d in rows[:5]:
+        if d.get("id"):
+            btns.append([_btn(_t(B, lang, "حذف: ", "Delete: ")+_clean(d.get("text"),30), f"bd:owner_miss_del:{d['id']}")])
+    nav=[]
+    if page>0: nav.append(_btn(_t(B, lang,"السابق","Previous"), f"bd:owner_misses:{page-1}"))
+    if (page+1)*10 < len(rows_all): nav.append(_btn(_t(B, lang,"التالي","Next"), f"bd:owner_misses:{page+1}"))
+    if nav: btns.append(nav)
+    btns.append(_back_row(B, lang, "bd:owner"))
+    await _show(B, update, context, _t(B, lang, "جمل ما فهمتها", "Misunderstood sentences"), body[:3500], btns)
 
 
 async def owner_resume_menu(B, update, context):
@@ -2885,13 +3097,14 @@ async def group_pick_action(B, update, context, ch_id):
     chat_id = ch.get("chat_id") if jabal_actions.is_group_doc(ch) \
         else ch.get("discussion_group_id")
     context.user_data["bd_group"] = {"channel": ch["id"],
-                                     "chat_id": chat_id}
+                                     "chat_id": chat_id,
+                                     "token": secrets.token_hex(4)}
     rows, row = [], []
     for action in ("ban", "kick", "restrict", "mute", "warn",
                    "unban", "info") + _GROUP_WHOLE_ACTIONS:
         ar, en, _rank = group_commands.ACTIONS[action]
         row.append(_btn(_t(B, lang, ar, en),
-                        f"bd:groupact:{action}"))
+                        f"bd:groupact:{context.user_data['bd_group']['token']}:{action}"))
         if len(row) == 3:
             rows.append(row)
             row = []
@@ -3028,7 +3241,7 @@ async def _special_state(B, update, context, text):
         ch = _channel_by_id(B, uid, state.get("channel"))
         context.user_data.pop("bd", None)
         context.user_data.pop("state", None)
-        if not ch or not B._stats_allowed(uid):
+        if not _stats_channel_ok(B, uid, ch):
             await show_numbers(B, update, context)
             return True
         if purpose == "metric_name":
@@ -3100,12 +3313,25 @@ async def _special_state(B, update, context, text):
             doc = _user_doc(B, uid)
             shortcuts = dict(doc.get("ai_shortcuts") or {}) \
                 if isinstance(doc.get("ai_shortcuts"), dict) else {}
-            shortcuts[state.get("key") or ""] = raw[:500]
+            _key = (state.get("key") or "").strip()
+            if not _key:
+                await show_shortcuts(B, update, context, notice=_t(
+                    B, lang, "كلمة الاختصار فارغة، ما حفظت شيئًا.",
+                    "Empty shortcut word; nothing saved."))
+                return True
+            _replaced = _key in shortcuts
+            shortcuts[_key] = raw[:200]
+            _dropped = max(0, len(shortcuts) - 20)
             doc["ai_shortcuts"] = dict(list(shortcuts.items())[-20:])
             B.store.put("users", str(uid), doc)
             context.user_data.pop("bd_short", None)
             await show_shortcuts(B, update, context, notice=_t(
-                B, lang, "حفظت الاختصار لك وحدك.",
+                B, lang,
+                "حفظت الاختصار لك وحدك."
+                + (" واستبدلت القديم بنفس الكلمة." if _replaced
+                   else "")
+                + (f" وحذفت {_dropped} أقدم لبلوغ حد 20."
+                   if _dropped else ""),
                 "Shortcut saved for you."))
             return True
         if purpose == "alias_name":
@@ -3180,24 +3406,15 @@ async def _special_state(B, update, context, text):
             return True
         if purpose == "resume_user":
             if not value:
-                await show_owner(B, update, context)
-                return True
+                await show_owner(B, update, context); return True
             doc = B.store.get("users", str(value)) or {}
-            if isinstance(doc, dict) and doc.get("banned"):
-                doc["banned"] = False
-                B.store.put("users", str(value), doc)
-                B.store.put("owner_log", core.new_id("olog_"), {
-                    "id": core.new_id("olog_"),
-                    "action": "emergency_resume_user",
-                    "target": value, "by": uid,
-                    "at": core.iso(datetime.now(timezone.utc))})
-                notice = _t(B, lang, f"استأنفت المستخدم {value}.",
-                            f"Resumed user {value}.")
-            else:
-                notice = _t(B, lang,
-                            "هذا المستخدم غير موقوف طارئًا.",
-                            "That user is not emergency-stopped.")
-            await show_owner(B, update, context, notice=notice)
+            if not (isinstance(doc,dict) and doc.get("emergency_stopped_user")):
+                await show_owner(B, update, context, notice=_t(B,lang,"هذا المستخدم غير موقوف طارئًا، فما فككت حظرًا عاديًا.","Not emergency-stopped; ordinary ban untouched."))
+                return True
+            token=secrets.token_hex(4)
+            context.user_data["bd_owner_resume"]={"token":token,"kind":"user","target":value}
+            rows=[[_btn(_t(B,lang,"تأكيد الاستئناف","Confirm resume"),f"bd:owner_resume_do:{token}"),_btn(_t(B,lang,"إلغاء","Cancel"),"bd:owner_resume")],_back_row(B,lang,"bd:owner_resume")]
+            await _show(B, update, context, _t(B,lang,"استئناف مستخدم","Resume user"), _t(B,lang,f"استئناف المستخدم {value} من الإيقاف الطارئ؟ ما نفذت شيئًا بعد.","Resume this user? Nothing ran yet."), rows)
             return True
         await show_owner(B, update, context)
         return True
@@ -3219,8 +3436,7 @@ async def _special_state(B, update, context, text):
                 if action != "ban" and not seconds:
                     continue
                 row.append(_btn(_t(B, lang, ar, en),
-                                f"bd:groupdur:{action}:{value}:"
-                                f"{seconds}"))
+                                f"bd:groupdur:{state.get('token')}:{action}:{value}:{seconds}"))
                 if len(row) == 3:
                     rows.append(row)
                     row = []
@@ -3232,14 +3448,32 @@ async def _special_state(B, update, context, text):
                            "Member actions"),
                         _t(B, lang, "المدة؟", "Duration?"), rows)
             return True
-        await _run_group_action(
-            B, update, context, ch, state.get("chat_id"), uid,
-            action, target_id=value)
-        await show_group(B, update, context, notice=_t(
-            B, lang, "نفذت الإجراء في المجموعة وسجلته.",
-            "Action ran in the group and was logged."))
+        ar = group_commands.ACTIONS[action][0]
+        rows = [[_btn(_t(B, lang, "تأكيد التنفيذ", "Confirm"), f"bd:groupconfirm:{state.get('token')}:{action}:{value}"), _btn(_t(B, lang, "إلغاء", "Cancel"), "bd:group")], _back_row(B, lang, "bd:group")]
+        await _show(B, update, context, _t(B, lang, "إجراءات على عضو", "Member actions"), _t(B, lang, f"تأكيد: {ar} على العضو {value} في {ch.get('title')}؟ ما نفذت شيئًا بعد.", f"Confirm {action} on member {value}? Nothing ran yet."), rows)
         return True
     return False
+
+
+def _wizard_tag_ok(context, parts):
+    bd=_bd(context)
+    return (len(parts)>=4 and bd.get("nonce")
+            and parts[2]==str(bd.get("nonce"))
+            and parts[3]==str(bd.get("step") or 0))
+
+
+def _flow_back(key):
+    content={"write_post","several_posts","month_plan","seasonal","series","daily_rephrase","two_versions","weekly_digest","welcome_msg","stronger_title","stronger_last","shorten","rewrite_scheduled","merge_posts","reorder","quote_image","style_caption","analyze_channel","ideas","daily_suggestion","comment_reply","translate_text","classify_library","review_post","recycle_post","repeat_published","set_caption","reschedule_one"}
+    publish={"conditional","two_options","celebration","vacation","event_posts","poll","reminder","signature","pause","resume","pause_duration","resume_publishing","announce_all","copy_settings_req","custom_alerts","low_alert","silence_alert","story"}
+    audience={"comment_contest","pick_winner","ad_price","advertiser_profile","compare_channels","best_time"}
+    numbers={"stats_export","stats_format","stats_section"}
+    sched={"review_all","hashtags_all","copy_schedule","translate_scheduled"}
+    if key in content: return "bd:content"
+    if key in publish: return "bd:publish"
+    if key in audience: return "bd:audience"
+    if key in numbers: return "bd:numbers"
+    if key in sched: return "bd:sched"
+    return "bd:home"
 
 
 # ------------------------------------------------------------ dispatch
@@ -3270,77 +3504,53 @@ async def on_callback(B, update, context, data):
         await show_group(B, update, context)
     elif head == "groupch":
         await group_pick_action(B, update, context, arg)
-    elif head == "groupact":
+    elif head in ("groupact","groupslow","groupdur","groupconfirm"):
         state = context.user_data.get("bd_group") or {}
+        token = arg
+        action = arg2 if head != "groupslow" else "slow"
         ch = _channel_by_id(B, uid, state.get("channel"))
-        if not ch or arg not in group_commands.ACTIONS:
-            await show_group(B, update, context)
-        elif arg in _GROUP_WHOLE_ACTIONS and arg != "slow":
-            await _run_group_action(
-                B, update, context, ch, state.get("chat_id"), uid,
-                arg)
-            await show_group(B, update, context, notice=_t(
-                B, lang, "نفذت الإجراء في المجموعة وسجلته.",
-                "Action ran in the group and was logged."))
-        elif arg == "slow":
+        if not ch or not state.get("token") or token != state.get("token"):
+            await show_group(B, update, context, notice=_t(B, lang, "هذا الزر قديم، اختر المجموعة من جديد.", "Old button; pick the group again."))
+        elif not group_commands.commands_enabled(ch):
+            await show_group(B, update, context, notice=_t(B, lang, "أوامر المجموعة معطلة في إعداداتها، ما نفذت شيئًا.", "Group commands are off; nothing ran."))
+        elif head == "groupact" and action in _GROUP_WHOLE_ACTIONS and action != "slow":
+            ok = await _run_group_action(B, update, context, ch, state.get("chat_id"), uid, action)
+            context.user_data.pop("bd_group", None)
+            await show_group(B, update, context, notice=_t(B, lang, "نفذت الإجراء في المجموعة وسجلته." if ok else "ما تنفذ الإجراء؛ شيّك رتبتك وإعدادات الأوامر.", "Action ran and was logged." if ok else "Action did not run; check rank/settings."))
+        elif head == "groupact" and action == "slow":
             rows, row = [], []
             for seconds in group_commands.SLOW_ALLOWED:
-                row.append(_btn(f"{seconds} ثانية",
-                                f"bd:groupslow:{seconds}"))
-                if len(row) == 3:
-                    rows.append(row)
-                    row = []
-            if row:
-                rows.append(row)
+                row.append(_btn(f"{seconds} ثانية", f"bd:groupslow:{token}:{seconds}"))
+                if len(row) == 3: rows.append(row); row=[]
+            if row: rows.append(row)
             rows.append(_back_row(B, lang, "bd:group"))
-            await _show(B, update, context,
-                        _t(B, lang, "الوضع البطيء", "Slow mode"),
-                        _t(B, lang, "رسالة كل كم ثانية؟",
-                           "One message every how many seconds?"),
-                        rows)
-        else:
-            state["action"] = arg
+            await _show(B, update, context, _t(B, lang, "الوضع البطيء", "Slow mode"), _t(B, lang, "رسالة كل كم ثانية؟", "One message every how many seconds?"), rows)
+        elif head == "groupslow":
+            seconds = int(arg2) if arg2.isdigit() else 60
+            ok = await _run_group_action(B, update, context, ch, state.get("chat_id"), uid, "slow", seconds=seconds)
+            context.user_data.pop("bd_group", None)
+            await show_group(B, update, context, notice=_t(B, lang, "نفذت الوضع البطيء." if ok else "ما تنفذ؛ شيّك رتبتك وإعدادات الأوامر.", "Slow mode set." if ok else "Did not run."))
+        elif head == "groupdur":
+            target = int(parts[4]) if len(parts)>4 and parts[4].isdigit() else 0
+            seconds = int(parts[5]) if len(parts)>5 and parts[5].isdigit() else None
+            ok = bool(target and seconds is not None and await _run_group_action(B, update, context, ch, state.get("chat_id"), uid, action, target_id=target, seconds=seconds))
+            context.user_data.pop("bd_group", None)
+            await show_group(B, update, context, notice=_t(B, lang, "نفذت الإجراء في المجموعة وسجلته." if ok else "ما تنفذ الإجراء؛ شيّك الرقم ورتبتك.", "Action ran and was logged." if ok else "Action did not run."))
+        elif head == "groupconfirm":
+            target = int(parts[4]) if len(parts)>4 and parts[4].isdigit() else 0
+            ok = bool(target and await _run_group_action(B, update, context, ch, state.get("chat_id"), uid, action, target_id=target))
+            context.user_data.pop("bd_group", None)
+            await show_group(B, update, context, notice=_t(B, lang, "نفذت الإجراء في المجموعة وسجلته." if ok else "ما تنفذ الإجراء؛ شيّك الرقم ورتبتك.", "Action ran and was logged." if ok else "Action did not run."))
+        elif action in group_commands.ACTIONS:
+            state["action"] = action
             context.user_data["bd_group"] = state
             context.user_data["bd"] = {"flow": "__group_member"}
             context.user_data["state"] = "bd_input"
-            await _show(B, update, context,
-                        _t(B, lang, "إجراءات على عضو",
-                           "Member actions"),
-                        _t(B, lang,
-                           "اكتب رقم العضو (معرفه في تلجرام). "
-                           "أو رد على رسالته في المجموعة بكلمة "
-                           "«إجراءات» فتفتح لوحة جاهزة باسمه.",
-                           "Write the member ID, or reply "
-                           "«actions» to their message."),
-                        [[_btn(_t(B, lang, "إلغاء", "Cancel"),
-                               "bd:cancel:bd:group")],
-                         _back_row(B, lang, "bd:group")])
-    elif head == "groupslow":
-        state = context.user_data.get("bd_group") or {}
-        ch = _channel_by_id(B, uid, state.get("channel"))
-        seconds = int(arg) if arg.isdigit() else 60
-        if ch:
-            await _run_group_action(
-                B, update, context, ch, state.get("chat_id"), uid,
-                "slow", seconds=seconds)
-        await show_group(B, update, context)
-    elif head == "groupdur":
-        state = context.user_data.get("bd_group") or {}
-        ch = _channel_by_id(B, uid, state.get("channel"))
-        target = int(arg2) if arg2.isdigit() else 0
-        raw_seconds = parts[4] if len(parts) > 4 else ""
-        seconds = int(raw_seconds) if raw_seconds.isdigit() else None
-        if ch and target and seconds is not None:
-            await _run_group_action(
-                B, update, context, ch, state.get("chat_id"), uid,
-                arg, target_id=target, seconds=seconds)
-        await show_group(B, update, context, notice=_t(
-            B, lang, "نفذت الإجراء في المجموعة وسجلته.",
-            "Action ran in the group and was logged."))
+            await _show(B, update, context, _t(B, lang, "إجراءات على عضو", "Member actions"), _t(B, lang, "اكتب رقم العضو (معرفه في تلجرام). أو رد على رسالته في المجموعة بكلمة «إجراءات» فتفتح لوحة جاهزة باسمه.", "Write the member ID, or reply «actions» to their message."), [[_btn(_t(B, lang, "إلغاء", "Cancel"), "bd:cancel:bd:group")], _back_row(B, lang, "bd:group")])
+        else:
+            await show_group(B, update, context)
     elif head == "flow":
-        backs = {"support_diag": "bd:home"}
-        await start_flow(B, update, context, arg,
-                         back=backs.get(arg, "bd:home"))
+        await start_flow(B, update, context, arg, back=_flow_back(arg))
     elif head == "req":
         await start_flow(B, update, context, arg, back="bd:sched")
     elif head == "copysched":
@@ -3349,44 +3559,39 @@ async def on_callback(B, update, context, data):
     elif head == "transched":
         await start_flow(B, update, context, "translate_scheduled",
                          back="bd:sched")
-    elif head == "val":
-        await _advance(B, update, context, rest)
-    elif head == "chan":
-        bd = _bd(context)
-        _flow, field, _step = _flow_field(context)
-        if arg == "all":
-            await _advance(B, update, context, "كل قنواتي")
-        else:
-            ch = _channel_by_id(B, uid, arg)
-            if not ch:
-                await ask_step(B, update, context)
+    elif head in ("val","chan","skip","custom","backstep"):
+        if not _wizard_tag_ok(context, parts):
+            await ask_step(B, update, context)
+        elif head == "val":
+            await _advance(B, update, context, ":".join(parts[4:]))
+        elif head == "chan":
+            target = parts[4] if len(parts)>4 else ""
+            if target == "all":
+                await _advance(B, update, context, "__all__")
             else:
-                await _advance(B, update, context,
-                               ch.get("title") or "")
-    elif head == "skip":
-        await _advance(B, update, context, "")
-    elif head == "custom":
-        bd = _bd(context)
-        bd["custom"] = True
-        context.user_data["bd"] = bd
-        context.user_data["state"] = "bd_input"
-        await _show(B, update, context,
-                    _t(B, lang, "أدوات بالأزرار", "Button tools"),
-                    _t(B, lang, "اكتب القيمة بنفسك:",
-                       "Type the value:"),
-                    [[_btn(_t(B, lang, "إلغاء", "Cancel"),
-                           "bd:cancel:bd:home")],
-                     _back_row(B, lang, "bd:home")])
-    elif head == "backstep":
-        bd = _bd(context)
-        step = bd.get("step")
-        bd["step"] = max(0, (step if isinstance(step, int) else 1) - 1)
-        context.user_data["bd"] = bd
-        context.user_data.pop("state", None)
-        await ask_step(B, update, context)
+                ch = _channel_by_id(B, uid, target)
+                if not ch:
+                    await ask_step(B, update, context)
+                else:
+                    await _advance(B, update, context, ch.get("title") or "")
+        elif head == "skip":
+            await _advance(B, update, context, "")
+        elif head == "custom":
+            bd = _bd(context); bd["custom"] = True
+            context.user_data["bd"] = bd
+            context.user_data["state"] = "bd_input"
+            await _show(B, update, context, _t(B, lang, "أدوات بالأزرار", "Button tools"), _t(B, lang, "اكتب القيمة بنفسك:", "Type the value:"), [[_btn(_t(B, lang, "إلغاء", "Cancel"), "bd:cancel:bd:home")], _back_row(B, lang, "bd:home")])
+        else:
+            bd = _bd(context); step = bd.get("step")
+            bd["step"] = max(0, (step if isinstance(step,int) else 1)-1)
+            context.user_data["bd"] = bd
+            context.user_data.pop("state", None)
+            await ask_step(B, update, context)
     elif head == "cancel":
         context.user_data.pop("bd", None)
-        context.user_data.pop("state", None)
+        context.user_data.pop("bd_media_request", None)
+        if context.user_data.get("state") in ("bd_input","ai_photo_wait"):
+            context.user_data.pop("state", None)
         target = rest or "bd:home"
         if target == "bd:home":
             await show_home(B, update, context)
@@ -3436,12 +3641,34 @@ async def on_callback(B, update, context, data):
         await last_chosen(B, update, context, arg)
     elif head == "lastlang":
         bd = _bd(context)
-        channel = (bd.get("vals") or {}).get("channel") or ""
+        vals = dict(bd.get("vals") or {})
+        vals["language"] = rest
+        context.user_data["bd"] = {"flow": "__last_translate",
+                                   "step": 1, "vals": vals,
+                                   "back": "bd:lastpost"}
+        rows = [[_btn(ch.get("title") or "قناة",
+                      f"bd:lasttarget:{ch['id']}")]
+                for ch in _own_channels(B, uid)[:30]]
+        rows.append(_back_row(B, lang, "bd:lastpost"))
+        await _show(B, update, context,
+                    _t(B, lang, "ترجمة آخر منشور",
+                       "Translate last post"),
+                    _t(B, lang, "ينشر المترجم في أي قناة؟",
+                       "Publish the translation where?"), rows)
+    elif head == "lasttarget":
+        bd = _bd(context)
+        vals = bd.get("vals") or {}
+        target = _channel_by_id(B, uid, arg)
         context.user_data.pop("bd", None)
-        await B.ai_request_received(
-            update, context,
-            f"ترجم آخر منشور في قناة «{_quote(channel)}» إلى "
-            f"{rest} وانشره في قناة ثانية")
+        if not target:
+            await show_lastpost(B, update, context)
+        else:
+            await B.ai_request_received(
+                update, context,
+                f"ترجم آخر منشور في قناة "
+                f"«{_quote(vals.get('channel'))}» إلى "
+                f"{vals.get('language') or 'الإنجليزية'} وانشره في "
+                f"قناة «{_quote(target.get('title'))}»")
     elif head == "filter":
         await show_filter(B, update, context)
     elif head == "fclear":
@@ -3553,7 +3780,8 @@ async def on_callback(B, update, context, data):
     elif head == "redisthour":
         days = int(arg) if arg.isdigit() else 1
         hour = int(arg2) if arg2.isdigit() else 20
-        posts = B.pending_posts(uid)
+        posts = _allowed_posts(B, uid, B.pending_posts(uid),
+                               "redist")
         if not posts:
             await show_sched(B, update, context)
         else:
@@ -3792,7 +4020,7 @@ async def on_callback(B, update, context, data):
         state = _num_state(context)
         ch = _channel_by_id(B, uid, state.get("channel"))
         action = state.get("action") or ""
-        if not ch:
+        if not _stats_channel_ok(B, uid, ch):
             await show_numbers(B, update, context)
         elif action == "delete":
             context.user_data.pop("bd_numbers", None)
@@ -3811,7 +4039,7 @@ async def on_callback(B, update, context, data):
         state = _num_state(context)
         ch = _channel_by_id(B, uid, state.get("channel"))
         context.user_data.pop("bd_numbers", None)
-        if ch and B._stats_allowed(uid):
+        if _stats_channel_ok(B, uid, ch):
             await B._apply_stats_pending(update, context, ch, {
                 "type": "reminder", "value": arg == "1"}, lang)
         else:
@@ -3862,16 +4090,28 @@ async def on_callback(B, update, context, data):
             if isinstance(doc.get(field), dict) else {}
         keys = list(source.keys())
         index = int(arg) if arg.isdigit() else -1
+        _gone = ""
         if 0 <= index < len(keys):
+            _gone = str(keys[index])
             source.pop(keys[index], None)
             doc[field] = source
             B.store.put("users", str(uid), doc)
         await show_shortcuts(B, update, context, notice=_t(
-            B, lang, "حذفته.", "Deleted."))
+            B, lang,
+            f"حذفت «{_gone}»." if _gone else
+            "هذا الزر قديم، ما حذفت شيئًا.",
+            f"Deleted {_gone}." if _gone else
+            "Old button; nothing deleted."))
     elif head == "owner":
         await show_owner(B, update, context)
     elif head == "owner_misses":
-        await owner_misses(B, update, context)
+        await owner_misses(B, update, context, int(arg) if arg.isdigit() else 0)
+    elif head == "owner_miss_del":
+        if B.user_role(uid) != "owner":
+            await B.deny(update, context)
+        else:
+            B.store.delete("ai_misses", arg)
+            await owner_misses(B, update, context)
     elif head == "owner_bulk":
         if B.user_role(uid) != "owner":
             await B.deny(update, context)
@@ -3919,21 +4159,41 @@ async def on_callback(B, update, context, data):
         else:
             ch = jabal_actions.canonical_channel(B, arg)
             if ch and ch.get("emergency_stopped"):
-                ch["paused"] = False
-                ch.pop("emergency_stopped", None)
-                ch.pop("paused_until", None)
-                B.store.put("channels", ch["id"], ch)
-                B.store.put("owner_log", core.new_id("olog_"), {
-                    "id": core.new_id("olog_"),
-                    "action": "emergency_resume_channel",
-                    "target": ch["id"], "by": uid,
-                    "at": core.iso(datetime.now(timezone.utc))})
-                await show_owner(B, update, context, notice=_t(
-                    B, lang,
-                    f"استأنفت قناة {ch.get('title')}.",
-                    "Channel resumed."))
+                token = secrets.token_hex(4)
+                context.user_data["bd_owner_resume"] = {"token": token, "kind":"channel", "target": ch["id"]}
+                rows=[[_btn(_t(B,lang,"تأكيد الاستئناف","Confirm resume"), f"bd:owner_resume_do:{token}"), _btn(_t(B,lang,"إلغاء","Cancel"),"bd:owner_resume")], _back_row(B,lang,"bd:owner_resume")]
+                await _show(B, update, context, _t(B,lang,"استئناف قناة","Resume channel"), _t(B,lang,f"استئناف قناة {ch.get('title')} من الإيقاف الطارئ؟ ما نفذت شيئًا بعد.", "Resume this channel? Nothing ran yet."), rows)
             else:
                 await owner_resume_menu(B, update, context)
+    elif head == "owner_resume_do":
+        pending = context.user_data.get("bd_owner_resume") or {}
+        if B.user_role(uid) != "owner":
+            await B.deny(update, context)
+        elif not pending.get("token") or arg != pending.get("token"):
+            await owner_resume_menu(B, update, context)
+        else:
+            context.user_data.pop("bd_owner_resume", None)
+            if pending.get("kind") == "channel":
+                ch = jabal_actions.canonical_channel(B, pending.get("target"))
+                if ch and ch.get("emergency_stopped"):
+                    ch["paused"]=False; ch.pop("emergency_stopped",None); ch.pop("paused_until",None)
+                    B.store.put("channels", ch["id"], ch)
+                    oid=core.new_id("olog_")
+                    B.store.put("owner_log", oid, {"id":oid,"action":"emergency_resume_channel","target":ch["id"],"by":uid,"at":core.iso(datetime.now(timezone.utc))})
+                    await show_owner(B, update, context, notice=_t(B,lang,f"استأنفت قناة {ch.get('title')}.","Channel resumed."))
+                else:
+                    await owner_resume_menu(B, update, context)
+            else:
+                value=pending.get("target")
+                doc=B.store.get("users", str(value)) or {}
+                if isinstance(doc,dict) and doc.get("emergency_stopped_user"):
+                    doc["banned"]=False; doc.pop("emergency_stopped_user",None)
+                    B.store.put("users", str(value), doc)
+                    oid=core.new_id("olog_")
+                    B.store.put("owner_log", oid, {"id":oid,"action":"emergency_resume_user","target":value,"by":uid,"at":core.iso(datetime.now(timezone.utc))})
+                    await show_owner(B, update, context, notice=_t(B,lang,f"استأنفت المستخدم {value}.",f"Resumed user {value}."))
+                else:
+                    await show_owner(B, update, context, notice=_t(B,lang,"هذا المستخدم غير موقوف طارئًا، فما فككت حظرًا عاديًا.","Not emergency-stopped; ordinary ban untouched."))
     else:
         await show_home(B, update, context)
     return True

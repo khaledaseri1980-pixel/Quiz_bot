@@ -6116,6 +6116,8 @@ async def restrict_staff(B, update, context, ch_id, target, hours):
 async def bulk_delete_person_preview(B, update, context, target,
                                      days=7):
     uid = update.effective_user.id
+    if B.user_role(uid) != "owner":
+        await B.deny(update, context); return
     lang = _lang(B, uid)
     cutoff = datetime.now(timezone.utc) + timedelta(days=days)
     mine = {c["id"] for c in own_channels(B, uid)}
@@ -6125,7 +6127,9 @@ async def bulk_delete_person_preview(B, update, context, target,
              and p.get("status") == "pending"
              and (core.parse_iso(p.get("scheduled_at"))
                   or cutoff) <= cutoff]
-    context.user_data["jb_bulk_delete"] = [p["id"] for p in posts]
+    import secrets as _secrets
+    _tok=_secrets.token_hex(4)
+    context.user_data["jb_bulk_delete"] = {"token":_tok,"ids":[p["id"] for p in posts],"target":int(target),"days":days,"expires":core.iso(datetime.now(timezone.utc)+timedelta(minutes=10))}
     lines = [_t(B, lang,
                 f"معاينة حذف مجدولات {target} خلال {days} أيام: "
                 f"{len(posts)} منشور. تروح سلة المحذوفات وترجع "
@@ -6136,20 +6140,28 @@ async def bulk_delete_person_preview(B, update, context, target,
               f"{str(p.get('scheduled_at'))[:16]}"
               for p in posts[:15]]
     rows = [[_btn(_t(B, lang, "تأكيد الحذف الجماعي",
-                     "Confirm bulk delete"), "jb:bulk_delete_do")],
+                     "Confirm bulk delete"), f"jb:bulk_delete_do:{_tok}")],
             _back(B, lang)]
     await B.render(update, context, "\n".join(lines),
                    reply_markup=InlineKeyboardMarkup(rows))
 
 
-async def bulk_delete_person_do(B, update, context):
+async def bulk_delete_person_do(B, update, context, token=""):
     uid = update.effective_user.id
     lang = _lang(B, uid)
-    ids = context.user_data.pop("jb_bulk_delete", []) or []
+    if B.user_role(uid) != "owner":
+        await B.deny(update, context); return
+    pending = context.user_data.pop("jb_bulk_delete", {}) or {}
+    if not isinstance(pending, dict) or not pending.get("token") or token != pending.get("token") or (core.parse_iso(pending.get("expires")) or datetime.now(timezone.utc)) < datetime.now(timezone.utc):
+        await show_hub(B, update, context, notice=_t(B,lang,"هذا التأكيد قديم، ما حذفت شيئًا.","Old confirmation; nothing deleted.")); return
+    ids = pending.get("ids") or []
+    cutoff = datetime.now(timezone.utc) + timedelta(days=pending.get("days") or 7)
     mine = {c["id"] for c in own_channels(B, uid)}
     posts = [p for p in B.store.list("posts") if p["id"] in ids
              and p.get("channel_doc") in mine
-             and p.get("status") == "pending"]
+             and p.get("status") == "pending"
+             and p.get("created_by") == pending.get("target")
+             and (core.parse_iso(p.get("scheduled_at")) or cutoff) <= cutoff]
     count = B.trash_posts(posts, uid)
     for ch in own_channels(B, uid):
         await log_staff_notify(B, context.bot, ch, uid,
@@ -6334,9 +6346,12 @@ async def owner_emergency_preview(B, update, context, kind, target):
     if B.user_role(update.effective_user.id) != "owner":
         await B.deny(update, context)
         return
+    import secrets as _secrets
+    _tok=_secrets.token_hex(4)
     context.user_data["jb_emergency"] = {"kind": kind,
-                                        "target": target}
-    rows = [[_btn("تأكيد الإيقاف الطارئ", "jb:emergency_do")],
+                                        "target": target, "token": _tok,
+                                        "expires": core.iso(datetime.now(timezone.utc)+timedelta(minutes=10))}
+    rows = [[_btn("تأكيد الإيقاف الطارئ", f"jb:emergency_do:{_tok}")],
             _back(B, "ar", "owner_dash")]
     label = "قناة" if kind == "channel" else "مستخدم"
     await B.render(update, context,
@@ -6345,12 +6360,14 @@ async def owner_emergency_preview(B, update, context, kind, target):
                    reply_markup=InlineKeyboardMarkup(rows))
 
 
-async def owner_emergency_do(B, update, context):
+async def owner_emergency_do(B, update, context, token=""):
     uid = update.effective_user.id
     if B.user_role(uid) != "owner":
         await B.deny(update, context)
         return
     pending = context.user_data.pop("jb_emergency", {}) or {}
+    if not pending.get("token") or token != pending.get("token") or (core.parse_iso(pending.get("expires")) or datetime.now(timezone.utc)) < datetime.now(timezone.utc):
+        await B.render(update, context, "هذا التأكيد قديم، ما نفذت شيئًا.", reply_markup=InlineKeyboardMarkup([_back(B, "ar", "owner_dash")])); return
     kind, target = pending.get("kind"), pending.get("target")
     if kind == "channel":
         for ch in canonical_channels(B):
@@ -6366,6 +6383,7 @@ async def owner_emergency_do(B, update, context):
         doc = B.store.get("users", str(target)) or {
             "id": str(target), "user_id": int(target)}
         doc["banned"] = True
+        doc["emergency_stopped_user"] = True
         B.store.put("users", str(target), doc)
         B.store.put("owner_log", core.new_id("olog_"), {
             "id": core.new_id("olog_"), "action": "emergency_ban",
@@ -6443,7 +6461,7 @@ async def on_callback_extra(B, update, context, data):
     elif head == "prot_restore":
         await protection_restore(B, update, context)
     elif head == "bulk_delete_do":
-        await bulk_delete_person_do(B, update, context)
+        await bulk_delete_person_do(B, update, context, arg)
     elif head == "words":
         ch = canonical_channel(B, arg)
         if not _moderate_ok(B, ch, uid) or arg2 not in ("banned_words",
@@ -7897,7 +7915,7 @@ async def on_callback_extra(B, update, context, data):
         await owner_emergency_preview(B, update, context,
                                       "user", arg)
     elif head == "emergency_do":
-        await owner_emergency_do(B, update, context)
+        await owner_emergency_do(B, update, context, arg)
     else:
         return False
     return True

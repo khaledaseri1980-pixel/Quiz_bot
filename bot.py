@@ -190,7 +190,7 @@ async def send_pace(chat_id=None):
     if wait > 0:
         await asyncio.sleep(wait)
 STARTED_AT = datetime.now(timezone.utc)
-BUILD_ID = "2027-01-02-button-doors-1"
+BUILD_ID = "2027-01-02-button-doors-2"
 _LAST_SCHEDULER_TICK = None  # time.monotonic() of last scheduler loop
 
 # Per-tap memoisation. One button tap used to re-read the same user /
@@ -13567,7 +13567,7 @@ async def ai_request_received(update, context, text: str):
         await handle_pending_word_request(
             update, context, word_request[0], word_request[1])
         return
-    _review_words = ("راجع منشوراتي", "راجع المجدول",
+    _review_words = ("راجع كل منشوراتي", "راجع منشوراتي", "راجع المجدول",
                      "review my scheduled", "check my scheduled")
     if any(w in _low for w in _review_words):
         plan = ai_assistant.validate_bulk_action(
@@ -14713,28 +14713,23 @@ async def ai_bulk_execute(update, context, plan):
         for item in plan["items"]:
             post = own[item["post_id"]]
             content = post.get("content") or {}
+            tags = item["hashtags"]
             if content.get("type") == "text":
                 text = content.get("text") or ""
-                if item["hashtags"] not in text:
-                    post["content"] = {
-                        **content,
-                        "text": (text + "\n\n"
-                                 + item["hashtags"])[:3500]}
+                if tags in text or len(text)+2+len(tags) > 3500:
+                    continue
+                post["content"] = {**content, "text": text+"\n\n"+tags}
             else:
                 caption = post.get("caption") or ""
-                if item["hashtags"] not in caption:
-                    post["caption"] = (caption + "\n\n"
-                                       + item["hashtags"]
-                                       ).strip()[:1024]
+                if tags in caption or len(caption)+2+len(tags) > 1024:
+                    continue
+                post["caption"] = (caption+"\n\n"+tags).strip()
             c = post.get("content") or {}
-            post["content_hash"] = core.content_hash(
-                c.get("type", ""), c.get("file_unique_id", ""),
-                c.get("text", ""), post.get("caption", ""))
+            post["content_hash"] = core.content_hash(c.get("type",""), c.get("file_unique_id",""), c.get("text",""), post.get("caption",""))
             changed.append(post)
-        await store.aput_many("posts", changed)
-        return tr(lang,
-                  f"أضفت هاشتاقات إلى {len(changed)} منشور مجدول.",
-                  f"Added hashtags to {len(changed)} post(s).")
+        if changed:
+            await store.aput_many("posts", changed)
+        return tr(lang, f"أضفت هاشتاقات إلى {len(changed)} منشور مجدول.", f"Added hashtags to {len(changed)} post(s).")
     if kind == "review_all":
         applied = 0
         touched, to_trash = {}, []
@@ -15180,11 +15175,17 @@ async def _ai_execute_dispatch(update, context):
             if plan.get("caption_suffix"):
                 caption = (caption + "\n"
                            + plan["caption_suffix"]).strip()[:1024]
-            new_posts.append(make_post(
+            _np = make_post(
                 target, dict(source.get("content") or {}),
                 core.parse_iso(source["scheduled_at"]) + timedelta(
                     days=plan.get("offset_days", 0)), caption,
-                created_by=uid))
+                buttons=list(source.get("buttons") or []),
+                recurrence=source.get("recurrence"),
+                template_id=source.get("template_id") or "",
+                created_by=uid)
+            if source.get("poll_close_hours"):
+                _np["poll_close_hours"] = source["poll_close_hours"]
+            new_posts.append(_np)
         aput = getattr(store, "aput_many", None)
         if aput is not None:
             await aput("posts", new_posts)
@@ -15220,10 +15221,16 @@ async def _ai_execute_dispatch(update, context):
                 caption = ""
             else:
                 caption = it["text"][:1024]
-            new_posts.append(make_post(
+            _np = make_post(
                 channel, content,
                 core.parse_iso(source["scheduled_at"]), caption,
-                created_by=uid))
+                buttons=list(source.get("buttons") or []),
+                recurrence=source.get("recurrence"),
+                template_id=source.get("template_id") or "",
+                created_by=uid)
+            if source.get("poll_close_hours"):
+                _np["poll_close_hours"] = source["poll_close_hours"]
+            new_posts.append(_np)
         aput = getattr(store, "aput_many", None)
         if aput is not None:
             await aput("posts", new_posts)
