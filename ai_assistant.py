@@ -212,7 +212,9 @@ def reply_schema_enabled() -> bool:
     """Mandatory reply template; owner can switch it off in the
     hosting environment (GEMINI_REPLY_SCHEMA=0) -- flexibility
     rule: nothing forced, lightest safe default."""
-    return (os.environ.get("GEMINI_REPLY_SCHEMA") or "1").strip() != "0"
+    return (os.environ.get("GEMINI_REPLY_SCHEMA") or "1") \
+        .strip().lower() not in ("0", "false", "off", "no",
+                                 "disabled")
 
 
 # Known OpenAI-compatible endpoints, so Khaled only adds a key
@@ -907,7 +909,14 @@ def _guarded_action(action, request_text, posts, tz_name,
     """Expand a model reply, unless its destructive plan is one
     the user's own words never asked for (sim1000 intent guard):
     then ask, never delete."""
-    if not previous and understanding.ambiguous_target(
+    # A previous turn only supplies the pronoun's antecedent when
+    # it actually named a post; repeating «احذفه» after a clarify
+    # question, or after «وش عندي؟», still names nothing
+    # (sim 2027-01-02 09:58).
+    previous_named = isinstance(previous, dict) and \
+        understanding.identifies_target(previous.get("request"),
+                                        posts)
+    if not previous_named and understanding.ambiguous_target(
             request_text, posts):
         steps = action.get("steps") if isinstance(action, dict) \
             and action.get("action") == "compound" else [action]
@@ -916,16 +925,22 @@ def _guarded_action(action, request_text, posts, tz_name,
                 step.get("position") or step.get("positions")
                 or step.get("action") in (
                     "reschedule_post", "delete_posts",
-                    "set_caption", "rewrite_post", "review_post"))
+                    "set_caption", "rewrite_post", "review_post",
+                    "select_posts", "delete_matching",
+                    "publish_now", "duplicate_post", "pin_post"))
             for step in steps if isinstance(steps, (list, tuple)))
         if targeted:
+            real_posts = [p for p in posts
+                          if isinstance(p, dict)]
             options = [
                 f"{i}. {understanding.post_text(post)[:40] or 'منشور'}"
-                for i, post in enumerate(
-                    [p for p in posts if isinstance(p, dict)][:4],
-                    start=1)]
-            return {"action": "clarify",
-                    "message": "أي منشور تقصد؟ / Which post?",
+                for i, post in enumerate(real_posts[:8], start=1)]
+            message = "أي منشور تقصد؟ / Which post?"
+            if len(real_posts) > len(options):
+                message = ("أي منشور تقصد؟ اختر أو اكتب رقم "
+                           "المنشور. / Which post? Pick one or "
+                           "reply with its number.")
+            return {"action": "clarify", "message": message,
                     "options": options}
     if understanding.intent_problem(request_text, action):
         return {"action": "clarify",

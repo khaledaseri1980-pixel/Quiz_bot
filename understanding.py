@@ -204,48 +204,159 @@ def _delete_intent(low: str) -> tuple[bool, bool]:
 _PRONOUN_VERB_RE = re.compile(
     r"^(?:و|ف)?(?:ود|اخر|اجل|احذف|امسح|شيل|انشر|نزل|غير|عدل|"
     r"قدم|خل|خلي|زبط|صلح|كرر|وقف|حيد|صيفط|طرش|دز|حط|رسل|"
-    r"ابعث|ابعت|الغي|كنسل|طير|بدل|ثبت|انسخ)(?:ه|ها|هم|و|يه|يها)$")
+    r"ابعث|ابعت|الغي|كنسل|طير|بدل|ثبت|انسخ)"
+    r"(?:ه|ها|هم|هن|هما|و|يه|يها|يهن)$")
 _VAGUE_WORDS = {"زبطه", "سوها", "غيره", "عدله", "صلحه", "هذا",
                 "ذا", "ده", "دي", "هاد", "هيك", "كذا", "ذاك"}
-_IDENT_WORDS = {"الاول", "الأول", "الثاني", "الثالث", "الرابع",
-                "الخامس", "الاخير", "الأخير", "كل", "الكل",
-                "الباقي", "جميع", "الاثنين", "الخميس", "الجمعة",
-                "السبت", "الأحد", "الاحد", "الثلاثاء", "الأربعاء",
-                "الاربعاء"}
+_ORDINAL_WORDS = {"الاول", "الأول", "الاولى", "الأولى", "الثاني",
+                  "الثانية", "الثالث", "الثالثة", "الرابع",
+                  "الرابعة", "الخامس", "الخامسة", "السادس",
+                  "السابعة", "السابع", "الثامن", "التاسع",
+                  "العاشر", "الاخير", "الأخير", "first", "second",
+                  "third", "fourth", "fifth", "last"}
+_ALL_WORDS = {"كل", "الكل", "كلها", "كلهم", "جميع", "جميعها",
+              "الباقي", "all", "everything"}
+_WEEKDAY_WORDS = {"الاثنين": 0, "الثلاثاء": 1, "الاربعاء": 2,
+                  "الأربعاء": 2, "الخميس": 3, "الجمعة": 4,
+                  "السبت": 5, "الاحد": 6, "الأحد": 6,
+                  "monday": 0, "tuesday": 1, "wednesday": 2,
+                  "thursday": 3, "friday": 4, "saturday": 5,
+                  "sunday": 6}
+# Words too common to name one post, even when they appear in a
+# post's own text («احذفه اليوم» with three «اليوم» posts).
+_GENERIC_WORDS = {"اليوم", "الليلة", "بكرة", "غدا", "الحين", "الان",
+                  "الآن", "منشور", "منشورات", "قناة", "قنوات",
+                  "جديد", "جديدة", "عرض", "عروض", "بعدين", "قبل",
+                  "بعد", "ساعة", "ساعات", "يوم", "ايام", "أيام",
+                  "اسبوع", "أسبوع", "وقت", "مرة", "واحد", "هذا",
+                  "هذه", "اللي", "الذي", "التي", "على", "الى",
+                  "إلى", "في", "من", "عن", "مع", "حق", "the",
+                  "post", "posts", "channel", "today", "tomorrow",
+                  "new", "please"}
+_EN_PRONOUN_VERBS = {"delete", "remove", "move", "post", "publish",
+                     "edit", "change", "pin", "copy", "delay",
+                     "shift", "reschedule", "cancel", "send"}
+_CREATION_RE = re.compile(
+    r"(?:اكتب|جهز|جهّز|حضر|سو|سوي|انشئ|أنشئ|اصنع|ولد|write|"
+    r"create|make|prepare)\s+(?:لي\s+)?(?:منشور|محتوى|نص|اعلان|"
+    r"إعلان|رسالة|قصة|وصفة|post|content|text|ad)(?:ًا|ا)?\b")
+
+
+def _request_words(request_text) -> list:
+    text = _norm(str(request_text or "")[:2000])
+    words = [w.strip("«»\"'()[]{}.,،:؛!?؟-—|/\\")
+             for w in text.split()]
+    return [w for w in words if w]
+
+
+def _post_word_sets(posts) -> list:
+    sets = []
+    for post in posts:
+        words = {w for w in _loose(post_text(post)).split()
+                 if len(w) >= 3}
+        title = post.get("channel_title")
+        if isinstance(title, str):
+            words |= {w for w in _loose(title).split()
+                      if len(w) >= 3}
+        sets.append(words)
+    return sets
+
+
+def identifies_target(request_text, posts) -> bool:
+    """The words positively name one post (or all of them): an
+    ordinal, «الكل», an explicit post number, a weekday with
+    exactly one matching post, or a word that appears in exactly
+    one post. A duration («٣ ساعات») or a common word («اليوم»
+    in three posts) names nothing (sim 2027-01-02 09:58)."""
+    posts = [p for p in (posts or []) if isinstance(p, dict)]
+    words = _request_words(request_text)
+    if any(w in _ORDINAL_WORDS or w in _ALL_WORDS for w in words):
+        return True
+    for i, w in enumerate(words):
+        if w.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩",
+                                      "0123456789")).isdigit():
+            near = words[max(0, i - 1):i] + words[i + 1:i + 2]
+            if any(n in ("منشور", "رقم", "#", "post", "number")
+                   for n in near):
+                return True
+    for w in words:
+        if w in _WEEKDAY_WORDS:
+            matches = sum(
+                1 for post in posts
+                if (when := core.parse_iso(post.get("scheduled_at")))
+                and when.weekday() == _WEEKDAY_WORDS[w])
+            if matches == 1:
+                return True
+    sets = _post_word_sets(posts)
+    for w in words:
+        loose = _loose(w)
+        if loose in _GENERIC_WORDS or w in _GENERIC_WORDS:
+            continue
+        if sum(1 for words_set in sets if loose in words_set) == 1:
+            return True
+    return False
 
 
 def ambiguous_target(request_text, posts) -> bool:
     """«ودّه بعدين» with several posts and no named target.
 
-    A bare pronoun verb in a short request names no post; the
-    model must not guess the first one (real Gemini eval
-    2027-01-01: this was its one genuine miss). An ordinal, a
-    weekday, «الكل», a channel title or a word from a post's own
-    text identifies the target and passes. One pending post is
-    unambiguous. Context (a post just discussed) is the caller's
-    check: it passes `previous` and skips this guard."""
+    A bare pronoun verb names no post, however politely padded
+    («احذفه لو سمحت بسرعة قبل ما يشوفه أحد»); the model must not
+    guess the first one (real Gemini eval 2027-01-01, widened
+    sim 2027-01-02 09:58). Only words that truly identify one
+    post pass: an ordinal, «الكل», a post number, a weekday
+    matching at most one post, or a word unique to one post.
+    Creating a new post («اكتب منشورًا… وودّه بكرة») is not
+    ambiguous, and neither is a negated verb alone. One pending
+    post is unambiguous."""
     posts = [p for p in (posts or []) if isinstance(p, dict)]
     if len(posts) <= 1:
         return False
-    text = _norm(request_text)
-    words = [w.strip("«»\".,،:؛!?؟") for w in text.split()]
-    words = [w for w in words if w]
-    if not words or len(words) > 6:
+    words = _request_words(request_text)
+    if not words:
         return False
-    if any(w in _IDENT_WORDS or any(ch.isdigit() for ch in w)
+    if _CREATION_RE.search(_norm(str(request_text or "")[:2000])):
+        return False
+    if identifies_target(request_text, posts):
+        return False
+    # A named weekday with no matching post is a specific
+    # description, not a guess: let the model say none exists.
+    # Two posts that weekday is a guess again.
+    for w in words:
+        if w in _WEEKDAY_WORDS:
+            matches = sum(
+                1 for post in posts
+                if (when := core.parse_iso(post.get("scheduled_at")))
+                and when.weekday() == _WEEKDAY_WORDS[w])
+            if matches == 0:
+                return False
+    # «أجّل حق الجمعة» with two Friday posts: the weekday is a
+    # description matching several posts, pronoun or not.
+    bare_verbs = {"احذف", "امسح", "شيل", "اجل", "اخر", "قدم",
+                  "انشر", "نزل", "غير", "عدل", "كرر", "وقف",
+                  "ثبت", "انسخ", "الغي", "حيد"} | _EN_PRONOUN_VERBS
+    if any(w in bare_verbs or _PRONOUN_VERB_RE.match(w)
            for w in words):
-        return False
-    known = set()
-    for post in posts:
-        known |= {w for w in _loose(post_text(post)).split()
-                  if len(w) >= 3}
-        known |= {w for w in _loose(post.get("channel_title"))
-                  .split() if len(w) >= 3}
-    if any(_loose(w) in known for w in words):
-        return False
-    return any(_PRONOUN_VERB_RE.match(w) or w in _VAGUE_WORDS
-               for w in words)
-
+        for w in words:
+            if w in _WEEKDAY_WORDS and sum(
+                    1 for post in posts
+                    if (when := core.parse_iso(
+                        post.get("scheduled_at")))
+                    and when.weekday() == _WEEKDAY_WORDS[w]) >= 2:
+                return True
+    negations = {"لا", "ما", "مش", "مو", "never", "not", "no",
+                 "don't", "dont"}
+    for i, w in enumerate(words):
+        negated = i > 0 and words[i - 1] in negations
+        if negated:
+            continue
+        if _PRONOUN_VERB_RE.match(w) or w in _VAGUE_WORDS:
+            return True
+        if w in _EN_PRONOUN_VERBS and any(
+                n in ("it", "this", "that")
+                for n in words[i + 1:i + 3]):
+            return True
+    return False
 
 def intent_problem(request_text: str, action: dict) -> str:
     """A destructive plan the user's own words never asked for.
